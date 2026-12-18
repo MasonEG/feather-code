@@ -285,6 +285,19 @@ fn main() {
         // Our own menu bar is in the page; no GTK one on top of it.
         .menu(|h| tauri::menu::Menu::new(h))
         .manage(App::default())
+        .setup(|app| {
+            // The window starts hidden so it never shows the wrong frame: with "own_titlebar" on (the default) the
+            // page draws the title bar, so the system one is turned off before the window first appears.
+            if let Some(w) = app.get_webview_window("main") {
+                let own = serde_json::from_str::<Value>(&read_config())
+                    .ok()
+                    .and_then(|c| c.get("own_titlebar").and_then(Value::as_bool))
+                    .unwrap_or(true);
+                let _ = w.set_decorations(!own);
+                let _ = w.show();
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             start_session, send_message, respond_permission, interrupt, set_option, stop_session, mem_stats, detect,
             list_history, load_history, open_external, read_config, write_config, user_themes, complete_dir, mcp_scan, mcp_write

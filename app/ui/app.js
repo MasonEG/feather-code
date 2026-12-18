@@ -23,7 +23,7 @@ const DEFAULTS = {
   theme_dark: 'blender-dark', theme_light: 'blender-light', appearance: 'system', font_size: 13, ui_font: '', mono_font: '',
   backend: 'claude', model: '', permission_mode: 'default', sandbox: 'workspace-write', cwd: '',
   claude_path: '', codex_path: '', acp_command: '', claude_args: '', codex_args: '',
-  mcp: {}, mcp_enabled: false, mcp_strict: true, side_width: 250, side_folds: {},
+  mcp: {}, mcp_enabled: false, mcp_strict: true, side_width: 250, side_folds: {}, own_titlebar: true,
 };
 let cfg = { ...DEFAULTS };
 let saveTimer = 0;
@@ -189,14 +189,62 @@ function refreshEmpty(t) {
 const escH = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const expand = (p) => p === '~' ? home.dir : p.startsWith('~/') ? home.dir + p.slice(1) : p;
 
+// Thinking and tool calls go into a "work" bubble: one line while folded, saying what is running or what ran.
+const WORK = /^(tool|thinking)\b/;
 function row(t, cls, label, body, parent) {
   const log = t.ui.log;
   log.querySelector('.empty')?.remove();
   const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
   const r = h('div', { class: `row ${cls}${parent ? ' sub' : ''}` }, h('div', { class: 'lbl', text: label }), body);
-  log.append(r);
+  if (WORK.test(cls)) { const g = workGroup(t); g.bb.append(r); r._g = g; updWork(g); } else log.append(r);
   if (stick) log.scrollTop = log.scrollHeight;
   return r;
+}
+
+function workGroup(t) {
+  const log = t.ui.log;
+  if (t.work && log.lastElementChild === t.work.r) return t.work;
+  const bb = h('div', { class: 'bb' });
+  const g = { bb, verb: h('span', { class: 'verb' }), spin: h('span', { class: 'spin' }), live: h('span', { class: 'live' }), chips: h('span', { class: 'chips' }) };
+  const bh = h('div', { class: 'bh', title: 'Show or hide the steps' }, g.verb, g.spin, g.live, g.chips);
+  g.bubble = h('div', { class: 'bubble' }, bh, bb);
+  bh.onclick = () => g.bubble.classList.toggle('open');
+  g.r = h('div', { class: 'row work' }, h('div', { class: 'lbl', text: 'work' }), h('div', { class: 'body' }, g.bubble));
+  g.r._g = g;
+  log.append(g.r);
+  t.work = g;
+  return g;
+}
+
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+function updWork(g) {
+  const tools = [...g.bb.querySelectorAll(':scope > .row.tool')];
+  const thinks = g.bb.querySelectorAll(':scope > .row.thinking');
+  const pending = tools.filter((r) => r.classList.contains('pending'));
+  const failed = tools.filter((r) => r.classList.contains('err')).length;
+  const now = pending[pending.length - 1];
+  const thinkingNow = !tools.length && g.live.dataset.streaming === '1';
+  g.verb.textContent = now ? 'Running' : tools.length ? plural(tools.length, 'tool call') : thinkingNow ? 'Thinking' : 'Thought';
+  g.spin.hidden = !now && !thinkingNow;
+  g.live.textContent = now ? now.querySelector('.head').textContent.trim()
+    : tools.length ? '' : (thinks[0]?.querySelector('.body').textContent || '').trim().split('\n')[0];
+  g.live.style.fontFamily = now ? '' : 'var(--font)';
+  g.live.style.fontStyle = now || tools.length ? '' : 'italic';
+  const counts = new Map();
+  for (const r of tools) { const n = r.querySelector('.name').textContent.split(':').pop(); counts.set(n, (counts.get(n) || 0) + 1); }
+  const chips = [];
+  if (thinks.length && tools.length) chips.push(h('span', { class: 'chip think', text: 'thought' }));
+  const top = [...counts].slice(0, 5);
+  for (const [n, c] of top) chips.push(h('span', { class: 'chip', text: c > 1 ? `${n} ×${c}` : n }));
+  if (counts.size > top.length) chips.push(h('span', { class: 'chip', text: `+${counts.size - top.length}` }));
+  if (failed) chips.push(h('span', { class: 'chip bad', text: `${failed} failed` }));
+  g.chips.replaceChildren(...chips);
+}
+
+// The turn is over (or was cut off): nothing in its bubbles is still running.
+function settleWork(t) {
+  for (const r of t.ui.log.querySelectorAll('.row.tool.pending')) r.classList.remove('pending');
+  for (const r of t.ui.log.querySelectorAll(':scope > .row.work')) { r._g.live.dataset.streaming = ''; updWork(r._g); }
 }
 
 // Streaming text: append to the raw text, re-render the block's Markdown at most once a frame.
@@ -206,7 +254,8 @@ function textBlock(t, key, kind, text, parent, whole) {
     const body = h('div', { class: kind === 'text' ? 'body md' : 'body' });
     const r = row(t, kind, kind === 'text' ? backendLabel(t.backend) : 'think', body, parent);
     if (kind === 'thinking') r.onclick = () => r.classList.toggle('open');
-    b = { body, text: '', raf: 0 };
+    b = { body, text: '', raf: 0, g: r._g };
+    if (b.g) b.g.live.dataset.streaming = whole ? '' : '1';
     t.blocks.set(key, b);
   }
   b.text = whole ? text : b.text + text;
@@ -215,6 +264,7 @@ function textBlock(t, key, kind, text, parent, whole) {
     const log = t.ui.log;
     const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
     if (kind === 'text') b.body.innerHTML = md(b.text); else b.body.textContent = b.text;
+    if (b.g) updWork(b.g);
     if (stick) log.scrollTop = log.scrollHeight;
   });
 }
@@ -264,6 +314,7 @@ function onEvent(ev) {
       if (!x) break;
       x.r.classList.remove('pending');
       if (ev.is_error) x.r.classList.add('err');
+      if (x.r._g) updWork(x.r._g);
       const c = String(ev.content ?? '');
       x.out.textContent = x.inp + (c ? '\n────────\n' + (c.length > 60000 ? c.slice(0, 60000) + '\n… (cut)' : c) : '');
       break;
@@ -334,6 +385,7 @@ function onEvent(ev) {
 
 function setState(t, s) {
   t.state = s;
+  if (s !== 'running' && s !== 'waiting') settleWork(t);
   if (t !== activeTab() && (s === 'idle' || s === 'waiting')) t.unread = true;
   renderTabs(); renderSide(); renderStatus();
 }
@@ -404,6 +456,7 @@ async function openHistory(item) {
   // Replayed events arrive after the call returns; note the end once they are in.
   setTimeout(() => {
     bySid.delete(rid);
+    settleWork(t);
     row(t, 'note', '·', h('div', { class: 'body', text: 'saved session: your next message resumes it' }));
     t.ui.log.scrollTop = t.ui.log.scrollHeight;
   }, 400);
@@ -502,6 +555,8 @@ function renderStatus() {
   if (t.tokens.in) bits.push(`${(t.tokens.in / 1000).toFixed(1)}k ctx`);
   if (Array.isArray(t.mcp) && t.mcp.length) bits.push(`mcp ${t.mcp.filter((m) => m.status === 'connected').length}/${t.mcp.length}`);
   left.textContent = bits.join('  ·  ');
+  const title = `${tabTitle(t)} — feather-code`;
+  if (title !== document.title) { document.title = title; $('#wtitle').textContent = tabTitle(t); win?.setTitle(title).catch(() => {}); }
   const lim = t.limits || [...tabs.values()].find((x) => x.limits)?.limits;
   $('#st-limits').textContent = lim ? Object.entries(lim).map(([k, v]) => `${k.replace('_', ' ')} ${Math.round((v.utilization || 0) * 100)}%`).join('  ') : '';
   if (mem) {
@@ -573,8 +628,9 @@ const COMMANDS = [
   { t: 'Switch light and dark', k: 'Ctrl+Shift+L', g: 'view', run: () => flipAppearance() },
   { t: 'Bigger text', k: 'Ctrl+=', g: 'view', run: () => zoom(1) },
   { t: 'Smaller text', k: 'Ctrl+-', g: 'view', run: () => zoom(-1) },
-  { t: 'Expand all tool output', g: 'view', run: () => activeTab()?.ui.log.querySelectorAll('.tool').forEach((r) => r.classList.add('open')) },
-  { t: 'Collapse all tool output', g: 'view', run: () => activeTab()?.ui.log.querySelectorAll('.tool').forEach((r) => r.classList.remove('open')) },
+  { t: 'Expand all tool output', g: 'view', run: () => activeTab()?.ui.log.querySelectorAll('.tool, .bubble').forEach((r) => r.classList.add('open')) },
+  { t: 'Collapse all tool output', g: 'view', run: () => activeTab()?.ui.log.querySelectorAll('.tool, .bubble').forEach((r) => r.classList.remove('open')) },
+  { t: 'Use the system title bar', g: 'view', run: () => { cfg.own_titlebar = !cfg.own_titlebar; saveCfg(); applyTitlebar(); } },
   { t: 'Settings…', k: 'Ctrl+,', g: 'agent', run: () => settings() },
   { t: 'MCP servers…', g: 'agent', run: () => settings('mcp') },
   { t: 'Switch model…', g: 'agent', run: () => modelPicker() },
@@ -663,7 +719,7 @@ const MENUS = {
   session: ['New tab', 'New Claude Code tab', 'New Codex tab', 'New OpenClaw tab', '-', 'Open saved session…', 'Reload saved sessions', '-',
     'Interrupt the agent', 'Restart the agent (keeps the conversation)', 'Copy session id', '-', 'Close tab'],
   view: ['Split view', 'Move tab to the other pane', 'Toggle sidebar', '-', 'Theme…', 'Switch light and dark', 'Bigger text', 'Smaller text', '-',
-    'Expand all tool output', 'Collapse all tool output'],
+    'Expand all tool output', 'Collapse all tool output', '-', 'Use the system title bar'],
   agent: ['Switch model…', 'MCP servers…', 'Turn on notifications', '-', 'Settings…'],
 };
 function openMenu(btn) {
@@ -672,8 +728,9 @@ function openMenu(btn) {
     MENUS[btn.dataset.menu].map((name) => {
       if (name === '-') return h('div', { class: 'sep' });
       const c = COMMANDS.find((x) => x.t === name);
+      const label = name === 'Use the system title bar' && !cfg.own_titlebar ? 'Use feather-code’s title bar' : name;
       return h('div', { class: 'opt', onclick: () => { closeOverlay(); btn.classList.remove('open'); c.run(); } },
-        h('span', { class: 't', text: name }), c.k ? h('span', { class: 'k', text: key(c.k) }) : null);
+        h('span', { class: 't', text: label }), c.k ? h('span', { class: 'k', text: key(c.k) }) : null);
     }));
   btn.classList.add('open');
   overlay(dd);
@@ -708,15 +765,35 @@ async function settings(focus) {
       sel('Codex sandbox', 'sandbox', [['read-only', 'read-only'], ['workspace-write', 'workspace write'], ['danger-full-access', 'full access']]))),
     h('div', { class: 'sect' }, h('div', { class: 'heading', text: 'Look' }), h('div', { class: 'form' },
       sel('Light or dark', 'appearance', [['system', 'follow the system'], ['dark', 'dark'], ['light', 'light']]),
+      titlebarSel(),
       f('Text size (px)', 'font_size', { type: 'number', min: 10, max: 20 }),
       f('Interface font', 'ui_font', { placeholder: 'from the theme' }),
       f('Code font', 'mono_font', { placeholder: 'from the theme' }),
-      h('label', { text: 'Themes' }), h('span', { class: 'dim', text: `${detected.config_dir}/themes/*.theme, and feather-fm's own themes folder` }))),
+      h('label', { text: 'Themes' }), h('span', { class: 'dim', text: `${detected.config_dir || '~/.config/feather-code'}/themes/*.theme, and feather-fm's own themes folder` }))),
     mcpBox);
   overlay(dlg, true);
   if (focus === 'mcp') mcpBox.scrollIntoView();
   drawMcp(mcpBox);
 }
+
+function titlebarSel() {
+  const s = h('select', { class: 'field' }, h('option', { value: 'own', text: 'feather-code draws it' }), h('option', { value: 'system', text: 'the system’s' }));
+  s.value = cfg.own_titlebar ? 'own' : 'system';
+  s.onchange = () => { cfg.own_titlebar = s.value === 'own'; saveCfg(); applyTitlebar(); };
+  return [h('label', { text: 'Title bar' }), s];
+}
+
+// ---------------------------------------------------------------- window frame
+const win = T?.window?.getCurrentWindow?.();
+function applyTitlebar() {
+  const own = !!win && cfg.own_titlebar;
+  $('#wctl').hidden = !own;
+  document.body.classList.toggle('ownbar', own);
+  win?.setDecorations(!own).catch(() => {});
+}
+$('#w-min').addEventListener('click', () => win?.minimize());
+$('#w-max').addEventListener('click', () => win?.toggleMaximize());
+$('#w-close').addEventListener('click', () => win?.close());
 
 async function drawMcp(box) {
   let found = {};
@@ -821,8 +898,10 @@ async function main() {
   try { userThemes = await invoke('user_themes'); } catch { userThemes = []; }
   try { detected = await invoke('detect'); home.dir = detected.home || ''; } catch { /* browser preview */ }
   applyTheme();
+  applyTitlebar();
   $('#main').style.setProperty('--side', cfg.side_width + 'px');
   if (T) await T.event.listen('agent', (e) => onEvent(e.payload));
+  else window.__fc = { onEvent, bySid, activeTab, setState };  // browser preview: lets a test page feed in events
   openTab(newTab());
   loadHistory();
   const poll = async () => { try { mem = await invoke('mem_stats'); renderStatus(); } catch { /* ignore */ } };

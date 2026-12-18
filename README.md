@@ -14,8 +14,10 @@ compaction, your subscription sign-in) keeps working, because the real CLI does 
 - **Saved sessions.** The sidebar lists Claude Code's own transcripts (`~/.claude/projects`), grouped by folder and
   filtered as you type. Opening one replays it, and your next message resumes it with `--resume`.
 - **Permission prompts inline.** Allow, Always allow or Deny each tool call, or press `y` / `a` / `n`.
-- **Streaming Markdown**, collapsible tool calls with their output, thinking, plans, cost, context size and
-  rate-limit use.
+- **Streaming Markdown**, plans, cost, context size and rate-limit use. Each turn's thinking and tool calls fold into
+  one "work" line that says what is running, or what ran (`Read ×3  Bash  1 failed`); click it for the steps and
+  their output.
+- **Its own title bar** by default, drag to move, double-click to maximize; Settings → Title bar puts the system's back.
 - **Command palette** (`Ctrl+K`), which also lists the session's slash commands.
 - **Memory in the status bar**: the app, the agents, and shared MCP servers, as proportional memory (PSS).
 - **Shared MCP servers** (Claude Code): see [`mcp/`](mcp/README.md).

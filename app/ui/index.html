@@ -8,13 +8,18 @@
 </head>
 <body>
 <div id="app">
-  <header id="menubar">
-    <span class="brand">feather-code</span>
+  <header id="menubar" data-tauri-drag-region>
+    <span class="brand" data-tauri-drag-region>feather-code</span>
     <button class="menu" data-menu="session">Session</button>
     <button class="menu" data-menu="view">View</button>
     <button class="menu" data-menu="agent">Agent</button>
-    <span class="grow"></span>
+    <span class="grow" data-tauri-drag-region><span id="wtitle"></span></span>
     <button class="menu" id="palette-btn" title="Command palette (Ctrl+K)">Ctrl+K</button>
+    <span id="wctl" hidden>
+      <button class="wbtn" id="w-min" title="Minimize">&#x2212;</button>
+      <button class="wbtn" id="w-max" title="Maximize">&#x25a1;</button>
+      <button class="wbtn close" id="w-close" title="Close">&#x2715;</button>
+    </span>
   </header>
   <main id="main">
     <aside id="sidebar">

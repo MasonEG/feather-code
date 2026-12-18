@@ -1,0 +1,41 @@
+assets/mcp-app.html is copied byte-for-byte from the npm package
+@modelcontextprotocol/server-pdf 2.2.0 (dist/mcp-app.html), source repository
+https://github.com/modelcontextprotocol/ext-apps (examples/pdf-server).
+assets/tools_list.json is the tools/list result emitted by that package's
+server (its zod schemas rendered to JSON Schema), captured verbatim.
+The rest of pdf-mcp is a Rust port of that package's dist/server.js and
+dist/index.js.
+
+The package declares "license": "MIT" in its package.json but ships no
+LICENSE file. The notice below is the MIT section of the LICENSE file of the
+same repository, as shipped in the sibling package
+@modelcontextprotocol/ext-apps (the repository is moving from MIT to
+Apache-2.0; contributions not yet relicensed remain under MIT).
+
+mcp-app.html is a bundle that also contains third-party code with its own
+licences, notably PDF.js (Apache-2.0, Mozilla Foundation) and pdf-lib (MIT).
+Their notices are kept unchanged inside the bundled file.
+
+---
+
+MIT License
+
+Copyright (c) 2024-2025 Model Context Protocol a Series of LF Projects, LLC.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

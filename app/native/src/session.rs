@@ -18,7 +18,7 @@ pub struct Session {
     pub running: bool,
     pub live: Option<Arc<dyn Backend>>,
     selections: Value,
-    fork: bool,
+    pub fork: bool,
     generation: u64,
 }
 

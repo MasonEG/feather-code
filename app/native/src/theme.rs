@@ -102,6 +102,7 @@ fn rgb(value: &str) -> Option<Color> {
 #[derive(Clone)]
 pub struct Theme {
     pub size: i32,
+    pub radius: i32,
     colors: BTreeMap<String, Color>,
     ui: String,
     mono: String,
@@ -115,7 +116,7 @@ impl Theme {
             _ => system_dark(),
         };
         let (key, fallback) = if dark {
-            ("theme_dark", "blender-dark")
+            ("theme_dark", "codex-dark")
         } else {
             ("theme_light", "blender-light")
         };
@@ -138,6 +139,11 @@ impl Theme {
             font("ui_font", "font", "Inter, Noto Sans, DejaVu Sans")
         };
         Self {
+            radius: values
+                .get("radius")
+                .and_then(|n| n.parse::<i32>().ok())
+                .unwrap_or(3)
+                .clamp(0, 6),
             size: cfg["font_size"].as_i64().unwrap_or(13).clamp(10, 20) as i32,
             colors: themes[fallback]
                 .iter()
@@ -169,6 +175,7 @@ impl Theme {
             }
         }
         app::set_font_size(self.size);
+        crate::paint::install(self);
         app::redraw();
     }
 }
@@ -289,7 +296,7 @@ pub fn settings(cfg: &mut Value) -> bool {
     );
     let themes = catalog();
     for (side, y, key, label, fallback) in [
-        ("dark", 82, "theme_dark", "Dark theme", "blender-dark"),
+        ("dark", 82, "theme_dark", "Dark theme", "codex-dark"),
         ("light", 118, "theme_light", "Light theme", "blender-light"),
     ] {
         let choices: Vec<_> = themes
@@ -322,8 +329,9 @@ pub fn settings(cfg: &mut Value) -> bool {
 
     let mut cancel = Button::new(512, 450, 96, 30, "Cancel");
     let mut save = Button::new(618, 450, 96, 30, "Save");
-    save.set_color(Color::Selection);
-    save.set_label_color(Color::contrast(Color::Foreground, Color::Selection));
+    let theme = Theme::from_config(cfg);
+    crate::paint::button(&mut save, &theme, true);
+    crate::paint::button(&mut cancel, &theme, false);
     win.end();
     let accepted = std::rc::Rc::new(std::cell::Cell::new(false));
     let confirm = accepted.clone();

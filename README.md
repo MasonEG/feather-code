@@ -22,13 +22,22 @@ The native app shares the Rust agent backends, CLI sign-ins, theme files and `co
 It imports existing tabs on first launch, combines panes into one tab strip and saves subsequent sessions
 to `~/.config/feather-code/native-state.json`. Unsent queued messages reopen as drafts.
 
-Use **Agent → Settings and themes** (`Ctrl+,`) for defaults. The bottom row selects the backend, folder,
-model and permissions. Enter sends, Shift+Enter adds a line, and Stop interrupts. Use `Ctrl+T` for a new
+Use **Agent → Settings and themes** (`Ctrl+,`) for defaults. The top bar sets the working folder.
+The bottom row selects the backend, model and permissions. Enter sends, Shift+Enter adds a line, and Stop interrupts. Use `Ctrl+T` for a new
 tab, `Ctrl+Tab` to cycle, `Ctrl+B` for the sidebar, `Ctrl+F` to filter saved Claude sessions, and
 `Ctrl+Shift+F` to search the current transcript. `Ctrl+S` exports the displayed transcript to Downloads.
 
+Right-click a tab, chat, heading or empty tab strip for actions. Middle-click an open chat to close it
+and double-click its tab to rename it. Drag tabs or open chats to reorder them. Drag saved chats to
+**Pinned** or into the tab strip. Drag folder headings to reorder groups and the sidebar edge to resize it.
+
+Drop a chat on the right side of a transcript to split the view, or press `Ctrl+\`. Both panes share
+the tab strip and composer. Click a transcript to target it and press `Ctrl+Shift+M` to swap sides.
+Drop files onto a tab, transcript or composer to attach them. Drop a folder on **+** or the sidebar to
+start a tab there, or on a fresh chat to set its working folder.
+
 This version displays styled Markdown source and image paths, and previews the first 6 KiB and last 2 KiB of
-long tool results. Use the Tauri build for split panes, drag-and-drop, the inline image viewer, subagent
+long tool results. Use the Tauri build for the inline image viewer, subagent
 lanes, the command palette and per-server MCP configuration.
 
 In a local Linux release-build comparison with Xvfb, one empty tab, the same Codex Dark theme and no agent

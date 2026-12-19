@@ -1,4 +1,5 @@
 //! Native Linux frontend. Both desktop shells use the same agents and event schema.
+mod actions;
 #[path = "../../src-tauri/src/agents.rs"]
 mod agents;
 #[path = "../../src-tauri/src/backends/mod.rs"]
@@ -7,6 +8,8 @@ mod backends;
 mod history;
 #[path = "../../src-tauri/src/mcp.rs"]
 mod mcp;
+mod navigation;
+mod paint;
 mod session;
 #[path = "../../src-tauri/src/sys.rs"]
 mod sys;
@@ -16,6 +19,7 @@ mod ui;
 
 use backends::{Attachment, Emit};
 use fltk::{app, dialog, enums::Key, prelude::*};
+use navigation::{Gesture, Target};
 use serde_json::{json, Value};
 use session::Session;
 use std::{
@@ -52,8 +56,13 @@ enum Action {
     Sidebar,
     Refresh,
     Filter,
+    FilterKey(Key),
     History(Vec<Value>),
-    Select,
+    Navigate(Gesture),
+    DropFiles(i32, i32, String),
+    TabMenu,
+    Split,
+    MovePane,
     Tab(usize),
     Send,
     Stop,
@@ -116,7 +125,7 @@ struct Desktop {
     next: usize,
     closed: Vec<Value>,
     history: Vec<Value>,
-    saved: Vec<usize>,
+    peer: Option<usize>,
     side: bool,
     memory: String,
     query: String,
@@ -154,6 +163,13 @@ impl Desktop {
         if let Some(log) = self.tabs[self.active].log.as_mut() {
             log.display.hide();
         }
+        let previous = self.tabs[self.active].id;
+        let next = self.tabs[i].id;
+        if self.peer == Some(next) {
+            self.peer = Some(previous);
+        } else if self.ui.right == Some(previous) {
+            self.ui.right = Some(next);
+        }
         self.active = i;
         let tab = &mut self.tabs[i];
         tab.unread = false;
@@ -162,6 +178,18 @@ impl Desktop {
             let mut log = Transcript::new(0, 0, 400, 300);
             self.ui.window.end();
             log.apply_theme(&self.theme);
+            let id = tab.id;
+            let tx = self.tx;
+            let mut files = ui::file_drop(tx);
+            log.display.handle(move |_, e| {
+                if files(e) {
+                    return true;
+                }
+                if e == fltk::enums::Event::Push {
+                    tx.send(Action::Tab(id));
+                }
+                false
+            });
             let s = &tab.session;
             if !s.history_path.is_empty() || (s.backend == "claude" && !s.resume.is_empty()) {
                 let path = s.history_path.clone();
@@ -199,7 +227,7 @@ impl Desktop {
     }
 
     fn replay_pending(&mut self) {
-        for tab in &mut self.tabs {
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
             let (Some(rx), Some(log)) = (&tab.replay, &mut tab.log) else {
                 continue;
             };
@@ -213,6 +241,9 @@ impl Desktop {
                         if tab.session.backend != "claude" && tab.session.resume.is_empty() {
                             log.push(&json!({"kind":"note","text":"This Claude transcript is for reference. Your next message starts a new conversation."}));
                         }
+                        if idx == self.active {
+                            self.ui.status(tab, &self.memory);
+                        }
                         break;
                     }
                 }
@@ -224,47 +255,24 @@ impl Desktop {
     }
 
     fn refresh(&mut self) {
-        self.ui
-            .layout(&mut self.tabs, self.active, self.side, &self.theme);
+        self.ui.layout(
+            &mut self.tabs,
+            self.active,
+            self.peer,
+            self.side,
+            &self.theme,
+        );
+        self.filter(false);
         self.ui.status(&self.tabs[self.active], &self.memory);
-    }
-
-    fn filter(&mut self) {
-        let q = self.ui.filter.value().to_lowercase();
-        self.ui.history.clear();
-        self.saved.clear();
-        let mut last = String::new();
-        for (index, item) in self.history.iter().enumerate() {
-            let cwd = item["cwd"].as_str().unwrap_or("");
-            let title = self.cfg["side_titles"][item["native_id"].as_str().unwrap_or("")]
-                .as_str()
-                .or(item["title"].as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Untitled");
-            if !format!("{cwd} {title}").to_lowercase().contains(&q) {
-                continue;
-            }
-            let folder = Path::new(cwd)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            if cwd != last {
-                last = cwd.into();
-                self.ui.history.add(&format!("  {folder}"));
-                self.saved.push(usize::MAX);
-            }
-            let prefix = "      ";
-            self.ui
-                .history
-                .add(&format!("{prefix}{}", title.lines().next().unwrap_or("")));
-            self.saved.push(index);
-        }
     }
 
     fn save_state(&mut self) {
         self.tabs[self.active].session.draft = self.ui.message.value();
         let tabs: Vec<_> = self.tabs.iter().map(|t| t.session.snapshot()).collect();
-        let state = json!({"v":1,"panes":[{"active":self.active,"tabs":tabs}],"closed":self.closed,"sidebar":self.side});
+        let peer = self
+            .peer
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id));
+        let state = json!({"v":1,"peer":peer,"rightActive":self.ui.right==Some(self.tabs[self.active].id),"panes":[{"active":self.active,"tabs":tabs}],"closed":self.closed,"sidebar":self.side});
         if let Err(e) = sys::write_atomic(
             &config_dir().join("native-state.json"),
             state.to_string().as_bytes(),
@@ -279,7 +287,12 @@ impl Desktop {
         s.draft = self.ui.message.value();
         if s.live.is_none() {
             s.cwd = self.ui.cwd.value();
-            s.agent = self.ui.agent.value().unwrap_or_default();
+            s.agent = self
+                .ui
+                .agent
+                .value()
+                .filter(|v| v != "Default agent")
+                .unwrap_or_default();
         }
         if s.backend != "acp" {
             let model = self.ui.model.value().unwrap_or_default();
@@ -371,16 +384,31 @@ impl Desktop {
                 self.refresh();
                 return Ok(());
             }
+            Action::FilterKey(Key::Escape) => {
+                self.ui.filter.set_value("");
+                self.filter(true);
+                self.ui.message.take_focus().ok();
+                return Ok(());
+            }
+            Action::FilterKey(key @ (Key::Up | Key::Down)) => {
+                self.ui.nav.filter_target(key);
+                return Ok(());
+            }
             Action::Filter => {
-                self.filter();
+                self.filter(true);
                 return Ok(());
             }
             Action::History(items) => {
                 self.history = items;
-                self.filter();
+                self.filter(true);
                 return Ok(());
             }
             _ => {}
+        }
+        if let Action::Tab(id) = a {
+            if self.tabs[self.active].id == id {
+                return Ok(());
+            }
         }
         self.capture()?;
         let i = self.active;
@@ -397,22 +425,7 @@ impl Desktop {
                     self.select(self.tabs.len() - 1);
                 }
             }
-            Action::Close => {
-                s.stop();
-                self.closed.push(s.snapshot());
-                if self.closed.len() > 20 {
-                    self.closed.remove(0);
-                }
-                let old = self.tabs.remove(i);
-                if let Some(log) = old.log {
-                    log.close();
-                }
-                if self.tabs.is_empty() {
-                    self.open(Session::new(&self.cfg));
-                }
-                self.active = i.min(self.tabs.len() - 1);
-                self.select(self.active);
-            }
+            Action::Close => self.close_tabs(&[self.tabs[i].id]),
             Action::Next => self.select((i + 1) % self.tabs.len()),
             Action::Previous => self.select((i + self.tabs.len() - 1) % self.tabs.len()),
             Action::Tab(id) => {
@@ -420,26 +433,28 @@ impl Desktop {
                     self.select(j)
                 }
             }
-            Action::Select => {
-                if let Some(&idx) = self.saved.get((self.ui.history.value() - 1) as usize) {
-                    let Some(item) = self.history.get(idx) else {
-                        return Ok(());
-                    };
-                    if let Some(j) = self.tabs.iter().position(|t| {
-                        t.session.backend == "claude" && item["native_id"] == t.session.resume
-                    }) {
-                        self.select(j);
-                    } else {
-                        self.open(Session::restore(item, &self.cfg));
-                        self.select(self.tabs.len() - 1);
-                    }
+            Action::Navigate(g) => self.navigate(g)?,
+            Action::DropFiles(x, y, data) => {
+                self.navigate(Gesture::Files(self.ui.nav.target(x, y), data))?
+            }
+            Action::FilterKey(key) => {
+                if let Some(target) = self.ui.nav.filter_target(key) {
+                    self.navigate(Gesture::Click(target))?;
                 }
             }
-            Action::Rename => {
-                if let Some(title) = dialog::input_default("Tab title", &s.title) {
-                    s.title = title;
-                }
+            Action::TabMenu => {
+                let selected = if self.ui.filter.has_focus() {
+                    self.ui.nav.filter_target(Key::Enter)
+                } else {
+                    None
+                };
+                self.navigate(Gesture::Menu(
+                    selected.unwrap_or(Target::Tab(self.tabs[i].id)),
+                ))?
             }
+            Action::Split => self.toggle_split(),
+            Action::MovePane => self.move_pane(),
+            Action::Rename => self.rename(&Target::Tab(self.tabs[i].id))?,
             Action::Backend => {
                 let name = ["claude", "codex", "acp"][self.ui.backend.value() as usize];
                 s.switch_backend(name, &self.cfg);
@@ -463,6 +478,7 @@ impl Desktop {
                         .push(&json!({"kind":"error","text":e}));
                 }
             }
+            Action::Stop if self.ui.nav.cancel_drag() => {}
             Action::Stop => {
                 s.interrupt()?;
                 self.ui.message.set_value(&s.draft);
@@ -528,10 +544,7 @@ impl Desktop {
                     };
                     self.cfg["appearance"] = json!(if dark { "light" } else { "dark" });
                 }
-                sys::write_atomic(
-                    &config_dir().join("config.json"),
-                    serde_json::to_string_pretty(&self.cfg).unwrap().as_bytes(),
-                )?;
+                self.persist()?;
                 self.theme = Theme::from_config(&self.cfg);
                 self.theme.apply();
                 self.ui.style(&self.theme);
@@ -550,7 +563,7 @@ impl Desktop {
 }
 
 fn main() {
-    let _app = app::App::default().with_scheme(app::Scheme::Gtk);
+    let _app = app::App::default().with_scheme(app::Scheme::Base);
     let (tx, rx) = app::channel::<Action>();
     let cfg = read_json("config.json")
         .filter(Value::is_object)
@@ -558,6 +571,7 @@ fn main() {
     let theme = Theme::from_config(&cfg);
     theme.apply();
     let mut ui = Ui::new(tx);
+    ui.sidebar_width = cfg["side_width"].as_i64().map(|v| v.clamp(150, 520) as i32);
     ui.style(&theme);
     let state = read_json("native-state.json")
         .or_else(|| read_json("state.json"))
@@ -572,18 +586,30 @@ fn main() {
         next: 0,
         closed: state["closed"].as_array().cloned().unwrap_or_default(),
         history: vec![],
-        saved: vec![],
+        peer: None,
         side: state["sidebar"].as_bool().unwrap_or(true),
         memory: String::new(),
         query: String::new(),
     };
     let mut active = 0;
+    let mut peer = state["peer"].as_u64().map(|v| v as usize);
+    let focus = state["focus"].as_u64().unwrap_or(0) as usize;
+    let mut right_active = state["rightActive"] == true;
     if desktop.cfg["restore_tabs"] != "no" && desktop.cfg["restore_tabs"] != false {
         for (index, pane) in state["panes"].as_array().into_iter().flatten().enumerate() {
-            if index == state["focus"].as_u64().unwrap_or(0) as usize {
-                active = desktop.tabs.len() + pane["active"].as_u64().unwrap_or(0) as usize;
+            let Some(tabs) = pane["tabs"].as_array().filter(|tabs| !tabs.is_empty()) else {
+                continue;
+            };
+            let selected = desktop.tabs.len()
+                + (pane["active"].as_u64().unwrap_or(0) as usize).min(tabs.len() - 1);
+            if index == focus {
+                active = selected;
+            } else if index < 2 {
+                // First import from Tauri has one active tab per pane.
+                peer = Some(selected);
+                right_active = focus == 1;
             }
-            for snap in pane["tabs"].as_array().into_iter().flatten() {
+            for snap in tabs {
                 desktop.open(Session::restore(snap, &desktop.cfg));
             }
         }
@@ -592,7 +618,16 @@ fn main() {
         desktop.open(Session::new(&desktop.cfg));
     }
     desktop.ui.window.show();
-    desktop.select(active.min(desktop.tabs.len() - 1));
+    let active = active.min(desktop.tabs.len() - 1);
+    if let Some(other) = peer.filter(|i| *i < desktop.tabs.len() && *i != active) {
+        desktop.select(other);
+        desktop.select(active);
+        desktop.peer = Some(desktop.tabs[other].id);
+        desktop.ui.right = Some(desktop.tabs[if right_active { active } else { other }].id);
+        desktop.refresh();
+    } else {
+        desktop.select(active);
+    }
     scan(tx);
     let mut last = Instant::now() - Duration::from_secs(3);
     let mut dirty = true;

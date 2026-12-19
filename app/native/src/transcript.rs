@@ -82,6 +82,11 @@ impl Transcript {
         fltk::app::delete_widget(self.display);
     }
 
+    pub fn following(&self) -> bool {
+        let end = self.buffer.length();
+        end == 0 || !self.display.visible_r() || self.display.position_to_xy(end) != (0, 0)
+    }
+
     pub fn scroll_to_end(&mut self) {
         self.display.set_insert_position(self.buffer.length());
         self.display.show_insert_position();
@@ -142,10 +147,8 @@ impl Transcript {
         let kind = ev["kind"].as_str().unwrap_or_default();
         let text = ev["text"].as_str().unwrap_or_default();
         let failed = ev["is_error"] == true;
-        let end = self.buffer.length();
         // Don't drag a reader back down when they've scrolled up to older turns.
-        let follow =
-            end == 0 || !self.display.visible_r() || self.display.position_to_xy(end) != (0, 0);
+        let follow = self.following();
         match kind {
             "delta" | "block" => {
                 let key = ev["key"].as_str().unwrap_or_default();

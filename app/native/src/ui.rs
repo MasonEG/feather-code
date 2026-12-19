@@ -1,7 +1,7 @@
-use crate::{app, backends, Action, Key, Sender, Tab, Theme};
+use crate::{app, backends, navigation::Navigation, paint, Action, Key, Sender, Tab, Theme};
 use fltk::{
-    browser::HoldBrowser,
     button::Button,
+    draw,
     enums::{Align, CallbackTrigger, Event, FrameType, Shortcut},
     frame::Frame,
     image::PngImage,
@@ -21,19 +21,20 @@ pub struct Ui {
     pub backend: Choice,
     pub mode: Choice,
     pub filter: Input,
-    pub history: HoldBrowser,
+    pub nav: Navigation,
+    pub sidebar_width: Option<i32>,
+    pub right: Option<usize>,
+    memory: Frame,
     menu: MenuBar,
     filter_label: Frame,
+    pane_titles: [Frame; 2],
     toggle: Button,
-    new: Button,
-    close: Button,
+
     attach: Button,
     send: Button,
     stop: Button,
     folder: Button,
     status: Frame,
-    tab_buttons: Vec<Button>,
-    tx: Sender,
 }
 
 fn button(label: &str, tip: &str, tx: Sender, action: Action) -> Button {
@@ -41,6 +42,28 @@ fn button(label: &str, tip: &str, tx: Sender, action: Action) -> Button {
     b.set_tooltip(tip);
     b.emit(tx, action);
     b
+}
+
+// FLTK routes DndRelease and the subsequent Paste to the child under the pointer.
+pub fn file_drop(tx: Sender) -> impl FnMut(Event) -> bool {
+    let mut drop_pos = None;
+    move |e| match e {
+        Event::DndEnter | Event::DndDrag => true,
+        Event::DndRelease => {
+            drop_pos = Some(app::event_coords());
+            true
+        }
+        Event::DndLeave => {
+            drop_pos = None;
+            true
+        }
+        Event::Paste if drop_pos.is_some() => {
+            let (x, y) = drop_pos.take().unwrap();
+            tx.send(Action::DropFiles(x, y, app::event_text()));
+            true
+        }
+        _ => false,
+    }
 }
 
 impl Ui {
@@ -57,6 +80,8 @@ impl Ui {
                 tx.send(Action::Quit);
             }
         });
+        let mut window_drop = file_drop(tx);
+        window.handle(move |_, e| window_drop(e));
         let toggle = button("◧", "Toggle sidebar (Ctrl+B)", tx, Action::Sidebar);
         let mut menu = MenuBar::default();
         let ctrl = Shortcut::Ctrl;
@@ -78,6 +103,13 @@ impl Ui {
                 Shortcut::None,
                 Action::Refresh,
             ),
+            ("View/Toggle split", ctrl | '\\', Action::Split),
+            ("View/Move to other pane", shift | 'm', Action::MovePane),
+            (
+                "Session/Tab actions",
+                Shortcut::Shift | Key::F10,
+                Action::TabMenu,
+            ),
             ("View/Toggle sidebar", ctrl | 'b', Action::Sidebar),
             ("View/Filter sessions", ctrl | 'f', Action::FocusFilter),
             ("View/Find in transcript", shift | 'f', Action::Find),
@@ -97,15 +129,37 @@ impl Ui {
         filter.set_tooltip("Filter saved Claude sessions (Ctrl+F)");
         filter.set_trigger(CallbackTrigger::Changed);
         filter.emit(tx, Action::Filter);
-        let mut history = HoldBrowser::default();
-        history.set_format_char('\0');
-        history.emit(tx, Action::Select);
-        let new = button("+", "New tab", tx, Action::New);
-        let close = button("×", "Close tab", tx, Action::Close);
+        filter.handle(move |_, e| {
+            let key = app::event_key();
+            if e == Event::KeyDown
+                && matches!(
+                    key,
+                    Key::Up | Key::Down | Key::Enter | Key::KPEnter | Key::Escape
+                )
+            {
+                tx.send(Action::FilterKey(key));
+                return true;
+            }
+            false
+        });
+        let nav = Navigation::new(tx);
+        let pane_titles = std::array::from_fn(|_| {
+            let mut title = Frame::default();
+            title.set_align(Align::Left | Align::Inside | Align::Clip);
+            title.set_frame(FrameType::FlatBox);
+            title.hide();
+            title
+        });
+        let mut memory = Frame::default();
+        memory.set_align(Align::Right | Align::Inside | Align::Clip);
         let mut message = MultilineInput::default();
         message.set_wrap(true);
         message.set_tooltip("Enter sends, Shift+Enter adds a line");
+        let mut message_drop = file_drop(tx);
         message.handle(move |_, ev| {
+            if message_drop(ev) {
+                return true;
+            }
             if ev == Event::KeyDown
                 && matches!(app::event_key(), Key::Enter | Key::KPEnter)
                 && !app::is_event_shift()
@@ -142,19 +196,20 @@ impl Ui {
             backend,
             mode,
             filter,
-            history,
+            nav,
+            sidebar_width: None,
+            right: None,
+            memory,
             menu,
             filter_label,
+            pane_titles,
             toggle,
-            new,
-            close,
+
             attach,
             send,
             stop,
             folder,
             status,
-            tab_buttons: vec![],
-            tx,
         }
     }
 
@@ -167,42 +222,88 @@ impl Ui {
             widget.set_selection_color(t.color("sel_bg"));
             widget.set_frame(FrameType::FlatBox);
         }
+        self.nav.style(t);
         for b in [
-            &mut self.new,
-            &mut self.close,
             &mut self.stop,
             &mut self.attach,
             &mut self.folder,
             &mut self.toggle,
         ] {
-            b.set_color(t.color("button"));
-            b.set_label_color(t.color("button_fg"));
+            paint::button(b, t, false);
         }
-        self.send.set_color(t.color("accent_bg"));
-        self.send.set_label_color(t.color("accent_fg"));
-        for mut input in [
-            self.cwd.clone(),
-            self.filter.clone(),
-            self.model.input(),
-            self.agent.input(),
-        ] {
-            input.set_text_size(t.size);
-            input.set_text_color(t.color("field_fg"));
-            input.set_frame(FrameType::ThinDownBox);
-            input.set_color(t.color("field"));
+        paint::button(&mut self.send, t, true);
+        for mut field in [self.cwd.clone(), self.filter.clone()] {
+            field.set_text_size(t.size - 1);
+            field.set_text_color(t.color("field_fg"));
+            field.set_frame(FrameType::ThinDownBox);
+            field.set_color(t.color("field"));
+            field.set_cursor_color(t.color("cursor"));
+        }
+        for pick in [&mut self.model, &mut self.agent] {
+            pick.set_frame(FrameType::ThinDownBox);
+            pick.set_color(t.color("button"));
+            pick.input().set_color(t.color("button"));
+            pick.input().set_text_color(t.color("button_fg"));
+            pick.input().set_text_size(t.size - 1);
+            pick.menu_button().set_label_color(t.color("dim"));
+            pick.menu_button().set_text_size(t.size - 1);
         }
         self.message.set_frame(FrameType::ThinDownBox);
-        self.message.set_text_size(t.size + 1);
+        self.message.set_text_size(t.size);
         self.message.set_color(t.color("field"));
+        self.message.set_cursor_color(t.color("cursor"));
         self.message.set_text_color(t.color("field_fg"));
-        self.history.set_text_size(t.size);
-        self.status.set_label_color(t.color("dim"));
-        self.status.set_label_size(t.size - 1);
-        self.menu.set_text_size(t.size);
+        for frame in [&mut self.status, &mut self.memory, &mut self.filter_label] {
+            frame.set_label_color(t.color("dim"));
+            frame.set_label_size(t.size - 2);
+        }
+        self.filter_label.set_label("Filter");
+        self.menu.set_text_size(t.size - 1);
         self.menu.set_text_color(t.color("text"));
         for choice in [&mut self.backend, &mut self.mode] {
-            choice.set_text_size(t.size);
+            choice.set_text_size(t.size - 1);
             choice.set_text_color(t.color("text"));
+            choice.set_frame(FrameType::ThinUpBox);
+            let theme = t.clone();
+            choice.draw(move |w| {
+                let (x, y, width, h) = (w.x(), w.y(), w.w(), w.h());
+                paint::surface(
+                    x,
+                    y,
+                    width,
+                    h,
+                    theme.color("button"),
+                    theme.color(if w.has_focus() { "accent" } else { "outline" }),
+                    theme.radius,
+                );
+                draw::set_font(fltk::enums::Font::Helvetica, theme.size - 1);
+                let value = w.choice().unwrap_or_default();
+                let text = match value.as_str() {
+                    "workspace-write" => "Workspace write",
+                    "read-only" => "Read only",
+                    "danger-full-access" => "Full access",
+                    "default" => "Ask first",
+                    "acceptEdits" => "Accept edits",
+                    "bypassPermissions" => "Bypass",
+                    "auto" => "Auto",
+                    "plan" => "Plan",
+                    _ => &value,
+                };
+                paint::label(
+                    &paint::truncate(text, width - 28),
+                    x + 8,
+                    y,
+                    width - 26,
+                    h,
+                    theme.color(if w.active() { "text" } else { "dim" }),
+                    Align::Left,
+                );
+                draw::set_draw_color(theme.color("dim"));
+                let cx = x + width - 12;
+                let cy = y + h / 2;
+                draw::draw_line(cx - 4, cy - 2, cx, cy + 2);
+                draw::draw_line(cx, cy + 2, cx + 4, cy - 2);
+            });
         }
     }
 
@@ -242,6 +343,7 @@ impl Ui {
             &s.model
         });
         self.agent.clear();
+        self.agent.add("Default agent");
         if s.backend == "claude" {
             for a in crate::agents::scan(&s.cwd) {
                 if let Some(name) = a["name"].as_str() {
@@ -249,7 +351,11 @@ impl Ui {
                 }
             }
         }
-        self.agent.set_value(&s.agent);
+        self.agent.set_value(if s.agent.is_empty() {
+            "Default agent"
+        } else {
+            &s.agent
+        });
         self.mode.clear();
         let modes: &[&str] = match s.backend.as_str() {
             "codex" => &["read-only", "workspace-write", "danger-full-access"],
@@ -304,9 +410,11 @@ impl Ui {
             .map(|a| a.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        self.memory.set_label(&format!("{mem}   "));
         self.status.set_label(&format!(
-            "  {}   ·   {state}{queue}      {mem}     {files}",
-            s.backend
+            "   {}   ·   {state}{queue}   {}",
+            s.backend,
+            files.replace('@', "@@")
         ));
         self.attach.set_label(&if files.is_empty() {
             "Attach".into()
@@ -322,121 +430,151 @@ impl Ui {
         }
     }
 
-    pub fn layout(&mut self, tabs: &mut [Tab], active: usize, side: bool, t: &Theme) {
+    pub fn layout(
+        &mut self,
+        tabs: &mut [Tab],
+        active: usize,
+        peer: Option<usize>,
+        side: bool,
+        t: &Theme,
+    ) {
         let w = self.window.w();
         let h = self.window.h();
-        let row = t.size + 15;
+        let row = t.size + 12;
+        let bar = row + 3;
         let x = if side {
-            (w / 4).clamp(180, 280).min(w - 550)
+            self.sidebar_width
+                .unwrap_or((w / 4).clamp(176, 300))
+                .clamp(150, 520)
+                .min(w - 530)
         } else {
             0
         };
-        self.toggle.resize(6, 4, 34, row);
-        self.menu.resize(44, 4, w - 50, row);
-        let y = row + 10;
+        let top = bar + 5;
+        let menu_w = 13 * t.size + 12;
+        self.toggle.resize(5, 4, 32, row);
+        self.menu.resize(41, 4, menu_w, row);
+        self.folder.resize(45 + menu_w, 4, 32, row);
+        self.cwd.resize(81 + menu_w, 4, w - 87 - menu_w, row);
+        let status_h = t.size + 7;
+        self.nav
+            .layout(tabs, active, peer, (x, top, w, h - top - status_h), t);
         if side {
-            self.filter_label.resize(6, y, 50, row);
+            let lw = t.size * 3 + 3;
+            self.filter_label.resize(0, top, lw, bar);
             self.filter_label.show();
-            self.filter.resize(56, y, x - 62, row);
-            self.history
-                .resize(6, y + row + 5, x - 12, h - y - row * 2 - 11);
+            self.filter.resize(lw, top + 2, x - lw - 5, bar - 4);
             self.filter.show();
-            self.history.show();
         } else {
             self.filter_label.hide();
             self.filter.hide();
-            self.history.hide();
         }
-        let left = x + 6;
-        let space = w - left - 6;
-        let count = (((space - 72) / 105).max(1) as usize).min(tabs.len());
-        let start = active.saturating_sub(count / 2).min(tabs.len() - count);
-        let width = ((space - 72) / count as i32).min(220);
-        while self.tab_buttons.len() < count {
-            self.window.begin();
-            let mut btn = Button::default();
-            btn.set_frame(FrameType::FlatBox);
-            btn.set_align(Align::Center | Align::Inside | Align::Clip);
-            self.tab_buttons.push(btn);
-            self.window.end();
+        let left = x + 9;
+        let space = w - left - 9;
+        let options = h - status_h - row - 6;
+        let compose = options - 2 * row - 3;
+        let mut y = top + bar + 7;
+        let title_h = t.size + 5;
+        if peer.is_some() {
+            y += title_h + 3;
+        } else {
+            for title in &mut self.pane_titles {
+                title.hide();
+            }
         }
-        for (j, b) in self.tab_buttons.iter_mut().enumerate() {
-            if j >= count {
-                b.hide();
+        let active_id = tabs[active].id;
+        let right_active = peer.is_some() && self.right == Some(active_id);
+        for tab in tabs.iter_mut() {
+            let Some(log) = &mut tab.log else { continue };
+            let current = tab.id == active_id;
+            if !current && peer != Some(tab.id) {
+                log.display.hide();
                 continue;
             }
-            let tab = &tabs[start + j];
-            let title = tab.title();
-            let mark = if tab.session.running {
-                "● "
-            } else if tab.unread {
-                "• "
+            let width = if peer.is_some() {
+                (space - 12) / 2
             } else {
-                ""
+                space
             };
-            let label = if title.is_empty() {
-                &tab.session.backend
+            let pos = if current == right_active {
+                left + width + 12
             } else {
-                &title
+                left
             };
-            let max_chars = ((width - 18) * 10 / (t.size * 6)).max(4) as usize;
-            let mut caption = format!("{mark}{label}");
-            if caption.chars().count() > max_chars {
-                caption = caption.chars().take(max_chars - 1).collect();
-                caption.push('…');
+            if peer.is_some() {
+                let title = &mut self.pane_titles[usize::from(pos != left)];
+                title.resize(pos, y - title_h - 3, width, title_h);
+                title.set_color(t.color(if current { "sel_bg" } else { "panel" }));
+                title.set_label_color(t.color(if current { "sel_fg" } else { "dim" }));
+                title.set_label_size(t.size - 2);
+                let name = if tab.session.title.is_empty() {
+                    &tab.session.cwd
+                } else {
+                    &tab.session.title
+                };
+                title.set_label(&format!(
+                    "  {}   ·   {}",
+                    tab.session.backend,
+                    name.replace('@', "@@")
+                ));
+                title.show();
             }
-            b.set_label(&caption.replace('@', "@@"));
-            b.set_tooltip(label);
-            b.set_label_size(t.size);
-            b.set_label_color(t.color(if start + j == active { "accent" } else { "dim" }));
-            b.set_color(t.color(if start + j == active {
-                "section"
-            } else {
-                "panel"
-            }));
-            b.resize(left + j as i32 * width, y, width - 2, row);
-            b.emit(self.tx, Action::Tab(tab.id));
-            b.show();
+            let follow = log.display.w() != width && log.following();
+            log.display.resize(pos, y, width, compose - y - 6);
+            if follow {
+                log.scroll_to_end();
+            }
+            log.display.show();
         }
-        self.new.resize(w - 74, y, 32, row);
-        self.close.resize(w - 39, y, 32, row);
-        let options = h - 2 * row - 6;
-        let compose = options - row * 2 - 6;
-        let tab = &mut tabs[active];
-        if let Some(log) = &mut tab.log {
-            log.display
-                .resize(left, y + row + 5, space, compose - y - row - 10);
-        }
-        self.message.resize(left, compose, space - 84, row * 2);
-        self.send.resize(w - 84, compose, 78, row - 1);
-        self.stop.resize(w - 84, compose + row + 1, 78, row - 1);
-        self.attach.resize(left, options, 76, row);
-        self.backend.resize(left + 80, options, 92, row);
-        let claude = tab.session.backend == "claude";
+        self.message.resize(left, compose, space, 2 * row - 2);
+        let tab = &tabs[active];
         let acp = tab.session.backend == "acp";
-        let show_agent = claude && space >= 740;
-        let mode_width = (space / 5).clamp(120, 190);
-        let model_width = if acp { 0 } else { (space / 5).clamp(116, 190) };
-        let right = w - 6 - mode_width;
-        self.mode.resize(right, options, mode_width, row);
+        let gap = 4;
+        let bw = (t.size * 5).min(83);
+        let send_width = bw + 4;
+        self.send
+            .resize(w - 9 - send_width, options, send_width, row);
+        let mut end = w - 9 - send_width - gap;
+        if tab.session.running {
+            end -= bw;
+            self.stop.resize(end, options, bw, row);
+            self.stop.show();
+            end -= gap;
+        } else {
+            self.stop.hide();
+        }
+        let show_agent = tab.session.backend == "claude" && end - left > t.size * 37;
+        let slots = if acp {
+            1
+        } else if show_agent {
+            3
+        } else {
+            2
+        };
+        let bw = bw.min((end - left - 210) / 2);
+        self.attach.resize(left, options, bw, row);
+        self.backend.resize(left + bw + gap, options, bw + 14, row);
+        let mut pos = left + 2 * bw + 14 + 2 * gap;
+        let field = ((end - pos) / slots - gap).min(t.size * 11);
         if acp {
             self.model.hide()
         } else {
-            self.model
-                .resize(right - model_width - 4, options, model_width, row);
+            self.model.resize(pos, options, field, row);
             self.model.show();
+            pos += field + gap;
         }
-        let folder_x = right - model_width - 44 - if show_agent { 124 } else { 0 };
         if show_agent {
-            self.agent.resize(folder_x + 36, options, 120, row);
-            self.agent.show()
+            self.agent.resize(pos, options, field, row);
+            self.agent.show();
+            pos += field + gap;
         } else {
-            self.agent.hide()
+            self.agent.hide();
         }
-        self.folder.resize(folder_x, options, 32, row);
-        self.cwd
-            .resize(left + 176, options, folder_x - left - 180, row);
-        self.status.resize(0, h - row, w, row);
+        self.mode.resize(pos, options, field, row);
+        let mem_width = 17 * t.size;
+        self.status.resize(0, h - status_h, w - mem_width, status_h);
+        self.memory
+            .resize(w - mem_width, h - status_h, mem_width, status_h);
         self.window.redraw();
     }
 }

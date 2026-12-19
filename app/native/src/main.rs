@@ -6,10 +6,12 @@ mod agents;
 mod backends;
 #[path = "../../src-tauri/src/history.rs"]
 mod history;
+mod markdown;
 #[path = "../../src-tauri/src/mcp.rs"]
 mod mcp;
 mod navigation;
 mod paint;
+mod preview;
 mod session;
 #[path = "../../src-tauri/src/sys.rs"]
 mod sys;
@@ -64,6 +66,7 @@ enum Action {
     Split,
     MovePane,
     Tab(usize),
+    TranscriptClick(usize, i32),
     Send,
     Stop,
     Attach,
@@ -181,9 +184,17 @@ impl Desktop {
             let id = tab.id;
             let tx = self.tx;
             let mut files = ui::file_drop(tx);
-            log.display.handle(move |_, e| {
+            log.display.handle(move |view, e| {
                 if files(e) {
                     return true;
+                }
+                if e == fltk::enums::Event::Released
+                    && app::event_button() == 1
+                    && app::event_is_click()
+                {
+                    let (x, y) = app::event_coords();
+                    let pos = view.xy_to_position(x, y, fltk::text::PositionType::Character);
+                    tx.send(Action::TranscriptClick(id, pos));
                 }
                 if e == fltk::enums::Event::Push {
                     tx.send(Action::Tab(id));
@@ -376,6 +387,14 @@ impl Desktop {
 
     fn handle(&mut self, a: Action) -> Result<(), String> {
         match a {
+            Action::TranscriptClick(id, pos) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    if let Some(log) = &mut tab.log {
+                        log.click(pos, &tab.session.cwd)?;
+                    }
+                }
+                return Ok(());
+            }
             Action::Event(id, ev) => {
                 self.event(id, ev);
                 return Ok(());
@@ -654,6 +673,11 @@ fn main() {
             }
             if let Err(e) = desktop.handle(a) {
                 dialog::alert_default(&e);
+            }
+        }
+        for tab in &mut desktop.tabs {
+            if let Some(log) = &mut tab.log {
+                log.flush();
             }
         }
         if last.elapsed() >= Duration::from_secs(3) {

@@ -293,13 +293,18 @@ impl Session {
                 .collect();
         }
         let (mut message, files) = self.queue.pop_front().unwrap();
+        let mut images = Vec::new();
         for file in files {
+            if file.mime.starts_with("image/") {
+                images.push(json!({"path":file.path,"mime":file.mime}));
+                continue;
+            }
             if !message.is_empty() {
                 message.push('\n');
             }
             message.push_str(&file.path);
         }
-        emit(json!({"kind":"user", "text":message}));
+        emit(json!({"kind":"user", "text":message,"images":images}));
         Ok(())
     }
 

@@ -4,24 +4,19 @@ use crate::theme::Theme;
 use fltk::{
     enums::{Font, FrameType},
     prelude::*,
-    text::{StyleTableEntry, TextBuffer, TextDisplay, WrapMode},
+    text::{StyleTableEntryExt, TextAttr, TextBuffer, TextDisplay, WrapMode},
 };
 use serde_json::Value;
 
-const BODY: char = 'A';
-const HEADING: char = 'B';
-const USER: char = 'C';
-const CODE: char = 'D';
-const DIM: char = 'E';
-const ERROR: char = 'F';
-const TOOL: char = 'G';
+use crate::markdown::*;
+use std::collections::HashMap;
 
 pub struct Transcript {
     pub display: TextDisplay,
     buffer: TextBuffer,
     styles: TextBuffer,
-    stream: Option<String>,
-    markdown: Markdown,
+    chat: Conversation,
+    dirty: Option<usize>,
 }
 
 impl Transcript {
@@ -40,13 +35,15 @@ impl Transcript {
             display,
             buffer,
             styles,
-            stream: None,
-            markdown: Markdown::default(),
+            chat: Conversation::default(),
+            dirty: None,
         }
     }
 
     pub fn apply_theme(&mut self, theme: &Theme) {
-        let style = |key, font| StyleTableEntry {
+        let style = |key, font| StyleTableEntryExt {
+            bgcolor: theme.color("row_alt"),
+            attr: TextAttr::None,
             color: theme.color(key),
             font,
             size: theme.size,
@@ -55,23 +52,46 @@ impl Transcript {
         self.display.set_text_color(theme.color("text"));
         self.display.set_text_size(theme.size);
         self.display.set_selection_color(theme.color("sel_bg"));
-        self.display.set_highlight_data(
+        self.display.set_highlight_data_ext(
             self.styles.clone(),
             vec![
                 style("text", Font::Helvetica),
                 style("heading", Font::HelveticaBold),
                 style("accent", Font::HelveticaBold),
-                style("code", Font::Courier),
+                StyleTableEntryExt {
+                    attr: TextAttr::BgColorExt,
+                    ..style("code", Font::Courier)
+                },
                 style("dim", Font::Helvetica),
                 style("bad", Font::Helvetica),
                 style("exec", Font::CourierBold),
+                style("text", Font::HelveticaItalic),
+                StyleTableEntryExt {
+                    attr: TextAttr::StrikeThrough,
+                    ..style("dim", Font::Helvetica)
+                },
+                StyleTableEntryExt {
+                    attr: TextAttr::Underline,
+                    ..style("accent", Font::Helvetica)
+                },
+                StyleTableEntryExt {
+                    attr: TextAttr::BgColor,
+                    ..style("code", Font::Courier)
+                },
+                style("good", Font::HelveticaBold),
+                style("text", Font::Courier),
+                style("heading", Font::CourierBold),
+                StyleTableEntryExt {
+                    attr: TextAttr::Underline,
+                    ..style("accent", Font::Courier)
+                },
             ],
         );
         self.display.redraw();
     }
 
     pub fn text(&self) -> String {
-        self.buffer.text()
+        self.chat.export()
     }
 
     pub fn close(mut self) {
@@ -97,6 +117,16 @@ impl Transcript {
             self.buffer.unselect();
             return;
         }
+        self.flush();
+        // Expand matching details only, so the search result can be selected.
+        let needle = query.to_lowercase();
+        for i in 0..self.chat.blocks.len() {
+            let b = &mut self.chat.blocks[i];
+            if b.folded == Some(true) && b.raw.to_lowercase().contains(&needle) {
+                b.folded = Some(false);
+                self.render(i);
+            }
+        }
         let start = self.buffer.selection_position().map_or(0, |(_, end)| end);
         let found = self
             .buffer
@@ -111,157 +141,134 @@ impl Transcript {
         }
     }
 
-    fn append(&mut self, text: &str, style: char) {
-        if text.is_empty() {
-            return;
+    fn render(&mut self, i: usize) {
+        let blocks = &mut self.chat.blocks;
+        let start = if i == 0 { 0 } else { blocks[i - 1].end };
+        let end = blocks[i].end;
+        let mut rich = blocks[i].render();
+        let gap = if i == 0 { "" } else { "\n\n" };
+        if !gap.is_empty() {
+            rich.text.insert_str(0, gap);
+            rich.styles.insert_str(0, "AA");
         }
-        // Embedded NUL bytes cannot pass through FLTK's C strings.
-        let cleaned;
-        let text = if text.contains('\0') {
-            cleaned = text.replace('\0', "�");
-            &cleaned
-        } else {
-            text
-        };
-        if style == BODY {
-            self.styles.append(&self.markdown.styles(text));
-        } else {
-            self.styles.append(&style.to_string().repeat(text.len()));
+        if rich.text.contains('\0') {
+            rich.text = rich.text.replace('\0', "?");
         }
-        self.buffer.append(text);
+        blocks[i].hits = rich.hits;
+        let diff = rich.text.len() as i32 - (end - start);
+        for block in &mut blocks[i..] {
+            block.end += diff;
+        }
+        debug_assert_eq!(rich.text.len(), rich.styles.len());
+        self.styles.replace(start, end, &rich.styles);
+        self.buffer.replace(start, end, &rich.text);
     }
 
-    fn start(&mut self, label: &str, style: char) {
-        self.stream = None;
-        self.markdown = Markdown::default();
-        if self.buffer.length() > 0 {
-            self.append("\n\n", DIM);
-        }
-        if !label.is_empty() {
-            self.append(label, style);
-            self.append("\n", DIM);
+    pub fn flush(&mut self) {
+        if let Some(i) = self.dirty.take() {
+            let follow = self.following() && !self.buffer.selected();
+            self.render(i);
+            if follow {
+                self.scroll_to_end();
+            }
         }
     }
 
     pub fn push(&mut self, ev: &Value) {
-        let kind = ev["kind"].as_str().unwrap_or_default();
-        let text = ev["text"].as_str().unwrap_or_default();
-        let failed = ev["is_error"] == true;
-        // Don't drag a reader back down when they've scrolled up to older turns.
-        let follow = self.following();
-        match kind {
-            "delta" | "block" => {
-                let key = ev["key"].as_str().unwrap_or_default();
-                let thinking = ev["block"] == "thinking";
-                if kind == "block" || self.stream.as_deref() != Some(key) {
-                    let label = if thinking {
-                        "Thinking"
-                    } else if !ev["parent"].is_null() {
-                        "Subagent"
-                    } else {
-                        "Assistant"
-                    };
-                    self.start(label, if thinking { DIM } else { HEADING });
-                    if kind == "delta" {
-                        self.stream = Some(key.to_owned());
-                    }
-                }
-                self.append(text, if thinking { DIM } else { BODY });
-            }
-            "user" => {
-                self.start("You", USER);
-                self.append(text, BODY);
-            }
-            "tool" | "permission" => {
-                let name = ev["name"]
-                    .as_str()
-                    .or_else(|| ev["tool"].as_str())
-                    .unwrap_or("Tool");
-                self.start(name, TOOL);
-                let input = &ev["input"];
-                let summary = [
-                    "command",
-                    "file_path",
-                    "path",
-                    "query",
-                    "description",
-                    "prompt",
-                ]
-                .iter()
-                .find_map(|key| input[*key].as_str());
-                if let Some(summary) = summary {
-                    self.append(&preview(summary), CODE);
-                } else if !input.is_null() {
-                    self.append(&preview(&input.to_string()), CODE);
-                }
-            }
-            "tool_result" => {
-                self.start(
-                    if failed { "Tool failed" } else { "Output" },
-                    if failed { ERROR } else { DIM },
-                );
-                self.append(
-                    &preview(ev["content"].as_str().unwrap_or_default()),
-                    if failed { ERROR } else { CODE },
-                );
-            }
-            "plan" => {
-                self.start("Plan", HEADING);
-                for item in ev["entries"].as_array().into_iter().flatten() {
-                    let mark = match item["status"].as_str() {
-                        Some("completed") => "[x]",
-                        Some("in_progress") => "[>]",
-                        _ => "[ ]",
-                    };
-                    self.append(
-                        &format!(
-                            "{} {}\n",
-                            mark,
-                            item["content"].as_str().unwrap_or_default()
-                        ),
-                        DIM,
-                    );
-                }
-            }
-            "result" => {
-                self.start("", DIM);
-                let mut status = String::from(if failed { "Failed" } else { "Done" });
-                if let Some(ms) = ev["duration_ms"].as_f64() {
-                    status.push_str(&format!(" · {:.1}s", ms / 1000.0));
-                }
-                if let Some(cost) = ev["cost"].as_f64() {
-                    status.push_str(&format!(" · ${cost:.4} total"));
-                }
-                self.append(&status, if failed { ERROR } else { DIM });
-                if failed && !text.is_empty() {
-                    self.append("\n", DIM);
-                    self.append(text, ERROR);
-                }
-            }
-            "stderr" | "error" | "note" => {
-                if kind == "stderr" {
-                    let lower = text.to_lowercase();
-                    if !["error", "fatal", "denied", "not found", "failed"]
-                        .iter()
-                        .any(|p| lower.contains(p))
-                    {
-                        return;
-                    }
-                }
-                self.start("", DIM);
-                self.append(text, if kind == "note" { DIM } else { ERROR });
-            }
-            _ => return,
+        let delta = ev["kind"] == "delta";
+        if !delta {
+            self.flush();
         }
-        for image in ev["images"].as_array().into_iter().flatten() {
-            if let Some(path) = image["path"].as_str() {
-                self.append(&format!("\nImage · {path}"), DIM);
-            }
+        let len = self.chat.blocks.len();
+        let Some(i) = self.chat.update(ev) else {
+            return;
+        };
+        if self.dirty.is_some_and(|j| j != i) {
+            self.flush();
         }
-        if follow && !self.buffer.selected() {
-            self.scroll_to_end();
+        if i == len {
+            self.chat.blocks[i].end = self.buffer.length();
+        }
+        self.dirty = Some(i);
+        if !delta {
+            self.flush();
         }
     }
+
+    pub fn click(&mut self, pos: i32, cwd: &str) -> Result<(), String> {
+        let blocks = &mut self.chat.blocks;
+        let i = blocks.partition_point(|b| b.end <= pos);
+        if i >= blocks.len() {
+            return Ok(());
+        }
+        let start = if i == 0 { 0 } else { blocks[i - 1].end + 2 };
+        let relative = (pos - start) as usize;
+        let Some((_, hit)) = blocks[i].hits.iter().find(|(r, _)| r.contains(&relative)) else {
+            return Ok(());
+        };
+        match hit {
+            Hit::Fold => {
+                if let Some(closed) = &mut blocks[i].folded {
+                    *closed = !*closed;
+                }
+                self.render(i);
+            }
+            Hit::Copy(range) => {
+                if let Some(text) = self
+                    .buffer
+                    .text_range(start + range.start as i32, start + range.end as i32)
+                {
+                    fltk::app::copy(&text);
+                }
+            }
+            Hit::Link(url) => open_target(url, cwd)?,
+        }
+        Ok(())
+    }
+}
+
+fn open_target(url: &str, cwd: &str) -> Result<(), String> {
+    use std::path::Path;
+    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
+        if fltk::dialog::choice2_default(&format!("Open this link?\n{url}"), "Cancel", "Open", "")
+            == Some(1)
+        {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(url);
+            crate::sys::spawn_detached(command).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    let mut path = if let Some(rest) = path.strip_prefix("~/") {
+        crate::backends::home().join(rest)
+    } else {
+        Path::new(cwd).join(path)
+    };
+    for _ in 0..2 {
+        if path.exists() {
+            break;
+        }
+        let Some((file, line)) = path.to_str().and_then(|s| s.rsplit_once(':')) else {
+            break;
+        };
+        if line.parse::<u32>().is_err() {
+            break;
+        }
+        path = file.into();
+    }
+    if !path.exists() {
+        return Err(format!("No local file found for {url}"));
+    }
+    if path.is_file()
+        && matches!(
+            crate::sys::mime_of(&path),
+            "image/png" | "image/jpeg" | "image/gif" | "image/bmp"
+        )
+    {
+        return crate::preview::show(&path);
+    }
+    crate::sys::reveal(&path)
 }
 
 // Tool output can include entire source trees. Keep both ends of long results
@@ -275,41 +282,365 @@ fn preview(text: &str) -> std::borrow::Cow<'_, str> {
     format!("{head}\n… output shortened …\n{tail}").into()
 }
 
-// Style Markdown source in place so copying preserves fences and indentation.
-// Only the line prefix and current formatting survive between streamed chunks.
 #[derive(Default)]
-struct Markdown {
-    prefix: String,
-    fenced: bool,
-    inline: bool,
+struct Block {
+    name: String,
+    raw: String,
+    style: char,
+    markdown: bool,
+    folded: Option<bool>,
+    elapsed: Option<f64>,
+    images: Vec<String>,
+    end: i32,
+    hits: Vec<(std::ops::Range<usize>, Hit)>,
 }
 
-impl Markdown {
-    fn styles(&mut self, text: &str) -> String {
-        let mut styles = String::with_capacity(text.len());
-        for c in text.chars() {
-            if self.prefix.len() < 3 {
-                self.prefix.push(c);
+impl Block {
+    fn render(&self) -> Rich {
+        let mut r = Rich::default();
+        if let Some(closed) = self.folded {
+            let arrow = if closed { "▸" } else { "▾" };
+            r.action(&format!("{arrow}  {}", self.name), self.style, Hit::Fold);
+            if let Some(secs) = self.elapsed {
+                r.push(&format!(" · {secs:.0}s"), DIM);
             }
-            let fence = self.prefix == "```" || self.prefix == "~~~";
-            let style = if self.fenced || fence || self.inline || c == '`' {
-                CODE
-            } else if self.prefix.starts_with('#') {
-                HEADING
-            } else if self.prefix.starts_with('>') {
-                DIM
+        } else if !self.name.is_empty() {
+            r.push(&self.name, self.style);
+        }
+        if !self.raw.is_empty() && self.folded != Some(true) {
+            if !self.name.is_empty() {
+                r.push("\n", BODY);
+            }
+            if self.markdown {
+                r.markdown(&self.raw);
             } else {
-                BODY
-            };
-            styles.extend(std::iter::repeat_n(style, c.len_utf8()));
-            if c == '\n' {
-                self.fenced ^= fence;
-                self.prefix.clear();
-                self.inline = false;
-            } else if c == '`' {
-                self.inline = !self.inline;
+                r.push(
+                    &self.raw,
+                    match self.style {
+                        USER => BODY,
+                        TOOL | GOOD => CODE,
+                        c => c,
+                    },
+                );
             }
         }
-        styles
+        for path in &self.images {
+            r.push("\n", BODY);
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path);
+            r.action(&format!("Image · {name}"), LINK, Hit::Link(path.clone()));
+        }
+        r
+    }
+}
+
+#[derive(Default)]
+struct Conversation {
+    blocks: Vec<Block>,
+    streams: HashMap<(String, String), usize>,
+    tools: HashMap<String, usize>,
+    tasks: HashMap<String, usize>,
+}
+
+fn value_text(v: &Value) -> String {
+    if v.is_null() {
+        String::new()
+    } else if let Some(s) = v.as_str() {
+        preview(s).into_owned()
+    } else {
+        preview(&serde_json::to_string_pretty(v).unwrap_or_default()).into_owned()
+    }
+}
+fn summary(text: &str) -> String {
+    let mut chars = text.lines().next().unwrap_or("").chars();
+    let mut out: String = chars.by_ref().take(96).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+impl Conversation {
+    fn export(&self) -> String {
+        let mut out = String::new();
+        for b in &self.blocks {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&b.name);
+            if !b.name.is_empty() && !b.raw.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&b.raw);
+            for image in &b.images {
+                out.push_str("\nImage · ");
+                out.push_str(image);
+            }
+        }
+        out
+    }
+
+    fn update(&mut self, ev: &Value) -> Option<usize> {
+        let field = |key: &str| ev[key].as_str().unwrap_or("");
+        let kind = field("kind");
+        let text = field("text");
+        let failed = ev["is_error"] == true;
+        let parent = field("parent");
+        let id = field("id");
+        let next = self.blocks.len();
+        let mut i = next;
+        let mut b = Block {
+            style: DIM,
+            ..Default::default()
+        };
+        match kind {
+            "user" => {
+                self.streams.clear();
+                b.name = "You".into();
+                b.style = USER;
+                b.raw = text.into();
+            }
+            "delta" | "block" => {
+                let key = field("key");
+                if !key.is_empty() {
+                    i = *self
+                        .streams
+                        .entry((parent.into(), key.into()))
+                        .or_insert(next);
+                }
+                if i < next {
+                    let block = &mut self.blocks[i];
+                    if kind == "block" {
+                        block.raw.clear();
+                    }
+                    block.raw.push_str(text);
+                    return Some(i);
+                }
+                if field("block") == "thinking" {
+                    b.name = "Thinking".into();
+                    b.folded = Some(true);
+                } else {
+                    b.name = if parent.is_empty() {
+                        "Assistant".into()
+                    } else {
+                        "Subagent".into()
+                    };
+                    b.style = HEADING;
+                    b.markdown = true;
+                }
+                b.raw = text.into();
+            }
+            "tool" | "permission" => {
+                let name = ev["name"]
+                    .as_str()
+                    .or(ev["tool"].as_str())
+                    .unwrap_or("Tool");
+                let name = name.trim_start_matches("mcp__").replace("__", ":");
+                let input = &ev["input"];
+                b.raw = value_text(input);
+                let arg = [
+                    "command",
+                    "file_path",
+                    "path",
+                    "pattern",
+                    "url",
+                    "query",
+                    "description",
+                    "prompt",
+                ]
+                .iter()
+                .find_map(|k| input[*k].as_str())
+                .unwrap_or(&b.raw);
+                b.name = format!("{name}  {}", summary(arg));
+                b.style = TOOL;
+                if kind == "permission" {
+                    b.name = format!("Permission · {}", b.name);
+                } else {
+                    if !id.is_empty() {
+                        self.tools.insert(id.into(), i);
+                    }
+                    b.folded = Some(true);
+                }
+            }
+            "tool_progress" => {
+                i = *self.tools.get(id)?;
+                let block = &mut self.blocks[i];
+                block.elapsed = ev["secs"].as_f64();
+                return Some(i);
+            }
+            "tool_result" => {
+                if let Some(idx) = self.tools.remove(id) {
+                    i = idx;
+                    b = std::mem::take(&mut self.blocks[i]);
+                    b.elapsed = None;
+                    if !b.raw.is_empty() && !ev["content"].as_str().unwrap_or("").is_empty() {
+                        b.raw.push_str("\n────────\n");
+                    }
+                } else {
+                    b.name = "Output".into();
+                    b.folded = Some(true);
+                }
+                b.raw.push_str(&value_text(&ev["content"]));
+                if failed {
+                    b.name = format!("Failed · {}", b.name);
+                    b.style = ERROR;
+                    b.folded = Some(false);
+                } else {
+                    b.name = format!("✓  {}", b.name);
+                    b.style = GOOD;
+                }
+            }
+            "task" => {
+                if ev["ambient"] == true {
+                    return None;
+                }
+                let task = field("task_id");
+                if !task.is_empty() {
+                    i = *self.tasks.entry(task.into()).or_insert(next);
+                }
+                if i < next {
+                    b = std::mem::take(&mut self.blocks[i]);
+                }
+                let status = match field("op") {
+                    "end" => {
+                        self.tasks.remove(task);
+                        field("status")
+                    }
+                    "update" => ev["patch"]["status"].as_str().unwrap_or("running"),
+                    _ => "running",
+                };
+                let detail = ev["summary"]
+                    .as_str()
+                    .or(ev["description"].as_str())
+                    .unwrap_or("");
+                if !detail.is_empty() {
+                    b.raw = preview(detail).into_owned();
+                }
+                b.name = format!("Task · {status}  {}", summary(&b.raw));
+                if let Some(n) = ev["tools"].as_u64() {
+                    b.name.push_str(&format!(" · {n} tools"));
+                }
+                b.style = match status {
+                    "failed" => ERROR,
+                    "completed" => GOOD,
+                    _ => TOOL,
+                };
+                b.folded = Some(b.style != ERROR);
+            }
+            "plan" => {
+                b.name = "Plan".into();
+                for item in ev["entries"].as_array().into_iter().flatten() {
+                    let mark = match item["status"].as_str() {
+                        Some("completed") => "☑",
+                        Some("in_progress") => "→",
+                        _ => "☐",
+                    };
+                    if !b.raw.is_empty() {
+                        b.raw.push('\n');
+                    }
+                    b.raw.push_str(&format!(
+                        "{mark}  {}",
+                        item["content"].as_str().unwrap_or("")
+                    ));
+                }
+            }
+            "result" => {
+                self.streams.clear();
+                b.style = if failed { ERROR } else { DIM };
+                b.name = if failed {
+                    "Failed".into()
+                } else {
+                    "Done".into()
+                };
+                if let Some(ms) = ev["duration_ms"].as_f64() {
+                    b.name.push_str(&format!(" · {:.1}s", ms / 1000.));
+                }
+                if let Some(cost) = ev["cost"].as_f64() {
+                    b.name.push_str(&format!(" · ${cost:.4} total"));
+                }
+                let usage = &ev["usage"];
+                let tokens = [
+                    "input_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ]
+                .iter()
+                .map(|k| usage[*k].as_u64().unwrap_or(0))
+                .sum::<u64>();
+                if tokens > 0 {
+                    b.name.push_str(&format!(" · {tokens} context tokens"));
+                }
+                if let Some(n) = usage["output_tokens"].as_u64() {
+                    b.name.push_str(&format!(" · {n} output"));
+                }
+                if !matches!(field("stop_reason"), "" | "end_turn") {
+                    b.name.push_str(&format!(" · {}", field("stop_reason")));
+                }
+                if failed {
+                    b.raw = text.into();
+                }
+            }
+            "stderr" | "error" | "note" => {
+                if kind == "stderr"
+                    && !["error", "fatal", "denied", "not found", "failed"]
+                        .iter()
+                        .any(|p| text.to_lowercase().contains(p))
+                {
+                    return None;
+                }
+                b.style = if kind == "note" { DIM } else { ERROR };
+                b.raw = text.into();
+            }
+            _ => return None,
+        }
+        b.images.extend(
+            ev["images"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|img| img["path"].as_str().map(String::from)),
+        );
+        if i == next {
+            self.blocks.push(b);
+        } else {
+            self.blocks[i] = b;
+        }
+        Some(i)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn interleaved_streams_keep_source_and_replace_final_blocks() {
+        let mut c = Conversation::default();
+        for e in [
+            json!({"kind":"delta","key":"k","text":"**hel"}),
+            json!({"kind":"delta","key":"k","parent":"agent","text":"another"}),
+            json!({"kind":"delta","key":"k","text":"lo**"}),
+        ] {
+            c.update(&e);
+        }
+        assert_eq!(c.blocks.len(), 2);
+        assert_eq!(c.blocks[0].render().text, "Assistant\nhello");
+        assert!(c.export().contains("**hello**"));
+        c.update(&json!({"kind":"block","key":"k","text":"final"}));
+        assert_eq!(c.blocks[0].raw, "final");
+        assert_eq!(c.blocks[1].raw, "another");
+    }
+    #[test]
+    fn errors_unfold_in_place_and_long_outputs_keep_their_tail() {
+        let mut c = Conversation::default();
+        c.update(&json!({"kind":"tool","id":"1","name":"Bash","input":{"command":"cargo test"}}));
+        c.update(&json!({"kind":"tool","id":"2","name":"Read","input":{"path":"file"}}));
+        c.update(&json!({"kind":"tool_result","id":"1","is_error":true,"content":format!("{}failed","🐈".repeat(5000))}));
+        assert_eq!(c.blocks.len(), 2);
+        let body = c.blocks[0].render().text;
+        assert!(body.ends_with("failed") && body.contains("output shortened") && body.len() < 8500);
+        assert_eq!(c.blocks[1].folded, Some(true));
     }
 }

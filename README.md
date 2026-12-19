@@ -36,9 +36,14 @@ the tab strip and composer. Click a transcript to target it and press `Ctrl+Shif
 Drop files onto a tab, transcript or composer to attach them. Drop a folder on **+** or the sidebar to
 start a tab there, or on a fresh chat to set its working folder.
 
-This version displays styled Markdown source and image paths, and previews the first 6 KiB and last 2 KiB of
-long tool results. Use the Tauri build for the inline image viewer, subagent
-lanes, the command palette and per-server MCP configuration.
+Assistant replies render Markdown as they arrive. Select visible text to copy it, use **Copy code**
+above a fenced block, or use **Session → Copy transcript** or `Ctrl+S` to keep the original Markdown.
+Click a tool or thinking row to expand it. Failed tools open automatically. Search expands matching
+rows. Long tool inputs and results retain the first 6 KiB and last 2 KiB, including in exports.
+
+Web links ask before opening. File links reveal local files, and PNG, JPEG, GIF and BMP links open
+a native preview. Scroll to zoom, drag to pan, and double-click to fit. Images load on demand.
+Use the Tauri build for inline thumbnails, subagent lanes, the command palette and per-server MCP configuration.
 
 In a local Linux release-build comparison with Xvfb, one empty tab, the same Codex Dark theme and no agent
 running, the native app used 8.6 MiB PSS and the Tauri process tree used 127.4 MiB PSS five seconds after launch.

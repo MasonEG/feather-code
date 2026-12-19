@@ -7,7 +7,35 @@ tight rows, keyboard first, and its 19 themes in the same `.theme` format.
 It is a wrapper, not a re-implementation: every feature of the CLI underneath (tools, skills, hooks, MCP, CLAUDE.md,
 compaction, your subscription sign-in) keeps working, because the real CLI does the work.
 
-## What's in it
+## Native Linux app (FLTK-rs)
+
+For the low-memory build, use Rust, CMake 3.28 or later, a C++ compiler and the FLTK
+Wayland/X11 development dependencies. On Ubuntu 24.04 the relevant packages include
+`build-essential cmake pkg-config libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev libdecor-0-dev`.
+
+```bash
+cargo build --release --locked --manifest-path app/native/Cargo.toml
+app/native/target/release/feather-code
+```
+
+The native app shares the Rust agent backends, CLI sign-ins, theme files and `config.json` with the Tauri app.
+It imports existing tabs on first launch, combines panes into one tab strip and saves subsequent sessions
+to `~/.config/feather-code/native-state.json`. Unsent queued messages reopen as drafts.
+
+Use **Agent → Settings and themes** (`Ctrl+,`) for defaults. The bottom row selects the backend, folder,
+model and permissions. Enter sends, Shift+Enter adds a line, and Stop interrupts. Use `Ctrl+T` for a new
+tab, `Ctrl+Tab` to cycle, `Ctrl+B` for the sidebar, `Ctrl+F` to filter saved Claude sessions, and
+`Ctrl+Shift+F` to search the current transcript. `Ctrl+S` exports the displayed transcript to Downloads.
+
+This version displays styled Markdown source and image paths, and previews the first 6 KiB and last 2 KiB of
+long tool results. Use the Tauri build for split panes, drag-and-drop, the inline image viewer, subagent
+lanes, the command palette and per-server MCP configuration.
+
+In a local Linux release-build comparison with Xvfb, one empty tab, the same Codex Dark theme and no agent
+running, the native app used 8.6 MiB PSS and the Tauri process tree used 127.4 MiB PSS five seconds after launch.
+The display server is excluded. Desktop sessions and loaded chats can give different results.
+
+## Tauri app features
 
 - **Tabs and split view.** Each tab is one agent session. A tab starts no process until you send its first message,
   so open tabs cost nothing. Drag tabs to reorder them, to the other pane, or to the right edge to split; double-click
@@ -118,7 +146,7 @@ server, both applied through the `--mcp-config` file feather-code writes for its
 **Native** swaps in a Rust rewrite where one exists, so far only `pdf-mcp`. Remote (URL) servers cost no memory on your machine.
 Details and caveats (one shared server means shared state and merged roots): [`mcp/README.md`](mcp/README.md).
 
-## Build
+## Tauri build
 
 Needs Rust and the WebKitGTK 4.1 / GTK 3 development files (`libwebkit2gtk-4.1-dev` and friends on Debian/Ubuntu).
 

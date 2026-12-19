@@ -1,21 +1,38 @@
 //! OpenAI Codex CLI, through `codex exec --json`: one process per turn, continued with `codex exec ... resume <thread>`.
 //! `codex exec` never stops to ask for approval; what it may touch is set by --sandbox instead.
-//! Not yet tried against a real Codex install (none on the development machine): event names follow the
-//! documented `exec --json` JSONL stream (thread.started, item.started/updated/completed, turn.completed, turn.failed).
 
-use super::{home, Backend, Emit, Proc, StartOpts};
+use super::{extract_images, home, Attachment, Backend, Emit, Proc, StartOpts};
 use serde_json::{json, Value};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub fn locate(explicit: &str) -> Option<String> {
     let h = home();
+    if let Some(path) = explicit.strip_prefix("~/") {
+        return Some(h.join(path).to_string_lossy().into_owned());
+    }
+    // The default executable name should still use discovery for desktop launches with a shorter PATH.
+    let explicit = match explicit.trim() {
+        "codex" => "",
+        _ => explicit,
+    };
     super::find_program(explicit, "codex", &[h.join(".local/bin/codex").to_string_lossy().into(),
         h.join(".npm-global/bin/codex").to_string_lossy().into()])
 }
 
+/// Use only public picker entries from the CLI's local catalog.
+pub fn models() -> Vec<String> {
+    let dir = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| home().join(".codex"));
+    let Some(cache) = std::fs::read(dir.join("models_cache.json")).ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Vec::new() };
+    cache["models"].as_array().into_iter().flatten()
+        .filter(|m| m["visibility"] == "list")
+        .filter_map(|m| m["slug"].as_str().map(String::from))
+        .collect()
+}
+
 pub struct Codex {
-    opts: StartOpts,
+    opts: Mutex<StartOpts>,
     prog: String,
     thread: Arc<Mutex<String>>,
     cur: Arc<Mutex<Option<Arc<Proc>>>>,
@@ -30,7 +47,7 @@ impl Codex {
         if !o.resume.is_empty() {
             emit(json!({"kind": "init", "native_id": o.resume, "model": o.model, "cwd": o.cwd}));
         }
-        Ok(Codex { opts: o.clone(), prog, thread: Arc::new(Mutex::new(o.resume.clone())), cur: Arc::new(Mutex::new(None)), turn: Default::default(), emit })
+        Ok(Codex { opts: Mutex::new(o.clone()), prog, thread: Arc::new(Mutex::new(o.resume.clone())), cur: Arc::new(Mutex::new(None)), turn: Default::default(), emit })
     }
 }
 
@@ -74,7 +91,12 @@ fn map(v: &Value, emit: &dyn Fn(Value), thread: &Mutex<String>, model: &str, cwd
                     } else if done {
                         let err = !item["error"].is_null();
                         let content = if err { item["error"].clone() } else { item["result"].clone() };
-                        emit(json!({"kind": "tool_result", "id": id, "content": super::flatten_text(&content), "is_error": err}));
+                        let mut ev = json!({"kind": "tool_result", "id": id, "content": super::flatten_text(&content), "is_error": err});
+                        let imgs = extract_images(&item["result"]["content"]);
+                        if !imgs.is_empty() {
+                            ev["images"] = json!(imgs);
+                        }
+                        emit(ev);
                     }
                 }
                 "web_search" if done => {
@@ -99,17 +121,32 @@ fn map(v: &Value, emit: &dyn Fn(Value), thread: &Mutex<String>, model: &str, cwd
 }
 
 impl Backend for Codex {
-    fn send(&self, text: &str) -> Result<(), String> {
-        if self.cur.lock().unwrap().is_some() {
+    fn send(&self, text: &str, atts: &[Attachment]) -> Result<(), String> {
+        let mut current = self.cur.lock().unwrap();
+        if current.is_some() {
             return Err("Codex is still working on the last message".into());
         }
-        let o = &self.opts;
+        let o = self.opts.lock().unwrap().clone();
+        // Images go as `--image=a,b` (one argument: the option takes several values split on commas, and
+        // separate arguments would swallow `resume <id>` and `-`). Not yet checked against a real codex.
+        // Other files, and images whose path has a comma, are listed in the prompt.
+        let (images, files): (Vec<&Attachment>, Vec<&Attachment>) = atts.iter().partition(|a| a.is_image() && !a.path.contains(','));
+        let prompt = if files.is_empty() {
+            text.to_string()
+        } else {
+            let list: Vec<&str> = files.iter().map(|a| a.path.as_str()).collect();
+            format!("Attached files:\n{}\n\n{text}", list.join("\n"))
+        };
         let mut cmd = Command::new(&self.prog);
         cmd.current_dir(&o.cwd).arg("exec").args(["--json", "--skip-git-repo-check", "-C", &o.cwd]);
         if !o.model.is_empty() {
             cmd.args(["-m", &o.model]);
         }
         cmd.args(["--sandbox", if o.sandbox.is_empty() { "workspace-write" } else { &o.sandbox }]);
+        if !images.is_empty() {
+            let list: Vec<&str> = images.iter().map(|a| a.path.as_str()).collect();
+            cmd.arg(format!("--image={}", list.join(",")));
+        }
         cmd.args(&o.extra_args);
         let thread = self.thread.lock().unwrap().clone();
         if !thread.is_empty() {
@@ -136,18 +173,26 @@ impl Backend for Codex {
                 if code.unwrap_or(0) != 0 {
                     e3(json!({"kind": "error", "text": format!("codex exited with status {}", code.unwrap_or(-1))}));
                 }
-                e3(json!({"kind": "state", "state": "idle"}));
+                e3(json!({"kind": "state", "state": "idle", "failed": code != Some(0)}));
             },
         )?;
-        // Record the turn before closing stdin: codex cannot finish before it has read the prompt.
-        *self.cur.lock().unwrap() = Some(proc.clone());
-        {
-            let mut g = proc.stdin.lock().unwrap();
-            if let Some(w) = g.as_mut() {
-                use std::io::Write;
-                w.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-            }
-            g.take(); // EOF ends the prompt
+        // A startup failure can exit before reading stdin. Register the process under the same lock
+        // its exit callback uses, so even a fast exit clears the correct turn.
+        *current = Some(proc.clone());
+        drop(current);
+        if let Some(mut input) = proc.stdin.lock().unwrap().take() {
+            use std::io::Write;
+            input.write_all(prompt.as_bytes()).map_err(|e| format!("cannot send prompt to Codex: {e}"))?;
+        } // EOF ends the prompt, including when the write fails.
+        Ok(())
+    }
+
+    fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
+        let mut opts = self.opts.lock().unwrap();
+        match key {
+            "model" => opts.model = value.into(),
+            "permission_mode" => opts.sandbox = value.into(),
+            _ => return Err(format!("unknown Codex option: {key}")),
         }
         Ok(())
     }

@@ -104,3 +104,50 @@ pub fn replay(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
     }
     Ok(n)
 }
+
+/// Replays the subagent transcripts of a session (`<session>/subagents/agent-*.jsonl`) as events whose `parent`
+/// is the Agent tool call that started each one, so the UI can fill that agent's lane. With `tool_use_id`, only
+/// the subagent that call started. Asked for lazily, when a lane is opened. Returns the number of lines read.
+pub fn replay_subagents(path: &str, tool_use_id: Option<&str>, emit: &dyn Fn(Value)) -> Result<usize, String> {
+    let dir = std::path::Path::new(path).with_extension("").join("subagents");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Ok(0) };
+    let mut files: Vec<_> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("agent-")))
+        .collect();
+    files.sort();
+    let mut n = 0;
+    for f in files {
+        let meta: Value = std::fs::read_to_string(f.with_extension("meta.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let Some(tu) = meta["toolUseId"].as_str().filter(|s| !s.is_empty()) else { continue };
+        if tool_use_id.is_some_and(|want| want != tu) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&f) else { continue };
+        let mut m = Mapper::default();
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
+            // Lines of the subagent itself have no parent; nested agents' lines already name theirs.
+            if v.get("parent_tool_use_id").map_or(true, Value::is_null) {
+                v["parent_tool_use_id"] = json!(tu);
+            }
+            n += 1;
+            m.line(&v, emit, false);
+        }
+    }
+    Ok(n)
+}
+
+/// The transcript of a Claude Code session, by its id, in whichever project folder holds it.
+pub fn find(id: &str) -> Option<std::path::PathBuf> {
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") || id.contains('\0') {
+        return None;
+    }
+    let projects = std::fs::read_dir(home().join(".claude/projects")).ok()?;
+    projects.flatten().map(|p| p.path().join(format!("{id}.jsonl"))).find(|f| f.is_file())
+}

@@ -31,7 +31,7 @@ export function md(src) {
       i++;
       while (i < lines.length && !lines[i].trim().startsWith(end)) buf.push(lines[i++]);
       i++;
-      out.push(`<pre><code data-lang="${esc(fence[2])}">${esc(buf.join('\n'))}</code></pre>`);
+      out.push(`<pre><button class="cp" title="Copy the code">copy</button><code data-lang="${esc(fence[2])}">${esc(buf.join('\n'))}</code></pre>`);
       continue;
     }
     if (!l.trim()) { i++; continue; }

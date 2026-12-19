@@ -1,21 +1,29 @@
 //! Agent back ends. Each one turns a CLI's own protocol into one small event vocabulary the UI understands:
 //!
-//! | kind          | fields                                                        |
-//! |---------------|---------------------------------------------------------------|
-//! | `init`        | native_id (for resume), model, cwd, tools, mcp                |
-//! | `delta`       | key, block ("text" or "thinking"), text  — streamed piece     |
-//! | `block`       | key, block, text                         — whole block        |
-//! | `user`        | text                                     — replayed history   |
-//! | `tool`        | id, name, input, parent                                       |
-//! | `tool_result` | id, content, is_error                                         |
-//! | `permission`  | request_id, tool, input, options                              |
-//! | `plan`        | entries                                                       |
-//! | `result`      | cost, duration_ms, usage, is_error, text, stop_reason         |
-//! | `commands`    | commands (slash commands the agent offers)                    |
-//! | `limits`      | windows (rate-limit use)                                      |
-//! | `stderr`      | text                                                          |
-//! | `error`       | text                                                          |
-//! | `state`       | state ("running", "idle", "exited"), code                     |
+//! | kind            | fields                                                                          |
+//! |-----------------|---------------------------------------------------------------------------------|
+//! | `init`          | native_id (for resume), model, cwd, tools, mcp                                  |
+//! | `delta`         | key, block ("text" or "thinking"), text, parent  — streamed piece               |
+//! | `block`         | key, block, text, parent                         — whole block                  |
+//! | `user`          | text, images?                                    — replayed history             |
+//! | `tool`          | id, name, input, parent                                                         |
+//! | `tool_result`   | id, content, is_error, parent, images?, meta?                                   |
+//! | `tool_progress` | id, secs, parent, task_id                        — Claude: a tool still running |
+//! | `permission`    | request_id, tool, input, options, reason, tool_use_id, agent_id, title, description |
+//! | `plan`          | entries                                                                         |
+//! | `result`        | cost, duration_ms, usage, is_error, text, stop_reason                           |
+//! | `commands`      | commands (slash commands the agent offers), models, agents                      |
+//! | `task`          | op ("start", "progress", "update", "end"), task_id, … — Claude subagents and background work |
+//! | `tasks`         | tasks — the full set of live background tasks (replaces the last one)           |
+//! | `limits`        | windows (rate-limit use)                                                        |
+//! | `stderr`        | text                                                                            |
+//! | `error`         | text                                                                            |
+//! | `note`          | text                                                                            |
+//! | `state`         | state ("running", "idle", "exited"), code                                       |
+//!
+//! `images` is a list of `{path, mime}`: image blocks are decoded once into the image cache (`img_cache_dir`), so
+//! events never carry base64. `meta` is the Agent tool's result summary (agentId, agentType, status, totals,
+//! outputFile), or absent.
 
 pub mod acp;
 pub mod claude;
@@ -30,15 +38,37 @@ pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// What the UI asks a running session to do.
 pub trait Backend: Send + Sync {
-    fn send(&self, text: &str) -> Result<(), String>;
+    /// One user turn: text plus attached files (images go as image blocks where the agent takes them).
+    fn send(&self, text: &str, atts: &[Attachment]) -> Result<(), String>;
     /// decision: "allow", "always" or "deny".
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String>;
     fn interrupt(&self) -> Result<(), String>;
     fn set_option(&self, _key: &str, _value: &str) -> Result<(), String> {
         Err("not supported by this back end".into())
     }
+    /// Background work: action "stop" (arg = task id) or "background" (arg = tool use id, or empty for all).
+    fn task(&self, _action: &str, _arg: &str) -> Result<(), String> {
+        Err("not supported by this back end".into())
+    }
     fn stop(&self);
     fn pids(&self) -> Vec<u32>;
+}
+
+/// A file attached to a message. An empty or non-image `mime` means a plain file reference.
+#[derive(serde::Deserialize, Clone, Debug, Default)]
+pub struct Attachment {
+    pub path: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub name: String,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        self.mime.starts_with("image/")
+    }
 }
 
 /// Options the UI passes when it opens a session.
@@ -66,6 +96,9 @@ pub struct StartOpts {
     /// Codex only: sandbox mode (read-only, workspace-write, danger-full-access).
     #[serde(default)]
     pub sandbox: String,
+    /// Claude only: --agent (an agent definition to run the session as).
+    #[serde(default)]
+    pub agent: String,
 }
 
 /// A child process with piped stdio, a reader thread per output stream and a lock-guarded stdin.
@@ -237,4 +270,92 @@ pub fn home() -> std::path::PathBuf {
 /// Splits a version-like string into comparable numeric chunks ("2.1.347" -> [2,1,347]).
 pub fn version_key(s: &str) -> Vec<u64> {
     s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
+}
+
+// ---------------------------------------------------------------- images
+
+pub fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// 64-bit FNV-1a: stable across builds, so cache names stay the same from one run to the next.
+pub fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+}
+
+/// $XDG_CACHE_HOME/feather-code/img (default ~/.cache/feather-code/img), created on demand.
+pub fn img_cache_dir() -> std::path::PathBuf {
+    let d = std::env::var_os("XDG_CACHE_HOME").map(Into::into).unwrap_or_else(|| home().join(".cache"))
+        .join("feather-code/img");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn ext_of_mime(m: &str) -> &'static str {
+    match m {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        _ => "",
+    }
+}
+
+/// Writes one base64 image into the cache once (named by a hash of its text) and returns `{path, mime}`.
+fn cache_b64(data: &str, mime: &str) -> Option<Value> {
+    let ext = ext_of_mime(mime);
+    if ext.is_empty() || data.is_empty() {
+        return None;
+    }
+    let path = img_cache_dir().join(format!("{:016x}.{ext}", fnv(data.as_bytes())));
+    if !path.is_file() {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()?;
+        crate::sys::write_atomic(&path, &bytes).ok()?;
+    }
+    Some(json!({"path": path, "mime": mime}))
+}
+
+/// Finds image blocks in any content shape (Anthropic `{type:image, source:{type:base64, media_type, data}}`,
+/// MCP/ACP `{type:image, data, mimeType}`, nested in arrays, `content` fields and ACP `{type:content}`),
+/// caches each one and returns their `{path, mime}`. URL sources are skipped.
+pub fn extract_images(v: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    walk_images(v, &mut out, 0);
+    out
+}
+
+fn walk_images(v: &Value, out: &mut Vec<Value>, depth: u32) {
+    if depth > 8 {
+        return;
+    }
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| walk_images(x, out, depth + 1)),
+        Value::Object(o) => {
+            if o.get("type").and_then(Value::as_str) == Some("image") {
+                let src = &v["source"];
+                let found = if src.is_object() {
+                    if src["type"] == "base64" {
+                        cache_b64(src["data"].as_str().unwrap_or(""), src["media_type"].as_str().unwrap_or(""))
+                    } else {
+                        None
+                    }
+                } else {
+                    cache_b64(v["data"].as_str().unwrap_or(""), v["mimeType"].as_str().unwrap_or(""))
+                };
+                out.extend(found);
+            } else if let Some(c) = o.get("content") {
+                walk_images(c, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `@path` mentions for Claude Code (quoted when the path has spaces), joined by spaces.
+pub fn at_mentions<'a>(paths: impl Iterator<Item = &'a str>) -> String {
+    paths.map(|p| if p.contains(char::is_whitespace) { format!("@\"{p}\"") } else { format!("@{p}") }).collect::<Vec<_>>().join(" ")
 }

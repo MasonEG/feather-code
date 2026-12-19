@@ -2,7 +2,7 @@
 
 A dense, low-memory desktop front end for coding-agent CLIs: **Claude Code**, **OpenAI Codex**, and **OpenClaw**
 (or any other agent that speaks the Agent Client Protocol). Same ideas as [feather-fm](https://github.com/MasonEG/feather-fm):
-tight rows, no icons, keyboard first, and its 19 themes in the same `.theme` format.
+tight rows, keyboard first, and its 19 themes in the same `.theme` format.
 
 It is a wrapper, not a re-implementation: every feature of the CLI underneath (tools, skills, hooks, MCP, CLAUDE.md,
 compaction, your subscription sign-in) keeps working, because the real CLI does the work.
@@ -10,7 +10,27 @@ compaction, your subscription sign-in) keeps working, because the real CLI does 
 ## What's in it
 
 - **Tabs and split view.** Each tab is one agent session. A tab starts no process until you send its first message,
-  so open tabs cost nothing.
+  so open tabs cost nothing. Drag tabs to reorder them, to the other pane, or to the right edge to split; double-click
+  to rename, middle-click to close. A long tab strip scrolls with the mouse wheel and keeps the shown tab in view.
+- **Context menus everywhere** (right-click, `Shift+F10` or the Menu key): rename, duplicate, fork a Claude
+  conversation, close others / to the right, copy the session id or folder, reveal the folder or transcript,
+  pin or rename a saved session, move it to the Trash (`gio trash`; never deleted outright).
+- **Your tabs come back.** On start the last run's tabs reopen (each replays its transcript only when you first look
+  at it), drafts included; `Ctrl+Shift+T` reopens a closed tab. Settings → On start turns it off. Kept in
+  `~/.config/feather-code/state.json`, apart from `config.json`.
+- **Messages queue while the agent works.** Send as often as you like: the extra messages wait at the bottom of the
+  log and go one per finished turn; `cancel` (or `Esc`) puts them back in the message box. `↑` / `↓` on the first /
+  last line walk back through what you sent.
+- **Attachments.** Drop files or folders on a tab (a folder on a fresh tab sets its folder instead), paste an image,
+  or use Attach (`Ctrl+Shift+A`). Images go to the agent as images (Claude, ACP; Codex with `--image`), other files as
+  paths. Thumbnails in the log open a viewer: wheel zoom, drag to pan, `←` `→` through the tab's images.
+- **Subagents in lanes.** Each Agent/Task call is a foldable lane holding what that subagent did, with live tool
+  count, tokens and time; transcripts of finished subagents load when you unfold one. Background agents and tasks
+  show in the sidebar under their tab and in the status bar; stop them or send running work to the background from
+  their menu. A session can start as one of your agents (`claude --agent`, the picker beside the permission mode).
+- **Never miss a question.** A tab waiting on a permission (a subagent's included, labelled with its type) pulses,
+  the status bar sums running / waiting / unread tabs, and `Ctrl+J` goes to the one that needs you. A desktop
+  notification comes when the window is in the background.
 - **Saved sessions.** The sidebar lists Claude Code's own transcripts (`~/.claude/projects`), grouped by folder and
   filtered as you type. Opening one replays it, and your next message resumes it with `--resume`.
 - **Permission prompts inline.** Allow, Always allow or Deny each tool call, or press `y` / `a` / `n`.
@@ -19,6 +39,9 @@ compaction, your subscription sign-in) keeps working, because the real CLI does 
   their output.
 - **Its own title bar** by default, drag to move, double-click to maximize; Settings → Title bar puts the system's back.
 - **Command palette** (`Ctrl+K`), which also lists the session's slash commands.
+- **Find in the session** (`Ctrl+Shift+F`, then `Enter` / `F3`), unfolding whatever hides a match.
+- **Copy and export.** Code blocks and messages have a `copy` button (messages copy their Markdown source);
+  `Ctrl+Shift+C` copies the last reply. Session → Save transcript as Markdown writes it to your Downloads folder.
 - **Memory in the status bar**: the app, the agents, and shared MCP servers, as proportional memory (PSS).
 - **Shared MCP servers** (Claude Code): see [`mcp/`](mcp/README.md).
 
@@ -36,19 +59,30 @@ compaction, your subscription sign-in) keeps working, because the real CLI does 
 | `Esc` | interrupt the agent |
 | `y` `a` `n` | answer a permission prompt (message box empty) |
 | `Ctrl+K` or `Ctrl+Shift+P` | command palette; `/` in an empty message box lists slash commands |
+| `↑` / `↓` (first / last line of the message box) | earlier / later sent messages |
+| `Backspace` in an empty message box | remove the last attachment |
 | `Ctrl+T` / `Ctrl+W` | new / close tab |
+| `Ctrl+Shift+T` | reopen the last closed tab |
 | `Ctrl+Tab`, `Ctrl+1`…`9` | switch tabs |
 | `Ctrl+\` / `Ctrl+Shift+M` | split view / move tab to the other pane |
+| `Shift+F10` or the Menu key | context menu of the shown tab (or of the selected sidebar row) |
+| `Ctrl+Shift+F10` | tab actions, searchable |
+| `Ctrl+J` | go to the tab that needs you (a permission prompt, else unread) |
+| `Ctrl+Shift+A` | attach files |
+| `Ctrl+Shift+F`, `F3` / `Shift+F3` | find in the session, next / previous |
+| `Ctrl+Shift+C` | copy the agent's last reply |
 | `Ctrl+O` | open a saved session |
 | `Ctrl+B` / `Ctrl+F` | sidebar / filter sessions |
 | `Ctrl+Shift+Y` / `Ctrl+Shift+L` | theme (arrows preview, Esc restores) / light-dark |
 | `Ctrl+=` / `Ctrl+-` | text size |
 | `Ctrl+,` | settings (program paths, defaults, MCP servers) |
 | `Tab` in the folder field | complete the path |
+| In the image viewer | `←` `→` images, `0` fit, `1` 100%, `+` `-` zoom, `o` open, `c` copy path, `Esc` close |
 
 ## Themes
 
-Built in: all of feather-fm's (`tools/gen-themes.py` regenerates `app/ui/themes.js` from feather-fm's source).
+Choose **Codex Light** and **Codex Dark** in Settings → Look to follow the system appearance, or preview themes with `Ctrl+Shift+Y`.
+The built-in themes also include Claude Dark and all of feather-fm's themes (`tools/gen-themes.py` regenerates `app/ui/themes.js` from feather-fm's source).
 Your own: `~/.config/feather-code/themes/NAME.theme`; feather-fm's `~/.config/feather-fm/themes` is read too, so a theme
 written for one works in both. Format: [feather-fm docs/theming.md](https://github.com/MasonEG/feather-fm/blob/main/docs/theming.md).
 
@@ -113,7 +147,6 @@ the UI would get, allowing every permission request: handy for checking an adapt
 - Claude Code: tested end to end against CLI 2.1.347 (streaming, tools, a permission round trip, results).
 - ACP: tested against a protocol-faithful fake agent. Real OpenClaw was not reachable: its gateway rejected the bridge
   with `Device pairing read publication was replaced` (every `openclaw` gateway command fails the same way here).
-- Codex: tested against a stand-in that emits the documented `exec --json` events; no real Codex install was
-  available. The `resume` argument order in particular wants checking against real Codex.
+- Codex: tested a fresh feather-code prompt and a CLI resume of the same thread with Codex CLI 0.179.0-alpha.5.1.
 
 Licence: GPL-3.0-only (the themes come from feather-fm). `mcp/pdf-mcp` embeds MIT-licensed files, see its notice.

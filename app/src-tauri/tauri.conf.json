@@ -16,11 +16,12 @@
         "height": 760,
         "minWidth": 520,
         "minHeight": 320,
-        "visible": false
+        "dragDropEnabled": true,
+        "create": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {

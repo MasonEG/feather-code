@@ -1,7 +1,7 @@
 //! Agent Client Protocol (JSON-RPC 2.0 over stdio), the protocol `openclaw acp` speaks; any other ACP agent works
 //! too (set its command in Settings). We offer no file-system or terminal capabilities, so the agent uses its own.
 
-use super::{flatten_text, home, Backend, Emit, Proc, StartOpts};
+use super::{b64, extract_images, flatten_text, home, Attachment, Backend, Emit, Proc, StartOpts};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::Command;
@@ -18,8 +18,10 @@ struct St {
     calls: HashMap<u64, String>,
     session: String,
     ready: bool,
-    queued: Vec<String>,
+    queued: Vec<(String, Vec<Attachment>)>,
     load_session: bool,
+    /// The agent takes image blocks in prompts (promptCapabilities.image).
+    prompt_image: bool,
     /// Text segment counter, so text after a tool call starts a new block.
     seg: u64,
     turn: u64,
@@ -39,11 +41,34 @@ fn call(proc: &Proc, st: &mut St, method: &str, params: Value) -> Result<(), Str
     proc.write_line(&json!({"jsonrpc": "2.0", "id": st.next_id, "method": method, "params": params}))
 }
 
-fn prompt(proc: &Proc, st: &mut St, text: &str) -> Result<(), String> {
+/// Largest image sent inline to an ACP agent.
+const MAX_INLINE_IMAGE: u64 = 5 << 20;
+
+/// Prompt blocks: images inline when the agent takes them, everything else as a `resource_link`, then the text.
+fn blocks(st: &St, text: &str, atts: &[Attachment]) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for a in atts {
+        let small = std::fs::metadata(&a.path).map(|m| m.is_file() && m.len() <= MAX_INLINE_IMAGE).unwrap_or(false);
+        if st.prompt_image && a.is_image() && small {
+            let bytes = std::fs::read(&a.path).map_err(|e| format!("{}: {e}", a.path))?;
+            out.push(json!({"type": "image", "mimeType": a.mime, "data": b64(&bytes)}));
+        } else {
+            let name = std::path::Path::new(&a.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            out.push(json!({"type": "resource_link", "uri": crate::sys::file_uri(&a.path), "name": name}));
+        }
+    }
+    if !text.is_empty() || out.is_empty() {
+        out.push(json!({"type": "text", "text": text}));
+    }
+    Ok(out)
+}
+
+fn prompt(proc: &Proc, st: &mut St, text: &str, atts: &[Attachment]) -> Result<(), String> {
+    let content = blocks(st, text, atts)?;
     st.turn += 1;
     st.seg += 1;
     let sid = st.session.clone();
-    call(proc, st, "session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]}))
+    call(proc, st, "session/prompt", json!({"sessionId": sid, "prompt": content}))
 }
 
 impl Acp {
@@ -111,6 +136,7 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value), cwd: &str,
             match m.as_str() {
                 "initialize" => {
                     st.load_session = r["agentCapabilities"]["loadSession"].as_bool().unwrap_or(false);
+                    st.prompt_image = r["agentCapabilities"]["promptCapabilities"]["image"].as_bool().unwrap_or(false);
                     let mut params = json!({"cwd": cwd, "mcpServers": []});
                     if !resume.is_empty() && st.load_session {
                         params["sessionId"] = json!(resume);
@@ -128,8 +154,10 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value), cwd: &str,
                     if q.is_empty() {
                         emit(json!({"kind": "state", "state": "idle"}));
                     }
-                    for t in q {
-                        let _ = prompt(p, st, &t);
+                    for (t, atts) in q {
+                        if let Err(e) = prompt(p, st, &t, &atts) {
+                            emit(json!({"kind": "error", "text": e}));
+                        }
                     }
                 }
                 "session/prompt" => {
@@ -163,7 +191,14 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value), cwd: &str,
                                                       "text": flatten_text(&u["content"])})),
                 "agent_thought_chunk" => emit(json!({"kind": "delta", "key": key(st, "r"), "block": "thinking",
                                                       "text": flatten_text(&u["content"])})),
-                "user_message_chunk" => emit(json!({"kind": "user", "text": flatten_text(&u["content"])})),
+                "user_message_chunk" => {
+                    let mut ev = json!({"kind": "user", "text": flatten_text(&u["content"])});
+                    let imgs = extract_images(&u["content"]);
+                    if !imgs.is_empty() {
+                        ev["images"] = json!(imgs);
+                    }
+                    emit(ev);
+                }
                 "tool_call" => {
                     st.seg += 1;
                     emit(json!({"kind": "tool", "id": u["toolCallId"],
@@ -188,19 +223,26 @@ fn finish_tool(u: &Value, emit: &dyn Fn(Value)) {
         if text.is_empty() && !u["rawOutput"].is_null() {
             text = flatten_text(&u["rawOutput"]);
         }
-        emit(json!({"kind": "tool_result", "id": u["toolCallId"], "content": text, "is_error": status == "failed"}));
+        let mut ev = json!({"kind": "tool_result", "id": u["toolCallId"], "content": text, "is_error": status == "failed"});
+        let imgs = extract_images(&u["content"]);
+        if !imgs.is_empty() {
+            ev["images"] = json!(imgs);
+        }
+        emit(ev);
     }
 }
 
 impl Backend for Acp {
-    fn send(&self, text: &str) -> Result<(), String> {
+    fn send(&self, text: &str, atts: &[Attachment]) -> Result<(), String> {
         let mut st = self.st.lock().unwrap();
-        (self.emit)(json!({"kind": "state", "state": "running"}));
         if !st.ready {
-            st.queued.push(text.to_string());
+            st.queued.push((text.to_string(), atts.to_vec()));
+            (self.emit)(json!({"kind": "state", "state": "running"}));
             return Ok(());
         }
-        prompt(&self.proc, &mut st, text)
+        prompt(&self.proc, &mut st, text, atts)?;
+        (self.emit)(json!({"kind": "state", "state": "running"}));
+        Ok(())
     }
 
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String> {

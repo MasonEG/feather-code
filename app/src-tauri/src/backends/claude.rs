@@ -269,7 +269,9 @@ impl Mapper {
                         .as_array()
                         .map(|a| a.iter().map(|x| json!({"name": x["name"], "description": x["description"], "model": x["model"]})).collect())
                         .unwrap_or_default();
-                    emit(json!({"kind": "commands", "commands": cmds, "models": r["response"]["models"], "agents": agents}));
+                    let models = &r["response"]["models"];
+                    emit(json!({"kind": "commands", "commands": cmds, "models": models,
+                                "efforts": model_efforts(models), "agents": agents}));
                 } else if rid == "fc-init" {
                     // An older CLI may refuse the newer initialize fields: ask again without them.
                     return Some(json!({"type": "control_request", "request_id": "fc-init2", "request": {"subtype": "initialize"}}));
@@ -323,6 +325,21 @@ fn content_blocks(text: &str, atts: &[Attachment]) -> Result<Vec<Value>, String>
     Ok(blocks)
 }
 
+fn model_efforts(models: &Value) -> serde_json::Map<String, Value> {
+    let Some(models) = models.as_array() else { return Default::default() };
+    let reports_support = models.iter().any(|m| m["supportsEffort"].is_boolean());
+    models.iter().filter_map(|m| {
+        let name = m["value"].as_str()?.to_string();
+        if let Some(levels) = m["supportedEffortLevels"].as_array() {
+            Some((name, json!(levels.iter().filter_map(Value::as_str).collect::<Vec<_>>())))
+        } else if m["supportsEffort"] == false || (reports_support && m["supportsEffort"].is_null()) {
+            Some((name, json!([])))
+        } else {
+            None
+        }
+    }).collect()
+}
+
 pub struct Claude {
     proc: Arc<Proc>,
     mapper: Arc<Mutex<Mapper>>,
@@ -357,6 +374,9 @@ impl Claude {
             cmd.args(["--agent", &o.agent]);
         }
         cmd.args(&o.extra_args);
+        if !o.effort.is_empty() {
+            cmd.args(["--effort", &o.effort]);
+        }
         cmd.env("CLAUDE_CODE_ENTRYPOINT", "sdk-feather-code");
         // Report turns the CLI starts by itself (after background work), not only the ones we send.
         cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
@@ -444,6 +464,10 @@ impl Backend for Claude {
     fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
         match key {
             "permission_mode" => self.control(json!({"subtype": "set_permission_mode", "mode": value})),
+            "effort" => self.control(json!({
+                "subtype": "apply_flag_settings",
+                "settings": {"effortLevel": if value.is_empty() { None } else { Some(value) }}
+            })),
             "model" => self.control(json!({"subtype": "set_model", "model": value})),
             _ => Err(format!("unknown option {key}")),
         }

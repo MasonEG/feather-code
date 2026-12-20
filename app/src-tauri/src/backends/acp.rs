@@ -18,6 +18,7 @@ struct St {
     calls: HashMap<u64, String>,
     session: String,
     ready: bool,
+    effort: Value,
     queued: Vec<(String, Vec<Attachment>)>,
     load_session: bool,
     /// The agent takes image blocks in prompts (promptCapabilities.image).
@@ -117,6 +118,19 @@ impl Acp {
     }
 }
 
+fn update_effort(st: &mut St, opts: &Value, emit: &dyn Fn(Value)) {
+    st.effort = opts.as_array().into_iter().flatten()
+        .find(|o| o["category"] == "thought_level" && o["type"] == "select")
+        .cloned().unwrap_or_default();
+    // ACP allows either a flat list or named groups of select values.
+    let choices: Vec<&Value> = st.effort["options"].as_array().into_iter().flatten()
+        .flat_map(|option| option["options"].as_array().map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(option)))
+        .filter(|o| o["value"].is_string() && o["name"].as_str().is_some_and(|name| !name.is_empty()))
+        .collect();
+    emit(json!({"kind": "effort", "current": st.effort["currentValue"], "choices": choices}));
+}
+
 fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value), cwd: &str, resume: &str, model: &str) {
     let method = v["method"].as_str();
     let id = v.get("id").cloned();
@@ -150,6 +164,7 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value), cwd: &str,
                     st.ready = true;
                     emit(json!({"kind": "init", "native_id": st.session, "model": model, "cwd": cwd,
                                 "modes": r["modes"]}));
+                    update_effort(st, &r["configOptions"], emit);
                     let q = std::mem::take(&mut st.queued);
                     if q.is_empty() {
                         emit(json!({"kind": "state", "state": "idle"}));
@@ -160,6 +175,7 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value), cwd: &str,
                         }
                     }
                 }
+                "session/set_config_option" => update_effort(st, &r["configOptions"], emit),
                 "session/prompt" => {
                     emit(json!({"kind": "result", "stop_reason": r["stopReason"], "is_error": false}));
                     emit(json!({"kind": "state", "state": "idle"}));
@@ -208,6 +224,7 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value), cwd: &str,
                 }
                 "tool_call_update" => finish_tool(u, emit),
                 "plan" => emit(json!({"kind": "plan", "entries": u["entries"]})),
+                "config_option_update" => update_effort(st, &u["configOptions"], emit),
                 "available_commands_update" => emit(json!({"kind": "commands", "commands": u["availableCommands"]})),
                 _ => {}
             }
@@ -266,12 +283,17 @@ impl Backend for Acp {
     }
 
     fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
-        if key != "mode" {
-            return Err(format!("unknown option {key}"));
-        }
         let mut st = self.st.lock().unwrap();
         let sid = st.session.clone();
-        call(&self.proc, &mut st, "session/set_mode", json!({"sessionId": sid, "modeId": value}))
+        match key {
+            "mode" => call(&self.proc, &mut st, "session/set_mode", json!({"sessionId": sid, "modeId": value})),
+            "effort" => {
+                let config_id = st.effort["id"].as_str().ok_or("This agent has no effort option")?.to_string();
+                call(&self.proc, &mut st, "session/set_config_option",
+                    json!({"sessionId": sid, "configId": config_id, "value": value}))
+            }
+            _ => Err(format!("unknown option {key}")),
+        }
     }
 
     fn stop(&self) {

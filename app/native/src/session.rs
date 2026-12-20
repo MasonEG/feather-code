@@ -7,6 +7,9 @@ pub struct Session {
     pub backend: String,
     pub cwd: String,
     pub model: String,
+    pub effort: String,
+    pub acp_effort: Value,
+    pub claude_efforts: Value,
     pub mode: String,
     pub agent: String,
     pub resume: String,
@@ -64,6 +67,9 @@ impl Session {
                 .into(),
             backend: String::new(),
             model: String::new(),
+            effort: String::new(),
+            acp_effort: Value::Null,
+            claude_efforts: Value::Null,
             mode: String::new(),
             resume: String::new(),
             attachments: Vec::new(),
@@ -115,6 +121,7 @@ impl Session {
             .or(cfg[format!("{backend}_model")].as_str())
             .unwrap_or_default()
             .into();
+        self.effort = saved["effort"].as_str().unwrap_or_default().into();
         self.resume = saved["resume"]
             .as_str()
             .or(saved["native_id"].as_str())
@@ -129,7 +136,7 @@ impl Session {
         }
         self.stop();
         self.selections[&self.backend] = json!({
-            "resume": self.resume, "model": self.model, "mode": self.mode, "fork": self.fork
+            "resume": self.resume, "model": self.model, "effort": self.effort, "mode": self.mode, "fork": self.fork
         });
         self.select(backend, &self.selections[backend].clone(), cfg);
     }
@@ -152,7 +159,7 @@ impl Session {
             .map(|a| json!({"path":a.path, "mime":a.mime, "name":a.name}))
             .collect();
         json!({"backend":self.backend, "cwd":self.cwd, "title":self.title, "draft":draft,
-            "model":self.model, "mode":self.mode, "agent":self.agent, "resume":self.resume,
+            "model":self.model, "effort":self.effort, "mode":self.mode, "agent":self.agent, "resume":self.resume,
             "historyPath":self.history_path, "selections":self.selections, "fork":self.fork,
             "attachments":attachments})
     }
@@ -171,6 +178,16 @@ impl Session {
                 )?;
             }
             self.model = model.into();
+        }
+        Ok(())
+    }
+
+    pub fn set_effort(&mut self, value: &str) -> Result<(), String> {
+        if let Some(b) = &self.live {
+            b.set_option("effort", value)?;
+        }
+        if self.backend != "acp" {
+            self.effort = value.into();
         }
         Ok(())
     }
@@ -220,6 +237,7 @@ impl Session {
             cwd: self.cwd.clone(),
             resume: self.resume.clone(),
             model: self.model.clone(),
+            effort: self.effort.clone(),
             program: expand(cfg[path_key].as_str().unwrap_or_default()),
             extra_args: shell_words::split(args)
                 .map_err(|e| format!("Invalid extra arguments: {e}"))?,
@@ -333,6 +351,10 @@ impl Session {
                     }
                 }
             }
+            Some("commands") if self.backend == "claude" => {
+                self.claude_efforts = ev["efforts"].clone()
+            }
+            Some("effort") if self.backend == "acp" => self.acp_effort = ev.clone(),
             Some("result") if ev["is_error"] == true => self.unqueue(),
             Some("state") => match ev["state"].as_str() {
                 Some("running" | "waiting") => self.running = true,
@@ -379,6 +401,8 @@ impl Session {
 
     pub fn stop(&mut self) {
         self.generation += 1;
+        self.acp_effort = Value::Null;
+        self.claude_efforts = Value::Null;
         self.running = false;
         self.unqueue();
         if let Some(b) = self.live.take() {
@@ -402,19 +426,24 @@ mod tests {
     #[test]
     fn switching_preserves_the_right_thread_and_model() {
         let cfg = json!({"codex_model":"test-model", "sandbox":"read-only"});
-        let saved = json!({"backend":"claude","resume":"original","model":"sonnet"});
+        let saved =
+            json!({"backend":"claude","resume":"original","model":"sonnet","effort":"medium"});
         let mut tab = Session::restore(&saved, &cfg);
         tab.switch_backend("codex", &cfg);
         assert!(tab.resume.is_empty());
         assert_eq!(tab.model, "test-model");
         assert_eq!(tab.mode, "read-only");
+        assert!(tab.effort.is_empty());
+        tab.set_effort("high").unwrap();
         tab.resume = "second".into();
         let mut restored = Session::restore(&tab.snapshot(), &cfg);
         restored.switch_backend("claude", &cfg);
         assert_eq!(restored.resume, "original");
         assert_eq!(restored.model, "sonnet");
+        assert_eq!(restored.effort, "medium");
         restored.switch_backend("codex", &cfg);
         assert_eq!(restored.resume, "second");
+        assert_eq!(restored.effort, "high");
     }
 
     #[test]

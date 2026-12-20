@@ -23,7 +23,7 @@ It imports existing tabs on first launch, combines panes into one tab strip and 
 to `~/.config/feather-code/native-state.json`. Unsent queued messages reopen as drafts.
 
 Use **Agent → Settings and themes** (`Ctrl+,`) for defaults. The top bar sets the working folder.
-The bottom row selects the backend, model and permissions. Enter sends, Shift+Enter adds a line, and Stop interrupts. Use `Ctrl+T` for a new
+The bottom row selects the backend, model, reasoning effort and permissions. Enter sends, Shift+Enter adds a line, and Stop interrupts. Use `Ctrl+T` for a new
 tab, `Ctrl+Tab` to cycle, `Ctrl+B` for the sidebar, `Ctrl+F` to filter saved Claude sessions, and
 `Ctrl+Shift+F` to search the current transcript. `Ctrl+S` exports the displayed transcript to Downloads.
 
@@ -48,6 +48,8 @@ Use the Tauri build for inline thumbnails, subagent lanes, the command palette a
 In a local Linux release-build comparison with Xvfb, one empty tab, the same Codex Dark theme and no agent
 running, the native app used 8.6 MiB PSS and the Tauri process tree used 127.4 MiB PSS five seconds after launch.
 The display server is excluded. Desktop sessions and loaded chats can give different results.
+
+The effort picker is also available in the Tauri composer. Codex and Claude Code save the selection with the tab. ACP agents show their own effort choices once the session connects.
 
 ## Tauri app features
 

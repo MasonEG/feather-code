@@ -79,6 +79,8 @@ pub struct StartOpts {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
+    pub effort: String,
+    #[serde(default)]
     pub permission_mode: String,
     #[serde(default)]
     pub resume: String,

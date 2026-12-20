@@ -89,6 +89,7 @@ function newTab(o = {}) {
   const backend = o.backend || cfg.backend;
   const t = {
     id, sid: null, backend, cwd: o.cwd || cfg.cwd || home.dir, model: o.model ?? cfg[backend + '_model'] ?? '',
+    effort: o.effort || '',
     selections: o.selections || {}, sourceId: o.sourceId || '',
     mode: o.mode || cfg.permission_mode, resume: o.resume || '', title: o.title || '', state: 'new', nativeId: o.resume || '',
     cost: 0, tokens: { in: 0, out: 0 }, blocks: new Map(), tools: new Map(), perms: new Map(), commands: [], historyPath: o.historyPath || '',
@@ -160,6 +161,7 @@ function buildView(t) {
   const model = h('input', { class: 'field model', spellcheck: 'false', placeholder: 'Model', 'aria-label': 'Model', title: 'Type a model ID or leave blank for the default', value: t.model });
   const picker = h('button', { class: 'btn', title: 'Switch model', 'aria-label': 'Switch model', text: '▾', onclick: () => modelPicker(t) });
   const modelBox = h('div', { class: 'modelBox' }, model, picker);
+  const effort = h('select', { class: 'field', title: 'Reasoning effort', 'aria-label': 'Reasoning effort', hidden: true });
   const mode = h('select', { class: 'field', title: 'Permission mode' });
   const agent = h('select', { class: 'field agent', title: 'Agent the session runs as (claude --agent)', hidden: true });
   const hint = h('span', { class: 'hint' });
@@ -177,15 +179,16 @@ function buildView(t) {
     if (e.key === 'Enter') { doFind(t, e.shiftKey ? -1 : 1); e.preventDefault(); }
     else if (e.key === 'Escape') { closeFind(t); e.preventDefault(); e.stopPropagation(); }
   };
-  t.ui = { log, ta, backend, path, model, modelBox, mode, agent, hint, atts, attBtn, find, fq, fn,
-    view: h('div', { class: 'view' }, find, log, h('div', { class: 'composer' }, atts, h('div', { class: 'message' }, ta, submit), h('div', { class: 'opts' }, attBtn, backend, path, modelBox, mode, agent, hint))) };
+  t.ui = { log, ta, backend, path, model, modelBox, effort, mode, agent, hint, atts, attBtn, find, fq, fn,
+    view: h('div', { class: 'view' }, find, log, h('div', { class: 'composer' }, atts, h('div', { class: 'message' }, ta, submit), h('div', { class: 'opts' }, attBtn, backend, path, modelBox, effort, mode, agent, hint))) };
   fillModes(t);
   backend.onchange = () => {
-    t.selections[t.backend] = { model: t.model, mode: t.mode, resume: t.nativeId || t.resume, fork: !!t.fork };
+    t.selections[t.backend] = { model: t.model, effort: t.effort, mode: t.mode, resume: t.nativeId || t.resume, fork: !!t.fork };
     if (t.backend === 'claude') t.sourceId = t.nativeId || t.resume;
     t.backend = backend.value;
     const previous = t.selections[t.backend];
     t.model = model.value = previous?.model ?? cfg[t.backend + '_model'] ?? '';
+    t.effort = previous?.effort || '';
     t.mode = previous?.mode || (t.backend === 'codex' ? cfg.sandbox : cfg.permission_mode);
     t.liveModel = '';
     t.resume = previous?.resume || (t.backend === 'claude' ? t.sourceId : '');
@@ -202,9 +205,31 @@ function buildView(t) {
     saveState();
     if (t.sid) invoke('set_option', { id: t.sid, key: t.backend === 'acp' ? 'mode' : 'permission_mode', value: mode.value }).catch((e) => err(e, t));
   };
+  effort.onchange = async () => {
+    const value = effort.value;
+    if (t.backend === 'acp') {
+      effort.value = t.acpEffort?.current ?? '';
+      await invoke('set_option', { id: t.sid, key: 'effort', value }).catch((e) => err(e, t));
+      return;
+    }
+    const previous = t.effort;
+    t.effort = value;
+    if (t.sid) {
+      t.effortUpdate = invoke('set_option', { id: t.sid, key: 'effort', value }).catch((e) => {
+        t.effort = previous;
+        err(e, t);
+      });
+      effort.disabled = true;
+      await t.effortUpdate;
+      t.effortUpdate = null;
+    }
+    fillEfforts(t);
+    saveState();
+  };
   model.onchange = () => {
     t.model = model.value = model.value.trim();
     t.liveModel = '';
+    fillEfforts(t);
     renderStatus(); saveState();
     if (t.sid) invoke('set_option', { id: t.sid, key: 'model', value: t.model || (t.backend === 'claude' ? 'default' : '') }).catch((e) => err(e, t));
   };
@@ -251,6 +276,25 @@ function buildView(t) {
   refreshEmpty(t);
 }
 
+function fillEfforts(t) {
+  const pick = t.ui.effort;
+  const catalog = t.backend === 'codex' ? detected.codex_efforts : t.claudeEfforts;
+  const model = t.model || 'default';
+  const levels = catalog && Object.hasOwn(catalog, model)
+    ? catalog[model]
+    : t.backend === 'codex' ? ['low', 'medium', 'high'] : ['low', 'medium', 'high', 'xhigh', 'max'];
+  const choices = t.backend === 'acp'
+    ? t.acpEffort?.choices || []
+    : levels.length
+      ? [{ value: '', name: 'Effort: default' }, ...levels.map((value) => ({ value, name: 'Effort: ' + value }))]
+      : [];
+  pick.replaceChildren(...choices.map(({ value, name }) => h('option', { value, text: name })));
+  const current = t.backend === 'acp' ? t.acpEffort?.current : t.effort;
+  pick.value = choices.some(({ value }) => value === current) ? current : '';
+  pick.hidden = !choices.length;
+  pick.disabled = !!t.effortUpdate || (!t.sid && busy(t));
+}
+
 function fillModes(t) {
   const m = t.ui.mode;
   const opts = t.backend === 'claude'
@@ -263,6 +307,7 @@ function fillModes(t) {
   m.value = opts.some(([v]) => v === want) ? want : opts[0][0];
   t.mode = m.value;
   t.ui.modelBox.hidden = t.backend === 'acp';
+  fillEfforts(t);
   fillAgents(t);
 }
 
@@ -453,6 +498,9 @@ function onEvent(ev) {
         t.ui.mode.value = ev.modes.currentModeId || '';
       }
       break;
+    case 'effort':
+      if (t.backend === 'acp' && !ev.replay) { t.acpEffort = ev; fillEfforts(t); }
+      break;
     case 'delta': textBlock(t, ev.key, ev.block, ev.text || '', parent, false); break;
     case 'block': textBlock(t, ev.key, ev.block, ev.text || '', parent, true); break;
     case 'user':
@@ -548,7 +596,7 @@ function onEvent(ev) {
       notify(t, `${backendLabel(t.backend)} finished`);
       break;
     }
-    case 'commands': t.models = ev.models; t.commands = ev.commands || []; if (Array.isArray(ev.agents)) learnAgents(t, ev.agents); break;
+    case 'commands': t.models = ev.models; t.claudeEfforts = ev.efforts; t.commands = ev.commands || []; fillEfforts(t); if (Array.isArray(ev.agents)) learnAgents(t, ev.agents); break;
     case 'task': onTask(t, ev); break;
     case 'tasks': onTasks(t, ev); break;
     case 'limits': t.limits = ev.windows; break;
@@ -579,6 +627,7 @@ const tabSeen = (t) => document.hasFocus() && panes.some((p) => p.active === t.i
 function setState(t, s) {
   const was = t.state;
   t.state = s;
+  t.ui.effort.disabled = !!t.effortUpdate || (!t.sid && busy(t));
   if (s !== 'running' && s !== 'waiting') settleWork(t);
   if (((was === 'running' && s === 'idle') || s === 'waiting') && !tabSeen(t)) t.unread = true;
   // The turn is over: send the next queued message, one per 'idle' (never after a restart's 'stopping').
@@ -606,6 +655,7 @@ const err = (e, t = activeTab()) => { if (t) row(t, 'err', 'error', h('div', { c
 async function ensureStarted(t) {
   if (t.sid) return true;
   const opts = {
+    effort: t.backend === 'acp' ? '' : t.effort,
     backend: t.backend, cwd: t.cwd, model: t.backend === 'acp' ? '' : t.model,
     permissionMode: t.backend === 'claude' ? t.mode : '', resume: t.resume || '',
     program: t.backend === 'claude' ? cfg.claude_path : t.backend === 'codex' ? cfg.codex_path : cfg.acp_command,
@@ -617,7 +667,7 @@ async function ensureStarted(t) {
     try { opts.mcpConfig = await invoke('mcp_write', { servers: cfg.mcp }); opts.strictMcp = !!cfg.mcp_strict; } catch (e) { err(e, t); }
   }
   // Fields Rust expects in snake_case.
-  const o = { backend: opts.backend, cwd: opts.cwd, model: opts.model, permission_mode: opts.permissionMode, resume: opts.resume,
+  const o = { backend: opts.backend, cwd: opts.cwd, model: opts.model, effort: opts.effort, permission_mode: opts.permissionMode, resume: opts.resume,
     program: opts.program, extra_args: opts.extraArgs, mcp_config: opts.mcpConfig, strict_mcp: opts.strictMcp, sandbox: opts.sandbox,
     agent: t.backend === 'claude' ? t.agent || '' : '' };
   // A fork resumes the saved conversation under a new id (Claude only; the menus offer it nowhere else).
@@ -735,6 +785,7 @@ async function dispatch(t, text, atts = [], queuedRow = null) {
   t.ui.backend.disabled = t.ui.path.disabled = true;
   if (!(await ensureStarted(t))) return fail();
   try {
+    await t.effortUpdate;
     await invoke('send_message', { id: t.sid, text,
       attachments: atts.map((a) => ({ path: a.isDir ? a.path.replace(/\/?$/, '/') : a.path, mime: a.isDir ? '' : a.mime || '', name: a.name })) });
   } catch (e) { err(e, t); return fail(); }
@@ -800,7 +851,7 @@ const MAX_CLOSED = 20;
 const keepable = (t) => !!(t.nativeId || t.resume || t.historyPath || t.ui.ta.value.trim());
 /** What it takes to bring a tab back: no process, no log; the transcript is replayed from disk. */
 function snapTab(t) {
-  return { backend: t.backend, cwd: t.cwd, model: t.model, mode: t.mode, resume: t.nativeId || t.resume || '', title: t.title,
+  return { backend: t.backend, cwd: t.cwd, model: t.model, effort: t.effort, mode: t.mode, resume: t.nativeId || t.resume || '', title: t.title,
     selections: t.selections, sourceId: t.sourceId, historyPath: t.historyPath || '', draft: t.ui.ta.value, agent: t.agent || '', fork: !!(t.fork && !t.nativeId) };
 }
 
@@ -814,7 +865,7 @@ function tabFromSnap(s, { lazy = false } = {}) {
       s.model = cfg.codex_model;
     }
   }
-  const t = newTab({ selections: s.selections, sourceId: s.sourceId, backend: s.backend, cwd: s.cwd, model: s.model, mode: s.mode, resume: s.resume, title: s.title,
+  const t = newTab({ selections: s.selections, sourceId: s.sourceId, backend: s.backend, cwd: s.cwd, model: s.model, effort: s.effort, mode: s.mode, resume: s.resume, title: s.title,
     historyPath: s.historyPath, agent: s.agent });
   if (s.draft) { t.ui.ta.value = s.draft; t.ui.ta.oninput(); }
   if (s.resume) t.state = 'saved';
@@ -1045,6 +1096,9 @@ function finishLane(t, L, status, quiet = false) {
 
 /** The process went (exit, restart, a new start): nothing that ran in it is still running. */
 function resetLive(t) {
+  t.acpEffort = null;
+  t.claudeEfforts = null;
+  fillEfforts(t);
   t.bg.clear();
   for (const L of t.lanes.values()) if (LIVE.has(L.status)) finishLane(t, L, 'stopped', true);
   for (const k of t.tasks.values()) if (k.status === 'running') k.status = 'stopped';
@@ -2110,7 +2164,7 @@ const COMMANDS = [
   { t: 'Copy folder path', g: 'session', run: () => copy(activeTab()?.cwd || '') },
   { t: 'Reveal folder', g: 'session', run: () => revealPath(activeTab()?.cwd, true) },
   { t: 'Rename tab…', g: 'session', run: () => activeTab() && renameTab(activeTab()) },
-  { t: 'Duplicate tab', g: 'session', run: () => { const t = activeTab(); if (t) placeTab(newTab({ backend: t.backend, cwd: t.cwd, model: t.model, mode: t.mode }).id, focusPane, panes[focusPane].tabs.indexOf(t.id) + 1); } },
+  { t: 'Duplicate tab', g: 'session', run: () => { const t = activeTab(); if (t) placeTab(newTab({ backend: t.backend, cwd: t.cwd, model: t.model, effort: t.effort, mode: t.mode }).id, focusPane, panes[focusPane].tabs.indexOf(t.id) + 1); } },
   { t: 'Fork conversation', g: 'session', run: () => { const t = activeTab(); if (t?.backend === 'claude' && t.nativeId) forkTab(t); else toast('only a Claude tab with a conversation can fork'); } },
   { t: 'Close other tabs', g: 'session', run: () => { const t = activeTab(); if (t) closeMany(panes[focusPane].tabs.filter((x) => x !== t.id)); } },
   { t: 'Close tabs to the right', g: 'session', run: () => { const t = activeTab(); const ids = panes[focusPane].tabs; if (t) closeMany(ids.slice(ids.indexOf(t.id) + 1)); } },
@@ -2419,6 +2473,7 @@ async function forkTab(t) {
   const pi = paneOf(t.id);
   const f = await openHistory({ ...it, path, title: tabTitle(t) }, pi < 0 ? focusPane : pi, { fork: true, index: pi < 0 ? undefined : panes[pi].tabs.indexOf(t.id) + 1 });
   f.model = t.model; f.ui.model.value = t.model;
+  f.effort = t.effort; fillEfforts(f);
 }
 
 /** Closes several tabs, asking first when any of their agents is still working. */
@@ -2475,7 +2530,7 @@ function tabMenu(t, { side = false } = {}) {
   const lone = panes.length === 1 && panes[0].tabs.length === 1;
   return [
     { t: 'Rename…', run: () => renameTab(t) },
-    { t: 'Duplicate', run: () => placeTab(newTab({ backend: t.backend, cwd: t.cwd, model: t.model, mode: t.mode }).id, pi < 0 ? focusPane : pi, idx + 1) },
+    { t: 'Duplicate', run: () => placeTab(newTab({ backend: t.backend, cwd: t.cwd, model: t.model, effort: t.effort, mode: t.mode }).id, pi < 0 ? focusPane : pi, idx + 1) },
     t.backend === 'claude' ? { t: 'Fork conversation', disabled: !t.nativeId, run: () => forkTab(t) } : null,
     side ? null : { t: panes.length === 1 ? 'Split right' : 'Move to the other pane', k: 'Ctrl+Shift+M', disabled: lone, run: () => placeTab(t.id, otherPane(pi)) },
     '-',

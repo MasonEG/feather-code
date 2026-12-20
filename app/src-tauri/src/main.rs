@@ -122,6 +122,7 @@ fn detect() -> Value {
         "claude": backends::claude::locate(""),
         "codex": backends::codex::locate(""),
         "codex_models": backends::codex::models(),
+        "codex_efforts": backends::codex::model_efforts(),
         "openclaw": backends::acp::locate_openclaw(""),
         "home": backends::home(),
         "config_dir": config_dir(),

@@ -73,6 +73,8 @@ enum Action {
     Clear,
     ChooseFolder,
     Backend,
+    Model,
+    Effort,
     Find,
     Save,
     Copy,
@@ -310,6 +312,7 @@ impl Desktop {
             let model = if model == "Default" { "" } else { model.trim() };
             if s.model != model {
                 s.set_model(model)?;
+                self.ui.update_efforts(s);
             }
         }
         if let Some(mode) = self.ui.mode.choice() {
@@ -349,6 +352,7 @@ impl Desktop {
                 .collect();
             if i == self.active {
                 self.ui.update_models(tab);
+                self.ui.update_efforts(&tab.session);
             }
         }
         if kind == "permission" {
@@ -371,7 +375,13 @@ impl Desktop {
                 }
             }
         }
-        if matches!(kind, "state" | "result" | "init" | "user" | "error") {
+        if i == self.active && tab.session.backend == "acp" && matches!(kind, "effort" | "state") {
+            self.ui.update_efforts(&tab.session);
+        }
+        if matches!(
+            kind,
+            "state" | "result" | "init" | "user" | "error" | "effort"
+        ) {
             if i != self.active && matches!(kind, "result" | "error") {
                 tab.unread = true;
             }
@@ -478,6 +488,13 @@ impl Desktop {
                 let name = ["claude", "codex", "acp"][self.ui.backend.value() as usize];
                 s.switch_backend(name, &self.cfg);
                 self.ui.load(tab);
+            }
+            Action::Effort => {
+                if let Some(value) = self.ui.effort_value() {
+                    let result = s.set_effort(value);
+                    self.ui.update_efforts(s);
+                    result?;
+                }
             }
             Action::Send => {
                 if tab.replay.is_some() {

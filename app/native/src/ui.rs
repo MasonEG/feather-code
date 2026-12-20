@@ -20,6 +20,8 @@ pub struct Ui {
     pub model: InputChoice,
     pub backend: Choice,
     pub mode: Choice,
+    effort: Choice,
+    effort_values: Vec<String>,
     pub filter: Input,
     pub nav: Navigation,
     pub sidebar_width: Option<i32>,
@@ -179,6 +181,14 @@ impl Ui {
         agent.set_tooltip("Claude agent");
         let mut model = InputChoice::default();
         model.set_tooltip("Model ID (blank for default)");
+        model.set_trigger(CallbackTrigger::Release | CallbackTrigger::EnterKey);
+        model
+            .input()
+            .set_trigger(CallbackTrigger::Release | CallbackTrigger::EnterKey);
+        model.emit(tx, Action::Model);
+        let mut effort = Choice::default();
+        effort.set_tooltip("Reasoning effort");
+        effort.emit(tx, Action::Effort);
         let mode = Choice::default();
         let send = button("Send", "Send or queue (Enter)", tx, Action::Send);
         let stop = button("Stop", "Interrupt (Esc)", tx, Action::Stop);
@@ -195,6 +205,8 @@ impl Ui {
             model,
             backend,
             mode,
+            effort,
+            effort_values: Vec::new(),
             filter,
             nav,
             sidebar_width: None,
@@ -260,7 +272,7 @@ impl Ui {
         self.filter_label.set_label("Filter");
         self.menu.set_text_size(t.size - 1);
         self.menu.set_text_color(t.color("text"));
-        for choice in [&mut self.backend, &mut self.mode] {
+        for choice in [&mut self.backend, &mut self.mode, &mut self.effort] {
             choice.set_text_size(t.size - 1);
             choice.set_text_color(t.color("text"));
             choice.set_frame(FrameType::ThinUpBox);
@@ -328,6 +340,85 @@ impl Ui {
         self.model.set_value(&selected);
     }
 
+    pub fn update_efforts(&mut self, s: &crate::session::Session) {
+        let choices: Vec<(String, String)> = if s.backend == "acp" {
+            s.acp_effort["choices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| Some((o["value"].as_str()?.into(), o["name"].as_str()?.into())))
+                .collect()
+        } else {
+            let levels = if s.backend == "codex" {
+                let model = if s.model.is_empty() {
+                    "default"
+                } else {
+                    &s.model
+                };
+                backends::codex::model_efforts()
+                    .remove(model)
+                    .unwrap_or_else(|| ["low", "medium", "high"].map(String::from).to_vec())
+            } else {
+                let model = if s.model.is_empty() {
+                    "default"
+                } else {
+                    &s.model
+                };
+                s.claude_efforts[model]
+                    .as_array()
+                    .map(|levels| {
+                        levels
+                            .iter()
+                            .filter_map(|level| level.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        ["low", "medium", "high", "xhigh", "max"]
+                            .map(String::from)
+                            .to_vec()
+                    })
+            };
+            if levels.is_empty() {
+                Vec::new()
+            } else {
+                std::iter::once((String::new(), "Effort: default".into()))
+                    .chain(levels.into_iter().map(|level| {
+                        let label = format!("Effort: {level}");
+                        (level, label)
+                    }))
+                    .collect()
+            }
+        };
+        self.effort.clear();
+        self.effort_values.clear();
+        for (value, label) in choices {
+            let label = label
+                .replace(['|', '\t'], " ")
+                .replace('\\', "\\\\")
+                .replace('/', "\\/")
+                .replace('&', "&&");
+            self.effort.add_choice(&label);
+            self.effort_values.push(value);
+        }
+        let current = if s.backend == "acp" {
+            s.acp_effort["current"].as_str().unwrap_or_default()
+        } else {
+            &s.effort
+        };
+        self.effort.set_value(
+            self.effort_values
+                .iter()
+                .position(|v| v == current)
+                .unwrap_or(0) as i32,
+        );
+    }
+
+    pub fn effort_value(&self) -> Option<&str> {
+        self.effort_values
+            .get(self.effort.value() as usize)
+            .map(String::as_str)
+    }
+
     pub fn load(&mut self, tab: &Tab) {
         let s = &tab.session;
         self.backend.set_value(match s.backend.as_str() {
@@ -342,6 +433,7 @@ impl Ui {
         } else {
             &s.model
         });
+        self.update_efforts(s);
         self.agent.clear();
         self.agent.add("Default agent");
         if s.backend == "claude" {
@@ -543,14 +635,9 @@ impl Ui {
         } else {
             self.stop.hide();
         }
-        let show_agent = tab.session.backend == "claude" && end - left > t.size * 37;
-        let slots = if acp {
-            1
-        } else if show_agent {
-            3
-        } else {
-            2
-        };
+        let show_agent = tab.session.backend == "claude" && end - left > t.size * 44;
+        let show_effort = !self.effort_values.is_empty();
+        let slots = if acp { 1 } else { 2 } + i32::from(show_agent) + i32::from(show_effort);
         let bw = bw.min((end - left - 210) / 2);
         self.attach.resize(left, options, bw, row);
         self.backend.resize(left + bw + gap, options, bw + 14, row);
@@ -562,6 +649,13 @@ impl Ui {
             self.model.resize(pos, options, field, row);
             self.model.show();
             pos += field + gap;
+        }
+        if show_effort {
+            self.effort.resize(pos, options, field, row);
+            self.effort.show();
+            pos += field + gap;
+        } else {
+            self.effort.hide();
         }
         if show_agent {
             self.agent.resize(pos, options, field, row);

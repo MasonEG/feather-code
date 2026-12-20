@@ -685,6 +685,7 @@ impl Desktop {
                 s.switch_backend(&original.backend, &self.cfg);
                 s.cwd = original.cwd.clone();
                 s.model = original.model.clone();
+                s.effort = original.effort.clone();
                 s.mode = original.mode.clone();
                 s.agent = original.agent.clone();
                 self.open(s);

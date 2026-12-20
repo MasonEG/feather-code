@@ -21,14 +21,27 @@ pub fn locate(explicit: &str) -> Option<String> {
 }
 
 /// Use only public picker entries from the CLI's local catalog.
-pub fn models() -> Vec<String> {
+fn catalog() -> Vec<Value> {
     let dir = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| home().join(".codex"));
     let Some(cache) = std::fs::read(dir.join("models_cache.json")).ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Vec::new() };
     cache["models"].as_array().into_iter().flatten()
         .filter(|m| m["visibility"] == "list")
-        .filter_map(|m| m["slug"].as_str().map(String::from))
+        .cloned()
         .collect()
+}
+
+pub fn models() -> Vec<String> {
+    catalog().iter().filter_map(|m| m["slug"].as_str().map(String::from)).collect()
+}
+
+pub fn model_efforts() -> std::collections::BTreeMap<String, Vec<String>> {
+    catalog().iter().filter_map(|m| {
+        let slug = m["slug"].as_str()?;
+        let levels = m["supported_reasoning_levels"].as_array()?.iter()
+            .filter_map(|level| level["effort"].as_str().map(String::from)).collect();
+        Some((slug.into(), levels))
+    }).collect()
 }
 
 pub struct Codex {
@@ -148,6 +161,9 @@ impl Backend for Codex {
             cmd.arg(format!("--image={}", list.join(",")));
         }
         cmd.args(&o.extra_args);
+        if !o.effort.is_empty() && model_efforts().get(&o.model).is_none_or(|levels| levels.contains(&o.effort)) {
+            cmd.args(["-c", &format!("model_reasoning_effort={}", o.effort)]);
+        }
         let thread = self.thread.lock().unwrap().clone();
         if !thread.is_empty() {
             cmd.args(["resume", &thread]);
@@ -191,6 +207,7 @@ impl Backend for Codex {
         let mut opts = self.opts.lock().unwrap();
         match key {
             "model" => opts.model = value.into(),
+            "effort" => opts.effort = value.into(),
             "permission_mode" => opts.sandbox = value.into(),
             _ => return Err(format!("unknown Codex option: {key}")),
         }

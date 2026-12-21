@@ -1,4 +1,7 @@
-use crate::{app, backends, navigation::Navigation, paint, Action, Key, Sender, Tab, Theme};
+use crate::{
+    app, backends, navigation::Navigation, paint, thumbs::ThumbStrip, Action, Key, Sender, Tab,
+    Theme,
+};
 use fltk::{
     button::Button,
     draw,
@@ -20,10 +23,12 @@ pub struct Ui {
     pub model: InputChoice,
     pub backend: Choice,
     pub mode: Choice,
+    mode_values: Vec<String>,
     effort: Choice,
     effort_values: Vec<String>,
     pub filter: Input,
     pub nav: Navigation,
+    pub thumbs: ThumbStrip,
     pub sidebar_width: Option<i32>,
     pub right: Option<usize>,
     memory: Frame,
@@ -71,7 +76,7 @@ pub fn file_drop(tx: Sender) -> impl FnMut(Event) -> bool {
 impl Ui {
     pub fn new(tx: Sender) -> Self {
         let mut window = Window::new(90, 90, 1150, 730, "feather-code");
-        window.set_icon(PngImage::from_data(include_bytes!("../../src-tauri/icons/icon.png")).ok());
+        window.set_icon(PngImage::from_data(include_bytes!("../assets/icon.png")).ok());
         window.size_range(740, 410, 0, 0);
         window.make_resizable(true);
         window.resize_callback(move |_, _, _, _, _| tx.send(Action::Resize));
@@ -90,12 +95,14 @@ impl Ui {
         let shift = ctrl | Shortcut::Shift;
         for (label, key, action) in [
             ("Session/New tab", ctrl | 't', Action::New),
+            ("Session/Command palette…", ctrl | 'k', Action::Palette),
             ("Session/Close tab", ctrl | 'w', Action::Close),
             ("Session/Reopen closed tab", shift | 't', Action::Reopen),
             ("Session/Next tab", ctrl | Key::Tab, Action::Next),
             ("Session/Previous tab", shift | Key::Tab, Action::Previous),
             ("Session/Rename tab", Shortcut::None, Action::Rename),
             ("Session/Attach files", shift | 'a', Action::Attach),
+            ("Session/Paste image from clipboard", Shortcut::None, Action::PasteImage),
             ("Session/Clear attachments", Shortcut::None, Action::Clear),
             ("Session/Copy transcript", Shortcut::None, Action::Copy),
             ("Session/Save transcript", ctrl | 's', Action::Save),
@@ -121,7 +128,11 @@ impl Ui {
                 Action::ToggleTheme,
             ),
             ("Agent/Interrupt", Shortcut::None, Action::Stop),
+            ("Agent/Send work to background", Shortcut::None, Action::BackgroundWork),
             ("Agent/Restart", Shortcut::None, Action::Restart),
+            ("Agent/Connections…", Shortcut::None, Action::Connections),
+            ("Agent/Test current connection", Shortcut::None, Action::TestConnection),
+            ("Agent/MCP servers…", Shortcut::None, Action::McpSettings),
             ("Agent/Settings and themes", ctrl | ',', Action::Settings),
         ] {
             menu.add_emit(label, key, MenuFlag::Normal, tx, action);
@@ -145,6 +156,7 @@ impl Ui {
             false
         });
         let nav = Navigation::new(tx);
+        let thumbs = ThumbStrip::new(tx);
         let pane_titles = std::array::from_fn(|_| {
             let mut title = Frame::default();
             title.set_align(Align::Left | Align::Inside | Align::Clip);
@@ -158,22 +170,31 @@ impl Ui {
         message.set_wrap(true);
         message.set_tooltip("Enter sends, Shift+Enter adds a line");
         let mut message_drop = file_drop(tx);
-        message.handle(move |_, ev| {
+        message.handle(move |inp, ev| {
             if message_drop(ev) {
                 return true;
             }
-            if ev == Event::KeyDown
-                && matches!(app::event_key(), Key::Enter | Key::KPEnter)
-                && !app::is_event_shift()
-            {
-                tx.send(Action::Send);
-                true
-            } else {
-                false
+            if ev == Event::KeyDown {
+                let key = app::event_key();
+                if matches!(key, Key::Enter | Key::KPEnter) && !app::is_event_shift() {
+                    tx.send(Action::Send);
+                    return true;
+                }
+                if app::event_text() == "/" && inp.value().is_empty() {
+                    tx.send(Action::Palette);
+                    return true;
+                }
+                if app::is_event_ctrl() && !app::is_event_shift() && key == Key::from_char('v') {
+                    if crate::sys::clipboard_image().is_some() {
+                        tx.send(Action::PasteImage);
+                        return true;
+                    }
+                }
             }
+            false
         });
         let mut backend = Choice::default();
-        backend.add_choice("Claude|Codex|ACP");
+        backend.add_choice("Claude|Codex|Antigravity|Gemini|ACP");
         backend.emit(tx, Action::Backend);
         let mut cwd = Input::default();
         cwd.set_tooltip("Working folder");
@@ -189,7 +210,9 @@ impl Ui {
         let mut effort = Choice::default();
         effort.set_tooltip("Reasoning effort");
         effort.emit(tx, Action::Effort);
-        let mode = Choice::default();
+        let mut mode = Choice::default();
+        mode.set_tooltip("Permission / approval mode");
+        mode.emit(tx, Action::Mode);
         let send = button("Send", "Send or queue (Enter)", tx, Action::Send);
         let stop = button("Stop", "Interrupt (Esc)", tx, Action::Stop);
         let attach = button("Attach", "Attach files", tx, Action::Attach);
@@ -205,10 +228,12 @@ impl Ui {
             model,
             backend,
             mode,
+            mode_values: Vec::new(),
             effort,
             effort_values: Vec::new(),
             filter,
             nav,
+            thumbs,
             sidebar_width: None,
             right: None,
             memory,
@@ -235,6 +260,7 @@ impl Ui {
             widget.set_frame(FrameType::FlatBox);
         }
         self.nav.style(t);
+        self.thumbs.style(t);
         for b in [
             &mut self.stop,
             &mut self.attach,
@@ -295,7 +321,9 @@ impl Ui {
                     "read-only" => "Read only",
                     "danger-full-access" => "Full access",
                     "default" => "Ask first",
-                    "acceptEdits" => "Accept edits",
+                    "acceptEdits" | "accept-edits" => "Accept edits",
+                    "auto_edit" => "Auto edit",
+                    "yolo" => "YOLO",
                     "bypassPermissions" => "Bypass",
                     "auto" => "Auto",
                     "plan" => "Plan",
@@ -319,20 +347,28 @@ impl Ui {
         }
     }
 
-    pub fn update_models(&mut self, tab: &Tab) {
+    pub fn update_models(&mut self, tab: &Tab, cfg: &serde_json::Value) {
         let s = &tab.session;
         let selected = self.model.value().unwrap_or_default();
         self.model.clear();
         self.model.add("Default");
-        let names = match s.backend.as_str() {
-            "codex" => backends::codex::models(),
-            "claude" if tab.models.is_empty() => vec![
-                "opus".into(),
-                "sonnet".into(),
-                "haiku".into(),
-                "fable".into(),
-            ],
-            _ => tab.models.clone(),
+        let cached = crate::connections::cached_models(cfg, &s.backend);
+        let names = if !tab.models.is_empty() {
+            tab.models.clone()
+        } else if !cached.is_empty() {
+            cached
+        } else {
+            match s.backend.as_str() {
+                "codex" => backends::codex::models(),
+                "gemini" => backends::gemini::models(),
+                "claude" => vec![
+                    "opus".into(),
+                    "sonnet".into(),
+                    "haiku".into(),
+                    "fable".into(),
+                ],
+                _ => vec![],
+            }
         };
         for name in names {
             self.model.add(&name);
@@ -341,13 +377,32 @@ impl Ui {
     }
 
     pub fn update_efforts(&mut self, s: &crate::session::Session) {
-        let choices: Vec<(String, String)> = if s.backend == "acp" {
-            s.acp_effort["choices"]
+        let choices: Vec<(String, String)> = if s.backend == "gemini" {
+            Vec::new()
+        } else if matches!(s.backend.as_str(), "acp" | "antigravity") {
+            let live_choices: Vec<(String, String)> = s.acp_effort["choices"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|o| Some((o["value"].as_str()?.into(), o["name"].as_str()?.into())))
-                .collect()
+                .filter_map(|o| {
+                    let val = o["value"].as_str()?;
+                    let name = o["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(val);
+                    Some((val.into(), format!("Effort: {name}")))
+                })
+                .collect();
+            if !live_choices.is_empty() {
+                live_choices
+            } else if s.backend == "antigravity" {
+                vec![
+                    (String::new(), "Effort: default".into()),
+                    ("low".into(), "Effort: Low".into()),
+                    ("medium".into(), "Effort: Medium".into()),
+                    ("high".into(), "Effort: High".into()),
+                    ("xhigh".into(), "Effort: Extra".into()),
+                ]
+            } else {
+                Vec::new()
+            }
         } else {
             let levels = if s.backend == "codex" {
                 let model = if s.model.is_empty() {
@@ -400,8 +455,11 @@ impl Ui {
             self.effort.add_choice(&label);
             self.effort_values.push(value);
         }
-        let current = if s.backend == "acp" {
-            s.acp_effort["current"].as_str().unwrap_or_default()
+        let current = if matches!(s.backend.as_str(), "acp" | "antigravity") {
+            s.acp_effort["current"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&s.effort)
         } else {
             &s.effort
         };
@@ -419,15 +477,100 @@ impl Ui {
             .map(String::as_str)
     }
 
-    pub fn load(&mut self, tab: &Tab) {
+    pub fn update_modes(&mut self, s: &crate::session::Session) {
+        let choices: Vec<(String, String)> = match s.backend.as_str() {
+            "codex" => vec![
+                ("read-only".into(), "Read only".into()),
+                ("workspace-write".into(), "Workspace write".into()),
+                ("danger-full-access".into(), "Full access".into()),
+            ],
+            "gemini" => vec![
+                ("auto_edit".into(), "Auto edit".into()),
+                ("default".into(), "Ask first".into()),
+                ("yolo".into(), "YOLO".into()),
+                ("plan".into(), "Plan".into()),
+            ],
+            "claude" => vec![
+                ("default".into(), "Ask first".into()),
+                ("acceptEdits".into(), "Accept edits".into()),
+                ("auto".into(), "Auto".into()),
+                ("plan".into(), "Plan".into()),
+                ("bypassPermissions".into(), "Bypass".into()),
+            ],
+            _ => {
+                let live_choices: Vec<(String, String)> = s.acp_modes["choices"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| {
+                        let val = o["value"].as_str()?;
+                        let name = o["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(val);
+                        let label = if val == "default" && name == "Default" {
+                            "Ask first"
+                        } else {
+                            name
+                        };
+                        Some((val.into(), label.into()))
+                    })
+                    .collect();
+                if !live_choices.is_empty() {
+                    live_choices
+                } else if s.backend == "antigravity" {
+                    vec![
+                        ("default".into(), "Ask first".into()),
+                        ("accept-edits".into(), "Accept edits".into()),
+                        ("auto".into(), "Auto".into()),
+                        ("plan".into(), "Plan".into()),
+                    ]
+                } else {
+                    vec![("default".into(), "Default".into())]
+                }
+            }
+        };
+        self.mode.clear();
+        self.mode_values.clear();
+        for (value, label) in choices {
+            let label = label
+                .replace(['|', '\t'], " ")
+                .replace('\\', "\\\\")
+                .replace('/', "\\/")
+                .replace('&', "&&");
+            self.mode.add_choice(&label);
+            self.mode_values.push(value);
+        }
+        let current = if matches!(s.backend.as_str(), "acp" | "antigravity") {
+            s.acp_modes["current"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&s.mode)
+        } else {
+            &s.mode
+        };
+        self.mode.set_value(
+            self.mode_values
+                .iter()
+                .position(|v| v == current)
+                .unwrap_or(0) as i32,
+        );
+    }
+
+    pub fn mode_value(&self) -> Option<&str> {
+        self.mode_values
+            .get(self.mode.value() as usize)
+            .map(String::as_str)
+    }
+
+    pub fn load(&mut self, tab: &Tab, cfg: &serde_json::Value) {
         let s = &tab.session;
         self.backend.set_value(match s.backend.as_str() {
             "claude" => 0,
             "codex" => 1,
-            _ => 2,
+            "antigravity" => 2,
+            "gemini" => 3,
+            _ => 4,
         });
         self.cwd.set_value(&s.cwd);
-        self.update_models(tab);
+        self.update_models(tab, cfg);
         self.model.set_value(if s.model.is_empty() {
             "Default"
         } else {
@@ -448,21 +591,7 @@ impl Ui {
         } else {
             &s.agent
         });
-        self.mode.clear();
-        let modes: &[&str] = match s.backend.as_str() {
-            "codex" => &["read-only", "workspace-write", "danger-full-access"],
-            "claude" => &[
-                "default",
-                "acceptEdits",
-                "auto",
-                "plan",
-                "bypassPermissions",
-            ],
-            _ => &["Default"],
-        };
-        self.mode.add_choice(&modes.join("|"));
-        self.mode
-            .set_value(modes.iter().position(|m| *m == s.mode).unwrap_or(0) as i32);
+        self.update_modes(s);
         self.message.set_value(&s.draft);
         self.lock_options(s.live.is_some());
     }
@@ -482,12 +611,19 @@ impl Ui {
         }
     }
 
-    pub fn status(&mut self, tab: &Tab, mem: &str) {
+    pub fn status(&mut self, tab: &Tab, mem: &str, cfg: &serde_json::Value) {
         let s = &tab.session;
+        let warn = if s.live.is_none() {
+            crate::connections::quick_warning(&s.backend, cfg)
+        } else {
+            None
+        };
         let state = if tab.replay.is_some() {
             "Loading history"
         } else if s.running {
             "Running"
+        } else if warn.is_some() {
+            "Not connected"
         } else {
             "Ready"
         };
@@ -496,6 +632,16 @@ impl Ui {
         } else {
             format!("   {} queued", s.queue.len())
         };
+        let bg = s.running_bg();
+        let bg_text = if bg == 0 {
+            String::new()
+        } else {
+            format!("   {bg} bg")
+        };
+        let warn_text = warn
+            .as_deref()
+            .map(|w| format!("   ⚠ {w}"))
+            .unwrap_or_default();
         let files = s
             .attachments
             .iter()
@@ -504,7 +650,7 @@ impl Ui {
             .join(", ");
         self.memory.set_label(&format!("{mem}   "));
         self.status.set_label(&format!(
-            "   {}   ·   {state}{queue}   {}",
+            "   {}   ·   {state}{queue}{bg_text}{warn_text}   {}",
             s.backend,
             files.replace('@', "@@")
         ));
@@ -565,6 +711,17 @@ impl Ui {
         let space = w - left - 9;
         let options = h - status_h - row - 6;
         let compose = options - 2 * row - 3;
+        let has_atts = !tabs[active].session.attachments.is_empty();
+        let thumb_h = if has_atts { 52 } else { 0 };
+        let log_bottom = compose - thumb_h - 6;
+        if has_atts {
+            self.thumbs.update(&tabs[active].session.attachments);
+            self.thumbs.frame.resize(left, compose - thumb_h - 2, space, thumb_h);
+            self.thumbs.frame.show();
+        } else {
+            self.thumbs.update(&[]);
+            self.thumbs.frame.hide();
+        }
         let mut y = top + bar + 7;
         let title_h = t.size + 5;
         if peer.is_some() {
@@ -612,7 +769,7 @@ impl Ui {
                 title.show();
             }
             let follow = log.display.w() != width && log.following();
-            log.display.resize(pos, y, width, compose - y - 6);
+            log.display.resize(pos, y, width, log_bottom - y);
             if follow {
                 log.scroll_to_end();
             }
@@ -620,7 +777,6 @@ impl Ui {
         }
         self.message.resize(left, compose, space, 2 * row - 2);
         let tab = &tabs[active];
-        let acp = tab.session.backend == "acp";
         let gap = 4;
         let bw = (t.size * 5).min(83);
         let send_width = bw + 4;
@@ -637,19 +793,15 @@ impl Ui {
         }
         let show_agent = tab.session.backend == "claude" && end - left > t.size * 44;
         let show_effort = !self.effort_values.is_empty();
-        let slots = if acp { 1 } else { 2 } + i32::from(show_agent) + i32::from(show_effort);
+        let slots = 2 + i32::from(show_agent) + i32::from(show_effort);
         let bw = bw.min((end - left - 210) / 2);
         self.attach.resize(left, options, bw, row);
         self.backend.resize(left + bw + gap, options, bw + 14, row);
         let mut pos = left + 2 * bw + 14 + 2 * gap;
         let field = ((end - pos) / slots - gap).min(t.size * 11);
-        if acp {
-            self.model.hide()
-        } else {
-            self.model.resize(pos, options, field, row);
-            self.model.show();
-            pos += field + gap;
-        }
+        self.model.resize(pos, options, field, row);
+        self.model.show();
+        pos += field + gap;
         if show_effort {
             self.effort.resize(pos, options, field, row);
             self.effort.show();

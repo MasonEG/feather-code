@@ -301,8 +301,7 @@ fn content_blocks(text: &str, atts: &[Attachment]) -> Result<Vec<Value>, String>
     let mut blocks = Vec::new();
     let mut mention: Vec<&str> = Vec::new();
     for a in atts {
-        let inline = a.is_image()
-            && matches!(a.mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        let inline = a.is_api_image()
             && std::fs::metadata(&a.path).map(|m| m.is_file() && m.len() <= MAX_INLINE_IMAGE).unwrap_or(false);
         if inline {
             let bytes = std::fs::read(&a.path).map_err(|e| format!("{}: {e}", a.path))?;

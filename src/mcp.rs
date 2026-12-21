@@ -1,5 +1,5 @@
 //! Local MCP servers. Claude Code starts its own copy of every stdio server for every session; with "shared" on, a
-//! server runs once behind `mcp-share` (see ../../mcp) and every session talks to that one copy.
+//! server runs once behind `mcp-share` (see mcp/) and every session talks to that one copy.
 
 use crate::backends::home;
 use serde_json::{json, Map, Value};
@@ -12,7 +12,7 @@ pub fn mcp_share_path() -> Option<String> {
             c.push(d.join("mcp-share"));
         }
     }
-    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mcp/mcp-share/target/release/mcp-share");
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("mcp/mcp-share/target/release/mcp-share");
     c.push(dev);
     if let Some(p) = c.into_iter().find(|p| p.is_file()) {
         return Some(p.canonicalize().unwrap_or(p).to_string_lossy().into());
@@ -20,7 +20,7 @@ pub fn mcp_share_path() -> Option<String> {
     crate::backends::find_program("", "mcp-share", &[])
 }
 
-/// Native replacements built in ../../mcp, matched by what the original server runs.
+/// Native replacements built in mcp/, matched by what the original server runs.
 const NATIVE: &[(&str, &str, &[&str])] = &[("pdf-mcp", "server-pdf", &["--stdio"]), ("pdf-mcp", "mcp-pdf-server", &["--stdio"])];
 
 fn native_for(cfg: &Value) -> Option<(String, Vec<Value>)> {
@@ -32,7 +32,7 @@ fn native_for(cfg: &Value) -> Option<(String, Vec<Value>)> {
             c.push(d.join(bin));
         }
     }
-    c.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../mcp/{bin}/target/release/{bin}")));
+    c.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("mcp/{bin}/target/release/{bin}")));
     let p = c.into_iter().find(|p| p.is_file())?;
     let p = p.canonicalize().unwrap_or(p).to_string_lossy().to_string();
     Some((p, args.iter().map(|a| json!(a)).collect()))

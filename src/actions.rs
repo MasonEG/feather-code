@@ -105,21 +105,28 @@ impl Desktop {
             }
         };
         let active = &self.tabs[self.active];
-        let open = self
-            .tabs
-            .iter()
-            .filter(|t| {
-                q.is_empty()
-                    || t.title().to_lowercase().contains(&q)
-                    || t.session.cwd.to_lowercase().contains(&q)
-            })
-            .map(|t| {
+        let mut open = Vec::new();
+        for t in &self.tabs {
+            if q.is_empty()
+                || t.title().to_lowercase().contains(&q)
+                || t.session.cwd.to_lowercase().contains(&q)
+            {
                 let mut r = Row::new(Tab(t.id), t.title());
                 r.active = t.id == active.id;
-                r.running = t.session.running || t.unread;
-                r
-            })
-            .collect();
+                r.running = t.session.running || t.unread || t.session.running_bg() > 0;
+                open.push(r);
+                for bg in &t.session.bg_tasks {
+                    if bg.status == "running" {
+                        let mut br = Row::new(
+                            BgTask(t.id, bg.id.clone()),
+                            format!("  ↳ {}", bg.label),
+                        );
+                        br.running = true;
+                        open.push(br);
+                    }
+                }
+            }
+        }
         group(Open, "Open".into(), "open", open);
         let saved = |v: &Value| {
             let title = self.saved_title(v);
@@ -252,7 +259,7 @@ impl Desktop {
 
     fn resolve(&mut self, target: &Target, fork: bool) -> Option<usize> {
         match target {
-            Tab(id) if !fork => self.tabs.iter().position(|t| t.id == *id),
+            Tab(id) | BgTask(id, _) if !fork => self.tabs.iter().position(|t| t.id == *id),
             Tab(id) => {
                 let s = &self.tabs.iter().find(|t| t.id == *id)?.session;
                 let mut v = s.snapshot();
@@ -549,11 +556,20 @@ impl Desktop {
                 }
                 if s.running {
                     options.push("Interrupt");
+                    if s.backend == "claude" {
+                        options.push("Send work to background");
+                    }
                 }
                 if s.live.is_some() {
                     options.push("Restart agent");
                 }
                 options.push("Attach files…");
+            }
+            BgTask(tab_id, _) => {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == *tab_id) {
+                    idx = i;
+                }
+                options.extend(["Open", "Stop background task"]);
             }
             Saved(id) => {
                 let Some(v) = self.saved_item(id) else {
@@ -710,6 +726,16 @@ impl Desktop {
                     _ => Action::Attach,
                 })?;
             }
+            "Send work to background" => {
+                self.tabs[idx].session.task_action("background", "")?;
+            }
+            "Stop background task" => {
+                if let BgTask(tab_id, ref task_id) = target {
+                    if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
+                        t.session.task_action("stop", task_id)?;
+                    }
+                }
+            }
             "Rename…" => self.rename(&target)?,
             "Pin to top" | "Unpin" | "Unpin all" => {
                 let mut list = pins;
@@ -748,10 +774,11 @@ impl Desktop {
             "Copy session ID" => app::copy(&session_id),
             "Copy folder path" => app::copy(&cwd),
             "Copy resume command" => {
-                let how = if backend == "claude" {
-                    "claude --resume"
-                } else {
-                    "codex resume"
+                let how = match backend.as_str() {
+                    "claude" => "claude --resume",
+                    "antigravity" => "agy --resume",
+                    "gemini" => "gemini --resume",
+                    _ => "codex resume",
                 };
                 app::copy(&format!(
                     "cd {} && {} {}",
@@ -789,7 +816,7 @@ impl Desktop {
                     return Err("Expected a saved Claude transcript".into());
                 }
                 if dialog::choice2_default(
-                    &format!("Move this chat to Trash?\n{transcript}"),
+                    &crate::theme::safe_dialog_text(&format!("Move this chat to Trash?\n{transcript}")),
                     "Cancel",
                     "Move to Trash",
                     "",

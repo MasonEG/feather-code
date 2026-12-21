@@ -3,12 +3,21 @@ use crate::backends::{self, Attachment, Backend, Emit, StartOpts};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, path::Path, sync::Arc};
 
+#[derive(Clone, Debug)]
+pub struct BgTask {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub tool_use_id: String,
+}
+
 pub struct Session {
     pub backend: String,
     pub cwd: String,
     pub model: String,
     pub effort: String,
     pub acp_effort: Value,
+    pub acp_modes: Value,
     pub claude_efforts: Value,
     pub mode: String,
     pub agent: String,
@@ -18,6 +27,7 @@ pub struct Session {
     pub draft: String,
     pub attachments: Vec<Attachment>,
     pub queue: VecDeque<(String, Vec<Attachment>)>,
+    pub bg_tasks: Vec<BgTask>,
     pub running: bool,
     pub live: Option<Arc<dyn Backend>>,
     selections: Value,
@@ -69,11 +79,13 @@ impl Session {
             model: String::new(),
             effort: String::new(),
             acp_effort: Value::Null,
+            acp_modes: Value::Null,
             claude_efforts: Value::Null,
             mode: String::new(),
             resume: String::new(),
             attachments: Vec::new(),
             queue: VecDeque::new(),
+            bg_tasks: Vec::new(),
             live: None,
             running: false,
             fork: false,
@@ -113,7 +125,9 @@ impl Session {
         let mode = match backend {
             "codex" => cfg["sandbox"].as_str().unwrap_or("workspace-write"),
             "claude" => cfg["permission_mode"].as_str().unwrap_or("default"),
-            _ => "",
+            "gemini" => cfg["gemini_mode"].as_str().unwrap_or("auto_edit"),
+            "antigravity" => cfg["antigravity_mode"].as_str().unwrap_or("default"),
+            _ => "default",
         };
         self.mode = saved["mode"].as_str().unwrap_or(mode).into();
         self.model = saved["model"]
@@ -184,10 +198,13 @@ impl Session {
 
     pub fn set_effort(&mut self, value: &str) -> Result<(), String> {
         if let Some(b) = &self.live {
-            b.set_option("effort", value)?;
+            if !value.is_empty() || !matches!(self.backend.as_str(), "acp" | "antigravity") {
+                b.set_option("effort", value)?;
+            }
         }
-        if self.backend != "acp" {
-            self.effort = value.into();
+        self.effort = value.into();
+        if let Some(obj) = self.acp_effort.as_object_mut() {
+            obj.insert("current".into(), json!(value));
         }
         Ok(())
     }
@@ -196,7 +213,7 @@ impl Session {
         if value != self.mode {
             if let Some(b) = &self.live {
                 b.set_option(
-                    if self.backend == "acp" {
+                    if matches!(self.backend.as_str(), "acp" | "antigravity") {
                         "mode"
                     } else {
                         "permission_mode"
@@ -205,6 +222,9 @@ impl Session {
                 )?;
             }
             self.mode = value.into();
+            if let Some(obj) = self.acp_modes.as_object_mut() {
+                obj.insert("current".into(), json!(value));
+            }
         }
         Ok(())
     }
@@ -226,6 +246,8 @@ impl Session {
         let path_key = match self.backend.as_str() {
             "codex" => "codex_path",
             "claude" => "claude_path",
+            "antigravity" => "agy_path",
+            "gemini" => "gemini_path",
             "acp" => "acp_command",
             other => return Err(format!("Unknown backend: {other}")),
         };
@@ -266,7 +288,14 @@ impl Session {
                 opts.sandbox = self.mode.clone();
                 Arc::new(backends::codex::Codex::start(&opts, post)?)
             }
-            _ => Arc::new(backends::acp::Acp::start(&opts, post)?),
+            "gemini" => {
+                opts.permission_mode = self.mode.clone();
+                Arc::new(backends::gemini::Gemini::start(&opts, post)?)
+            }
+            _ => {
+                opts.permission_mode = self.mode.clone();
+                Arc::new(backends::acp::Acp::start(&opts, post)?)
+            }
         };
         self.live = Some(live);
         Ok(())
@@ -345,7 +374,7 @@ impl Session {
                         self.fork = false;
                     }
                 }
-                if self.backend == "acp" {
+                if matches!(self.backend.as_str(), "acp" | "antigravity") {
                     if let Some(mode) = ev["modes"]["currentModeId"].as_str() {
                         self.mode = mode.into();
                     }
@@ -354,7 +383,83 @@ impl Session {
             Some("commands") if self.backend == "claude" => {
                 self.claude_efforts = ev["efforts"].clone()
             }
-            Some("effort") if self.backend == "acp" => self.acp_effort = ev.clone(),
+            Some("effort") if matches!(self.backend.as_str(), "acp" | "antigravity") => {
+                self.acp_effort = ev.clone();
+                if let Some(cur) = ev["current"].as_str().filter(|s| !s.is_empty()) {
+                    self.effort = cur.into();
+                }
+            }
+            Some("modes") if matches!(self.backend.as_str(), "acp" | "antigravity") => {
+                self.acp_modes = ev.clone();
+                if let Some(cur) = ev["current"].as_str().filter(|s| !s.is_empty()) {
+                    self.mode = cur.into();
+                }
+            }
+            Some("mode_changed") if matches!(self.backend.as_str(), "acp" | "antigravity") => {
+                if let Some(cur) = ev["mode"].as_str().filter(|s| !s.is_empty()) {
+                    self.mode = cur.into();
+                    if let Some(obj) = self.acp_modes.as_object_mut() {
+                        obj.insert("current".into(), json!(cur));
+                    }
+                }
+            }
+            Some("task") => {
+                let id = ev["task_id"].as_str().unwrap_or("");
+                if !id.is_empty() {
+                    let status = match ev["op"].as_str() {
+                        Some("end") => ev["status"].as_str().unwrap_or("completed"),
+                        Some("update") => ev["patch"]["status"].as_str().unwrap_or("running"),
+                        _ => "running",
+                    };
+                    let label = ev["description"]
+                        .as_str()
+                        .or(ev["summary"].as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let tuid = ev["tool_use_id"].as_str().unwrap_or("");
+                    if let Some(t) = self.bg_tasks.iter_mut().find(|t| t.id == id) {
+                        t.status = status.into();
+                        if !label.is_empty() {
+                            t.label = label.chars().take(60).collect();
+                        }
+                        if !tuid.is_empty() {
+                            t.tool_use_id = tuid.into();
+                        }
+                    } else if ev["ambient"] != true {
+                        self.bg_tasks.push(BgTask {
+                            id: id.into(),
+                            label: if label.is_empty() {
+                                id.into()
+                            } else {
+                                label.chars().take(60).collect()
+                            },
+                            status: status.into(),
+                            tool_use_id: tuid.into(),
+                        });
+                    }
+                }
+            }
+            Some("tasks") => {
+                if let Some(arr) = ev["tasks"].as_array() {
+                    self.bg_tasks = arr
+                        .iter()
+                        .filter_map(|v| {
+                            let id = v["task_id"].as_str().or(v["id"].as_str())?;
+                            let status = v["status"].as_str().unwrap_or("running");
+                            let label = v["description"]
+                                .as_str()
+                                .or(v["summary"].as_str())
+                                .unwrap_or(id);
+                            Some(BgTask {
+                                id: id.into(),
+                                label: label.chars().take(60).collect(),
+                                status: status.into(),
+                                tool_use_id: v["tool_use_id"].as_str().unwrap_or("").into(),
+                            })
+                        })
+                        .collect();
+                }
+            }
             Some("result") if ev["is_error"] == true => self.unqueue(),
             Some("state") => match ev["state"].as_str() {
                 Some("running" | "waiting") => self.running = true,
@@ -391,6 +496,17 @@ impl Session {
         }
     }
 
+    pub fn running_bg(&self) -> usize {
+        self.bg_tasks.iter().filter(|t| t.status == "running").count()
+    }
+
+    pub fn task_action(&self, action: &str, task_id: &str) -> Result<(), String> {
+        self.live
+            .as_ref()
+            .ok_or_else(|| "No live agent".to_string())?
+            .task(action, task_id)
+    }
+
     pub fn interrupt(&mut self) -> Result<(), String> {
         self.unqueue();
         if let Some(b) = &self.live {
@@ -404,6 +520,7 @@ impl Session {
         self.acp_effort = Value::Null;
         self.claude_efforts = Value::Null;
         self.running = false;
+        self.bg_tasks.clear();
         self.unqueue();
         if let Some(b) = self.live.take() {
             b.stop();

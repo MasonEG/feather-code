@@ -19,6 +19,7 @@ pub enum Target {
     Folder(String),
     Saved(String),
     Tab(usize),
+    BgTask(usize, String),
     Strip,
     Plus,
     Close(usize),

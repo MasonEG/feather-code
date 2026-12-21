@@ -1,21 +1,19 @@
-//! Native Linux frontend. Both desktop shells use the same agents and event schema.
+//! Native Linux frontend.
 mod actions;
-#[path = "../../src-tauri/src/agents.rs"]
 mod agents;
-#[path = "../../src-tauri/src/backends/mod.rs"]
 mod backends;
-#[path = "../../src-tauri/src/history.rs"]
+mod connections;
 mod history;
 mod markdown;
-#[path = "../../src-tauri/src/mcp.rs"]
 mod mcp;
 mod navigation;
 mod paint;
+mod palette;
 mod preview;
 mod session;
-#[path = "../../src-tauri/src/sys.rs"]
 mod sys;
 mod theme;
+mod thumbs;
 mod transcript;
 mod ui;
 
@@ -55,6 +53,15 @@ enum Action {
     Restart,
     Quit,
     Settings,
+    Connections,
+    TestConnection,
+    ProbeDone(bool, connections::ProbeResult),
+    McpSettings,
+    Palette,
+    BackgroundWork,
+    PasteImage,
+    RemoveAttachment(usize),
+    PreviewAttachment(usize),
     Sidebar,
     Refresh,
     Filter,
@@ -75,6 +82,7 @@ enum Action {
     Backend,
     Model,
     Effort,
+    Mode,
     Find,
     Save,
     Copy,
@@ -97,6 +105,7 @@ struct Tab {
     unread: bool,
     replay: Option<mpsc::Receiver<Value>>,
     models: Vec<String>,
+    commands: Vec<(String, String)>,
 }
 
 impl Tab {
@@ -161,6 +170,7 @@ impl Desktop {
             unread: false,
             replay: None,
             models: vec![],
+            commands: vec![],
         });
     }
 
@@ -234,7 +244,7 @@ impl Desktop {
             tab.log = Some(log);
         }
         tab.log.as_mut().unwrap().display.show();
-        self.ui.load(tab);
+        self.ui.load(tab, &self.cfg);
         self.ui.message.take_focus().ok();
         self.refresh();
     }
@@ -255,7 +265,7 @@ impl Desktop {
                             log.push(&json!({"kind":"note","text":"This Claude transcript is for reference. Your next message starts a new conversation."}));
                         }
                         if idx == self.active {
-                            self.ui.status(tab, &self.memory);
+                            self.ui.status(tab, &self.memory, &self.cfg);
                         }
                         break;
                     }
@@ -276,7 +286,7 @@ impl Desktop {
             &self.theme,
         );
         self.filter(false);
-        self.ui.status(&self.tabs[self.active], &self.memory);
+        self.ui.status(&self.tabs[self.active], &self.memory, &self.cfg);
     }
 
     fn save_state(&mut self) {
@@ -307,16 +317,14 @@ impl Desktop {
                 .filter(|v| v != "Default agent")
                 .unwrap_or_default();
         }
-        if s.backend != "acp" {
-            let model = self.ui.model.value().unwrap_or_default();
-            let model = if model == "Default" { "" } else { model.trim() };
-            if s.model != model {
-                s.set_model(model)?;
-                self.ui.update_efforts(s);
-            }
+        let model = self.ui.model.value().unwrap_or_default();
+        let model = if model == "Default" { "" } else { model.trim() };
+        if s.model != model {
+            s.set_model(model)?;
+            self.ui.update_efforts(s);
         }
-        if let Some(mode) = self.ui.mode.choice() {
-            if s.mode != mode && mode != "Default" {
+        if let Some(mode) = self.ui.mode_value().map(str::to_owned) {
+            if s.mode != mode {
                 s.set_mode(&mode)?;
             }
         }
@@ -350,37 +358,69 @@ impl Desktop {
                 .flatten()
                 .filter_map(|m| m.as_str().or(m["value"].as_str()).map(String::from))
                 .collect();
+            tab.commands = ev["commands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    let name = c["name"].as_str().or_else(|| c.as_str())?;
+                    let desc = c["description"].as_str().unwrap_or("");
+                    Some((name.to_owned(), desc.to_owned()))
+                })
+                .collect();
+            let should_persist = if !tab.models.is_empty() {
+                connections::store_models(&mut self.cfg, &tab.session.backend, &tab.models);
+                true
+            } else {
+                false
+            };
             if i == self.active {
-                self.ui.update_models(tab);
+                self.ui.update_models(tab, &self.cfg);
                 self.ui.update_efforts(&tab.session);
             }
+            if should_persist {
+                let _ = self.persist();
+            }
+            return;
         }
         if kind == "permission" {
-            let prompt = format!(
-                "{} requests {}\n{}\n{}",
-                tab.title(),
-                ev["tool"],
+            let decision = theme::permission_dialog(
+                &tab.title(),
+                ev["tool"].as_str().unwrap_or("tool"),
                 ev["reason"].as_str().unwrap_or(""),
-                ev["input"]
+                &ev["input"],
+                &self.theme,
             );
-            let answer = dialog::choice2_default(&prompt, "Deny", "Allow once", "Always allow");
-            let decision = match answer {
-                Some(1) => "allow",
-                Some(2) => "always",
-                _ => "deny",
-            };
             if let Some(b) = &tab.session.live {
                 if let Err(e) = b.respond(ev["request_id"].as_str().unwrap_or(""), decision) {
-                    dialog::alert_default(&e)
+                    dialog::alert_default(&theme::safe_dialog_text(&e))
                 }
             }
         }
-        if i == self.active && tab.session.backend == "acp" && matches!(kind, "effort" | "state") {
+        if i == self.active
+            && matches!(tab.session.backend.as_str(), "acp" | "antigravity")
+            && matches!(kind, "effort" | "state")
+        {
             self.ui.update_efforts(&tab.session);
+        }
+        if i == self.active
+            && matches!(tab.session.backend.as_str(), "acp" | "antigravity")
+            && matches!(kind, "modes" | "mode_changed" | "init" | "state")
+        {
+            self.ui.update_modes(&tab.session);
         }
         if matches!(
             kind,
-            "state" | "result" | "init" | "user" | "error" | "effort"
+            "state"
+                | "result"
+                | "init"
+                | "user"
+                | "error"
+                | "effort"
+                | "modes"
+                | "mode_changed"
+                | "task"
+                | "tasks"
         ) {
             if i != self.active && matches!(kind, "result" | "error") {
                 tab.unread = true;
@@ -398,10 +438,36 @@ impl Desktop {
     fn handle(&mut self, a: Action) -> Result<(), String> {
         match a {
             Action::TranscriptClick(id, pos) => {
+                let mut load_lane: Option<(String, String)> = None;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     if let Some(log) = &mut tab.log {
-                        log.click(pos, &tab.session.cwd)?;
+                        if let transcript::ClickAction::LoadSubagent(tool_use_id) =
+                            log.click(pos, &tab.session.cwd)?
+                        {
+                            let path = if !tab.session.history_path.is_empty() {
+                                tab.session.history_path.clone()
+                            } else if tab.session.backend == "claude" && !tab.session.resume.is_empty()
+                            {
+                                history::find(&tab.session.resume)
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            if !path.is_empty() {
+                                load_lane = Some((path, tool_use_id));
+                            }
+                        }
                     }
+                }
+                if let Some((path, tool_use_id)) = load_lane {
+                    let tx = self.tx;
+                    std::thread::spawn(move || {
+                        let _ = history::replay_subagents(&path, Some(&tool_use_id), &|mut ev| {
+                            ev["replay"] = json!(true);
+                            tx.send(Action::Event(id, ev));
+                        });
+                    });
                 }
                 return Ok(());
             }
@@ -438,6 +504,26 @@ impl Desktop {
             if self.tabs[self.active].id == id {
                 return Ok(());
             }
+        }
+        if matches!(a, Action::Effort) {
+            if let Some(value) = self.ui.effort_value().map(str::to_owned) {
+                let s = &mut self.tabs[self.active].session;
+                let result = s.set_effort(&value);
+                self.ui.update_efforts(s);
+                result?;
+                self.refresh();
+            }
+            return Ok(());
+        }
+        if matches!(a, Action::Mode) {
+            if let Some(value) = self.ui.mode_value().map(str::to_owned) {
+                let s = &mut self.tabs[self.active].session;
+                let result = s.set_mode(&value);
+                self.ui.update_modes(s);
+                result?;
+                self.refresh();
+            }
+            return Ok(());
         }
         self.capture()?;
         let i = self.active;
@@ -485,17 +571,23 @@ impl Desktop {
             Action::MovePane => self.move_pane(),
             Action::Rename => self.rename(&Target::Tab(self.tabs[i].id))?,
             Action::Backend => {
-                let name = ["claude", "codex", "acp"][self.ui.backend.value() as usize];
+                let name = ["claude", "codex", "antigravity", "gemini", "acp"]
+                    [self.ui.backend.value() as usize];
                 s.switch_backend(name, &self.cfg);
-                self.ui.load(tab);
-            }
-            Action::Effort => {
-                if let Some(value) = self.ui.effort_value() {
-                    let result = s.set_effort(value);
-                    self.ui.update_efforts(s);
-                    result?;
+                self.ui.load(tab, &self.cfg);
+                if connections::cached_models(&self.cfg, name).is_empty()
+                    && connections::quick_warning(name, &self.cfg).is_none()
+                {
+                    let cfg = self.cfg.clone();
+                    let backend = name.to_owned();
+                    let tx = self.tx;
+                    std::thread::spawn(move || {
+                        let res = connections::probe(&backend, &cfg);
+                        tx.send(Action::ProbeDone(false, res));
+                    });
                 }
             }
+            Action::Effort | Action::Mode => {}
             Action::Send => {
                 if tab.replay.is_some() {
                     return Err("Transcript is still loading".into());
@@ -521,7 +613,7 @@ impl Desktop {
             }
             Action::Restart => {
                 s.stop();
-                self.ui.load(tab);
+                self.ui.load(tab, &self.cfg);
             }
             Action::Refresh => scan(self.tx),
             Action::ChooseFolder => {
@@ -550,6 +642,107 @@ impl Desktop {
                 }
             }
             Action::Clear => s.attachments.clear(),
+            Action::RemoveAttachment(idx) => {
+                if idx < s.attachments.len() {
+                    s.attachments.remove(idx);
+                }
+            }
+            Action::PreviewAttachment(idx) => {
+                if let Some(att) = s.attachments.get(idx) {
+                    let p = Path::new(&att.path);
+                    if matches!(
+                        att.mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/gif" | "image/bmp"
+                    ) {
+                        let gallery: Vec<String> = s
+                            .attachments
+                            .iter()
+                            .filter(|a| {
+                                matches!(
+                                    a.mime.as_str(),
+                                    "image/png" | "image/jpeg" | "image/gif" | "image/bmp"
+                                )
+                            })
+                            .map(|a| a.path.clone())
+                            .collect();
+                        preview::show_gallery(p, &gallery)?;
+                    } else {
+                        sys::reveal(p)?;
+                    }
+                }
+            }
+            Action::PasteImage => {
+                if let Some((bytes, ext, mime)) = sys::clipboard_image() {
+                    let path = sys::save_pasted_image(&bytes, ext)?;
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    s.attachments.push(Attachment {
+                        path: path.to_string_lossy().into_owned(),
+                        name,
+                        mime: mime.into(),
+                    });
+                } else {
+                    return Err("No image found on the clipboard".into());
+                }
+            }
+            Action::BackgroundWork => {
+                if s.backend == "claude" && s.running {
+                    s.task_action("background", "")?;
+                } else {
+                    return Err("Only a running Claude tab can send work to the background".into());
+                }
+            }
+            Action::Connections => {
+                if connections::dialog(&mut self.cfg) {
+                    self.persist()?;
+                    self.ui.load(&self.tabs[self.active], &self.cfg);
+                }
+            }
+            Action::TestConnection => {
+                let backend = s.backend.clone();
+                let cfg = self.cfg.clone();
+                let tx = self.tx;
+                std::thread::spawn(move || {
+                    let res = connections::probe(&backend, &cfg);
+                    tx.send(Action::ProbeDone(true, res));
+                });
+            }
+            Action::ProbeDone(notify_user, res) => {
+                if res.ok && !res.models.is_empty() {
+                    connections::store_models(&mut self.cfg, &res.backend, &res.models);
+                    let _ = self.persist();
+                    if self.tabs[self.active].session.backend == res.backend {
+                        self.ui.update_models(&self.tabs[self.active], &self.cfg);
+                    }
+                }
+                if notify_user {
+                    if res.ok {
+                        let msg = if res.models.is_empty() {
+                            res.status
+                        } else {
+                            format!("{}\n\nLoaded models: {}", res.status, res.models.join(", "))
+                        };
+                        dialog::message_default(&theme::safe_dialog_text(&msg));
+                    } else {
+                        let detail = res.warning.unwrap_or_default();
+                        dialog::alert_default(&theme::safe_dialog_text(&format!(
+                            "{}: {}\n{}",
+                            res.backend, res.status, detail
+                        )));
+                    }
+                }
+            }
+            Action::McpSettings => {
+                if theme::mcp_settings(&mut self.cfg) {
+                    self.persist()?;
+                }
+            }
+            Action::Palette => {
+                self.open_palette()?;
+            }
             Action::Find => {
                 if let Some(q) = dialog::input_default("Find in transcript", &self.query) {
                     self.query = q;
@@ -558,7 +751,10 @@ impl Desktop {
             }
             Action::Save => {
                 let path = sys::save_text("feather-code.md", &tab.log.as_ref().unwrap().text())?;
-                dialog::message_default(&format!("Saved {}", path.display()));
+                dialog::message_default(&theme::safe_dialog_text(&format!(
+                    "Saved {}",
+                    path.display()
+                )));
             }
             Action::Copy => app::copy(&tab.log.as_ref().unwrap().text()),
             Action::Sidebar => self.side = !self.side,
@@ -595,6 +791,139 @@ impl Desktop {
         }
         self.refresh();
         Ok(())
+    }
+
+    fn open_palette(&mut self) -> Result<(), String> {
+        let mut entries = Vec::new();
+        let tab = &self.tabs[self.active];
+        for (name, desc) in &tab.commands {
+            let cmd = if name.starts_with('/') {
+                name.clone()
+            } else {
+                format!("/{name}")
+            };
+            entries.push(palette::Entry {
+                title: cmd.clone(),
+                group: "slash".into(),
+                shortcut: desc.chars().take(50).collect(),
+                tag: format!("slash:{cmd}"),
+            });
+        }
+        for (title, group, shortcut, tag) in [
+            ("New tab", "session", "Ctrl+T", "cmd:new"),
+            ("New Claude Code tab", "session", "", "cmd:new-claude"),
+            ("New Codex tab", "session", "", "cmd:new-codex"),
+            ("New Antigravity (agy) tab", "session", "", "cmd:new-antigravity"),
+            ("New Gemini CLI tab", "session", "", "cmd:new-gemini"),
+            ("New OpenClaw (ACP) tab", "session", "", "cmd:new-acp"),
+            ("Close tab", "session", "Ctrl+W", "cmd:close"),
+            ("Reopen closed tab", "session", "Ctrl+Shift+T", "cmd:reopen"),
+            ("Next tab", "session", "Ctrl+Tab", "cmd:next"),
+            ("Previous tab", "session", "Ctrl+Shift+Tab", "cmd:prev"),
+            ("Rename tab", "session", "", "cmd:rename"),
+            ("Attach files…", "session", "Ctrl+Shift+A", "cmd:attach"),
+            ("Paste image from clipboard", "session", "Ctrl+V", "cmd:paste-img"),
+            ("Clear attachments", "session", "", "cmd:clear-atts"),
+            ("Copy transcript", "session", "", "cmd:copy"),
+            ("Save transcript", "session", "Ctrl+S", "cmd:save"),
+            ("Find in transcript", "view", "Ctrl+Shift+F", "cmd:find"),
+            ("Toggle split view", "view", "Ctrl+\\", "cmd:split"),
+            ("Move tab to other pane", "view", "Ctrl+Shift+M", "cmd:move-pane"),
+            ("Toggle sidebar", "view", "Ctrl+B", "cmd:sidebar"),
+            ("Filter sessions", "view", "Ctrl+F", "cmd:filter"),
+            ("Refresh saved sessions", "view", "", "cmd:refresh"),
+            ("Switch light and dark", "view", "Ctrl+Shift+L", "cmd:theme"),
+            ("Interrupt agent", "agent", "Esc", "cmd:stop"),
+            ("Send running work to background", "agent", "", "cmd:bg"),
+            ("Restart agent", "agent", "", "cmd:restart"),
+            ("Connections…", "agent", "", "cmd:connections"),
+            ("Test current connection", "agent", "", "cmd:test-conn"),
+            ("MCP servers…", "agent", "", "cmd:mcp"),
+            ("Settings and themes…", "agent", "Ctrl+,", "cmd:settings"),
+        ] {
+            entries.push(palette::Entry {
+                title: title.into(),
+                group: group.into(),
+                shortcut: shortcut.into(),
+                tag: tag.into(),
+            });
+        }
+        for t in &self.tabs {
+            entries.push(palette::Entry {
+                title: t.title(),
+                group: "tab".into(),
+                shortcut: t.session.cwd.clone(),
+                tag: format!("tab:{}", t.id),
+            });
+            for bg in &t.session.bg_tasks {
+                if bg.status == "running" {
+                    entries.push(palette::Entry {
+                        title: format!("Stop task: {}", bg.label),
+                        group: "task".into(),
+                        shortcut: t.title(),
+                        tag: format!("stop-bg:{}:{}", t.id, bg.id),
+                    });
+                }
+            }
+        }
+        let Some(tag) = palette::pick("Command palette", &entries, &self.theme) else {
+            return Ok(());
+        };
+        if let Some(cmd) = tag.strip_prefix("slash:") {
+            self.ui.message.set_value(&format!("{cmd} "));
+            self.ui.message.take_focus().ok();
+            return Ok(());
+        }
+        if let Some(id_str) = tag.strip_prefix("tab:") {
+            if let Ok(id) = id_str.parse::<usize>() {
+                return self.handle(Action::Tab(id));
+            }
+        }
+        if let Some(rest) = tag.strip_prefix("stop-bg:") {
+            if let Some((tab_str, task_id)) = rest.split_once(':') {
+                if let Ok(tab_id) = tab_str.parse::<usize>() {
+                    if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
+                        return t.session.task_action("stop", task_id);
+                    }
+                }
+            }
+        }
+        match tag.as_str() {
+            "cmd:new" => self.handle(Action::New),
+            "cmd:new-claude" | "cmd:new-codex" | "cmd:new-antigravity" | "cmd:new-gemini" | "cmd:new-acp" => {
+                let mut s = Session::new(&self.cfg);
+                let b = tag.strip_prefix("cmd:new-").unwrap_or("claude");
+                s.switch_backend(b, &self.cfg);
+                self.open(s);
+                self.select(self.tabs.len() - 1);
+                Ok(())
+            }
+            "cmd:close" => self.handle(Action::Close),
+            "cmd:reopen" => self.handle(Action::Reopen),
+            "cmd:next" => self.handle(Action::Next),
+            "cmd:prev" => self.handle(Action::Previous),
+            "cmd:rename" => self.handle(Action::Rename),
+            "cmd:attach" => self.handle(Action::Attach),
+            "cmd:paste-img" => self.handle(Action::PasteImage),
+            "cmd:clear-atts" => self.handle(Action::Clear),
+            "cmd:copy" => self.handle(Action::Copy),
+            "cmd:save" => self.handle(Action::Save),
+            "cmd:find" => self.handle(Action::Find),
+            "cmd:split" => self.handle(Action::Split),
+            "cmd:move-pane" => self.handle(Action::MovePane),
+            "cmd:sidebar" => self.handle(Action::Sidebar),
+            "cmd:filter" => self.handle(Action::FocusFilter),
+            "cmd:refresh" => self.handle(Action::Refresh),
+            "cmd:theme" => self.handle(Action::ToggleTheme),
+            "cmd:stop" => self.handle(Action::Stop),
+            "cmd:bg" => self.handle(Action::BackgroundWork),
+            "cmd:restart" => self.handle(Action::Restart),
+            "cmd:connections" => self.handle(Action::Connections),
+            "cmd:test-conn" => self.handle(Action::TestConnection),
+            "cmd:mcp" => self.handle(Action::McpSettings),
+            "cmd:settings" => self.handle(Action::Settings),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -665,6 +994,7 @@ fn main() {
         desktop.select(active);
     }
     scan(tx);
+    std::thread::spawn(|| sys::prune_old(&backends::img_cache_dir(), 14));
     let mut last = Instant::now() - Duration::from_secs(3);
     let mut dirty = true;
     while desktop.ui.window.shown() {
@@ -689,7 +1019,7 @@ fn main() {
                 }
             }
             if let Err(e) = desktop.handle(a) {
-                dialog::alert_default(&e);
+                dialog::alert_default(&theme::safe_dialog_text(&e));
             }
         }
         for tab in &mut desktop.tabs {
@@ -719,7 +1049,7 @@ fn main() {
             );
             desktop
                 .ui
-                .status(&desktop.tabs[desktop.active], &desktop.memory);
+                .status(&desktop.tabs[desktop.active], &desktop.memory, &desktop.cfg);
             last = Instant::now();
         }
     }

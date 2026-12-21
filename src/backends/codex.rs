@@ -143,7 +143,7 @@ impl Backend for Codex {
         // Images go as `--image=a,b` (one argument: the option takes several values split on commas, and
         // separate arguments would swallow `resume <id>` and `-`). Not yet checked against a real codex.
         // Other files, and images whose path has a comma, are listed in the prompt.
-        let (images, files): (Vec<&Attachment>, Vec<&Attachment>) = atts.iter().partition(|a| a.is_image() && !a.path.contains(','));
+        let (images, files): (Vec<&Attachment>, Vec<&Attachment>) = atts.iter().partition(|a| a.is_api_image() && !a.path.contains(','));
         let prompt = if files.is_empty() {
             text.to_string()
         } else {

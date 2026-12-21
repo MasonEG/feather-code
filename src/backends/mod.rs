@@ -28,6 +28,7 @@
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod gemini;
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -68,6 +69,12 @@ pub struct Attachment {
 impl Attachment {
     pub fn is_image(&self) -> bool {
         self.mime.starts_with("image/")
+    }
+
+    /// An image type the model APIs accept inline (png, jpeg, gif, webp). SVG, BMP and the rest go as file
+    /// references instead.
+    pub fn is_api_image(&self) -> bool {
+        matches!(self.mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
     }
 }
 
@@ -317,6 +324,8 @@ fn cache_b64(data: &str, mime: &str) -> Option<Value> {
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()?;
         crate::sys::write_atomic(&path, &bytes).ok()?;
+    } else {
+        crate::sys::touch(&path);
     }
     Some(json!({"path": path, "mime": mime}))
 }

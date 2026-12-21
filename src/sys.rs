@@ -81,8 +81,11 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
+    // pid + a per-process counter, so two threads writing the same file at once do not share a temp file.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
+    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
     let tmp = std::path::PathBuf::from(tmp);
     std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| {
@@ -153,6 +156,13 @@ pub fn desktop_notify(title: &str, body: &str) -> Result<(), String> {
 }
 
 /// Deletes files in `dir` last changed more than `days` ago (the image cache: pastes and transcript images).
+/// Marks a cached file as just used, so `prune_old` keeps it. Errors are ignored.
+pub fn touch(path: &std::path::Path) {
+    if let Ok(f) = std::fs::File::options().append(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
 pub fn prune_old(dir: &std::path::Path, days: u64) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let Some(cut) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(days * 86400)) else { return };
@@ -290,5 +300,73 @@ pub fn save_text(name: &str, text: &str) -> Result<std::path::PathBuf, String> {
         n += 1;
     }
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Reads an image from the desktop clipboard (Wayland `wl-paste`, else X11 `xclip`).
+/// Returns `(bytes, ext, mime)` when an image is on the clipboard, or `None` if only text / empty.
+pub fn clipboard_image() -> Option<(Vec<u8>, &'static str, &'static str)> {
+    const TYPES: &[(&str, &str)] = &[
+        ("image/png", "png"),
+        ("image/jpeg", "jpg"),
+        ("image/webp", "webp"),
+        ("image/gif", "gif"),
+    ];
+    if let Some(wl) = crate::backends::find_program("", "wl-paste", &[]) {
+        if let Ok(out) = std::process::Command::new(&wl).arg("--list-types").output() {
+            if out.status.success() {
+                let list = String::from_utf8_lossy(&out.stdout);
+                for &(mime, ext) in TYPES {
+                    if list.lines().any(|l| l.trim() == mime) {
+                        if let Ok(img) = std::process::Command::new(&wl)
+                            .args(["--no-newline", "--type", mime])
+                            .output()
+                        {
+                            if img.status.success() && !img.stdout.is_empty() {
+                                return Some((img.stdout, ext, mime));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(xc) = crate::backends::find_program("", "xclip", &[]) {
+        if let Ok(out) = std::process::Command::new(&xc)
+            .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
+            .output()
+        {
+            if out.status.success() {
+                let list = String::from_utf8_lossy(&out.stdout);
+                for &(mime, ext) in TYPES {
+                    if list.lines().any(|l| l.trim() == mime) {
+                        if let Ok(img) = std::process::Command::new(&xc)
+                            .args(["-selection", "clipboard", "-t", mime, "-o"])
+                            .output()
+                        {
+                            if img.status.success() && !img.stdout.is_empty() {
+                                return Some((img.stdout, ext, mime));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Saves pasted image bytes into the image cache (updating mtime on cache hit) and returns the path.
+pub fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<std::path::PathBuf, String> {
+    if bytes.is_empty() || bytes.len() > 40 << 20 {
+        return Err("Image is empty or larger than 40 MB".into());
+    }
+    let path = crate::backends::img_cache_dir()
+        .join(format!("paste-{:016x}.{ext}", crate::backends::fnv(bytes)));
+    if path.is_file() {
+        touch(&path);
+    } else {
+        write_atomic(&path, bytes)?;
+    }
     Ok(path)
 }

@@ -1,196 +1,206 @@
+<div align="center">
+
+<img src="assets/icon.png" alt="feather-code icon" width="84" />
+
 # feather-code
 
-A dense, low-memory desktop front end for coding-agent CLIs: **Claude Code**, **OpenAI Codex**, and **OpenClaw**
-(or any other agent that speaks the Agent Client Protocol). Same ideas as [feather-fm](https://github.com/MasonEG/feather-fm):
-tight rows, keyboard first, and its 19 themes in the same `.theme` format.
+**A dense, ultra-low-memory native Linux desktop front end for coding-agent CLIs.**
 
-It is a wrapper, not a re-implementation: every feature of the CLI underneath (tools, skills, hooks, MCP, CLAUDE.md,
-compaction, your subscription sign-in) keeps working, because the real CLI does the work.
+[![Status: Alpha](https://img.shields.io/badge/Status-Alpha%20Development-f59e0b)](#status)
+[![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![UI](https://img.shields.io/badge/UI-FLTK--rs%20(Wayland%20%2F%20X11)-2b6cb0)](https://github.com/fltk-rs/fltk-rs)
+[![Memory](https://img.shields.io/badge/Idle%20Memory-~8.6%20MiB%20PSS-22c55e)](#memory-footprint--mcp-savings)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
-## Native Linux app (FLTK-rs)
+[Highlights](#highlights) · [Screenshots](#screenshots) · [Supported Agents](#supported-agents) · [Build & Run](#build--run) · [Shortcuts](#keyboard-shortcuts) · [Themes](#themes) · [MCP Savings](#memory-footprint--mcp-savings) · [Status](#status)
 
-For the low-memory build, use Rust, CMake 3.28 or later, a C++ compiler and the FLTK
-Wayland/X11 development dependencies. On Ubuntu 24.04 the relevant packages include
-`build-essential cmake pkg-config libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev libdecor-0-dev`.
+<br />
+
+<img src="docs/screenshots/codex-dark.png" alt="feather-code in Codex Dark theme showing streaming Markdown, foldable tool rows, sidebar session history, and low memory usage" width="100%" />
+
+*Codex Dark — multi-tab workspace, streaming Markdown with inline `Copy code`, collapsible thinking & tool rows, and live memory telemetry.*
+
+</div>
+
+> [!WARNING]
+> **Alpha Development:** `feather-code` is under active early development. Features, configuration schemas, and keyboard shortcuts may change, and you may run into rough edges or bugs. Bug reports and pull requests are welcome.
+
+---
+
+## Why feather-code?
+
+`feather-code` brings the design philosophy of [feather-fm](https://github.com/MasonEG/feather-fm) to AI coding agents: **tight rows, keyboard-first navigation, instant startup, and ~9 MiB of memory** instead of a 150–400 MiB browser shell.
+
+It is a **wrapper, not a re-implementation**. Every feature of the CLI underneath — tools, skills, hooks, `CLAUDE.md`, MCP servers, compaction, and your existing subscription sign-in — continues to work untouched because the real CLI does the work.
+
+## Highlights
+
+- **Native FLTK-rs Desktop App (~8.6 MiB PSS)** — Pure Rust + native Wayland/X11 rendering with zero WebView, Electron, or JS runtime overhead.
+- **Five Agent Backends, One Workspace** — Run **Claude Code**, **OpenAI Codex**, **Antigravity (`agy`)**, **Gemini CLI**, and **OpenClaw / any ACP agent** side-by-side in tabs.
+- **Live Connection Manager (`Agent → Connections…`)** — Auto-detect installed CLIs, run live connection & ACP handshake tests, auto-populate available models, and surface clear warnings.
+- **Per-Tab Model, Reasoning Effort & Permission Mode** — Switch models, reasoning effort (`low` / `medium` / `high` / `xhigh` / `max`), and approval/sandbox modes directly from the composer bar, with bounded scrollable permission dialogs for large diffs.
+- **Streaming Markdown & Foldable Transcripts** — Assistant replies render Markdown as tokens arrive, with clickable **Copy code** headers, collapsible thinking/tool/subagent rows (auto-expanding on errors), and bounded tool payloads (first 6 KiB + last 2 KiB) so memory stays flat.
+- **Split View, Drag & Drop, and Image Gallery** — Split panes (`Ctrl+\`), drag tabs/chats/folders to reorder or pin, drop files or paste clipboard images (`Ctrl+V`) with inline thumbnails, and inspect images in a native zoom/pan preview gallery.
+- **22 Built-In Themes + Custom `.theme` Files** — Ships with Codex Dark/Light, Claude Dark, and all 19 [feather-fm](https://github.com/MasonEG/feather-fm) themes (and loads `~/.config/feather-code/themes` and `~/.config/feather-fm/themes`).
+- **MCP Memory Multiplexer (`mcp-share`) & Native `pdf-mcp`** — Share heavy local MCP servers across sessions or swap in native Rust replacements to reclaim hundreds of megabytes of RAM.
+
+---
+
+## Screenshots
+
+### Split View (Codex Light)
+
+Compare two agents or repositories side-by-side in one window (`Ctrl+\` or drag a chat onto the right edge of a transcript; `Ctrl+Shift+M` swaps sides).
+
+<img src="docs/screenshots/split-view-light.png" alt="feather-code split view in Codex Light theme showing two sessions side by side" width="100%" />
+
+### Claude Dark
+
+Warm charcoal and clay accents with collapsible tool calls, inline code copy, and sidebar history grouped by project.
+
+<img src="docs/screenshots/claude-dark.png" alt="feather-code in Claude Dark theme" width="100%" />
+
+### Theme Gallery
+
+22 built-in themes out of the box — shown below: **Fjord**, **Synthwave**, **Bloomberg**, and **Salmon Press**.
+
+<img src="docs/screenshots/themes-gallery.png" alt="Theme gallery showing Fjord, Synthwave, Bloomberg, and Salmon Press themes" width="100%" />
+
+---
+
+## Supported Agents
+
+| Back end | How it is driven | Permission prompts | Notes |
+|---|---|---|---|
+| **Claude Code** | `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` | Yes | Supports subagent lanes, background tasks, MCP config overrides, and saved session replay from `~/.claude/projects` |
+| **OpenAI Codex** | `codex exec --json` (`resume <thread>` after turn 1) | Sandbox mode | Choose `Read only`, `Workspace write`, or `Full access` from the composer bar |
+| **Antigravity (`agy`)** | `agy acp` (Agent Client Protocol over stdio) | Yes | Auto-loads available models, reasoning effort (`thought_level`), and approval modes (`default`, `accept-edits`, `auto`, `plan`) |
+| **Gemini CLI** | `gemini --output-format stream-json` (`--resume <id>` after turn 1) | Approval mode | Uses `--approval-mode` (`auto_edit`, `default`, `yolo`, `plan`) |
+| **OpenClaw / Custom ACP** | `openclaw acp` or any JSON-RPC 2.0 ACP agent command | Yes | Configure any ACP-compliant CLI in **Agent → Connections…** |
+
+---
+
+## Build & Run
+
+### Prerequisites (Linux)
+
+You need **Rust**, a **C++ compiler**, and the **FLTK Wayland/X11** development libraries (plus **CMake ≥ 3.28** if building FLTK from source).
+
+On Ubuntu / Debian:
 
 ```bash
-cargo build --release --locked --manifest-path app/native/Cargo.toml
-app/native/target/release/feather-code
+sudo apt install build-essential cmake pkg-config \
+  libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev \
+  libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev \
+  libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev libdecor-0-dev
 ```
 
-The native app shares the Rust agent backends, CLI sign-ins, theme files and `config.json` with the Tauri app.
-It imports existing tabs on first launch, combines panes into one tab strip and saves subsequent sessions
-to `~/.config/feather-code/native-state.json`. Unsent queued messages reopen as drafts.
+### Build & launch
 
-Use **Agent → Settings and themes** (`Ctrl+,`) for defaults. The top bar sets the working folder.
-The bottom row selects the backend, model, reasoning effort and permissions. Enter sends, Shift+Enter adds a line, and Stop interrupts. Use `Ctrl+T` for a new
-tab, `Ctrl+Tab` to cycle, `Ctrl+B` for the sidebar, `Ctrl+F` to filter saved Claude sessions, and
-`Ctrl+Shift+F` to search the current transcript. `Ctrl+S` exports the displayed transcript to Downloads.
+```bash
+cargo build --release --locked
+./target/release/feather-code
+```
 
-Right-click a tab, chat, heading or empty tab strip for actions. Middle-click an open chat to close it
-and double-click its tab to rename it. Drag tabs or open chats to reorder them. Drag saved chats to
-**Pinned** or into the tab strip. Drag folder headings to reorder groups and the sidebar edge to resize it.
+If you want to skip compiling FLTK from source with CMake, you can build against prebuilt FLTK static libraries:
 
-Drop a chat on the right side of a transcript to split the view, or press `Ctrl+\`. Both panes share
-the tab strip and composer. Click a transcript to target it and press `Ctrl+Shift+M` to swap sides.
-Drop files onto a tab, transcript or composer to attach them. Drop a folder on **+** or the sidebar to
-start a tab there, or on a fresh chat to set its working folder.
+```bash
+cargo build --release --locked --features fltk/fltk-bundled
+./target/release/feather-code
+```
 
-Assistant replies render Markdown as they arrive. Select visible text to copy it, use **Copy code**
-above a fenced block, or use **Session → Copy transcript** or `Ctrl+S` to keep the original Markdown.
-Click a tool or thinking row to expand it. Failed tools open automatically. Search expands matching
-rows. Long tool inputs and results retain the first 6 KiB and last 2 KiB, including in exports.
+### Optional MCP companion binaries
 
-Web links ask before opening. File links reveal local files, and PNG, JPEG, GIF and BMP links open
-a native preview. Scroll to zoom, drag to pan, and double-click to fit. Images load on demand.
-Use the Tauri build for inline thumbnails, subagent lanes, the command palette and per-server MCP configuration.
+```bash
+cargo build --release --manifest-path mcp/mcp-share/Cargo.toml   # multiplex local MCP servers across sessions
+cargo build --release --manifest-path mcp/pdf-mcp/Cargo.toml     # native Rust PDF MCP server (~3 MB vs ~190 MB Node)
+```
 
-In a local Linux release-build comparison with Xvfb, one empty tab, the same Codex Dark theme and no agent
-running, the native app used 8.6 MiB PSS and the Tauri process tree used 127.4 MiB PSS five seconds after launch.
-The display server is excluded. Desktop sessions and loaded chats can give different results.
+### Configuration & state
 
-The effort picker is also available in the Tauri composer. Codex and Claude Code save the selection with the tab. ACP agents show their own effort choices once the session connects.
+- **Settings:** `~/.config/feather-code/config.json`
+- **Session state:** `~/.config/feather-code/native-state.json` (unsent queued messages reopen as drafts)
+- **Connections:** **Agent → Connections…** to configure CLI paths, test connections live, and auto-load models
+- **Appearance & defaults:** **Agent → Settings and themes** (`Ctrl+,`)
+- **MCP servers:** **Agent → MCP servers…** to enable/disable, share via `mcp-share`, or use native Rust replacements
 
-## Tauri app features
+---
 
-- **Tabs and split view.** Each tab is one agent session. A tab starts no process until you send its first message,
-  so open tabs cost nothing. Drag tabs to reorder them, to the other pane, or to the right edge to split; double-click
-  to rename, middle-click to close. A long tab strip scrolls with the mouse wheel and keeps the shown tab in view.
-- **Context menus everywhere** (right-click, `Shift+F10` or the Menu key): rename, duplicate, fork a Claude
-  conversation, close others / to the right, copy the session id or folder, reveal the folder or transcript,
-  pin or rename a saved session, move it to the Trash (`gio trash`; never deleted outright).
-- **Your tabs come back.** On start the last run's tabs reopen (each replays its transcript only when you first look
-  at it), drafts included; `Ctrl+Shift+T` reopens a closed tab. Settings → On start turns it off. Kept in
-  `~/.config/feather-code/state.json`, apart from `config.json`.
-- **Messages queue while the agent works.** Send as often as you like: the extra messages wait at the bottom of the
-  log and go one per finished turn; `cancel` (or `Esc`) puts them back in the message box. `↑` / `↓` on the first /
-  last line walk back through what you sent.
-- **Attachments.** Drop files or folders on a tab (a folder on a fresh tab sets its folder instead), paste an image,
-  or use Attach (`Ctrl+Shift+A`). Images go to the agent as images (Claude, ACP; Codex with `--image`), other files as
-  paths. Thumbnails in the log open a viewer: wheel zoom, drag to pan, `←` `→` through the tab's images.
-- **Subagents in lanes.** Each Agent/Task call is a foldable lane holding what that subagent did, with live tool
-  count, tokens and time; transcripts of finished subagents load when you unfold one. Background agents and tasks
-  show in the sidebar under their tab and in the status bar; stop them or send running work to the background from
-  their menu. A session can start as one of your agents (`claude --agent`, the picker beside the permission mode).
-- **Never miss a question.** A tab waiting on a permission (a subagent's included, labelled with its type) pulses,
-  the status bar sums running / waiting / unread tabs, and `Ctrl+J` goes to the one that needs you. A desktop
-  notification comes when the window is in the background.
-- **Saved sessions.** The sidebar lists Claude Code's own transcripts (`~/.claude/projects`), grouped by folder and
-  filtered as you type. Opening one replays it, and your next message resumes it with `--resume`.
-- **Permission prompts inline.** Allow, Always allow or Deny each tool call, or press `y` / `a` / `n`.
-- **Streaming Markdown**, plans, cost, context size and rate-limit use. Each turn's thinking and tool calls fold into
-  one "work" line that says what is running, or what ran (`Read ×3  Bash  1 failed`); click it for the steps and
-  their output.
-- **Its own title bar** by default, drag to move, double-click to maximize; Settings → Title bar puts the system's back.
-- **Command palette** (`Ctrl+K`), which also lists the session's slash commands.
-- **Find in the session** (`Ctrl+Shift+F`, then `Enter` / `F3`), unfolding whatever hides a match.
-- **Copy and export.** Code blocks and messages have a `copy` button (messages copy their Markdown source);
-  `Ctrl+Shift+C` copies the last reply. Session → Save transcript as Markdown writes it to your Downloads folder.
-- **Memory in the status bar**: the app, the agents, and shared MCP servers, as proportional memory (PSS).
-- **Shared MCP servers** (Claude Code): see [`mcp/`](mcp/README.md).
+## Keyboard Shortcuts
 
-| Back end | How it is driven | Permission prompts |
-|---|---|---|
-| Claude Code | `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` | yes |
-| Codex | `codex exec --json`, one process per turn, `codex exec … resume <thread>` after the first | no: Codex `exec` never asks; choose its sandbox instead |
-| OpenClaw / ACP | `openclaw acp` (JSON-RPC Agent Client Protocol over stdio), or any ACP agent command | yes |
-
-## Shortcuts
-
-| Key | Does |
+| Key | Action |
 |---|---|
-| `Enter` / `Shift+Enter` | send / new line |
-| `Esc` | interrupt the agent |
-| `y` `a` `n` | answer a permission prompt (message box empty) |
-| `Ctrl+K` or `Ctrl+Shift+P` | command palette; `/` in an empty message box lists slash commands |
-| `↑` / `↓` (first / last line of the message box) | earlier / later sent messages |
-| `Backspace` in an empty message box | remove the last attachment |
-| `Ctrl+T` / `Ctrl+W` | new / close tab |
-| `Ctrl+Shift+T` | reopen the last closed tab |
-| `Ctrl+Tab`, `Ctrl+1`…`9` | switch tabs |
-| `Ctrl+\` / `Ctrl+Shift+M` | split view / move tab to the other pane |
-| `Shift+F10` or the Menu key | context menu of the shown tab (or of the selected sidebar row) |
-| `Ctrl+Shift+F10` | tab actions, searchable |
-| `Ctrl+J` | go to the tab that needs you (a permission prompt, else unread) |
-| `Ctrl+Shift+A` | attach files |
-| `Ctrl+Shift+F`, `F3` / `Shift+F3` | find in the session, next / previous |
-| `Ctrl+Shift+C` | copy the agent's last reply |
-| `Ctrl+O` | open a saved session |
-| `Ctrl+B` / `Ctrl+F` | sidebar / filter sessions |
-| `Ctrl+Shift+Y` / `Ctrl+Shift+L` | theme (arrows preview, Esc restores) / light-dark |
-| `Ctrl+=` / `Ctrl+-` | text size |
-| `Ctrl+,` | settings (program paths, defaults, MCP servers) |
-| `Tab` in the folder field | complete the path |
-| In the image viewer | `←` `→` images, `0` fit, `1` 100%, `+` `-` zoom, `o` open, `c` copy path, `Esc` close |
+| `Enter` / `Shift+Enter` | Send message / insert newline |
+| `Esc` | Interrupt running agent |
+| `Ctrl+K` or `Ctrl+Shift+P` | Command palette (`/` in an empty composer lists slash commands) |
+| `↑` / `↓` (first / last line of composer) | Cycle through previously sent messages |
+| `Ctrl+T` / `Ctrl+W` | New tab / close tab |
+| `Ctrl+Shift+T` | Reopen last closed tab |
+| `Ctrl+Tab`, `Ctrl+1`…`9` | Switch tabs |
+| `Ctrl+\` / `Ctrl+Shift+M` | Toggle split view / swap tab between panes |
+| `Ctrl+B` / `Ctrl+F` | Toggle sidebar / filter saved sessions |
+| `Ctrl+Shift+F`, `F3` / `Shift+F3` | Find in transcript, next / previous match |
+| `Ctrl+Shift+A` / `Ctrl+V` | Attach files / paste clipboard image (`wl-paste` or `xclip`) |
+| `Backspace` (empty composer) | Remove last attachment |
+| `Ctrl+S` | Export transcript as Markdown to Downloads |
+| `Ctrl+Shift+L` | Toggle light / dark appearance |
+| `Ctrl+=` / `Ctrl+-` | Increase / decrease text size |
+| `Ctrl+,` | Open Settings and themes |
+| `Shift+F10` / Menu key | Context menu for active tab or selected sidebar row |
+| Image preview gallery | `←` `→` switch, scroll zoom, drag pan, `0` fit, `1` 100%, `c` copy path, `o` open externally, `Esc` close |
+
+---
 
 ## Themes
 
-Choose **Codex Light** and **Codex Dark** in Settings → Look to follow the system appearance, or preview themes with `Ctrl+Shift+Y`.
-The built-in themes also include Claude Dark and all of feather-fm's themes (`tools/gen-themes.py` regenerates `app/ui/themes.js` from feather-fm's source).
-Your own: `~/.config/feather-code/themes/NAME.theme`; feather-fm's `~/.config/feather-fm/themes` is read too, so a theme
-written for one works in both. Format: [feather-fm docs/theming.md](https://github.com/MasonEG/feather-fm/blob/main/docs/theming.md).
+`feather-code` includes **22 built-in themes** (`Codex Dark`, `Codex Light`, `Claude Dark`, plus all 19 themes from [feather-fm](https://github.com/MasonEG/feather-fm) including `Blender Dark/Light`, `Bloomberg`, `Fjord`, `Phosphor`, `Salmon Press`, `Synthwave`, `Tailwind`, and more).
 
-## Memory
+- Custom themes live in `~/.config/feather-code/themes/NAME.theme` (and `~/.config/feather-fm/themes` is read automatically so themes work in both apps).
+- Theme format documentation: [feather-fm `docs/theming.md`](https://github.com/MasonEG/feather-fm/blob/main/docs/theming.md).
+- Run `python3 tools/gen-themes.py` to regenerate `assets/themes.js` from `feather-fm` sources.
 
-Measured on Pop!_OS 24.04 (COSMIC, Wayland), release build, idle window:
+---
 
-| | proportional (PSS) | resident (RSS) |
+## Memory Footprint & MCP Savings
+
+### Native FLTK-rs vs. retired WebView shell
+
+Measured on Linux (release build, one empty tab, Codex Dark theme, no agent running, display server excluded):
+
+| Front end | Idle PSS |
+|---|---|
+| **feather-code (native FLTK-rs)** | **~8.6 MiB** |
+| Retired Tauri / WebKitGTK shell | ~127.4 MiB |
+
+### Sharing local MCP servers (`mcp/`)
+
+Claude Code spawns a private copy of every local MCP server for every open session. **Agent → MCP servers…** lets you fix that per server via `--mcp-config`:
+
+| MCP server | 4 sessions (stock) | 4 sessions (with `feather-code` MCP fixes) |
 |---|---|---|
-| feather-code (UI process) | 77 MB | 176 MB |
-| WebKit web process | 88 MB | 180 MB |
-| WebKit network process | 17 MB | 47 MB |
-| **total** | **~180 MB** | ~400 MB |
+| PDF server | 4 × 190 MB ≈ **760 MB** | **native `pdf-mcp`**: 4 × ~3 MB · or **shared** Node: ~200 MB |
+| `mcp-for-blender` (Python) | ~256 MB | **shared**: ~76 MB |
+| `comfy-mcp` (Python) | ~280 MB | **shared**: ~83 MB |
 
-The webview is most of it, and is as small as WebKitGTK gets: feather-code turns off WebKit's GPU compositing by
-default (it saved ~65 MB RSS here; set `WEBKIT_DISABLE_COMPOSITING_MODE=0` to have it back). Each Claude Code CLI
-process adds about 150–250 MB RSS whatever front end drives it, and each local MCP server it starts adds its own,
-which is what `mcp/` is for.
+- **Shared** runs a single server behind `mcp-share` (~0.6 MB Rust multiplexer, ~2.4 MB per-session proxy).
+- **Native** swaps in a Rust rewrite (`pdf-mcp`).
+- Remote (URL) servers cost no local RAM. See [`mcp/README.md`](mcp/README.md) for architecture details and caveats.
 
-### MCP servers
-
-Claude Code starts a private copy of every local MCP server for every session. On this machine, with a dozen
-desktop sessions open, that was 12 copies of the Node PDF server at ~190 MB RSS each. Settings → MCP offers two fixes per
-server, both applied through the `--mcp-config` file feather-code writes for its Claude sessions:
-
-| | 4 sessions, stock | 4 sessions, fixed |
-|---|---|---|
-| PDF server | 4 × 190 MB ≈ 760 MB | **native** `pdf-mcp`: 4 × ~3 MB · or **shared** Node copy: ~200 MB |
-| mcp-for-blender (Python) | ~256 MB | shared: ~76 MB |
-| comfy-mcp (Python) | ~280 MB | shared: ~83 MB |
-
-**Shared** runs one copy behind `mcp-share` (a 0.6 MB Rust multiplexer, about 2.4 MB per session for its proxy).
-**Native** swaps in a Rust rewrite where one exists, so far only `pdf-mcp`. Remote (URL) servers cost no memory on your machine.
-Details and caveats (one shared server means shared state and merged roots): [`mcp/README.md`](mcp/README.md).
-
-## Tauri build
-
-Needs Rust and the WebKitGTK 4.1 / GTK 3 development files (`libwebkit2gtk-4.1-dev` and friends on Debian/Ubuntu).
-
-```bash
-cargo build --release --manifest-path app/src-tauri/Cargo.toml
-cargo build --release --manifest-path mcp/mcp-share/Cargo.toml   # optional: shared MCP servers
-cargo build --release --manifest-path mcp/pdf-mcp/Cargo.toml     # optional: native PDF server
-```
-
-Without root, unpack the `-dev` packages into `~/.cache/feather-code-build/sysroot` (`apt-get download`, then
-`dpkg-deb -x`, and point each `.pc` file's `prefix=` there) and `. tools/devenv.sh` first.
-
-The binary is `app/src-tauri/target/release/feather-code`. Packages (`.deb`, AppImage) come from the Tauri CLI:
-`cargo install tauri-cli && cargo tauri build` in `app/`.
-
-`feather-code --probe claude|codex|acp "prompt" [folder]` drives one back end without a window and prints the events
-the UI would get, allowing every permission request: handy for checking an adapter against a new CLI release.
+---
 
 ## Status
 
-- MCP: two real Claude Code sessions run together, each calling the shared Node PDF server and native `pdf-mcp`. Both
-  got answers; there was one Node process between them, and it exited after its idle timeout. `mcp-share` has
-  integration tests (`cargo test --release` in `mcp/mcp-share`). `pdf-mcp` matched the Node server on 920+
-  scripted, fuzzed and form-field calls, and 142 of 150 corrupt files; HTTP mode is not ported.
+`feather-code` is in **alpha development**. What has been exercised so far:
 
-- Claude Code: tested end to end against CLI 2.1.347 (streaming, tools, a permission round trip, results).
-- ACP: tested against a protocol-faithful fake agent. Real OpenClaw was not reachable: its gateway rejected the bridge
-  with `Device pairing read publication was replaced` (every `openclaw` gateway command fails the same way here).
-- Codex: tested a fresh feather-code prompt and a CLI resume of the same thread with Codex CLI 0.179.0-alpha.5.1.
+- **Native FLTK-rs app:** Unit tests (`cargo test --locked`) cover Markdown rendering, transcript folding/clipping, session state/drafts, navigation/drag-and-drop, command palette filtering, and connection probes.
+- **Claude Code:** Tested end-to-end (streaming, tool rows, permission round trips, subagent replay, and results).
+- **Antigravity (`agy`):** Live ACP `initialize` + `session/new` handshake, model discovery, reasoning effort (`thought_level`), and approval mode switching verified against `agy acp`.
+- **Codex:** Fresh prompts and CLI thread resume tested end-to-end.
+- **Gemini CLI:** Headless `stream-json` event mapping and `@` attachment formatting covered by unit tests.
+- **MCP tools:** `mcp-share` integration-tested across concurrent Claude sessions with idle shutdown; `pdf-mcp` validated against the Node PDF server across 920+ scripted/fuzzed calls (HTTP mode not ported).
 
-Licence: GPL-3.0-only (the themes come from feather-fm). `mcp/pdf-mcp` embeds MIT-licensed files, see its notice.
+---
+
+## License
+
+Licensed under **GPL-3.0-only** (see [LICENSE](LICENSE); themes originate from `feather-fm`). `mcp/pdf-mcp` embeds MIT-licensed assets — see its notice.

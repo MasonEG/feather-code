@@ -1,0 +1,336 @@
+//! Google Gemini CLI, through `gemini --output-format stream-json`: one process per turn,
+//! continued with `--resume <session_id>`. Approval behavior is set by `--approval-mode`.
+
+use super::{extract_images, home, Attachment, Backend, Emit, Proc, StartOpts};
+use serde_json::{json, Value};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+pub fn locate(explicit: &str) -> Option<String> {
+    let h = home();
+    if let Some(path) = explicit.strip_prefix("~/") {
+        return Some(h.join(path).to_string_lossy().into_owned());
+    }
+    let explicit = match explicit.trim() {
+        "gemini" => "",
+        _ => explicit,
+    };
+    super::find_program(
+        explicit,
+        "gemini",
+        &[
+            h.join(".local/bin/gemini").to_string_lossy().into(),
+            h.join(".npm-global/bin/gemini").to_string_lossy().into(),
+        ],
+    )
+}
+
+pub fn models() -> Vec<String> {
+    [
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-3-pro-preview",
+        "gemini-3-flash-preview",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+pub struct Gemini {
+    opts: Mutex<StartOpts>,
+    prog: String,
+    session_id: Arc<Mutex<String>>,
+    cur: Arc<Mutex<Option<Arc<Proc>>>>,
+    turn: std::sync::atomic::AtomicU64,
+    emit: Emit,
+}
+
+impl Gemini {
+    pub fn start(o: &StartOpts, emit: Emit) -> Result<Gemini, String> {
+        let prog = locate(&o.program).ok_or(
+            "Gemini CLI not found: install it (npm i -g @google/gemini-cli) or set its path in Settings",
+        )?;
+        emit(json!({"kind": "state", "state": "idle", "program": prog}));
+        if !o.resume.is_empty() {
+            emit(json!({"kind": "init", "native_id": o.resume, "model": o.model, "cwd": o.cwd}));
+        }
+        Ok(Gemini {
+            opts: Mutex::new(o.clone()),
+            prog,
+            session_id: Arc::new(Mutex::new(o.resume.clone())),
+            cur: Arc::new(Mutex::new(None)),
+            turn: Default::default(),
+            emit,
+        })
+    }
+}
+
+fn format_prompt(text: &str, atts: &[Attachment]) -> String {
+    if atts.is_empty() {
+        return text.to_string();
+    }
+    // Gemini CLI reads `@path` mentions directly for both files and images.
+    let mentions: Vec<String> = atts
+        .iter()
+        .map(|a| {
+            let p = a.path.replace(' ', "\\ ");
+            format!("@{p}")
+        })
+        .collect();
+    if text.is_empty() {
+        mentions.join(" ")
+    } else {
+        format!("{}\n\n{text}", mentions.join(" "))
+    }
+}
+
+fn map(v: &Value, emit: &dyn Fn(Value), session_id: &Mutex<String>, model: &str, cwd: &str, turn: u64) {
+    match v["type"].as_str().unwrap_or("") {
+        "init" => {
+            let sid = v["session_id"].as_str().unwrap_or("").to_string();
+            if !sid.is_empty() {
+                *session_id.lock().unwrap() = sid.clone();
+            }
+            let m = v["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(model);
+            emit(json!({"kind": "init", "native_id": sid, "model": m, "cwd": cwd}));
+        }
+        "message" => {
+            let role = v["role"].as_str().unwrap_or("");
+            if role != "assistant" && role != "model" {
+                return;
+            }
+            let text = v["content"].as_str().unwrap_or("");
+            if text.is_empty() {
+                return;
+            }
+            let kind = if v["delta"] == true { "delta" } else { "block" };
+            emit(json!({"kind": kind, "key": format!("{turn}:msg"), "block": "text", "text": text}));
+        }
+        "tool_use" => {
+            let tid = v["tool_id"].as_str().unwrap_or("");
+            let id = format!("{turn}:{tid}");
+            let name = v["tool_name"].as_str().or(v["name"].as_str()).unwrap_or("tool");
+            let input = v.get("parameters").or_else(|| v.get("input")).cloned().unwrap_or(Value::Null);
+            emit(json!({"kind": "tool", "id": id, "name": name, "input": input}));
+        }
+        "tool_result" => {
+            let tid = v["tool_id"].as_str().unwrap_or("");
+            let id = format!("{turn}:{tid}");
+            let is_error = v["status"].as_str() == Some("error") || v["is_error"] == true;
+            let raw = v.get("output").or_else(|| v.get("content")).unwrap_or(&Value::Null);
+            let mut ev = json!({
+                "kind": "tool_result",
+                "id": id,
+                "content": super::flatten_text(raw),
+                "is_error": is_error,
+            });
+            let imgs = extract_images(raw);
+            if !imgs.is_empty() {
+                ev["images"] = json!(imgs);
+            }
+            emit(ev);
+        }
+        "error" => {
+            let msg = v["message"].as_str().or(v["error"].as_str()).unwrap_or("Gemini error");
+            emit(json!({"kind": "error", "text": msg}));
+        }
+        "result" => {
+            let is_error = v["status"].as_str() == Some("error") || v["is_error"] == true;
+            let stats = &v["stats"];
+            let mut ev = json!({
+                "kind": "result",
+                "usage": stats,
+                "is_error": is_error,
+            });
+            if let Some(cost) = stats["total_cost_usd"].as_f64() {
+                ev["cost"] = json!(cost);
+            }
+            if let Some(ms) = stats["duration_ms"].as_f64() {
+                ev["duration_ms"] = json!(ms);
+            }
+            if is_error {
+                if let Some(msg) = v["error"]["message"].as_str().or(v["message"].as_str()) {
+                    ev["text"] = json!(msg);
+                }
+            }
+            emit(ev);
+        }
+        _ => {}
+    }
+}
+
+impl Backend for Gemini {
+    fn send(&self, text: &str, atts: &[Attachment]) -> Result<(), String> {
+        let mut current = self.cur.lock().unwrap();
+        if current.is_some() {
+            return Err("Gemini is still working on the last message".into());
+        }
+        let o = self.opts.lock().unwrap().clone();
+        let prompt = format_prompt(text, atts);
+
+        let mut cmd = Command::new(&self.prog);
+        cmd.current_dir(&o.cwd).args(["--output-format", "stream-json"]);
+        if !o.model.is_empty() {
+            cmd.args(["-m", &o.model]);
+        }
+        let mode = if o.permission_mode.is_empty() {
+            "auto_edit"
+        } else {
+            &o.permission_mode
+        };
+        cmd.args(["--approval-mode", mode]);
+        let sid = self.session_id.lock().unwrap().clone();
+        if !sid.is_empty() {
+            cmd.args(["--resume", &sid]);
+        }
+        cmd.args(&o.extra_args);
+        // Short prompts go via -p; very large prompts go on stdin to stay well below ARG_MAX.
+        let use_stdin = prompt.len() > 65_536;
+        if use_stdin {
+            cmd.args(["-p", ""]);
+        } else {
+            cmd.args(["-p", &prompt]);
+        }
+
+        (self.emit)(json!({"kind": "state", "state": "running"}));
+        let e2 = self.emit.clone();
+        let e3 = self.emit.clone();
+        let sid_ref = self.session_id.clone();
+        let (model, cwd) = (o.model.clone(), o.cwd.clone());
+        let cur = self.cur.clone();
+        let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let proc = Proc::spawn(
+            cmd,
+            self.emit.clone(),
+            move |line| match serde_json::from_str::<Value>(line) {
+                Ok(v) => map(&v, &*e2, &sid_ref, &model, &cwd, turn),
+                Err(_) => e2(json!({"kind": "stderr", "text": line})),
+            },
+            move |code| {
+                cur.lock().unwrap().take();
+                if code.unwrap_or(0) != 0 {
+                    e3(json!({"kind": "error", "text": format!("gemini exited with status {}", code.unwrap_or(-1))}));
+                }
+                e3(json!({"kind": "state", "state": "idle", "failed": code != Some(0)}));
+            },
+        )?;
+        *current = Some(proc.clone());
+        drop(current);
+        if let Some(mut input) = proc.stdin.lock().unwrap().take() {
+            if use_stdin {
+                use std::io::Write;
+                input
+                    .write_all(prompt.as_bytes())
+                    .map_err(|e| format!("cannot send prompt to Gemini: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
+        let mut opts = self.opts.lock().unwrap();
+        match key {
+            "model" => opts.model = value.into(),
+            "permission_mode" => opts.permission_mode = value.into(),
+            _ => return Err(format!("unknown Gemini option: {key}")),
+        }
+        Ok(())
+    }
+
+    fn respond(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("Gemini headless mode does not prompt for approval; change the approval mode instead".into())
+    }
+
+    fn interrupt(&self) -> Result<(), String> {
+        if let Some(p) = self.cur.lock().unwrap().as_ref() {
+            p.signal(2);
+        }
+        Ok(())
+    }
+
+    fn stop(&self) {
+        if let Some(p) = self.cur.lock().unwrap().as_ref() {
+            p.kill();
+        }
+    }
+
+    fn pids(&self) -> Vec<u32> {
+        self.cur.lock().unwrap().as_ref().map(|p| vec![p.pid]).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_gemini_stream_json_events() {
+        let sid = Mutex::new(String::new());
+        let events = Mutex::new(Vec::new());
+        let emit = |v: Value| events.lock().unwrap().push(v);
+
+        map(
+            &json!({"type": "init", "session_id": "gem-123", "model": "gemini-2.5-pro"}),
+            &emit,
+            &sid,
+            "",
+            "/tmp",
+            1,
+        );
+        map(
+            &json!({"type": "message", "role": "assistant", "content": "Hello ", "delta": true}),
+            &emit,
+            &sid,
+            "",
+            "/tmp",
+            1,
+        );
+        map(
+            &json!({"type": "tool_use", "tool_id": "t1", "tool_name": "read_file", "parameters": {"path": "a.rs"}}),
+            &emit,
+            &sid,
+            "",
+            "/tmp",
+            1,
+        );
+        map(
+            &json!({"type": "tool_result", "tool_id": "t1", "status": "success", "output": "fn main() {}"}),
+            &emit,
+            &sid,
+            "",
+            "/tmp",
+            1,
+        );
+        map(
+            &json!({"type": "result", "status": "success", "stats": {"input_tokens": 100, "output_tokens": 20}}),
+            &emit,
+            &sid,
+            "",
+            "/tmp",
+            1,
+        );
+
+        assert_eq!(*sid.lock().unwrap(), "gem-123");
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 5);
+        assert_eq!(evs[0]["kind"], "init");
+        assert_eq!(evs[0]["native_id"], "gem-123");
+        assert_eq!(evs[1]["kind"], "delta");
+        assert_eq!(evs[1]["text"], "Hello ");
+        assert_eq!(evs[2]["kind"], "tool");
+        assert_eq!(evs[2]["name"], "read_file");
+        assert_eq!(evs[3]["kind"], "tool_result");
+        assert_eq!(evs[3]["is_error"], false);
+        assert_eq!(evs[4]["kind"], "result");
+    }
+
+    #[test]
+    fn formats_attachments_as_at_mentions() {
+        let atts = vec![Attachment {
+            path: "/tmp/my file.png".into(),
+            mime: "image/png".into(),
+            name: "my file.png".into(),
+        }];
+        assert_eq!(format_prompt("describe", &atts), "@/tmp/my\\ file.png\n\ndescribe");
+    }
+}

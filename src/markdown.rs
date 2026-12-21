@@ -20,6 +20,7 @@ pub const COLUMN: char = 'M';
 pub const HEADER: char = 'N';
 pub const TABLE_LINK: char = 'O';
 
+#[derive(Clone)]
 pub enum Hit {
     Link(String),
     Copy(Range<usize>),

@@ -11,6 +11,11 @@ use serde_json::Value;
 use crate::markdown::*;
 use std::collections::HashMap;
 
+pub enum ClickAction {
+    None,
+    LoadSubagent(String),
+}
+
 pub struct Transcript {
     pub display: TextDisplay,
     buffer: TextBuffer,
@@ -195,23 +200,47 @@ impl Transcript {
         }
     }
 
-    pub fn click(&mut self, pos: i32, cwd: &str) -> Result<(), String> {
+    pub fn all_images(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for b in &self.chat.blocks {
+            out.extend(b.images.iter().cloned());
+            for child in &b.lane_children {
+                out.extend(child.images.iter().cloned());
+            }
+        }
+        out
+    }
+
+    pub fn click(&mut self, pos: i32, cwd: &str) -> Result<ClickAction, String> {
         let blocks = &mut self.chat.blocks;
         let i = blocks.partition_point(|b| b.end <= pos);
         if i >= blocks.len() {
-            return Ok(());
+            return Ok(ClickAction::None);
         }
         let start = if i == 0 { 0 } else { blocks[i - 1].end + 2 };
         let relative = (pos - start) as usize;
         let Some((_, hit)) = blocks[i].hits.iter().find(|(r, _)| r.contains(&relative)) else {
-            return Ok(());
+            return Ok(ClickAction::None);
         };
+        let hit = hit.clone();
         match hit {
             Hit::Fold => {
+                let mut load_lane = None;
                 if let Some(closed) = &mut blocks[i].folded {
                     *closed = !*closed;
+                    if !*closed
+                        && !blocks[i].lane_id.is_empty()
+                        && !blocks[i].lane_loaded
+                        && blocks[i].lane_children.is_empty()
+                    {
+                        blocks[i].lane_loaded = true;
+                        load_lane = Some(blocks[i].lane_id.clone());
+                    }
                 }
                 self.render(i);
+                if let Some(id) = load_lane {
+                    return Ok(ClickAction::LoadSubagent(id));
+                }
             }
             Hit::Copy(range) => {
                 if let Some(text) = self
@@ -221,17 +250,24 @@ impl Transcript {
                     fltk::app::copy(&text);
                 }
             }
-            Hit::Link(url) => open_target(url, cwd)?,
+            Hit::Link(url) => {
+                let gallery = self.all_images();
+                open_target(&url, cwd, &gallery)?;
+            }
         }
-        Ok(())
+        Ok(ClickAction::None)
     }
 }
 
-fn open_target(url: &str, cwd: &str) -> Result<(), String> {
+fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
     use std::path::Path;
     if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
-        if fltk::dialog::choice2_default(&format!("Open this link?\n{url}"), "Cancel", "Open", "")
-            == Some(1)
+        if fltk::dialog::choice2_default(
+            &crate::theme::safe_dialog_text(&format!("Open this link?\n{url}")),
+            "Cancel",
+            "Open",
+            "",
+        ) == Some(1)
         {
             let mut command = std::process::Command::new("xdg-open");
             command.arg(url);
@@ -266,7 +302,7 @@ fn open_target(url: &str, cwd: &str) -> Result<(), String> {
             "image/png" | "image/jpeg" | "image/gif" | "image/bmp"
         )
     {
-        return crate::preview::show(&path);
+        return crate::preview::show_gallery(&path, gallery);
     }
     crate::sys::reveal(&path)
 }
@@ -291,6 +327,13 @@ struct Block {
     folded: Option<bool>,
     elapsed: Option<f64>,
     images: Vec<String>,
+    lane_id: String,
+    lane_status: String,
+    lane_tools: usize,
+    lane_loaded: bool,
+    lane_children: Vec<Block>,
+    lane_streams: HashMap<String, usize>,
+    lane_tool_map: HashMap<String, usize>,
     end: i32,
     hits: Vec<(std::ops::Range<usize>, Hit)>,
 }
@@ -300,7 +343,16 @@ impl Block {
         let mut r = Rich::default();
         if let Some(closed) = self.folded {
             let arrow = if closed { "▸" } else { "▾" };
-            r.action(&format!("{arrow}  {}", self.name), self.style, Hit::Fold);
+            let mut label = format!("{arrow}  {}", self.name);
+            if !self.lane_id.is_empty() {
+                if self.lane_tools > 0 {
+                    label.push_str(&format!(" · {} tools", self.lane_tools));
+                }
+                if !self.lane_status.is_empty() {
+                    label.push_str(&format!(" · {}", self.lane_status));
+                }
+            }
+            r.action(&label, self.style, Hit::Fold);
             if let Some(secs) = self.elapsed {
                 r.push(&format!(" · {secs:.0}s"), DIM);
             }
@@ -324,6 +376,37 @@ impl Block {
                 );
             }
         }
+        if !self.lane_children.is_empty() && self.folded != Some(true) {
+            for child in &self.lane_children {
+                r.push("\n  │ ", DIM);
+                if !child.name.is_empty() {
+                    r.push(&child.name, child.style);
+                }
+                if !child.raw.is_empty() {
+                    for line in child.raw.lines() {
+                        r.push("\n  │   ", DIM);
+                        r.push(
+                            line,
+                            if child.style == ERROR {
+                                ERROR
+                            } else if child.style == TOOL || child.style == GOOD {
+                                CODE
+                            } else {
+                                BODY
+                            },
+                        );
+                    }
+                }
+                for path in &child.images {
+                    r.push("\n  │   ", DIM);
+                    let name = std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(path);
+                    r.action(&format!("Image · {name}"), LINK, Hit::Link(path.clone()));
+                }
+            }
+        }
         for path in &self.images {
             r.push("\n", BODY);
             let name = std::path::Path::new(path)
@@ -334,6 +417,99 @@ impl Block {
         }
         r
     }
+
+    fn push_child(&mut self, ev: &Value) {
+        let field = |key: &str| ev[key].as_str().unwrap_or("");
+        let kind = field("kind");
+        let text = field("text");
+        let failed = ev["is_error"] == true;
+        let id = field("id");
+        match kind {
+            "delta" | "block" => {
+                let key = field("key");
+                let idx = if !key.is_empty() {
+                    if let Some(&i) = self.lane_streams.get(key) {
+                        i
+                    } else {
+                        let i = self.lane_children.len();
+                        self.lane_streams.insert(key.into(), i);
+                        let is_think = field("block") == "thinking";
+                        self.lane_children.push(Block {
+                            name: if is_think { "Thinking".into() } else { "Subagent".into() },
+                            style: if is_think { DIM } else { HEADING },
+                            ..Default::default()
+                        });
+                        i
+                    }
+                } else {
+                    let i = self.lane_children.len();
+                    self.lane_children.push(Block {
+                        name: "Subagent".into(),
+                        style: HEADING,
+                        ..Default::default()
+                    });
+                    i
+                };
+                let c = &mut self.lane_children[idx];
+                if kind == "block" {
+                    c.raw.clear();
+                }
+                c.raw.push_str(text);
+            }
+            "tool" => {
+                self.lane_tools += 1;
+                let name = ev["name"]
+                    .as_str()
+                    .unwrap_or("Tool")
+                    .trim_start_matches("mcp__")
+                    .replace("__", ":");
+                let input = &ev["input"];
+                let raw = value_text(input);
+                let arg = [
+                    "command",
+                    "file_path",
+                    "path",
+                    "pattern",
+                    "url",
+                    "query",
+                    "description",
+                    "prompt",
+                ]
+                .iter()
+                .find_map(|k| input[*k].as_str())
+                .unwrap_or(&raw);
+                let idx = self.lane_children.len();
+                if !id.is_empty() {
+                    self.lane_tool_map.insert(id.into(), idx);
+                }
+                self.lane_children.push(Block {
+                    name: format!("{name}  {}", summary(arg)),
+                    raw: summary(&raw),
+                    style: TOOL,
+                    ..Default::default()
+                });
+            }
+            "tool_result" => {
+                let content = value_text(&ev["content"]);
+                if let Some(idx) = self.lane_tool_map.remove(id) {
+                    let c = &mut self.lane_children[idx];
+                    c.style = if failed { ERROR } else { GOOD };
+                    c.name = format!("{}  {}", if failed { "Failed ·" } else { "✓" }, c.name);
+                    if failed && !content.is_empty() {
+                        c.raw = summary(&content);
+                    }
+                    c.images.extend(
+                        ev["images"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|img| img["path"].as_str().map(String::from)),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -342,6 +518,7 @@ struct Conversation {
     streams: HashMap<(String, String), usize>,
     tools: HashMap<String, usize>,
     tasks: HashMap<String, usize>,
+    lanes: HashMap<String, usize>,
 }
 
 fn value_text(v: &Value) -> String {
@@ -389,6 +566,13 @@ impl Conversation {
         let failed = ev["is_error"] == true;
         let parent = field("parent");
         let id = field("id");
+        // Route child events belonging to a subagent lane directly into that lane block.
+        if !parent.is_empty() {
+            if let Some(&lane_idx) = self.lanes.get(parent) {
+                self.blocks[lane_idx].push_child(ev);
+                return Some(lane_idx);
+            }
+        }
         let next = self.blocks.len();
         let mut i = next;
         let mut b = Block {
@@ -433,11 +617,11 @@ impl Conversation {
                 b.raw = text.into();
             }
             "tool" | "permission" => {
-                let name = ev["name"]
+                let raw_name = ev["name"]
                     .as_str()
                     .or(ev["tool"].as_str())
                     .unwrap_or("Tool");
-                let name = name.trim_start_matches("mcp__").replace("__", ":");
+                let name = raw_name.trim_start_matches("mcp__").replace("__", ":");
                 let input = &ev["input"];
                 b.raw = value_text(input);
                 let arg = [
@@ -453,7 +637,21 @@ impl Conversation {
                 .iter()
                 .find_map(|k| input[*k].as_str())
                 .unwrap_or(&b.raw);
-                b.name = format!("{name}  {}", summary(arg));
+                let is_lane = kind == "tool"
+                    && !id.is_empty()
+                    && matches!(raw_name, "Agent" | "Task");
+                if is_lane {
+                    let sub_type = input["subagent_type"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&name);
+                    b.name = format!("[{sub_type}]  {}", summary(arg));
+                    b.lane_id = id.into();
+                    b.lane_status = "running".into();
+                    self.lanes.insert(id.into(), i);
+                } else {
+                    b.name = format!("{name}  {}", summary(arg));
+                }
                 b.style = TOOL;
                 if kind == "permission" {
                     b.name = format!("Permission · {}", b.name);
@@ -483,6 +681,9 @@ impl Conversation {
                     b.folded = Some(true);
                 }
                 b.raw.push_str(&value_text(&ev["content"]));
+                if !b.lane_id.is_empty() {
+                    b.lane_status = if failed { "failed" } else { "completed" }.into();
+                }
                 if failed {
                     b.name = format!("Failed · {}", b.name);
                     b.style = ERROR;
@@ -495,6 +696,24 @@ impl Conversation {
             "task" => {
                 if ev["ambient"] == true {
                     return None;
+                }
+                let tuid = field("tool_use_id");
+                if !tuid.is_empty() {
+                    if let Some(&lane_idx) = self.lanes.get(tuid) {
+                        let lane = &mut self.blocks[lane_idx];
+                        let status = match field("op") {
+                            "end" => field("status"),
+                            "update" => ev["patch"]["status"].as_str().unwrap_or("running"),
+                            _ => "running",
+                        };
+                        if !status.is_empty() {
+                            lane.lane_status = status.into();
+                        }
+                        if let Some(n) = ev["tools"].as_u64() {
+                            lane.lane_tools = lane.lane_tools.max(n as usize);
+                        }
+                        return Some(lane_idx);
+                    }
                 }
                 let task = field("task_id");
                 if !task.is_empty() {

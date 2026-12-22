@@ -1,7 +1,7 @@
 //! Google Gemini CLI, through `gemini --output-format stream-json`: one process per turn,
 //! continued with `--resume <session_id>`. Approval behavior is set by `--approval-mode`.
 
-use super::{extract_images, home, Attachment, Backend, Emit, Proc, StartOpts};
+use super::{extract_images, home, Attachment, Backend, Emit, Leftovers, Proc, StartOpts};
 use serde_json::{json, Value};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,8 @@ pub struct Gemini {
     prog: String,
     session_id: Arc<Mutex<String>>,
     cur: Arc<Mutex<Option<Arc<Proc>>>>,
+    /// Servers and the like that earlier turns left running.
+    leftovers: Arc<Leftovers>,
     turn: std::sync::atomic::AtomicU64,
     emit: Emit,
 }
@@ -59,6 +61,7 @@ impl Gemini {
             prog,
             session_id: Arc::new(Mutex::new(o.resume.clone())),
             cur: Arc::new(Mutex::new(None)),
+            leftovers: Default::default(),
             turn: Default::default(),
             emit,
         })
@@ -84,7 +87,7 @@ fn format_prompt(text: &str, atts: &[Attachment]) -> String {
     }
 }
 
-fn map(v: &Value, emit: &dyn Fn(Value), session_id: &Mutex<String>, model: &str, cwd: &str, turn: u64) {
+fn map(v: &Value, emit: &dyn Fn(Value), session_id: &Mutex<String>, model: &str, cwd: &str, turn: u64, seg: &mut u64) {
     match v["type"].as_str().unwrap_or("") {
         "init" => {
             let sid = v["session_id"].as_str().unwrap_or("").to_string();
@@ -104,9 +107,14 @@ fn map(v: &Value, emit: &dyn Fn(Value), session_id: &Mutex<String>, model: &str,
                 return;
             }
             let kind = if v["delta"] == true { "delta" } else { "block" };
-            emit(json!({"kind": kind, "key": format!("{turn}:msg"), "block": "text", "text": text}));
+            emit(json!({"kind": kind, "key": format!("{turn}:msg:{seg}"), "block": "text", "text": text}));
+            if kind == "block" {
+                *seg += 1;
+            }
         }
         "tool_use" => {
+            // Text after a tool is a new block, not more of the one above the tool.
+            *seg += 1;
             let tid = v["tool_id"].as_str().unwrap_or("");
             let id = format!("{turn}:{tid}");
             let name = v["tool_name"].as_str().or(v["name"].as_str()).unwrap_or("tool");
@@ -201,12 +209,14 @@ impl Backend for Gemini {
         let sid_ref = self.session_id.clone();
         let (model, cwd) = (o.model.clone(), o.cwd.clone());
         let cur = self.cur.clone();
+        let mut seg = 0;
         let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let proc = Proc::spawn(
+        let proc = Proc::spawn_turn(
             cmd,
             self.emit.clone(),
+            &self.leftovers,
             move |line| match serde_json::from_str::<Value>(line) {
-                Ok(v) => map(&v, &*e2, &sid_ref, &model, &cwd, turn),
+                Ok(v) => map(&v, &*e2, &sid_ref, &model, &cwd, turn, &mut seg),
                 Err(_) => e2(json!({"kind": "stderr", "text": line})),
             },
             move |code| {
@@ -219,15 +229,8 @@ impl Backend for Gemini {
         )?;
         *current = Some(proc.clone());
         drop(current);
-        if let Some(mut input) = proc.stdin.lock().unwrap().take() {
-            if use_stdin {
-                use std::io::Write;
-                input
-                    .write_all(prompt.as_bytes())
-                    .map_err(|e| format!("cannot send prompt to Gemini: {e}"))?;
-            }
-        }
-        Ok(())
+        proc.write_and_close(if use_stdin { prompt } else { String::new() })
+            .map_err(|e| format!("cannot send prompt to Gemini: {e}"))
     }
 
     fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
@@ -235,6 +238,8 @@ impl Backend for Gemini {
         match key {
             "model" => opts.model = value.into(),
             "permission_mode" => opts.permission_mode = value.into(),
+            // Changing the model resets the effort; Gemini has none, so there is nothing to reset.
+            "effort" if value.is_empty() => {}
             _ => return Err(format!("unknown Gemini option: {key}")),
         }
         Ok(())
@@ -246,8 +251,9 @@ impl Backend for Gemini {
 
     fn interrupt(&self) -> Result<(), String> {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
-            p.signal(2);
+            p.interrupt();
         }
+        self.leftovers.sweep();
         Ok(())
     }
 
@@ -255,6 +261,7 @@ impl Backend for Gemini {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
             p.kill();
         }
+        self.leftovers.stop();
     }
 
     fn pids(&self) -> Vec<u32> {
@@ -271,6 +278,7 @@ mod tests {
         let sid = Mutex::new(String::new());
         let events = Mutex::new(Vec::new());
         let emit = |v: Value| events.lock().unwrap().push(v);
+        let mut seg = 0;
 
         map(
             &json!({"type": "init", "session_id": "gem-123", "model": "gemini-2.5-pro"}),
@@ -279,6 +287,7 @@ mod tests {
             "",
             "/tmp",
             1,
+            &mut seg,
         );
         map(
             &json!({"type": "message", "role": "assistant", "content": "Hello ", "delta": true}),
@@ -287,6 +296,7 @@ mod tests {
             "",
             "/tmp",
             1,
+            &mut seg,
         );
         map(
             &json!({"type": "tool_use", "tool_id": "t1", "tool_name": "read_file", "parameters": {"path": "a.rs"}}),
@@ -295,6 +305,7 @@ mod tests {
             "",
             "/tmp",
             1,
+            &mut seg,
         );
         map(
             &json!({"type": "tool_result", "tool_id": "t1", "status": "success", "output": "fn main() {}"}),
@@ -303,6 +314,7 @@ mod tests {
             "",
             "/tmp",
             1,
+            &mut seg,
         );
         map(
             &json!({"type": "result", "status": "success", "stats": {"input_tokens": 100, "output_tokens": 20}}),
@@ -311,6 +323,7 @@ mod tests {
             "",
             "/tmp",
             1,
+            &mut seg,
         );
 
         assert_eq!(*sid.lock().unwrap(), "gem-123");
@@ -335,5 +348,40 @@ mod tests {
             name: "my file.png".into(),
         }];
         assert_eq!(format_prompt("describe", &atts), "@/tmp/my\\ file.png\n\ndescribe");
+    }
+
+    #[test]
+    fn text_after_a_tool_starts_a_new_block() {
+        let sid = Mutex::new(String::new());
+        let events = Mutex::new(Vec::new());
+        let emit = |v: Value| events.lock().unwrap().push(v);
+        let mut seg = 0;
+        for v in [
+            json!({"type": "message", "role": "assistant", "content": "a", "delta": true}),
+            json!({"type": "message", "role": "assistant", "content": "b", "delta": true}),
+            json!({"type": "tool_use", "tool_id": "t1", "tool_name": "x"}),
+            json!({"type": "message", "role": "assistant", "content": "c", "delta": true}),
+            json!({"type": "message", "role": "assistant", "content": "whole"}),
+            json!({"type": "message", "role": "assistant", "content": "next"}),
+        ] {
+            map(&v, &emit, &sid, "", "/tmp", 1, &mut seg);
+        }
+        let ev = events.lock().unwrap();
+        assert_eq!(ev[0]["key"], ev[1]["key"]);
+        assert_ne!(ev[1]["key"], ev[3]["key"]);
+        // A whole message completes the text streamed so far; the one after it is separate.
+        assert_eq!(ev[3]["key"], ev[4]["key"]);
+        assert_ne!(ev[4]["key"], ev[5]["key"]);
+    }
+
+    #[test]
+    fn clearing_the_effort_is_not_an_error() {
+        let g = Gemini::start(
+            &StartOpts { program: "/bin/true".into(), ..Default::default() },
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        assert!(g.set_option("effort", "").is_ok());
+        assert!(g.set_option("effort", "high").is_err());
     }
 }

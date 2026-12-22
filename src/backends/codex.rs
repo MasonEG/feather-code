@@ -1,7 +1,7 @@
 //! OpenAI Codex CLI, through `codex exec --json`: one process per turn, continued with `codex exec ... resume <thread>`.
 //! `codex exec` never stops to ask for approval; what it may touch is set by --sandbox instead.
 
-use super::{extract_images, home, Attachment, Backend, Emit, Proc, StartOpts};
+use super::{extract_images, home, Attachment, Backend, Emit, Leftovers, Proc, StartOpts};
 use serde_json::{json, Value};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -49,6 +49,8 @@ pub struct Codex {
     prog: String,
     thread: Arc<Mutex<String>>,
     cur: Arc<Mutex<Option<Arc<Proc>>>>,
+    /// Servers and the like that earlier turns left running.
+    leftovers: Arc<Leftovers>,
     turn: std::sync::atomic::AtomicU64,
     emit: Emit,
 }
@@ -60,7 +62,7 @@ impl Codex {
         if !o.resume.is_empty() {
             emit(json!({"kind": "init", "native_id": o.resume, "model": o.model, "cwd": o.cwd}));
         }
-        Ok(Codex { opts: Mutex::new(o.clone()), prog, thread: Arc::new(Mutex::new(o.resume.clone())), cur: Arc::new(Mutex::new(None)), turn: Default::default(), emit })
+        Ok(Codex { opts: Mutex::new(o.clone()), prog, thread: Arc::new(Mutex::new(o.resume.clone())), cur: Arc::new(Mutex::new(None)), leftovers: Default::default(), turn: Default::default(), emit })
     }
 }
 
@@ -183,9 +185,10 @@ impl Backend for Codex {
         let (model, cwd) = (o.model.clone(), o.cwd.clone());
         let cur = self.cur.clone();
         let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let proc = Proc::spawn(
+        let proc = Proc::spawn_turn(
             cmd,
             self.emit.clone(),
+            &self.leftovers,
             move |line| match serde_json::from_str::<Value>(line) {
                 Ok(v) => map(&v, &*e2, &th, &model, &cwd, turn),
                 Err(_) => e2(json!({"kind": "stderr", "text": line})),
@@ -202,11 +205,7 @@ impl Backend for Codex {
         // its exit callback uses, so even a fast exit clears the correct turn.
         *current = Some(proc.clone());
         drop(current);
-        if let Some(mut input) = proc.stdin.lock().unwrap().take() {
-            use std::io::Write;
-            input.write_all(prompt.as_bytes()).map_err(|e| format!("cannot send prompt to Codex: {e}"))?;
-        } // EOF ends the prompt, including when the write fails.
-        Ok(())
+        proc.write_and_close(prompt).map_err(|e| format!("cannot send prompt to Codex: {e}"))
     }
 
     fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
@@ -226,8 +225,9 @@ impl Backend for Codex {
 
     fn interrupt(&self) -> Result<(), String> {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
-            p.signal(2);
+            p.interrupt();
         }
+        self.leftovers.sweep();
         Ok(())
     }
 
@@ -235,6 +235,7 @@ impl Backend for Codex {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
             p.kill();
         }
+        self.leftovers.stop();
     }
 
     fn pids(&self) -> Vec<u32> {
@@ -380,5 +381,28 @@ mod tests {
             overrides[4],
             r#"mcp_servers."feather-orchestrator".env={"FEATHER_ORCH_SOCK" = "/run/user/1000/orch.sock", "FEATHER_ORCH_DEPTH" = "0"}"#
         );
+    }
+
+    #[test]
+    fn a_server_started_in_one_turn_lives_until_codex_is_stopped() {
+        use super::super::testing::{Events, TempDir};
+        let dir = TempDir::new();
+        let pid_file = dir.0.join("pid");
+        let ev = Events::default();
+        // `sh exec …` runs the file "exec" in the working folder, so no new file has to be executable.
+        std::fs::write(dir.0.join("exec"), format!("sleep 60 &\necho $! > '{}'\n", pid_file.display())).unwrap();
+        let opts = StartOpts { program: "/bin/sh".into(), cwd: dir.0.display().to_string(), ..Default::default() };
+        let codex = Codex::start(&opts, ev.emit()).unwrap();
+        codex.send("hi", &[]).unwrap();
+        ev.wait("end of turn", |v| v["state"] == "idle" && v.get("program").is_none());
+        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        let running = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z"));
+        assert!(running());
+        codex.stop();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while running() {
+            assert!(std::time::Instant::now() < end, "still running after stop");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

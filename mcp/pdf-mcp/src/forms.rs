@@ -1104,7 +1104,7 @@ fn da_first_tokens_throw(s: &[u8]) -> bool {
             b')' => return true,
             _ => {
                 let first = ch;
-                if first < 0x20 || first > 0x7f {
+                if !(0x20..=0x7f).contains(&first) {
                     let n = at(i + 1);
                     if (0x20..=0x7f).contains(&n) {
                         i += 1;

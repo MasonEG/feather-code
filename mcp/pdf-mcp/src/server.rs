@@ -225,8 +225,8 @@ pub fn handle_line(line: &str) {
             if let Some(Value::Number(n)) = &id {
                 if let Some(n) = n.as_u64() {
                     let mut g = st();
-                    if g.outgoing.contains_key(&n) {
-                        g.outgoing.insert(n, Some(msg.clone()));
+                    if let std::collections::hash_map::Entry::Occupied(mut e) = g.outgoing.entry(n) {
+                        e.insert(Some(msg.clone()));
                         drop(g);
                         CV.notify_all();
                     }
@@ -815,10 +815,7 @@ fn read_pdf_bytes(a: &Value) -> ToolResult {
     let url = gs(a, "url").unwrap_or("");
     let offset = gf(a, "offset").unwrap_or(0.0);
     let byte_count = gf(a, "byteCount").unwrap_or(validate::MAX_CHUNK_BYTES);
-    match validate_url(url)? {
-        Err(e) => return Ok(tool_error(e)),
-        Ok(()) => {}
-    }
+    if let Err(e) = validate_url(url)? { return Ok(tool_error(e)) }
     let normalized = normalize_if_arxiv(url);
     match read_pdf_range(&normalized, offset, byte_count) {
         Ok((data, total)) => {
@@ -847,10 +844,7 @@ fn display_pdf(a: &Value) -> ToolResult {
     let page = a.get("page").cloned().unwrap_or(Value::from(1));
     let elicit = a.get("elicit_form_inputs").and_then(|v| v.as_bool()).unwrap_or(false);
     let normalized = normalize_if_arxiv(&url);
-    match validate_url(&normalized)? {
-        Err(e) => return Ok(tool_error(e)),
-        Ok(()) => {}
-    }
+    if let Err(e) = validate_url(&normalized)? { return Ok(tool_error(e)) }
     let (_, total_bytes) = read_pdf_range(&normalized, 0.0, 1.0)?;
     let uuid = uuid_v4();
     touch_view(&mut st(), &uuid);
@@ -1074,7 +1068,7 @@ fn check_elicit_result(r: Value, schema: &Value) -> Result<Value, String> {
                         return Err(format!(
                             "Elicitation response content does not match requested schema: data/{} must be {}",
                             k,
-                            if !good { format!("{}", want) } else { "equal to one of the allowed values".into() }
+                            if !good { want.to_string() } else { "equal to one of the allowed values".into() }
                         ));
                     }
                 }
@@ -1096,13 +1090,12 @@ fn cmd_err(t: impl Into<String>) -> Result<CmdOut, String> {
 }
 
 fn detect_image_dimensions(b: &[u8]) -> Option<(f64, f64)> {
-    if b.len() >= 4 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 {
-        if b.len() >= 24 {
+    if b.len() >= 4 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71
+        && b.len() >= 24 {
             let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
             let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
             return Some((w as f64, h as f64));
         }
-    }
     if b.len() >= 2 && b[0] == 255 && b[1] == 216 {
         let mut off: usize = 2;
         while b.len() >= 8 && off < b.len() - 8 {
@@ -1126,10 +1119,7 @@ fn resolve_image_annotation(ann: &mut Map<String, Value>) -> Result<(), String> 
     let has_data = truthy(ann.get("imageData"));
     if !has_data && truthy(ann.get("imageUrl")) {
         let url = js_display(ann.get("imageUrl").unwrap_or(&Value::Null));
-        match validate_url(&url)? {
-            Err(e) => return Err(format!("imageUrl rejected by validateUrl: {}", e)),
-            Ok(()) => {}
-        }
+        if let Err(e) = validate_url(&url)? { return Err(format!("imageUrl rejected by validateUrl: {}", e)) }
         // Anything that is not a local path is fetched: never treat a URL as a file name.
         let bytes = if is_file_url(&url) || is_local_path(&url) {
             let fp = if is_file_url(&url) { file_url_to_path(&url)? } else { decode_uri_component(&url)? };
@@ -1649,9 +1639,9 @@ fn submit_page_data(a: &Value) -> Value {
     let rid = gs(a, "requestId").unwrap_or("").to_string();
     let pages = a.get("pages").cloned().unwrap_or(Value::Array(vec![]));
     let mut g = st();
-    if g.pending_pages.contains_key(&rid) {
+    if let Some(slot) = g.pending_pages.get_mut(&rid) {
         let n = pages.as_array().map(|p| p.len()).unwrap_or(0);
-        g.pending_pages.insert(rid, Some(Ok(pages)));
+        *slot = Some(Ok(pages));
         drop(g);
         CV.notify_all();
         return obj! { "content" => vec![text(format!("Submitted {} page(s)", n))] };
@@ -1741,10 +1731,7 @@ fn poll_pdf_commands(a: &Value) -> Value {
 fn save_pdf(a: &Value) -> ToolResult {
     let url = gs(a, "url").unwrap_or("").to_string();
     let data = gs(a, "data").unwrap_or("");
-    match validate_url(&url)? {
-        Err(e) => return Ok(tool_error(e)),
-        Ok(()) => {}
-    }
+    if let Err(e) = validate_url(&url)? { return Ok(tool_error(e)) }
     let file_path = if is_file_url(&url) {
         Some(file_url_to_path(&url)?)
     } else if is_local_path(&url) {

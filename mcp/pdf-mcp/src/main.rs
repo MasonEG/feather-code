@@ -1,4 +1,6 @@
 //! pdf-mcp: native port of @modelcontextprotocol/server-pdf 2.2.0 (stdio).
+// tuples mirroring pdf.js structures; naming each one would not make them clearer
+#![allow(clippy::type_complexity)]
 
 mod fetch;
 mod forms;

@@ -578,7 +578,7 @@ fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     }
     let cmf = data[0];
     let flg = data[1];
-    if cmf & 0x0f != 8 || ((cmf as u32) << 8 | flg as u32) % 31 != 0 || flg & 0x20 != 0 {
+    if cmf & 0x0f != 8 || !((cmf as u32) << 8 | flg as u32).is_multiple_of(31) || flg & 0x20 != 0 {
         return Err("Invalid header in flate stream".into());
     }
     use miniz_oxide::inflate::{decompress_to_vec_with_limit, TINFLStatus};
@@ -765,7 +765,7 @@ fn aes128_cbc_encrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut prev: [u8; 16] = [0; 16];
     prev.copy_from_slice(&iv[..16]);
-    for blk in data.chunks_exact(16) {
+    for blk in data.as_chunks::<16>().0 {
         let mut b = GenericArray::clone_from_slice(blk);
         for k in 0..16 {
             b[k] ^= prev[k];
@@ -815,10 +815,8 @@ impl Crypt {
             Cfm::None => data.to_vec(),
             Cfm::Rc4 => rc4(&self.obj_key(num, gen, false), data),
             Cfm::AesV2 | Cfm::AesV3 => {
-                if data.len() < 32 || data.len() % 16 != 0 {
-                    if data.len() < 16 {
-                        return Vec::new();
-                    }
+                if data.len() < 16 {
+                    return Vec::new();
                 }
                 let key = if cfm == Cfm::AesV2 { self.obj_key(num, gen, true) } else { self.key.clone() };
                 let body = &data[16..];
@@ -1406,7 +1404,7 @@ impl Doc {
                 .iter()
                 .filter_map(|(n, e)| match e {
                     XE::Off(o, g) if *o != 0 => Some((*n, *g)),
-                    XE::InStm(s, i) => Some((*n, if *s == 0 { *i } else { *i })),
+                    XE::InStm(_, i) => Some((*n, *i)),
                     _ => None,
                 })
                 .collect();
@@ -1523,8 +1521,8 @@ impl Doc {
         } else {
             (Cfm::Rc4, Cfm::Rc4)
         };
-        let key: Vec<u8>;
-        if r >= 5 {
+        
+        let key: Vec<u8> = if r >= 5 {
             use sha2::{Digest, Sha256};
             if u.len() < 48 {
                 return Err("bad U".into());
@@ -1550,7 +1548,7 @@ impl Doc {
             if ue.len() < 32 {
                 return Err("bad UE".into());
             }
-            key = aes_cbc_decrypt(&ik[..32], &[0u8; 16], &ue[..32], false);
+            aes_cbc_decrypt(&ik[..32], &[0u8; 16], &ue[..32], false)
         } else {
             use md5::{Digest, Md5};
             let n = if r == 2 { 5 } else { (length_bits / 8).clamp(5, 16) };
@@ -1586,8 +1584,8 @@ impl Doc {
             if !ok {
                 return Err("No password given".into());
             }
-            key = k;
-        }
+            k
+        };
         self.crypt = Some(Crypt { key, str_f, stm_f });
         self.cache.clear();
         self.objstms.clear();

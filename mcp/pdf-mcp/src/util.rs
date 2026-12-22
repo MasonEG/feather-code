@@ -147,32 +147,6 @@ pub fn path_resolve(p: &str) -> String {
     }
 }
 
-/// Node `path.relative(from, to)` (POSIX).
-pub fn path_relative(from: &str, to: &str) -> String {
-    let from = path_resolve(from);
-    let to = path_resolve(to);
-    if from == to {
-        return String::new();
-    }
-    let f: Vec<&str> = from.split('/').filter(|s| !s.is_empty()).collect();
-    let t: Vec<&str> = to.split('/').filter(|s| !s.is_empty()).collect();
-    let mut i = 0;
-    while i < f.len() && i < t.len() && f[i] == t[i] {
-        i += 1;
-    }
-    let mut out: Vec<&str> = Vec::new();
-    for _ in i..f.len() {
-        out.push("..");
-    }
-    out.extend_from_slice(&t[i..]);
-    out.join("/")
-}
-
-pub fn is_ancestor_dir(dir: &str, file: &str) -> bool {
-    let rel = path_relative(dir, file);
-    !rel.is_empty() && !rel.starts_with("..") && !rel.starts_with('/')
-}
-
 pub fn basename(p: &str) -> String {
     let t = p.trim_end_matches('/');
     t.rsplit('/').next().unwrap_or("").to_string()
@@ -190,10 +164,6 @@ fn normalize_join(p: &str) -> String {
         let n = normalize_abs(&format!("/{}", p));
         n[1..].to_string()
     }
-}
-
-pub fn realpath(p: &str) -> Option<String> {
-    std::fs::canonicalize(p).ok().map(|x| x.to_string_lossy().into_owned())
 }
 
 pub fn exists(p: &str) -> bool {
@@ -264,17 +234,17 @@ pub fn parse_url(input: &str) -> Option<ParsedUrl> {
     let rest = &s[colon + 1..];
     let special = matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp" | "file");
     if scheme == "file" {
-        let r = rest.trim_start_matches(|c| c == '/' || c == '\\');
+        let r = rest.trim_start_matches(['/', '\\']);
         let host = if rest.starts_with("//") || rest.starts_with("\\\\") {
-            r.split(|c| c == '/' || c == '\\' || c == '?' || c == '#').next().unwrap_or("")
+            r.split(['/', '\\', '?', '#']).next().unwrap_or("")
         } else {
             ""
         };
         return Some(ParsedUrl { protocol: "file:".into(), hostname: host.to_ascii_lowercase() });
     }
     if special {
-        let r = rest.trim_start_matches(|c| c == '/' || c == '\\');
-        let end = r.find(|c| c == '/' || c == '\\' || c == '?' || c == '#').unwrap_or(r.len());
+        let r = rest.trim_start_matches(['/', '\\']);
+        let end = r.find(['/', '\\', '?', '#']).unwrap_or(r.len());
         let mut auth = &r[..end];
         if let Some(at) = auth.rfind('@') {
             auth = &auth[at + 1..];
@@ -322,7 +292,7 @@ pub fn parse_url(input: &str) -> Option<ParsedUrl> {
     }
     // Non-special scheme: opaque or authority-based.
     let hostname = if let Some(r) = rest.strip_prefix("//") {
-        let end = r.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(r.len());
+        let end = r.find(['/', '?', '#']).unwrap_or(r.len());
         let mut auth = &r[..end];
         if let Some(at) = auth.rfind('@') {
             auth = &auth[at + 1..];
@@ -417,7 +387,7 @@ pub fn node_err(e: &io::Error, syscall: &str, path: Option<&str>) -> String {
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn b64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let n = match chunk.len() {
             3 => (chunk[0] as u32) << 16 | (chunk[1] as u32) << 8 | chunk[2] as u32,

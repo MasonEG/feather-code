@@ -260,7 +260,7 @@ fn remote_fetches_are_checked_at_every_hop() {
         _ => reply("404 Not Found", "Content-Length: 0\r\n", b""),
     });
     let mut s = Server::start(&t, &[&t.p("root")]);
-    let mut read = |s: &mut Server, path: &str| s.tool("read_pdf_bytes", json!({"url": format!("{base}{path}")}));
+    let read = |s: &mut Server, path: &str| s.tool("read_pdf_bytes", json!({"url": format!("{base}{path}")}));
 
     let want = pdfgen::form().len();
     for path in ["/form.pdf", "/moved"] {

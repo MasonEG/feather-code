@@ -2024,6 +2024,8 @@ impl Session {
         if let Some(b) = &self.live {
             b.interrupt()?;
         }
+        // The interrupted turn no longer waits for an answer.
+        self.pending_main_perms.clear();
         Ok(())
     }
 
@@ -2686,6 +2688,14 @@ mod tests {
         tab.stop();
         assert!(tab.pending_main_perms.is_empty());
         assert!(tab.turn_started_at.is_none());
+    }
+
+    #[test]
+    fn interrupt_clears_pending_permissions() {
+        let mut tab = Session::new(&json!({}));
+        tab.queue_main_permission(&json!({"request_id": "r1", "tool": "Bash"}));
+        tab.interrupt().unwrap();
+        assert!(tab.pending_main_perms.is_empty());
     }
 
     #[test]

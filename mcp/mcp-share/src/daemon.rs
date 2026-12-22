@@ -12,9 +12,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Default for how many bytes may wait for one client.
+const MAX_QUEUE: usize = 32 << 20;
 
 /// Top-level JSON-RPC object with untouched (raw) member values: we only look at
 /// id/method/params, so big results (e.g. base64 PDF chunks) are never parsed into trees.
@@ -26,6 +30,8 @@ macro_rules! log {
 
 struct Client {
     tx: Sender<Vec<u8>>,
+    /// bytes waiting in `tx`; a client that stops reading is dropped at `max_queue`
+    queued: Arc<AtomicUsize>,
     stream: UnixStream,
     pid: i32,
     connected: Instant,
@@ -87,6 +93,7 @@ struct State {
     init: Init,
     initialized_sent: bool,
     idle_since: Option<Instant>,
+    max_queue: usize,
     forwarded: u64,
     init_cache_hits: u64,
 }
@@ -133,9 +140,21 @@ fn parse_line(line: &[u8]) -> Vec<Msg> {
 impl State {
     fn to_client(&self, cid: u64, bytes: Vec<u8>) {
         if let Some(c) = self.clients.get(&cid) {
+            // One message of any size may wait on its own.
+            let waiting = c.queued.load(Ordering::SeqCst);
+            if waiting > 0 && waiting.saturating_add(bytes.len()) > self.max_queue {
+                if waiting < usize::MAX / 2 {
+                    log!("client {cid} is not reading ({waiting} bytes queued); disconnecting it");
+                    c.queued.store(usize::MAX / 2, Ordering::SeqCst);
+                    let _ = c.stream.shutdown(Shutdown::Both); // its reader thread cleans up
+                }
+                return;
+            }
+            c.queued.fetch_add(bytes.len(), Ordering::SeqCst);
             let _ = c.tx.send(bytes);
         }
     }
+    #[allow(clippy::wrong_self_convention)] // "send to", not a conversion
     fn to_up(&mut self, bytes: Vec<u8>) {
         self.forwarded += 1;
         let _ = self.up_tx.send(Some(bytes));
@@ -339,6 +358,12 @@ fn handle_upstream(mut m: Msg) {
                     }
                     return;
                 }
+                if targets.is_empty() {
+                    // The last roots-capable client left: the server must drop its folders.
+                    let b = jline(&json!({"jsonrpc":"2.0","id":id,"result":{"roots":[]}}));
+                    s.to_up(b);
+                    return;
+                }
                 if let [only] = targets[..] {
                     let local = s.next_srv;
                     s.next_srv += 1;
@@ -394,8 +419,8 @@ fn handle_upstream(mut m: Msg) {
             }
             _ => {
                 let b = line_of(&m);
-                for c in s.clients.values() {
-                    let _ = c.tx.send(b.clone());
+                for cid in s.clients.keys() {
+                    s.to_client(*cid, b.clone());
                 }
             }
         },
@@ -444,16 +469,19 @@ fn register(stream: &UnixStream, pid: i32) -> Option<u64> {
     s.next_cid += 1;
     let (tx, rx) = channel::<Vec<u8>>();
     let mut w = stream.try_clone().ok()?;
+    let queued = Arc::new(AtomicUsize::new(0));
+    let sent = queued.clone();
     util::spawn(move || {
         for b in rx {
             if w.write_all(&b).is_err() {
                 break;
             }
+            sent.fetch_sub(b.len(), Ordering::SeqCst);
         }
         let _ = w.shutdown(Shutdown::Write);
     });
     let now = Instant::now();
-    s.clients.insert(cid, Client { tx, stream: stream.try_clone().ok()?, pid, connected: now, last_active: now, last_request: now, roots_cap: false });
+    s.clients.insert(cid, Client { tx, queued, stream: stream.try_clone().ok()?, pid, connected: now, last_active: now, last_request: now, roots_cap: false });
     s.idle_since = None;
     log!("client {cid} connected (pid {pid}, parent {} {}), {} total", util::ppid(pid), util::comm(util::ppid(pid)), s.clients.len());
     Some(cid)
@@ -461,9 +489,7 @@ fn register(stream: &UnixStream, pid: i32) -> Option<u64> {
 
 fn disconnect(cid: u64) {
     let mut s = st();
-    if s.clients.remove(&cid).is_none() {
-        return;
-    }
+    let Some(gone) = s.clients.remove(&cid) else { return };
     let mine: Vec<u64> = s.pending.iter().filter(|(_, p)| p.cid == cid).map(|(k, _)| *k).collect();
     for up in mine {
         if let Some(p) = s.pending.remove(&up) {
@@ -492,6 +518,11 @@ fn disconnect(cid: u64) {
     if let Init::Pending { waiters, .. } = &mut s.init {
         waiters.retain(|(c, _)| *c != cid);
     }
+    if gone.roots_cap && s.initialized_sent && !s.exiting {
+        // Make the server re-ask, so the departed session's folders are dropped.
+        let b = jline(&json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}));
+        s.to_up(b);
+    }
     if s.clients.is_empty() {
         s.idle_since = Some(Instant::now());
     }
@@ -513,7 +544,7 @@ fn status_json(s: &State) -> Value {
         .collect();
     clients.sort_by_key(|c| c["id"].as_u64());
     json!({
-        "key": s.key, "cmd": s.cmd, "pid": std::process::id(), "rss_kb": util::rss_kb(std::process::id() as i32),
+        "key": s.key, "cmd": util::redact(&s.cmd), "pid": std::process::id(), "rss_kb": util::rss_kb(std::process::id() as i32),
         "child_pid": s.child_pid, "child_tree": tree, "child_rss_kb": child_rss,
         "uptime_s": s.started.elapsed().as_secs(), "idle_timeout_s": s.idle_timeout,
         "idle_for_s": s.idle_since.map(|t| t.elapsed().as_secs()),
@@ -571,7 +602,9 @@ fn client_thread(stream: UnixStream) {
 }
 
 fn reap_child(grace: Duration) {
-    let Some(mut child) = CHILD.lock().unwrap().take() else { return };
+    // Held until the child is gone, so a second caller cannot exit the process early.
+    let mut guard = CHILD.lock().unwrap();
+    let Some(mut child) = guard.take() else { return };
     let pgid = child.id() as i32;
     let wait = |child: &mut Child, d: Duration| -> bool {
         let end = Instant::now() + d;
@@ -658,12 +691,12 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => {
-            log!("cannot start {:?}: {e}", cmd);
+            log!("cannot start {:?}: {e}", util::redact(cmd));
             let _ = fs::remove_file(&sock);
             return 1;
         }
     };
-    log!("started {:?} as pid {} (socket {})", cmd, child.id(), sock.display());
+    log!("started {:?} as pid {} (socket {})", util::redact(cmd), child.id(), sock.display());
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let child_pid = child.id() as i32;
@@ -701,6 +734,7 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
         init: Init::None,
         initialized_sent: false,
         idle_since: Some(Instant::now()),
+        max_queue: std::env::var("MCP_SHARE_MAX_QUEUE").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_QUEUE),
         forwarded: 0,
         init_cache_hits: 0,
     }));
@@ -727,6 +761,12 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
 
     util::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(500));
+        // A grandchild can keep stdout open after the server dies, so also watch the process.
+        let dead = CHILD.try_lock().is_ok_and(|mut g| g.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))));
+        if dead {
+            std::thread::sleep(Duration::from_millis(300)); // let its last replies drain
+            upstream_died();
+        }
         let idle_out = {
             let mut s = st();
             if s.exiting {
@@ -737,7 +777,13 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
                 log!("roots/list fan-out timed out; answering with partial union");
                 s.finish_fan(fan);
             }
-            s.clients.is_empty() && s.idle_since.map(|t| t.elapsed().as_secs() >= s.idle_timeout).unwrap_or(false)
+            let out = s.clients.is_empty() && s.idle_since.map(|t| t.elapsed().as_secs() >= s.idle_timeout).unwrap_or(false);
+            if out {
+                // Same lock as the check, so a client cannot register in between.
+                s.exiting = true;
+                s.remove_sock_if_ours();
+            }
+            out
         };
         if idle_out {
             shutdown("idle timeout", 0);

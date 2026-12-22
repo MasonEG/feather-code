@@ -9,7 +9,22 @@ use fltk::{
 use serde_json::Value;
 
 use crate::markdown::*;
-use std::collections::HashMap;
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+/// Shortest time between redraws of a streaming block.
+const FRAME: Duration = Duration::from_millis(40);
+// Memory limits per tab; the agent's own saved history keeps everything.
+const MAX_TEXT: usize = 512 * 1024;
+const MAX_CHILD_TEXT: usize = 16 * 1024;
+const MAX_CHILDREN: usize = 200;
+const CUT_NOTE: &str = "… earlier text is not shown here; the agent's saved history has it";
 
 pub enum ClickAction {
     None,
@@ -22,6 +37,13 @@ pub struct Transcript {
     styles: TextBuffer,
     chat: Conversation,
     dirty: Option<usize>,
+    /// Whether the view was at the end the last time it was on screen.
+    follow: Rc<Cell<bool>>,
+    /// The buffer's length, shared with the draw callback. Asking the display for
+    /// its buffer there would leak a handle on every frame.
+    length: Rc<Cell<i32>>,
+    rendered: Option<Instant>,
+    cost: Duration,
 }
 
 impl Transcript {
@@ -36,12 +58,21 @@ impl Transcript {
         display.wrap_mode(WrapMode::AtBounds, 0);
         display.set_scrollbar_size(11);
         display.show_cursor(false);
+        let follow = Rc::new(Cell::new(true));
+        let length = Rc::new(Cell::new(0));
+        let (seen, end) = (follow.clone(), length.clone());
+        // Drawn only while visible, including after every scroll.
+        display.draw(move |d| seen.set(at_end(d, end.get())));
         Self {
             display,
             buffer,
             styles,
             chat: Conversation::default(),
             dirty: None,
+            follow,
+            length,
+            rendered: None,
+            cost: Duration::ZERO,
         }
     }
 
@@ -61,7 +92,7 @@ impl Transcript {
     }
 
     pub fn truncate_blocks(&mut self, keep: usize) {
-        self.flush();
+        self.flush_now();
         if keep >= self.chat.blocks.len() {
             return;
         }
@@ -78,6 +109,7 @@ impl Transcript {
             self.styles.remove(start_pos, end_pos);
             self.buffer.remove(start_pos, end_pos);
         }
+        self.length.set(self.buffer.length());
     }
 
     pub fn export_blocks_summary(&self, max_chars: usize) -> String {
@@ -97,38 +129,57 @@ impl Transcript {
     }
 
     pub fn following(&self) -> bool {
-        let end = self.buffer.length();
-        end == 0 || !self.display.visible_r() || self.display.position_to_xy(end) != (0, 0)
+        if self.display.visible_r() {
+            self.follow
+                .set(at_end(&self.display, self.buffer.length()));
+        }
+        self.follow.get()
     }
 
     pub fn scroll_to_end(&mut self) {
+        self.follow.set(true);
         self.display.set_insert_position(self.buffer.length());
         self.display.show_insert_position();
     }
 
+    /// Same as `find_next`.
     pub fn find(&mut self, query: &str) {
+        self.find_next(query);
+    }
+
+    /// Selects the next match after the selection, wrapping around.
+    pub fn find_next(&mut self, query: &str) {
+        self.select_match(query, false);
+    }
+
+    /// Selects the match before the selection, wrapping around.
+    pub fn find_prev(&mut self, query: &str) {
+        self.select_match(query, true);
+    }
+
+    fn select_match(&mut self, query: &str, backward: bool) {
         if query.is_empty() {
             self.buffer.unselect();
             return;
         }
-        self.flush();
+        self.flush_now();
         // Expand matching details only, so the search result can be selected.
-        let needle = query.to_lowercase();
         for i in 0..self.chat.blocks.len() {
             let b = &mut self.chat.blocks[i];
-            if b.folded == Some(true) && b.raw.to_lowercase().contains(&needle) {
+            if b.folded == Some(true) && b.contains(query) {
                 b.folded = Some(false);
                 self.render(i);
             }
         }
-        let start = self.buffer.selection_position().map_or(0, |(_, end)| end);
-        let found = self
-            .buffer
-            .search_forward(start, query, false)
-            .or_else(|| self.buffer.search_forward(0, query, false));
-        if let Some(pos) = found {
-            self.buffer.select(pos, pos + query.len() as i32);
-            self.display.set_insert_position(pos);
+        let selected = self.buffer.selection_position();
+        let from = match selected {
+            Some((start, end)) => (if backward { start } else { end }) as usize,
+            None if backward => self.buffer.length() as usize,
+            None => 0,
+        };
+        if let Some(m) = search(&self.buffer.text(), query, from, backward) {
+            self.buffer.select(m.start as i32, m.end as i32);
+            self.display.set_insert_position(m.start as i32);
             self.display.show_insert_position();
         } else {
             self.buffer.unselect();
@@ -139,15 +190,7 @@ impl Transcript {
         let blocks = &mut self.chat.blocks;
         let start = if i == 0 { 0 } else { blocks[i - 1].end };
         let end = blocks[i].end;
-        let mut rich = blocks[i].render();
-        let gap = if i == 0 { "" } else { "\n\n" };
-        if !gap.is_empty() {
-            rich.text.insert_str(0, gap);
-            rich.styles.insert_str(0, "AA");
-        }
-        if rich.text.contains('\0') {
-            rich.text = rich.text.replace('\0', "?");
-        }
+        let rich = blocks[i].compose(i == 0);
         blocks[i].hits = rich.hits;
         let diff = rich.text.len() as i32 - (end - start);
         for block in &mut blocks[i..] {
@@ -156,36 +199,48 @@ impl Transcript {
         debug_assert_eq!(rich.text.len(), rich.styles.len());
         self.styles.replace(start, end, &rich.styles);
         self.buffer.replace(start, end, &rich.text);
+        self.length.set(self.buffer.length());
     }
 
+    /// Draws streamed text, at a limited rate: every redraw re-parses the whole block.
+    /// The caller's event loop retries, so nothing stays pending.
     pub fn flush(&mut self) {
+        if due(self.rendered.map(|t| t.elapsed()), self.cost) {
+            self.flush_now();
+        }
+    }
+
+    fn flush_now(&mut self) {
         if let Some(i) = self.dirty.take() {
+            let started = Instant::now();
             let follow = self.following() && !self.buffer.selected();
             self.render(i);
             if follow {
                 self.scroll_to_end();
             }
+            self.cost = started.elapsed();
+            self.rendered = Some(Instant::now());
         }
     }
 
     pub fn push(&mut self, ev: &Value) {
         let delta = ev["kind"] == "delta";
         if !delta {
-            self.flush();
+            self.flush_now();
         }
         let len = self.chat.blocks.len();
         let Some(i) = self.chat.update(ev) else {
             return;
         };
         if self.dirty.is_some_and(|j| j != i) {
-            self.flush();
+            self.flush_now();
         }
         if i == len {
             self.chat.blocks[i].end = self.buffer.length();
         }
         self.dirty = Some(i);
         if !delta {
-            self.flush();
+            self.flush_now();
         }
     }
 
@@ -201,17 +256,10 @@ impl Transcript {
     }
 
     pub fn click(&mut self, pos: i32, cwd: &str) -> Result<ClickAction, String> {
-        let blocks = &mut self.chat.blocks;
-        let i = blocks.partition_point(|b| b.end <= pos);
-        if i >= blocks.len() {
-            return Ok(ClickAction::None);
-        }
-        let start = if i == 0 { 0 } else { blocks[i - 1].end + 2 };
-        let relative = (pos - start) as usize;
-        let Some((_, hit)) = blocks[i].hits.iter().find(|(r, _)| r.contains(&relative)) else {
+        let Some((i, start, hit)) = hit_at(&self.chat.blocks, pos) else {
             return Ok(ClickAction::None);
         };
-        let hit = hit.clone();
+        let blocks = &mut self.chat.blocks;
         match hit {
             Hit::Fold => {
                 let mut load_lane = None;
@@ -327,8 +375,62 @@ pub fn not_an_option(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+fn at_end(display: &TextDisplay, end: i32) -> bool {
+    end == 0 || display.position_to_xy(end) != (0, 0)
+}
+
+fn due(since: Option<Duration>, cost: Duration) -> bool {
+    // Slow blocks are redrawn less often.
+    since.is_none_or(|s| s >= (cost * 4).clamp(FRAME, Duration::from_millis(500)))
+}
+
+/// The block, its buffer offset and the action under a buffer position.
+fn hit_at(blocks: &[Block], pos: i32) -> Option<(usize, i32, Hit)> {
+    let i = blocks.partition_point(|b| b.end <= pos);
+    let block = blocks.get(i)?;
+    let start = if i == 0 { 0 } else { blocks[i - 1].end + 2 };
+    let relative = usize::try_from(pos - start).ok()?;
+    let (_, hit) = block.hits.iter().find(|(r, _)| r.contains(&relative))?;
+    Some((i, start, hit.clone()))
+}
+
+/// Case-insensitive search by whole characters, so a match never splits one even when
+/// the other case has a different length in UTF-8. Wraps around.
+fn search(text: &str, query: &str, from: usize, backward: bool) -> Option<Range<usize>> {
+    fn fold(c: char) -> char {
+        c.to_lowercase().next().unwrap_or(c)
+    }
+    let needle: Vec<char> = query.chars().map(fold).collect();
+    if needle.is_empty() {
+        return None;
+    }
+    let at = |(start, _): (usize, char)| {
+        let mut chars = text[start..].chars();
+        let mut end = start;
+        for &wanted in &needle {
+            let c = chars.next().filter(|&c| fold(c) == wanted)?;
+            end += c.len_utf8();
+        }
+        Some(start..end)
+    };
+    let starts = || text.char_indices();
+    if backward {
+        let before = starts().rev().filter(|&(i, _)| i < from);
+        before
+            .filter_map(at)
+            .next()
+            .or_else(|| starts().rev().find_map(at))
+    } else {
+        let after = starts().skip_while(|&(i, _)| i < from);
+        after.filter_map(at).next().or_else(|| starts().find_map(at))
+    }
+}
+
 fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
     use std::path::Path;
+    if url.starts_with('-') {
+        return Err(format!("Not opening {url}: it looks like a command option."));
+    }
     if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
         if fltk::dialog::choice2_default(
             &crate::theme::safe_dialog_text(&format!("Open this link?\n{url}")),
@@ -375,9 +477,84 @@ fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
     crate::sys::reveal(&path)
 }
 
+/// Removes terminal escape sequences and lets `\r` overwrite the line, as progress
+/// bars expect.
+fn clean(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\x1b', '\r']) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let (mut line, mut returned) = (0, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next_if(|&c| c != '\n') {
+                Some('[') => {
+                    while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
+                    chars.next_if(|c| ('@'..='~').contains(c));
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next_if(|&c| c != '\n') {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            chars.next_if_eq(&'\\');
+                            break;
+                        }
+                    }
+                }
+                Some(' '..='/') => {
+                    chars.next_if(|c| ('0'..='~').contains(c));
+                }
+                _ => {}
+            },
+            '\r' => returned = true,
+            '\n' => {
+                out.push(c);
+                (line, returned) = (out.len(), false);
+            }
+            c => {
+                if returned {
+                    out.truncate(line);
+                    returned = false;
+                }
+                out.push(c);
+            }
+        }
+    }
+    out.into()
+}
+
+fn preview(text: &str) -> Cow<'_, str> {
+    match clean(text) {
+        Cow::Borrowed(t) => shorten(t),
+        Cow::Owned(t) => shorten(&t).into_owned().into(),
+    }
+}
+
+/// Drops the start of an oversized text, keeping code fences paired.
+fn trim_front(text: &mut String, max: usize) -> bool {
+    if text.len() <= max {
+        return false;
+    }
+    // Cut well below the limit so a stream is not trimmed on every delta.
+    let mut from = text.ceil_char_boundary(text.len() - max / 4 * 3);
+    if let Some(n) = text[from..].find('\n').filter(|&n| n < max / 4) {
+        from += n + 1;
+    }
+    let fences = text[..from]
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    text.replace_range(..from, if fences % 2 == 1 { "```\n" } else { "" });
+    text.shrink_to(max);
+    true
+}
+
 // Tool output can include entire source trees. Keep both ends of long results
 // so errors at the bottom survive without retaining megabytes in every tab.
-fn preview(text: &str) -> std::borrow::Cow<'_, str> {
+fn shorten(text: &str) -> Cow<'_, str> {
     if text.len() <= 8192 {
         return text.into();
     }
@@ -402,11 +579,78 @@ struct Block {
     lane_children: Vec<Block>,
     lane_streams: HashMap<String, usize>,
     lane_tool_map: HashMap<String, usize>,
+    /// Children dropped from the front; the maps above count them.
+    lane_dropped: usize,
+    /// The start of `raw` was dropped to save memory.
+    cut: bool,
     end: i32,
-    hits: Vec<(std::ops::Range<usize>, Hit)>,
+    hits: Vec<(Range<usize>, Hit)>,
 }
 
 impl Block {
+    fn append(&mut self, text: &str, max: usize) {
+        self.raw.push_str(text);
+        self.cut |= trim_front(&mut self.raw, max);
+    }
+
+    fn contains(&self, query: &str) -> bool {
+        let found = |text: &str| search(text, query, 0, false).is_some();
+        found(&self.raw)
+            || self
+                .lane_children
+                .iter()
+                .any(|c| found(&c.name) || found(&c.raw) || c.images.iter().any(|i| found(i)))
+    }
+
+    /// What goes into the buffer: the rendered block and the gap before it.
+    fn compose(&self, first: bool) -> Rich {
+        let mut rich = self.render();
+        if !first {
+            // Actions stay relative to the text after the gap.
+            rich.text.insert_str(0, "\n\n");
+            rich.styles.insert_str(0, "AA");
+        }
+        if rich.text.contains('\0') {
+            rich.text = rich.text.replace('\0', "?");
+        }
+        rich
+    }
+
+    fn export(&self, out: &mut String) {
+        out.push_str(&self.name);
+        if !self.name.is_empty() && !self.raw.is_empty() {
+            out.push('\n');
+        }
+        if self.cut {
+            out.push_str(CUT_NOTE);
+            out.push('\n');
+        }
+        out.push_str(&self.raw);
+        if self.lane_dropped > 0 {
+            out.push_str(&format!("\n  │ {}", dropped_note(self.lane_dropped)));
+        }
+        for child in &self.lane_children {
+            out.push_str("\n  │ ");
+            out.push_str(&child.name);
+            if child.cut {
+                out.push_str("\n  │   ");
+                out.push_str(CUT_NOTE);
+            }
+            for line in child.raw.lines() {
+                out.push_str("\n  │   ");
+                out.push_str(line);
+            }
+            for image in &child.images {
+                out.push_str("\n  │   Image · ");
+                out.push_str(image);
+            }
+        }
+        for image in &self.images {
+            out.push_str("\nImage · ");
+            out.push_str(image);
+        }
+    }
+
     fn render(&self) -> Rich {
         let mut r = Rich::default();
         if let Some(closed) = self.folded {
@@ -431,6 +675,10 @@ impl Block {
             if !self.name.is_empty() {
                 r.push("\n", BODY);
             }
+            if self.cut {
+                r.push(CUT_NOTE, DIM);
+                r.push("\n", BODY);
+            }
             if self.markdown {
                 r.markdown(&self.raw);
             } else {
@@ -445,10 +693,18 @@ impl Block {
             }
         }
         if !self.lane_children.is_empty() && self.folded != Some(true) {
+            if self.lane_dropped > 0 {
+                r.push("\n  │ ", DIM);
+                r.push(&dropped_note(self.lane_dropped), DIM);
+            }
             for child in &self.lane_children {
                 r.push("\n  │ ", DIM);
                 if !child.name.is_empty() {
                     r.push(&child.name, child.style);
+                }
+                if child.cut {
+                    r.push("\n  │   ", DIM);
+                    r.push(CUT_NOTE, DIM);
                 }
                 if !child.raw.is_empty() {
                     for line in child.raw.lines() {
@@ -497,10 +753,10 @@ impl Block {
                 let key = field("key");
                 let idx = if !key.is_empty() {
                     if let Some(&i) = self.lane_streams.get(key) {
-                        i
+                        i - self.lane_dropped
                     } else {
                         let i = self.lane_children.len();
-                        self.lane_streams.insert(key.into(), i);
+                        self.lane_streams.insert(key.into(), self.lane_dropped + i);
                         let is_think = field("block") == "thinking";
                         self.lane_children.push(Block {
                             name: if is_think { "Thinking".into() } else { "Subagent".into() },
@@ -521,8 +777,9 @@ impl Block {
                 let c = &mut self.lane_children[idx];
                 if kind == "block" {
                     c.raw.clear();
+                    c.cut = false;
                 }
-                c.raw.push_str(text);
+                c.append(text, MAX_CHILD_TEXT);
             }
             "tool" => {
                 self.lane_tools += 1;
@@ -548,7 +805,7 @@ impl Block {
                 .unwrap_or(&raw);
                 let idx = self.lane_children.len();
                 if !id.is_empty() {
-                    self.lane_tool_map.insert(id.into(), idx);
+                    self.lane_tool_map.insert(id.into(), self.lane_dropped + idx);
                 }
                 self.lane_children.push(Block {
                     name: format!("{name}  {}", summary(arg)),
@@ -560,7 +817,7 @@ impl Block {
             "tool_result" => {
                 let content = value_text(&ev["content"]);
                 if let Some(idx) = self.lane_tool_map.remove(id) {
-                    let c = &mut self.lane_children[idx];
+                    let c = &mut self.lane_children[idx - self.lane_dropped];
                     c.style = if failed { ERROR } else { GOOD };
                     c.name = format!("{}  {}", if failed { "Failed ·" } else { "✓" }, c.name);
                     if failed && !content.is_empty() {
@@ -577,7 +834,20 @@ impl Block {
             }
             _ => {}
         }
+        if self.lane_children.len() > MAX_CHILDREN {
+            // A chunk at a time, so the indices are not rebuilt on every event.
+            let n = MAX_CHILDREN / 4;
+            self.lane_children.drain(..n);
+            self.lane_dropped += n;
+            let first = self.lane_dropped;
+            self.lane_streams.retain(|_, i| *i >= first);
+            self.lane_tool_map.retain(|_, i| *i >= first);
+        }
     }
+}
+
+fn dropped_note(n: usize) -> String {
+    format!("… {n} earlier steps are not shown here; the agent's saved history has them")
 }
 
 #[derive(Default)]
@@ -675,15 +945,7 @@ impl Conversation {
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
-            out.push_str(&b.name);
-            if !b.name.is_empty() && !b.raw.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&b.raw);
-            for image in &b.images {
-                out.push_str("\nImage · ");
-                out.push_str(image);
-            }
+            b.export(&mut out);
         }
         out
     }
@@ -727,8 +989,9 @@ impl Conversation {
                     let block = &mut self.blocks[i];
                     if kind == "block" {
                         block.raw.clear();
+                        block.cut = false;
                     }
-                    block.raw.push_str(text);
+                    block.append(text, MAX_TEXT);
                     return Some(i);
                 }
                 if field("block") == "thinking" {
@@ -743,7 +1006,7 @@ impl Conversation {
                     b.style = HEADING;
                     b.markdown = true;
                 }
-                b.raw = text.into();
+                b.append(text, MAX_TEXT);
             }
             "tool" | "permission" => {
                 let raw_name = ev["name"]
@@ -927,7 +1190,7 @@ impl Conversation {
                     b.name.push_str(&format!(" · {}", field("stop_reason")));
                 }
                 if failed {
-                    b.raw = text.into();
+                    b.raw = clean(text).into_owned();
                 }
             }
             "stderr" | "error" | "note" => {
@@ -939,7 +1202,7 @@ impl Conversation {
                     return None;
                 }
                 b.style = if kind == "note" { DIM } else { ERROR };
-                b.raw = text.into();
+                b.raw = clean(text).into_owned();
             }
             _ => return None,
         }
@@ -1050,5 +1313,139 @@ mod tests {
         assert_eq!(t_buf.text(), r0.text);
         assert_eq!(t_sty.text(), r0.styles);
         assert_eq!(t_buf.length(), t_sty.length());
+    }
+
+    /// Lays blocks out as `render` does, without a display.
+    fn layout(c: &mut Conversation) -> String {
+        let mut buffer = String::new();
+        for (i, block) in c.blocks.iter_mut().enumerate() {
+            let rich = block.compose(i == 0);
+            assert_eq!(rich.text.len(), rich.styles.len());
+            buffer.push_str(&rich.text);
+            block.hits = rich.hits;
+            block.end = buffer.len() as i32;
+        }
+        buffer
+    }
+
+    #[test]
+    fn click_and_copy_offsets_across_blocks_with_wide_text() {
+        let mut c = Conversation::default();
+        c.update(&json!({"kind":"user","text":"こんにちは 🐈"}));
+        c.update(&json!({"kind":"block","key":"a","text":"漢字 [リンク](https://one.test) 🎉\n\n```\necho 'é🐈'\n```"}));
+        c.update(&json!({"kind":"block","key":"b","text":"```\n二番目\n```\n\n🦀 https://two.test/_next/x"}));
+        let buffer = layout(&mut c);
+        let at = |needle: &str, nth: usize| buffer.match_indices(needle).nth(nth).unwrap().0 as i32;
+        let link = |pos| match hit_at(&c.blocks, pos) {
+            Some((_, _, Hit::Link(url))) => url,
+            _ => panic!("no link at {pos}"),
+        };
+        assert_eq!(link(at("リンク", 0)), "https://one.test");
+        assert_eq!(link(at("https://two", 0)), "https://two.test/_next/x");
+        for (nth, code) in [(0, "echo 'é🐈'"), (1, "二番目")] {
+            let Some((_, start, Hit::Copy(r))) = hit_at(&c.blocks, at("Copy code", nth)) else {
+                panic!("no copy button")
+            };
+            assert_eq!(&buffer[start as usize..][r], code);
+        }
+        // The gap between blocks has no action.
+        assert!(hit_at(&c.blocks, c.blocks[0].end).is_none());
+        assert!(hit_at(&c.blocks, buffer.len() as i32).is_none());
+    }
+
+    #[test]
+    fn search_wraps_both_ways_and_keeps_characters_whole() {
+        // Kelvin (3 bytes) folds to "k" (1 byte), "İ" (2) to "i".
+        let text = "\u{212A}a İ ka KA";
+        let all: Vec<_> = ["\u{212A}a", "ka", "KA"]
+            .iter()
+            .map(|m| {
+                let start = text.find(m).unwrap();
+                start..start + m.len()
+            })
+            .collect();
+        let mut from = 0;
+        for want in [&all[0], &all[1], &all[2], &all[0]] {
+            let m = search(text, "kA", from, false).unwrap();
+            assert_eq!(&m, want);
+            from = m.end;
+        }
+        let mut from = text.len();
+        for want in [&all[2], &all[1], &all[0], &all[2]] {
+            let m = search(text, "ka", from, true).unwrap();
+            assert_eq!(&m, want);
+            from = m.start;
+        }
+        assert_eq!(&text[search(text, "i", 0, false).unwrap()], "İ");
+        assert_eq!(search(text, "zz", 0, true), None);
+        assert_eq!(search(text, "", 0, false), None);
+    }
+
+    #[test]
+    fn export_and_find_include_subagent_work() {
+        let mut c = Conversation::default();
+        c.update(&json!({"kind":"tool","id":"a","name":"Task","input":{"prompt":"look"}}));
+        c.update(&json!({"kind":"block","parent":"a","key":"k","text":"first\nNeedle"}));
+        assert!(c.export().contains("  │   first\n  │   Needle"));
+        assert!(c.blocks[0].contains("needle"));
+    }
+
+    #[test]
+    fn terminal_codes_and_progress_lines_are_cleaned() {
+        let raw = "\x1b[1;32mok\x1b[0m \x1b]8;;http://x\x07link\x1b]8;;\x1b\\\x1b(B\r\n 10%\r 55%\r100%\r\ndone\r";
+        assert_eq!(clean(raw), "ok link\n100%\ndone");
+        assert_eq!(clean("a\x1b]0;unterminated\nb"), "a\nb");
+        let mut c = Conversation::default();
+        c.update(&json!({"kind":"tool_result","id":"1","content":"\x1b[31mred\x1b[m"}));
+        assert_eq!(c.blocks[0].raw, "red");
+    }
+
+    #[test]
+    fn long_replies_and_busy_subagents_stay_bounded() {
+        let mut c = Conversation::default();
+        let line = format!("{}\n", "é".repeat(500));
+        c.update(&json!({"kind":"delta","key":"k","text":"```\n"}));
+        for _ in 0..1200 {
+            c.update(&json!({"kind":"delta","key":"k","text":line}));
+        }
+        c.update(&json!({"kind":"delta","key":"k","text":"END"}));
+        let b = &c.blocks[0];
+        assert!(b.cut && b.raw.len() <= MAX_TEXT && b.raw.ends_with("END"));
+        // The dropped opening fence is restored.
+        assert!(b.raw.starts_with("```\né"));
+        assert!(c.export().contains(CUT_NOTE));
+
+        c.update(&json!({"kind":"tool","id":"a","name":"Agent","input":{}}));
+        for i in 0..MAX_CHILDREN * 2 {
+            let id = i.to_string();
+            c.update(&json!({"kind":"tool","parent":"a","id":id,"name":"Read","input":{}}));
+        }
+        let last = (MAX_CHILDREN * 2 - 1).to_string();
+        c.update(&json!({"kind":"tool_result","parent":"a","id":last,"content":""}));
+        c.update(&json!({"kind":"tool_result","parent":"a","id":"0","content":""}));
+        let lane = &c.blocks[1];
+        assert!(lane.lane_children.len() <= MAX_CHILDREN);
+        assert_eq!(lane.lane_dropped + lane.lane_children.len(), MAX_CHILDREN * 2);
+        assert_eq!(lane.lane_children.last().unwrap().style, GOOD);
+        assert!(c.export().contains("earlier steps"));
+    }
+
+    #[test]
+    fn streaming_redraws_are_limited() {
+        let ms = Duration::from_millis;
+        assert!(due(None, ms(0)));
+        assert!(!due(Some(ms(10)), ms(0)));
+        assert!(due(Some(ms(40)), ms(0)));
+        assert!(!due(Some(ms(40)), ms(50)));
+        assert!(due(Some(ms(500)), ms(900)));
+    }
+
+    #[test]
+    fn option_like_targets_are_refused() {
+        assert!(open_target("-psn", "/", &[]).unwrap_err().contains("option"));
+        assert_eq!(
+            not_an_option(std::path::Path::new("-a.png")),
+            std::path::Path::new("./-a.png")
+        );
     }
 }

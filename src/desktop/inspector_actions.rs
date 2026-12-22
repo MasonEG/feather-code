@@ -413,18 +413,23 @@ impl Desktop {
                 }
             }
             InspectorCommand::CommitChanges(msg) => {
+                let tab_id = self.tabs[self.active].id;
                 let cwd = self.tabs[self.active].session.cwd.clone();
-                let summary = git_ops::git_commit(Path::new(&cwd), &msg)?;
-                self.ui.inspector.set_commit_message("");
-                self.ensure_tab_log(self.active);
-                if let Some(log) = &mut self.tabs[self.active].log {
-                    log.push(&json!({
-                        "kind": "note",
-                        "text": format!("Committed: {summary}"),
-                    }));
+                // Enter in the message field gets here too while a commit runs.
+                if !self.ui.inspector.begin_commit(&cwd) {
+                    return Ok(());
                 }
-                self.schedule_changes_refresh(self.active, true);
-                self.drain_changes_due();
+                let tx = self.tx;
+                // Commit hooks can take minutes.
+                std::thread::spawn(move || {
+                    let result = git_ops::git_commit(Path::new(&cwd), &msg);
+                    tx.send(Action::Committed {
+                        tab_id,
+                        cwd,
+                        message: msg,
+                        result,
+                    });
+                });
             }
             InspectorCommand::RewindCheckpoint(turn_index) => {
                 self.rewind_tab_to_turn(self.active, turn_index)?;
@@ -496,6 +501,31 @@ impl Desktop {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn committed(
+        &mut self,
+        tab_id: usize,
+        cwd: &str,
+        message: &str,
+        result: Result<String, String>,
+    ) -> Result<(), String> {
+        self.ui.inspector.end_commit(cwd, message, result.is_ok());
+        // Hooks may have changed files even when they refused the commit.
+        if let Some(i) = self.tabs.iter().position(|t| t.id == tab_id) {
+            if let Ok(summary) = &result {
+                self.ensure_tab_log(i);
+                self.tabs[i].show(&json!({
+                    "kind": "note",
+                    "text": format!("Committed: {summary}"),
+                }));
+            }
+            self.schedule_changes_refresh(i, true);
+            self.drain_changes_due();
+        }
+        result
+            .map(|_| ())
+            .map_err(|e| format!("Nothing was committed in {cwd}. Your message was kept.\n\n{e}"))
     }
 }
 

@@ -90,6 +90,8 @@ struct SharedState {
     selected_change_key: Option<(PathBuf, String)>,
     last_diff_text: String,
     commit_drafts: Drafts<String>,
+    /// Folders where a commit is running.
+    committing: std::collections::HashSet<String>,
 }
 
 impl Default for SharedState {
@@ -145,6 +147,7 @@ impl Default for SharedState {
             selected_change_key: None,
             last_diff_text: String::new(),
             commit_drafts: Drafts::new(),
+            committing: Default::default(),
         }
     }
 }

@@ -244,6 +244,12 @@ impl Desktop {
                 self.refresh();
                 return Ok(());
             }
+            Action::Committed {
+                tab_id,
+                cwd,
+                message,
+                result,
+            } => return self.committed(tab_id, &cwd, &message, result),
             Action::InspectorCmd(cmd) => return self.inspector_command(cmd),
             _ => {}
         }

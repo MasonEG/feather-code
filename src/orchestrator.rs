@@ -3,7 +3,7 @@
 //! limit & depth enforcement, `Backend` spawning, `SubagentStart`/`SubagentStop` hook
 //! dispatch, `AgentDef` attachment, and `git worktree` isolation.
 
-use crate::agents::{to_claude_agents_json, AgentDef};
+use crate::agents::{claude_agents_arg, AgentDef};
 use crate::backends::acp::Acp;
 use crate::backends::claude::Claude;
 use crate::backends::codex::Codex;
@@ -969,71 +969,6 @@ pub fn spawn_real_backend(opts: &StartOpts, emit: Emit) -> Result<Arc<dyn Backen
     }
 }
 
-/// Normalize a permission/approval/sandbox mode string for `target_backend`.
-///
-/// If `raw_mode` is already valid for `target_backend`, it is returned verbatim.
-/// Otherwise equivalent semantics are mapped across `claude`, `codex`, `gemini`, and `acp`/`antigravity`.
-pub fn normalize_permission_mode(target_backend: &str, raw_mode: &str) -> String {
-    let raw = raw_mode.trim();
-    let backend = target_backend.trim().to_ascii_lowercase();
-
-    let backend_default = || -> String {
-        match backend.as_str() {
-            "codex" => "workspace-write".to_string(),
-            "gemini" => "auto_edit".to_string(),
-            _ => "default".to_string(),
-        }
-    };
-
-    if raw.is_empty() || raw.eq_ignore_ascii_case("inherit") {
-        return backend_default();
-    }
-
-    let already_valid = match backend.as_str() {
-        "claude" => matches!(
-            raw,
-            "default" | "acceptEdits" | "auto" | "plan" | "bypassPermissions" | "dontAsk"
-        ),
-        "codex" => matches!(raw, "read-only" | "workspace-write" | "danger-full-access"),
-        "gemini" => matches!(raw, "default" | "auto_edit" | "yolo" | "plan"),
-        "acp" | "antigravity" => matches!(raw, "default" | "accept-edits" | "auto" | "plan"),
-        _ => false,
-    };
-    if already_valid {
-        return raw.to_string();
-    }
-
-    match raw.to_ascii_lowercase().as_str() {
-        "plan" | "read-only" | "readonly" => match backend.as_str() {
-            "codex" => "read-only".to_string(),
-            _ => "plan".to_string(),
-        },
-        "acceptedits" | "accept-edits" | "accept_edits" | "auto_edit" | "autoedit"
-        | "workspace-write" | "auto" => match backend.as_str() {
-            "codex" => "workspace-write".to_string(),
-            "claude" => "acceptEdits".to_string(),
-            "gemini" => "auto_edit".to_string(),
-            "acp" | "antigravity" => "accept-edits".to_string(),
-            _ => "acceptEdits".to_string(),
-        },
-        "bypasspermissions" | "bypass" | "yolo" | "danger-full-access" | "full-access" => {
-            match backend.as_str() {
-                "codex" => "danger-full-access".to_string(),
-                "claude" => "bypassPermissions".to_string(),
-                "gemini" => "yolo".to_string(),
-                "acp" | "antigravity" => "auto".to_string(),
-                _ => "bypassPermissions".to_string(),
-            }
-        }
-        "default" | "ask" | "dontask" | "dont_ask" => match backend.as_str() {
-            "codex" => "workspace-write".to_string(),
-            "gemini" => "default".to_string(),
-            _ => "default".to_string(),
-        },
-        _ => backend_default(),
-    }
-}
-
 /// How much a mode lets an agent do without asking, comparable across backends.
 fn permission_rank(backend: &str, mode: &str) -> Option<u8> {
     Some(match mode {
@@ -1069,23 +1004,6 @@ fn cap_permission_mode(backend: &str, mode: String, caller_backend: &str, caller
 /// Whether a backend reports what a turn cost in USD. For the others a USD budget cap cannot be enforced.
 pub fn reports_cost(backend: &str) -> bool {
     backend == "claude"
-}
-
-/// Removes MCP config files, which hold tokens, left in `dir` by app processes that no longer run.
-fn sweep_mcp_configs(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let pid = name
-            .strip_prefix("mcp.generated.p")
-            .and_then(|r| r.split_once('-'))
-            .and_then(|(pid, _)| pid.parse::<u32>().ok());
-        if pid.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
 }
 
 fn format_slot_summary(schema: &MultiAgentSchema) -> String {
@@ -1340,7 +1258,7 @@ impl Orchestrator {
             .unwrap_or_else(|| Arc::new(spawn_real_backend));
 
         if !opts.parent_ctx.config_dir.as_os_str().is_empty() {
-            sweep_mcp_configs(&opts.parent_ctx.config_dir);
+            crate::mcp::remove_stale(&opts.parent_ctx.config_dir);
         }
 
         let inner = Arc::new(OrchestratorInner {
@@ -2255,7 +2173,8 @@ impl OrchestratorInner {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or(parent_ctx.mode.as_str());
-        let permission_mode = normalize_permission_mode(&backend, raw_mode);
+        let permission_mode =
+            crate::orchestrator_schema::resolve_permission_mode(&backend, raw_mode, &parent_ctx.mode);
         let permission_mode = if parent_id.is_some() {
             cap_permission_mode(&backend, permission_mode, &parent_ctx.backend, &parent_ctx.mode)
         } else {
@@ -2361,9 +2280,8 @@ impl OrchestratorInner {
         // Attach AgentDef + all discovered agents for Claude, or prompt instructions for non-Claude
         if backend == "claude" {
             let all_agents = registry.all_agents(&session_ctx.cwd);
-            if let Some(json_str) = to_claude_agents_json(&all_agents) {
-                start_opts.agents_json = json_str;
-            }
+            let selected = agent_def.as_ref().map(|a| a.qualified_name.as_str()).unwrap_or("");
+            start_opts.agents_json = claude_agents_arg(&all_agents, selected).0.unwrap_or_default();
             if let Some(def) = &agent_def {
                 let qname = if def.qualified_name.is_empty() {
                     def.name.clone()
@@ -3921,7 +3839,8 @@ mod tests {
         assert!(path.contains(&format!("mcp.generated.p{}-t", std::process::id())));
         orch.shutdown();
         assert!(!Path::new(&path).exists());
-        assert!(cfg.join("mcp.generated.json").exists());
+        // Older versions shared this one name; nothing uses it any more, and it may hold secrets.
+        assert!(!cfg.join("mcp.generated.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4385,6 +4304,7 @@ mod tests {
                     backend: "claude".into(),
                     cwd: dir.to_string_lossy().into(),
                     trusted_project: true,
+                    cfg: crate::trust::trusting(&dir),
                     config_dir: dir.join("cfg"),
                     ..Default::default()
                 },
@@ -4470,6 +4390,7 @@ mod tests {
                 model: "claude-sonnet-4-6".into(),
                 mode: "plan".into(),
                 cwd: dir.to_string_lossy().into(),
+                cfg: crate::trust::trusting(&dir),
                 config_dir: dir.join("cfg"),
                 ..Default::default()
             },
@@ -4526,16 +4447,16 @@ mod tests {
         assert!(!sent[0].contains("<agent_instructions"));
         assert!(sent[1].contains("<agent_instructions name=\"auditor\">\nAlways verify invariants.\n</agent_instructions>"));
 
-        // Direct unit coverage for normalize_permission_mode
-        assert_eq!(normalize_permission_mode("codex", "plan"), "read-only");
-        assert_eq!(normalize_permission_mode("codex", "acceptEdits"), "workspace-write");
-        assert_eq!(normalize_permission_mode("codex", "bypassPermissions"), "danger-full-access");
-        assert_eq!(normalize_permission_mode("claude", "workspace-write"), "acceptEdits");
-        assert_eq!(normalize_permission_mode("claude", "yolo"), "bypassPermissions");
-        assert_eq!(normalize_permission_mode("gemini", "acceptEdits"), "auto_edit");
-        assert_eq!(normalize_permission_mode("gemini", "danger-full-access"), "yolo");
-        assert_eq!(normalize_permission_mode("acp", "acceptEdits"), "accept-edits");
-        assert_eq!(normalize_permission_mode("acp", "yolo"), "auto");
+        use crate::orchestrator_schema::resolve_permission_mode;
+        assert_eq!(resolve_permission_mode("codex", "plan", ""), "read-only");
+        assert_eq!(resolve_permission_mode("codex", "acceptEdits", ""), "workspace-write");
+        assert_eq!(resolve_permission_mode("codex", "bypassPermissions", ""), "danger-full-access");
+        assert_eq!(resolve_permission_mode("claude", "workspace-write", ""), "acceptEdits");
+        assert_eq!(resolve_permission_mode("claude", "yolo", ""), "bypassPermissions");
+        assert_eq!(resolve_permission_mode("gemini", "acceptEdits", ""), "auto_edit");
+        assert_eq!(resolve_permission_mode("gemini", "danger-full-access", ""), "yolo");
+        assert_eq!(resolve_permission_mode("acp", "acceptEdits", ""), "accept-edits");
+        assert_eq!(resolve_permission_mode("acp", "yolo", ""), "auto");
 
         orch.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -5064,6 +4985,7 @@ mod tests {
             ParentContext {
                 backend: "claude".into(),
                 cwd: dir.to_string_lossy().into(),
+                cfg: crate::trust::trusting(&dir),
                 trusted_project: true,
                 config_dir: dir.join("cfg"),
                 ..Default::default()
@@ -5355,6 +5277,7 @@ mod tests {
             ParentContext {
                 backend: "claude".into(),
                 cwd: dir.to_string_lossy().into(),
+                cfg: crate::trust::trusting(&dir),
                 trusted_project: true,
                 config_dir: dir.join("cfg"),
                 ..Default::default()

@@ -38,16 +38,9 @@ fn native_for(cfg: &Value) -> Option<(String, Vec<Value>)> {
     Some((p, args.iter().map(|a| json!(a)).collect()))
 }
 
-/// Every server configured for Claude Code and feather-code plugins:
-/// `~/.claude.json`, enabled `.feather-code` plugins, and `~/.claude/plugins/synced`.
-/// Returns `{name: {source, config, local, native, plugin_id?}}`.
-pub fn scan() -> Value {
-    let reg = crate::plugins::PluginRegistry::discover("", &Value::Null);
-    scan_with_plugins(&reg)
-}
-
-/// Merge MCP servers from `~/.claude.json`, enabled plugins in `registry`, and
+/// Merge MCP servers from `~/.claude.json`, plugins in use in `registry`, and
 /// `~/.claude/plugins/synced` as fallback.
+/// Returns `{name: {source, config, local, native, plugin_id?}}`.
 pub fn scan_with_plugins(registry: &crate::plugins::PluginRegistry) -> Value {
     let h = home();
     let mut out = Map::new();
@@ -128,53 +121,57 @@ pub fn scan_with_plugins(registry: &crate::plugins::PluginRegistry) -> Value {
     Value::Object(out)
 }
 
-/// Combines enabled servers from `cfg["mcp"]` (when `cfg["mcp_enabled"] == true`)
-/// with enabled plugin `.mcp.json` servers, respecting per-server overrides in
-/// `cfg["mcp"][name]` (disabled/shared/native-swapped).
+fn mentions(v: &Value, what: &str) -> bool {
+    match v {
+        Value::String(s) => s.contains(what),
+        Value::Array(a) => a.iter().any(|v| mentions(v, what)),
+        Value::Object(o) => o.values().any(|v| mentions(v, what)),
+        _ => false,
+    }
+}
+
+/// Whether a saved entry is a plugin's server rather than one of the user's own. Entries saved before `plugin_id`
+/// was recorded are recognized by what they run.
+pub fn is_plugin_entry(registry: &crate::plugins::PluginRegistry, name: &str, entry: &Value) -> bool {
+    entry["plugin_id"].as_str().is_some()
+        || mentions(&entry["config"], &crate::plugins::user_plugins_dir().to_string_lossy())
+        || registry
+            .plugins
+            .iter()
+            .flat_map(|p| &p.mcp_servers)
+            .any(|s| s.name == name && s.config == entry["config"])
+}
+
+/// Combines the user's enabled servers from `cfg["mcp"]` (when `cfg["mcp_enabled"] == true`)
+/// with those of the plugins in use. For a plugin's server `cfg["mcp"][name]` only holds choices
+/// (disabled/shared/native); what runs always comes from the plugin itself, so a removed, disabled or
+/// updated plugin leaves nothing behind.
 pub fn merged_servers_for_session(registry: &crate::plugins::PluginRegistry, cfg: &Value) -> Value {
     let mut out = Map::new();
     let user_mcp = cfg.get("mcp").and_then(Value::as_object);
 
     if cfg["mcp_enabled"].as_bool() == Some(true) {
-        if let Some(m) = user_mcp {
-            for (name, entry) in m {
-                if entry["enabled"].as_bool() == Some(true) {
-                    out.insert(name.clone(), entry.clone());
-                }
+        for (name, entry) in user_mcp.into_iter().flatten() {
+            if entry["enabled"].as_bool() == Some(true) && !is_plugin_entry(registry, name, entry) {
+                out.insert(name.clone(), entry.clone());
             }
         }
     }
 
     for srv in registry.mcp_servers() {
-        if let Some(override_entry) = user_mcp.and_then(|m| m.get(&srv.name)) {
-            if override_entry["enabled"].as_bool() == Some(false) {
-                continue;
-            }
-            let effective_cfg = if override_entry.get("config").is_some_and(Value::is_object) {
-                override_entry["config"].clone()
-            } else {
-                srv.config.clone()
-            };
-            out.entry(srv.name.clone()).or_insert_with(|| {
-                json!({
-                    "enabled": true,
-                    "shared": override_entry["shared"].as_bool().unwrap_or(false),
-                    "native": override_entry["native"].as_bool().unwrap_or(false),
-                    "config": effective_cfg,
-                    "plugin_id": srv.plugin_id,
-                })
-            });
-        } else {
-            out.entry(srv.name.clone()).or_insert_with(|| {
-                json!({
-                    "enabled": true,
-                    "shared": false,
-                    "native": false,
-                    "config": srv.config.clone(),
-                    "plugin_id": srv.plugin_id,
-                })
-            });
+        let choice = user_mcp.and_then(|m| m.get(&srv.name)).unwrap_or(&Value::Null);
+        if choice["enabled"].as_bool() == Some(false) {
+            continue;
         }
+        out.entry(srv.name.clone()).or_insert_with(|| {
+            json!({
+                "enabled": true,
+                "shared": choice["shared"].as_bool().unwrap_or(false),
+                "native": choice["native"].as_bool().unwrap_or(false),
+                "config": srv.config.clone(),
+                "plugin_id": srv.plugin_id,
+            })
+        });
     }
 
     Value::Object(out)
@@ -292,9 +289,54 @@ pub fn orchestrator_mcp_entry(
     )
 }
 
-/// Writes a named `--mcp-config` file for Claude sessions from the UI's choices:
-/// servers = {name: {enabled, shared, config}}. Returns the file's path.
-pub fn write_named(servers: &Value, dir: &std::path::Path, filename: &str) -> Result<String, String> {
+const GENERATED: &str = "mcp.generated.";
+
+/// Writes the `--mcp-config` file of one Claude session, `mcp.generated.p<pid>-<key>.json`, and clears out what other
+/// runs of the app left behind. servers = {name: {enabled, shared, config}}. Returns the file's path; the session has
+/// to pass it to [`remove_generated`] when it ends, since it may hold secrets.
+pub fn write_generated(servers: &Value, dir: &std::path::Path, key: &str) -> Result<String, String> {
+    remove_stale(dir);
+    let key: String =
+        key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let own = format!("p{}-", std::process::id());
+    write_named(servers, dir, &format!("{GENERATED}{own}{}.json", key.strip_prefix(&own).unwrap_or(&key)))
+}
+
+/// Deletes a file made by [`write_generated`]; any other path is left alone.
+pub fn remove_generated(path: &str) {
+    let p = std::path::Path::new(path);
+    if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(GENERATED)) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Deletes files of app instances that are gone, and those of older versions, which had no pid in the name.
+pub fn remove_stale(dir: &std::path::Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(GENERATED).filter(|r| r.contains("json")) else {
+            continue;
+        };
+        let pid = rest.strip_prefix('p').and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok());
+        if !pid.is_some_and(|p| std::path::Path::new("/proc").join(p.to_string()).exists()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Writes a file that only the user can read, replacing any old one in one step.
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(data)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Writes a named `--mcp-config` file. Returns the file's path.
+fn write_named(servers: &Value, dir: &std::path::Path, filename: &str) -> Result<String, String> {
     if filename.is_empty()
         || filename.contains('/')
         || filename.contains('\\')
@@ -315,14 +357,8 @@ pub fn write_named(servers: &Value, dir: &std::path::Path, filename: &str) -> Re
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let p = dir.join(filename);
     let data = serde_json::to_string_pretty(&json!({"mcpServers": out})).map_err(|e| e.to_string())?;
-    crate::sys::write_atomic(&p, data.as_bytes())?;
+    write_private(&p, data.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
     Ok(p.to_string_lossy().into())
-}
-
-/// Writes the --mcp-config file for Claude sessions from the UI's choices:
-/// servers = {name: {enabled, shared, config}}. Returns the file's path.
-pub fn write(servers: &Value, dir: &std::path::Path) -> Result<String, String> {
-    write_named(servers, dir, "mcp.generated.json")
 }
 
 #[cfg(test)]
@@ -380,10 +416,55 @@ mod tests {
             "sub-9"
         );
 
-        let default_path = write(&servers, &dir).unwrap();
-        assert!(default_path.ends_with("mcp.generated.json"));
+        let there = |p: &str| std::path::Path::new(p).exists();
+        let own = write_generated(&servers, &dir, "tab/4").unwrap();
+        assert!(own.ends_with(&format!("mcp.generated.p{}-tab_4.json", std::process::id())));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&own).unwrap().permissions().mode() & 0o777, 0o600);
+        // Old-style names and files of dead instances go; this instance's and unrelated files stay.
+        let old = ["mcp.generated.json", "mcp.generated.p999999999-tab-1.json"];
+        for f in old.iter().chain(&["config.json"]) {
+            std::fs::write(dir.join(f), "{}").unwrap();
+        }
+        let sub = write_generated(&servers, &dir, &format!("p{}-t4-sub-1", std::process::id())).unwrap();
+        assert!(sub.ends_with(&format!("mcp.generated.p{}-t4-sub-1.json", std::process::id())));
+        assert!(old.iter().all(|f| !dir.join(f).exists()));
+        assert!(there(&own) && !there(&named_path));
+        remove_generated(&own);
+        remove_generated(dir.join("config.json").to_str().unwrap());
+        assert!(!there(&own) && dir.join("config.json").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_entries_do_not_outlive_their_plugin() {
+        use crate::plugins::{Plugin, PluginMcpServer, PluginRegistry};
+        let reg = |enabled: bool, cmd: &str| {
+            let srv = PluginMcpServer {
+                plugin_id: "p".into(),
+                name: "srv".into(),
+                config: json!({"command": cmd}),
+                ..Default::default()
+            };
+            let p = Plugin { id: "p".into(), enabled, mcp_servers: vec![srv], ..Default::default() };
+            PluginRegistry { plugins: vec![p], ..Default::default() }
+        };
+        let cfg = json!({"mcp_enabled": true, "mcp": {
+            "srv": {"enabled": true, "shared": true, "plugin_id": "p", "config": {"command": "old"}},
+            "mine": {"enabled": true, "config": {"command": "mine"}},
+        }});
+        let live = merged_servers_for_session(&reg(true, "new"), &cfg);
+        assert_eq!(live["srv"]["config"]["command"], "new");
+        assert_eq!(live["srv"]["shared"], true);
+        for r in [reg(false, "new"), PluginRegistry::default()] {
+            let m = merged_servers_for_session(&r, &cfg);
+            assert!(m.get("srv").is_none() && m.get("mine").is_some());
+        }
+        // Saved before plugin_id was recorded.
+        let mut old = cfg.clone();
+        old["mcp"]["srv"].as_object_mut().unwrap().remove("plugin_id");
+        assert!(merged_servers_for_session(&reg(false, "old"), &old).get("srv").is_none());
     }
 
     #[test]

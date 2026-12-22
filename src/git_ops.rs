@@ -1082,10 +1082,7 @@ pub fn discover_active_context_with_home(
     }
 
     // 3. Enabled plugin skills, commands, and agents (reading only existing PluginRegistry fields).
-    for plugin in &registry.plugins {
-        if !plugin.enabled {
-            continue;
-        }
+    for plugin in registry.enabled_plugins() {
         let scope = format!("plugin:{}", plugin.id);
         for skill in &plugin.skills {
             let path = if skill.path.as_os_str().is_empty() {
@@ -1495,6 +1492,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         };
 
         let claude_entries = discover_active_context_with_home(

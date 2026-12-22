@@ -536,7 +536,7 @@ impl Selector {
     }
 }
 
-pub fn settings(cfg: &mut Value) -> bool {
+pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     forget_catalog();
     let theme = Theme::from_config(cfg);
     let mut win = Window::new(0, 0, 424, 514, "Settings").center_screen();
@@ -676,7 +676,7 @@ pub fn settings(cfg: &mut Value) -> bool {
     }
     app::delete_widget(win);
     if open_mcp.get() {
-        return mcp_settings(cfg);
+        return mcp_settings(cfg, cwd);
     }
     if open_conn.get() {
         return crate::connections::dialog(cfg);
@@ -685,9 +685,10 @@ pub fn settings(cfg: &mut Value) -> bool {
 }
 
 /// Per-server MCP configuration dialog (enable/disable, share via mcp-share, or use native binary).
-pub fn mcp_settings(cfg: &mut Value) -> bool {
+pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
     let theme = Theme::from_config(cfg);
-    let scanned = crate::mcp::scan();
+    let registry = crate::plugins::PluginRegistry::discover(cwd, cfg);
+    let scanned = crate::mcp::scan_with_plugins(&registry);
     let share_avail = crate::mcp::mcp_share_path().is_some();
     let saved = cfg["mcp"].as_object().cloned().unwrap_or_default();
 
@@ -695,9 +696,15 @@ pub fn mcp_settings(cfg: &mut Value) -> bool {
         .as_object()
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
-    for k in saved.keys() {
+    // Choices for a plugin that is not in use here are kept, but there is nothing to show or start.
+    let mut unseen = serde_json::Map::new();
+    for (k, v) in &saved {
         if !names.contains(k) {
-            names.push(k.clone());
+            if crate::mcp::is_plugin_entry(&registry, k, v) {
+                unseen.insert(k.clone(), v.clone());
+            } else {
+                names.push(k.clone());
+            }
         }
     }
     names.sort();
@@ -738,6 +745,7 @@ pub fn mcp_settings(cfg: &mut Value) -> bool {
     struct ServerRow {
         name: String,
         config: Value,
+        plugin_id: Value,
         en: CheckButton,
         shared: Option<CheckButton>,
         native: Option<CheckButton>,
@@ -820,6 +828,7 @@ pub fn mcp_settings(cfg: &mut Value) -> bool {
             rows.push(ServerRow {
                 name: name.clone(),
                 config,
+                plugin_id: info.map_or(Value::Null, |v| v["plugin_id"].clone()),
                 en,
                 shared,
                 native,
@@ -849,7 +858,7 @@ pub fn mcp_settings(cfg: &mut Value) -> bool {
     if accepted.get() {
         cfg["mcp_enabled"] = Value::Bool(enabled.value());
         cfg["mcp_strict"] = Value::Bool(strict.value());
-        let mut map = serde_json::Map::new();
+        let mut map = unseen;
         for row in rows {
             map.insert(
                 row.name,
@@ -858,6 +867,7 @@ pub fn mcp_settings(cfg: &mut Value) -> bool {
                     "shared": row.shared.as_ref().is_some_and(|c| c.value()),
                     "native": row.native.as_ref().is_some_and(|c| c.value()),
                     "config": row.config,
+                    "plugin_id": row.plugin_id,
                 }),
             );
         }

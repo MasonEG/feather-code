@@ -32,6 +32,7 @@ mod sys;
 mod theme;
 mod thumbs;
 mod transcript;
+mod trust;
 mod ui;
 mod worktrees;
 
@@ -391,9 +392,8 @@ impl InspectorScan {
     fn read(cwd: &str, backend: &str, cfg: &Value) -> Self {
         let reg = plugins::PluginRegistry::discover(cwd, cfg);
         let enabled: Vec<String> = reg
-            .plugins
+            .enabled_plugins()
             .iter()
-            .filter(|p| p.enabled)
             .map(|p| p.id.clone())
             .collect();
         Self {
@@ -668,8 +668,13 @@ impl Desktop {
                 orchestrator_schema::default_same_model(),
             ),
         };
+        // Keep the choice of a schema that only waits for the user's trust; the default stands in until then.
+        let session = &self.tabs[tab_idx].session;
+        let waiting = orchestrator_schema::is_untrusted_schema(&session.schema, &session.cwd, &self.cfg);
         let tab = &mut self.tabs[tab_idx];
-        tab.session.schema = schema_slug.clone();
+        if !waiting {
+            tab.session.schema = schema_slug.clone();
+        }
         if let Some(orch) = &tab.session.orchestrator {
             orch.update_parent_context(parent_ctx);
             orch.update_schema(schema_slug, loaded_schema);
@@ -804,9 +809,18 @@ impl Desktop {
         let tab = &self.tabs[self.active];
         let cwd = tab.session.cwd.clone();
         let active_slug = tab.session.schema.clone();
-        if let Some(chosen) =
-            orchestrator_ui::dialog_with_cfg(&self.cfg, &cwd, &active_slug, &config_dir())
-        {
+        let was_empty = trust::is_empty(&cwd);
+        let chosen = orchestrator_ui::dialog_with_cfg(&self.cfg, &cwd, &active_slug, &config_dir());
+        // Schemas the user just saved to the project need no question.
+        if trust::absorb_own_edits(&mut self.cfg, &cwd, was_empty) {
+            if let Err(e) = self.persist() {
+                self.push_tab_error(self.active, &e);
+            }
+        }
+        if let Some(chosen) = chosen {
+            if orchestrator_schema::is_untrusted_schema(&chosen, &cwd, &self.cfg) {
+                self.ask_project_trust(&cwd, true);
+            }
             self.select_schema(&chosen);
         } else {
             self.select_schema(&active_slug);
@@ -1554,6 +1568,19 @@ impl Desktop {
         Ok(())
     }
 
+    /// Asks about project content that is not trusted yet; `again` also asks if the user declined it before.
+    fn ask_project_trust(&mut self, cwd: &str, again: bool) {
+        if again {
+            self.declined_hook_projects.remove(cwd);
+        }
+        if plugins_ui::ask_project_trust(cwd, &mut self.cfg, &mut self.declined_hook_projects) {
+            self.inspector_scan = None;
+            if let Err(e) = self.persist() {
+                self.push_tab_error(self.active, &e);
+            }
+        }
+    }
+
     fn dispatch_prompt_to_targets(&mut self, target_indices: &[usize]) -> Result<(), String> {
         if target_indices.is_empty() {
             return Ok(());
@@ -1570,18 +1597,7 @@ impl Desktop {
                 return Err("Transcript is still loading".into());
             }
             let cwd = self.tabs[active_idx].session.cwd.clone();
-            if !self.declined_hook_projects.contains(&cwd)
-                && !plugins::is_project_trusted(&self.cfg, &cwd)
-            {
-                let reg = plugins::PluginRegistry::discover(&cwd, &self.cfg);
-                if reg.has_enabled_project_hooks() {
-                    if plugins_ui::prompt_trust_project(&cwd, &mut self.cfg) {
-                        let _ = self.persist();
-                    } else {
-                        self.declined_hook_projects.insert(cwd);
-                    }
-                }
-            }
+            self.ask_project_trust(&cwd, false);
             self.ensure_orchestrator(active_idx);
             self.ensure_tab_log(active_idx);
             let tab = &mut self.tabs[active_idx];
@@ -1618,18 +1634,8 @@ impl Desktop {
                 continue;
             }
             let cwd = self.tabs[idx].session.cwd.clone();
-            if checked_cwds.insert(cwd.clone())
-                && !self.declined_hook_projects.contains(&cwd)
-                && !plugins::is_project_trusted(&self.cfg, &cwd)
-            {
-                let reg = plugins::PluginRegistry::discover(&cwd, &self.cfg);
-                if reg.has_enabled_project_hooks() {
-                    if plugins_ui::prompt_trust_project(&cwd, &mut self.cfg) {
-                        let _ = self.persist();
-                    } else {
-                        self.declined_hook_projects.insert(cwd);
-                    }
-                }
+            if checked_cwds.insert(cwd.clone()) {
+                self.ask_project_trust(&cwd, false);
             }
             self.ensure_orchestrator(idx);
             self.ensure_tab_log(idx);
@@ -3117,10 +3123,17 @@ impl Desktop {
                     self.persist()?;
                     self.ui.load(&self.tabs[self.active], &self.cfg);
                     self.ensure_orchestrator(self.active);
+                    for i in 0..self.tabs.len() {
+                        self.tabs[i].session.refresh_plugins(&self.cfg);
+                        if self.tabs[i].session.orchestrator.is_some() {
+                            self.ensure_orchestrator(i);
+                        }
+                    }
                 }
             }
             Action::McpSettings => {
-                if theme::mcp_settings(&mut self.cfg) {
+                let cwd = self.tabs[self.active].session.cwd.clone();
+                if theme::mcp_settings(&mut self.cfg, &cwd) {
                     self.persist()?;
                     self.ensure_orchestrator(self.active);
                 }
@@ -3151,7 +3164,8 @@ impl Desktop {
             Action::Settings | Action::ToggleTheme | Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
                 match a {
                     Action::Settings => {
-                        if !theme::settings(&mut self.cfg) {
+                        let cwd = self.tabs[self.active].session.cwd.clone();
+                        if !theme::settings(&mut self.cfg, &cwd) {
                             return Ok(());
                         }
                     }
@@ -3964,7 +3978,7 @@ mod tests {
         )
         .unwrap();
 
-        let enabled_cfg = json!({});
+        let enabled_cfg = trust::trusting(&proj);
         assert!(orchestrator_schema::load_schema_with_cfg(
             "custom-team",
             &proj.to_string_lossy(),
@@ -3980,7 +3994,7 @@ mod tests {
         .iter()
         .any(|s| s.slug == "custom-team"));
 
-        let mut disabled_cfg = json!({});
+        let mut disabled_cfg = enabled_cfg.clone();
         plugins::set_plugin_enabled(&mut disabled_cfg, "myplug", false);
         assert!(orchestrator_schema::load_schema_with_cfg(
             "custom-team",

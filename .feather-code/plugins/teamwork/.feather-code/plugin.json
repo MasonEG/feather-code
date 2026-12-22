@@ -1,0 +1,12 @@
+{
+  "name": "teamwork",
+  "version": "1.0.0",
+  "description": "Structured multi-agent engineering workflow with interactive user interviews, worktree-isolated parallel implementers, independent code review, and adversarial challenge.",
+  "author": "feather-code",
+  "license": "MIT",
+  "skills": "skills",
+  "commands": "commands",
+  "agents": "agents",
+  "hooks": "hooks/hooks.json",
+  "schemas": "schemas"
+}

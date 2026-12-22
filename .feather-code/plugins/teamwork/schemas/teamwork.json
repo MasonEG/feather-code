@@ -1,0 +1,68 @@
+{
+  "name": "Teamwork",
+  "description": "Structured multi-agent engineering team: interviewer clarifies requirements, isolated implementers work in parallel git worktrees, and reviewer + challenger verify correctness.",
+  "orchestrator_instructions": "Coordinate the Teamwork workflow using the four specialized slots:\n1. Use `ask_user_interview` (MCP tool `mcp__feather-orchestrator__ask_user_interview`) or `--orch-ctl interview` (CLI fallback) — or spawn `interviewer` — whenever requirements, tradeoffs, or scope boundaries are ambiguous. Never use built-in CLI question prompts that bypass the native interview UI.\n2. Decompose non-trivial tasks into independent milestones with disjoint file ownership and clear interface contracts.\n3. Spawn `implementer` workers (each isolated in its own git worktree) in parallel for independent milestones.\n4. After implementation, spawn `reviewer` and `challenger` to audit correctness, edge cases, security, and test coverage before finalizing.",
+  "max_depth": 2,
+  "concurrent_cap_enabled": true,
+  "concurrent_cap": 6,
+  "session_limit": 16,
+  "permission_mode": "inherit",
+  "workers": [
+    {
+      "id": "interviewer",
+      "label": "Interviewer",
+      "inherit_parent": true,
+      "backend": "",
+      "model": "",
+      "effort": "",
+      "purpose": "Inspect the codebase and conduct structured interactive user interviews via ask_user_interview / --orch-ctl interview to clarify ambiguous requirements.",
+      "session_limit": null,
+      "concurrent_limit": null,
+      "permission_mode": "inherit",
+      "worktree_isolation": false,
+      "agent_def": "teamwork:interviewer"
+    },
+    {
+      "id": "implementer",
+      "label": "Implementer",
+      "inherit_parent": true,
+      "backend": "",
+      "model": "",
+      "effort": "",
+      "purpose": "Implement assigned milestones cleanly in an isolated git worktree with unit/integration tests and build verification.",
+      "session_limit": null,
+      "concurrent_limit": null,
+      "permission_mode": "inherit",
+      "worktree_isolation": true,
+      "agent_def": "teamwork:implementer"
+    },
+    {
+      "id": "reviewer",
+      "label": "Reviewer",
+      "inherit_parent": true,
+      "backend": "",
+      "model": "",
+      "effort": "",
+      "purpose": "Independently review code changes against requirements, invariants, error handling, and repository conventions.",
+      "session_limit": null,
+      "concurrent_limit": null,
+      "permission_mode": "inherit",
+      "worktree_isolation": false,
+      "agent_def": "teamwork:reviewer"
+    },
+    {
+      "id": "challenger",
+      "label": "Challenger",
+      "inherit_parent": true,
+      "backend": "",
+      "model": "",
+      "effort": "",
+      "purpose": "Adversarially probe implementations for regressions, boundary inputs, concurrency/lifecycle bugs, security flaws, and test gaps.",
+      "session_limit": null,
+      "concurrent_limit": null,
+      "permission_mode": "inherit",
+      "worktree_isolation": false,
+      "agent_def": "teamwork:challenger"
+    }
+  ]
+}

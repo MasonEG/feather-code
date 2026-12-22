@@ -144,6 +144,9 @@ const DRAIN_MAX: Duration = Duration::from_secs(3);
 /// How long processes an exited agent left in its group have between SIGTERM and SIGKILL.
 const SWEEP_AFTER: Duration = Duration::from_millis(500);
 
+/// Most groups remembered per tab after their turn ended; past this the oldest is stopped.
+const MAX_LEFTOVERS: usize = 32;
+
 /// Every process group we started that still exists, so quitting can wait for all of them, subagents included.
 static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
 
@@ -174,12 +177,12 @@ impl Group {
     }
 
     /// Ends what the exited leader left behind in its group.
-    fn sweep(&self) {
+    fn sweep(&self, patience: Duration) {
         if !group_has_others(self.pid) {
             return;
         }
         self.signal(SIGTERM);
-        let end = Instant::now() + SWEEP_AFTER;
+        let end = Instant::now() + patience;
         while group_has_others(self.pid) {
             if Instant::now() >= end {
                 self.signal(SIGKILL);
@@ -189,14 +192,80 @@ impl Group {
         }
     }
 
-    fn reap(&self, child: &mut Child) -> Option<i32> {
+    fn reap(&self, child: &mut Child) {
         let mut live = self.live.lock().unwrap();
-        let code = child.wait().ok().and_then(|s| s.code());
+        let _ = child.wait();
         *live = false;
         self.gone.notify_all();
         drop(live);
         GROUPS.lock().unwrap().retain(|g| !std::ptr::eq(&**g, self));
-        code
+    }
+}
+
+/// Process groups that outlived their turn: a server the agent started must still be there in the next one. They
+/// end when the person stops the agent, or when this is dropped.
+///
+/// A group id cannot be reused while the group has members, but it can the moment the last one exits, which nobody
+/// tells us. So the exited leader is kept as a zombie for as long as its group is remembered: that holds the id, and
+/// signalling the group is safe at any time. Empty groups are dropped, and their leaders reaped, on the next turn.
+#[derive(Default)]
+pub struct Leftovers {
+    list: Mutex<Vec<(Arc<Group>, Child)>>,
+    closed: AtomicBool,
+}
+
+impl Leftovers {
+    fn keep(&self, group: Arc<Group>, child: Child) {
+        let mut list = self.list.lock().unwrap();
+        list.push((group, child));
+        self.prune(&mut list);
+        let extra = list.len().saturating_sub(MAX_LEFTOVERS);
+        end_groups(list.drain(..extra).collect());
+        // Under the lock that `stop` takes after setting `closed`, so no group slips past a stop.
+        if self.closed.load(Ordering::Acquire) {
+            end_groups(std::mem::take(&mut *list));
+        }
+    }
+
+    /// Forgets groups whose last member is gone.
+    fn prune(&self, list: &mut Vec<(Arc<Group>, Child)>) {
+        list.retain_mut(|(g, child)| {
+            let used = group_has_others(g.pid);
+            if !used {
+                g.reap(child);
+            }
+            used
+        });
+    }
+
+    /// Ends the remembered groups in the background; later turns may leave new ones.
+    pub fn sweep(&self) {
+        end_groups(std::mem::take(&mut *self.list.lock().unwrap()));
+    }
+
+    /// Like `sweep`, and also ends whatever the current turn still leaves.
+    pub fn stop(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.sweep();
+    }
+}
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn end_groups(groups: Vec<(Arc<Group>, Child)>) {
+    // Signalled before returning, so that quitting right after this has reached all of them.
+    for (g, _) in &groups {
+        g.signal(SIGTERM);
+    }
+    for (g, mut child) in groups {
+        std::thread::spawn(move || {
+            g.sweep(KILL_AFTER);
+            g.reap(&mut child);
+        });
     }
 }
 
@@ -242,14 +311,38 @@ pub struct Proc {
     queued: Arc<AtomicUsize>,
     write_error: Arc<Mutex<Option<String>>>,
     stopping: Arc<AtomicBool>,
+    /// Interrupted or stopped by the person: end the whole group at exit, whatever `Leftovers` says.
+    end_group: Arc<AtomicBool>,
 }
 
 impl Proc {
     /// Starts `cmd`; every stdout line goes to `on_line`, stderr lines become `stderr` events. `on_exit` runs once,
     /// after the last `on_line`, when the process itself is gone, even if a tool it started keeps stdout open.
+    /// What the process leaves running in its group is ended with it.
     pub fn spawn(
+        cmd: Command,
+        emit: Emit,
+        on_line: impl FnMut(&str) + Send + 'static,
+        on_exit: impl FnOnce(Option<i32>) + Send + 'static,
+    ) -> Result<Arc<Proc>, String> {
+        Self::spawn_with(cmd, emit, None, on_line, on_exit)
+    }
+
+    /// For agents that run one process per turn: what it leaves running goes to `leftovers` instead.
+    pub fn spawn_turn(
+        cmd: Command,
+        emit: Emit,
+        leftovers: &Arc<Leftovers>,
+        on_line: impl FnMut(&str) + Send + 'static,
+        on_exit: impl FnOnce(Option<i32>) + Send + 'static,
+    ) -> Result<Arc<Proc>, String> {
+        Self::spawn_with(cmd, emit, Some(leftovers.clone()), on_line, on_exit)
+    }
+
+    fn spawn_with(
         mut cmd: Command,
         emit: Emit,
+        leftovers: Option<Arc<Leftovers>>,
         mut on_line: impl FnMut(&str) + Send + 'static,
         on_exit: impl FnOnce(Option<i32>) + Send + 'static,
     ) -> Result<Arc<Proc>, String> {
@@ -275,7 +368,9 @@ impl Proc {
             queued: Default::default(),
             write_error: Default::default(),
             stopping: Default::default(),
+            end_group: Default::default(),
         });
+        let end_group = proc.end_group.clone();
 
         let (queued, write_error, stopping) = (proc.queued.clone(), proc.write_error.clone(), proc.stopping.clone());
         let (g2, e2) = (group.clone(), emit.clone());
@@ -333,6 +428,9 @@ impl Proc {
                     Ok(_) => {
                         let open = open2.lock().unwrap();
                         if !*open {
+                            // Keep the pipe open and empty, or a server left running dies of its next log line.
+                            drop(open);
+                            let _ = std::io::copy(&mut r, &mut std::io::sink());
                             break;
                         }
                         let s = String::from_utf8_lossy(&buf);
@@ -347,7 +445,7 @@ impl Proc {
         });
 
         std::thread::spawn(move || {
-            wait_exit_unreaped(pid);
+            let code = wait_exit_unreaped(pid);
             let end = Instant::now() + DRAIN_MAX;
             loop {
                 let seen = lines.load(Ordering::Acquire);
@@ -359,10 +457,16 @@ impl Proc {
                     break;
                 }
             }
-            group.sweep();
+            let leftovers = leftovers.filter(|_| !end_group.load(Ordering::Acquire) && group_has_others(pid));
+            if leftovers.is_none() {
+                group.sweep(SWEEP_AFTER);
+            }
             // Not `if let`: the lock must be released before on_exit runs. A panicked on_line only poisons it.
             *open.lock().unwrap_or_else(|e| e.into_inner()) = false;
-            let code = group.reap(&mut child);
+            match leftovers {
+                Some(l) => l.keep(group, child),
+                None => group.reap(&mut child),
+            }
             on_exit(code);
         });
         Ok(proc)
@@ -397,14 +501,17 @@ impl Proc {
         sent
     }
 
-    pub fn signal(&self, sig: i32) {
-        self.group.signal(sig);
+    /// SIGINT to the whole group; what survives it is ended once the agent has exited.
+    pub fn interrupt(&self) {
+        self.end_group.store(true, Ordering::Release);
+        self.group.signal(SIGINT);
     }
 
     /// Asks the whole group to end and kills it shortly after if it did not. Returns at once.
     pub fn kill(&self) {
+        self.end_group.store(true, Ordering::Release);
         // Signal first: a hung agent must be stoppable whatever state its input is in.
-        self.signal(SIGTERM);
+        self.group.signal(SIGTERM);
         self.input.lock().unwrap().take();
         if self.stopping.swap(true, Ordering::AcqRel) {
             return;
@@ -418,6 +525,7 @@ impl Proc {
     }
 }
 
+const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 
@@ -425,19 +533,37 @@ const SIGKILL: i32 = 9;
 extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
-    fn waitid(idtype: i32, id: u32, info: *mut u64, options: i32) -> i32;
+    fn waitid(idtype: i32, id: u32, info: *mut SigInfo, options: i32) -> i32;
 }
 
-/// Blocks until the child has exited but leaves it a zombie, so its pid and group id stay taken.
-fn wait_exit_unreaped(pid: u32) {
+/// siginfo_t as `waitid` fills it in; `rest` makes it at least as large as the real one (128 bytes).
+#[repr(C)]
+#[derive(Default)]
+struct SigInfo {
+    signo: i32,
+    errno: i32,
+    code: i32,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pad: i32,
+    pid: i32,
+    uid: u32,
+    status: i32,
+    rest: [u64; 16],
+}
+
+/// Blocks until the child has exited but leaves it a zombie, so its pid and group id stay taken. Returns its exit
+/// status, None if a signal ended it.
+fn wait_exit_unreaped(pid: u32) -> Option<i32> {
+    const CLD_EXITED: i32 = 1;
     const P_PID: i32 = 1;
     const WEXITED: i32 = 4;
     const WNOWAIT: i32 = if cfg!(target_os = "macos") { 0x20 } else { 0x0100_0000 };
-    let mut info = [0u64; 32]; // siginfo_t is 128 bytes; only its size and alignment matter here
+    let mut info = SigInfo::default();
     #[cfg(unix)]
-    while unsafe { waitid(P_PID, pid, info.as_mut_ptr(), WEXITED | WNOWAIT) } != 0
+    while unsafe { waitid(P_PID, pid, &mut info, WEXITED | WNOWAIT) } != 0
         && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
     {}
+    (info.code == CLD_EXITED).then_some(info.status)
 }
 
 /// Text of a tool result or content value, whichever shape it comes in.
@@ -744,5 +870,74 @@ mod tests {
             assert!(!*p.group.live.lock().unwrap());
             assert!(!GROUPS.lock().unwrap().iter().any(|g| g.pid == p.pid));
         }
+    }
+
+    /// One turn whose agent leaves a background process behind; returns that process's pid.
+    fn turn(left: &Arc<Leftovers>, background: &str) -> (Arc<Proc>, u32) {
+        let ev = Events::default();
+        let (e1, e2) = (ev.emit(), ev.emit());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("{background} & echo $!; exit 3")]);
+        let p = Proc::spawn_turn(
+            cmd,
+            ev.emit(),
+            left,
+            move |l| e1(json!({"kind": "line", "text": l})),
+            move |code| e2(json!({"kind": "exit", "code": code})),
+        )
+        .unwrap();
+        assert_eq!(ev.wait("exit", is("exit"))["code"], 3);
+        let pid = ev.all().iter().find_map(|v| v["text"].as_str()?.parse().ok()).unwrap();
+        (p, pid)
+    }
+
+    fn running(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.rsplit(')').next().unwrap().trim_start().starts_with(['Z', 'X']))
+    }
+
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_background_process_survives_its_turn_and_ends_on_stop() {
+        let left = Arc::new(Leftovers::default());
+        let (p1, sleeper) = turn(&left, "sleep 60");
+        // Writes to the turn's stdout all the time, as a server does with its log.
+        let (_, logger) = turn(&left, "while :; do echo log; sleep 0.05; done");
+        let (p3, brief) = turn(&left, "sleep 1");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(running(sleeper) && running(logger));
+        assert!(*p1.group.live.lock().unwrap(), "the group id must stay reserved");
+
+        // Empty groups are dropped at the next turn, and only then is the id given up.
+        eventually("sleep 1 did not end", || !running(brief));
+        let (_, last) = turn(&left, "sleep 60");
+        assert_eq!(left.list.lock().unwrap().len(), 3);
+        assert!(!*p3.group.live.lock().unwrap());
+
+        left.stop();
+        for pid in [sleeper, logger, last] {
+            eventually("still running after stop", || !running(pid));
+        }
+        eventually("group not reaped", || !*p1.group.live.lock().unwrap());
+        // A turn that ends after the stop leaves nothing either.
+        let (_, late) = turn(&left, "sleep 60");
+        eventually("left by a turn that ended after stop", || !running(late));
+    }
+
+    #[test]
+    fn remembered_groups_are_limited() {
+        let left = Arc::new(Leftovers::default());
+        let pids: Vec<u32> = (0..MAX_LEFTOVERS + 1).map(|_| turn(&left, "sleep 60 >/dev/null 2>&1").1).collect();
+        eventually("the oldest was not stopped", || !running(pids[0]));
+        assert!(pids[1..].iter().all(|p| running(*p)));
+        drop(left);
+        eventually("dropping did not stop them", || !pids.iter().any(|p| running(*p)));
     }
 }

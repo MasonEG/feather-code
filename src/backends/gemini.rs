@@ -1,7 +1,7 @@
 //! Google Gemini CLI, through `gemini --output-format stream-json`: one process per turn,
 //! continued with `--resume <session_id>`. Approval behavior is set by `--approval-mode`.
 
-use super::{extract_images, home, Attachment, Backend, Emit, Proc, StartOpts};
+use super::{extract_images, home, Attachment, Backend, Emit, Leftovers, Proc, StartOpts};
 use serde_json::{json, Value};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,8 @@ pub struct Gemini {
     prog: String,
     session_id: Arc<Mutex<String>>,
     cur: Arc<Mutex<Option<Arc<Proc>>>>,
+    /// Servers and the like that earlier turns left running.
+    leftovers: Arc<Leftovers>,
     turn: std::sync::atomic::AtomicU64,
     emit: Emit,
 }
@@ -59,6 +61,7 @@ impl Gemini {
             prog,
             session_id: Arc::new(Mutex::new(o.resume.clone())),
             cur: Arc::new(Mutex::new(None)),
+            leftovers: Default::default(),
             turn: Default::default(),
             emit,
         })
@@ -208,9 +211,10 @@ impl Backend for Gemini {
         let cur = self.cur.clone();
         let mut seg = 0;
         let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let proc = Proc::spawn(
+        let proc = Proc::spawn_turn(
             cmd,
             self.emit.clone(),
+            &self.leftovers,
             move |line| match serde_json::from_str::<Value>(line) {
                 Ok(v) => map(&v, &*e2, &sid_ref, &model, &cwd, turn, &mut seg),
                 Err(_) => e2(json!({"kind": "stderr", "text": line})),
@@ -247,8 +251,9 @@ impl Backend for Gemini {
 
     fn interrupt(&self) -> Result<(), String> {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
-            p.signal(2);
+            p.interrupt();
         }
+        self.leftovers.sweep();
         Ok(())
     }
 
@@ -256,6 +261,7 @@ impl Backend for Gemini {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
             p.kill();
         }
+        self.leftovers.stop();
     }
 
     fn pids(&self) -> Vec<u32> {

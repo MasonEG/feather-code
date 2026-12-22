@@ -256,6 +256,12 @@ impl Mapper {
                         "error": format!("feather-code does not handle {}", r["subtype"])}}));
                 }
             }
+            // Interrupted, or answered some other way (a hook, a classifier): stop asking the person.
+            "control_cancel_request" => {
+                if let Some(rid) = o["request_id"].as_str().filter(|r| self.pending.remove(*r).is_some()) {
+                    emit(json!({"kind": "permission_cancelled", "request_id": rid}));
+                }
+            }
             "control_response" => {
                 let r = &o["response"];
                 let rid = r["request_id"].as_str().unwrap_or("");
@@ -449,7 +455,8 @@ impl Backend for Claude {
     }
 
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String> {
-        let (input, suggestions) = self.mapper.lock().unwrap().pending.remove(request_id).unwrap_or_default();
+        let (input, suggestions) = self.mapper.lock().unwrap().pending.remove(request_id)
+            .ok_or("The agent is no longer waiting for this answer")?;
         let response = match decision {
             "allow" => json!({"behavior": "allow", "updatedInput": input}),
             "always" => {
@@ -487,5 +494,77 @@ impl Backend for Claude {
 
     fn pids(&self) -> Vec<u32> {
         vec![self.proc.pid]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(m: &mut Mapper, lines: &[Value], live: bool) -> (Vec<Value>, Vec<Value>) {
+        let out = std::cell::RefCell::new(Vec::new());
+        let replies = lines.iter().filter_map(|l| m.line(l, &|v| out.borrow_mut().push(v), live)).collect();
+        (out.into_inner(), replies)
+    }
+
+    #[test]
+    fn a_streamed_turn_becomes_deltas_tools_and_one_result() {
+        let (ev, _) = run(&mut Mapper { state: "running", ..Default::default() }, &[
+            json!({"type": "system", "subtype": "init", "session_id": "s1", "model": "sonnet", "cwd": "/w", "tools": ["a", "b"]}),
+            json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1"}}}),
+            json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "Hi"}}}),
+            // Repeats the streamed text, which must not show twice, and adds the tool.
+            json!({"type": "assistant", "message": {"id": "m1", "content": [
+                {"type": "text", "text": "Hi"}, {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "out"}], "is_error": true}]}}),
+            json!({"type": "result", "total_cost_usd": 0.5, "is_error": false, "usage": {"input_tokens": 3}}),
+            // The CLI reports the same state change again.
+            json!({"type": "system", "subtype": "session_state_changed", "state": "idle"}),
+        ], true);
+        let kinds: Vec<&str> = ev.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["init", "delta", "tool", "tool_result", "result", "state"]);
+        assert_eq!((&ev[0]["native_id"], &ev[0]["tools"]), (&json!("s1"), &json!(2)));
+        assert_eq!((&ev[1]["key"], &ev[1]["text"]), (&json!("m1:0"), &json!("Hi")));
+        assert_eq!((&ev[3]["content"], &ev[3]["is_error"]), (&json!("out"), &json!(true)));
+        assert_eq!(ev[4]["cost"], 0.5);
+        assert_eq!(ev[5]["state"], "idle");
+    }
+
+    #[test]
+    fn a_withdrawn_permission_request_is_dropped_once() {
+        let mut m = Mapper::default();
+        let ask = json!({"type": "control_request", "request_id": "r1",
+                         "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}});
+        let cancel = json!({"type": "control_cancel_request", "request_id": "r1"});
+        let (ev, replies) = run(&mut m, &[ask, cancel.clone(), cancel], true);
+        assert!(replies.is_empty());
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[0]["kind"], "permission");
+        assert_eq!(ev[1], json!({"kind": "permission_cancelled", "request_id": "r1"}));
+        assert!(m.pending.is_empty());
+    }
+
+    #[test]
+    fn control_requests_we_do_not_serve_get_an_error_and_old_clis_a_plain_initialize() {
+        let (ev, replies) = run(&mut Mapper::default(), &[
+            json!({"type": "control_request", "request_id": "h1", "request": {"subtype": "hook_callback"}}),
+            json!({"type": "control_response", "response": {"subtype": "error", "request_id": "fc-init", "error": "x"}}),
+        ], true);
+        assert!(ev.is_empty());
+        assert_eq!((&replies[0]["response"]["subtype"], &replies[0]["response"]["request_id"]), (&json!("error"), &json!("h1")));
+        assert_eq!(replies[1]["request"], json!({"subtype": "initialize"}));
+    }
+
+    #[test]
+    fn user_text_shows_in_replay_only_and_without_internal_lines() {
+        let lines = [
+            json!({"type": "user", "message": {"content": "hello"}}),
+            json!({"type": "user", "message": {"content": "<command-name>/x</command-name>"}}),
+            json!({"type": "user", "isMeta": true, "message": {"content": "meta"}}),
+        ];
+        assert_eq!(run(&mut Mapper::default(), &lines, false).0, [json!({"kind": "user", "text": "hello"})]);
+        assert!(run(&mut Mapper::default(), &lines, true).0.is_empty());
     }
 }

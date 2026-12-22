@@ -1,19 +1,104 @@
 //! Compact inline thumbnail & attachment chip strip above the composer.
 //! Decodes each attached image at thumbnail size (44×44) once and caches it.
-use crate::{backends::Attachment, paint, theme::Theme, Action, Sender};
+use crate::{backends::Attachment, paint, preview, theme::Theme, Action, Sender};
 use fltk::{
     app,
     draw::*,
     enums::{Align, Event, Font},
     frame::Frame,
-    image::SharedImage,
+    image::{BmpImage, GifImage, JpegImage, PngImage, RgbImage, RgbScaling},
     prelude::*,
 };
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, path::Path, rc::Rc};
 
 const THUMB_SIZE: i32 = 44;
 const CHIP_H: i32 = 46;
 const GAP: i32 = 6;
+const CACHE: usize = 24;
+
+/// A small private copy of an image; the full-size pixels are released.
+struct Thumb {
+    /// Display size.
+    w: i32,
+    h: i32,
+    /// Size of the pixels kept, twice the display size for sharp HiDPI drawing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pixels: (i32, i32),
+    draw: Box<dyn FnMut(i32, i32)>,
+}
+
+fn fit(w: i32, h: i32, max: i32) -> (i32, i32) {
+    let (w, h) = (w.max(1) as i64, h.max(1) as i64);
+    let long = w.max(h);
+    let max = (max as i64).min(long);
+    (
+        (w * max / long).max(1) as i32,
+        (h * max / long).max(1) as i32,
+    )
+}
+
+fn shrink<I: ImageExt + 'static>(full: I) -> Thumb {
+    let (pw, ph) = fit(full.data_w(), full.data_h(), THUMB_SIZE * 2);
+    let mut small = full.copy_sized(pw, ph);
+    drop(full);
+    let (w, h) = fit(pw, ph, THUMB_SIZE);
+    small.scale(w, h, false, true);
+    Thumb {
+        w,
+        h,
+        pixels: (small.data_w(), small.data_h()),
+        draw: Box::new(move |x, y| small.draw(x, y, w, h)),
+    }
+}
+
+/// Uses the format loaders directly: `SharedImage` would share pixels with the preview.
+fn load_thumb(path: &Path) -> Result<Thumb, &'static str> {
+    let kind = preview::check_image(path).map_err(|e| match e {
+        preview::Refused::TooLarge(..) => "Too large",
+        preview::Refused::Unreadable => "",
+    })?;
+    RgbImage::set_scaling_algorithm(RgbScaling::Bilinear);
+    match kind {
+        preview::Kind::Png => PngImage::load(path).map(shrink),
+        preview::Kind::Jpeg => JpegImage::load(path).map(shrink),
+        preview::Kind::Gif => GifImage::load(path).map(shrink),
+        preview::Kind::Bmp => BmpImage::load(path).map(shrink),
+    }
+    .map_err(|_| "")
+}
+
+/// Holds up to `CACHE` thumbnails (and failures), dropping the oldest unused one.
+struct Cache<T>(Vec<(String, T)>);
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> Cache<T> {
+    fn get_mut(&mut self, key: &str) -> Option<&mut T> {
+        self.0.iter_mut().find(|e| e.0 == key).map(|e| &mut e.1)
+    }
+
+    fn add(&mut self, key: &str, in_use: &[Attachment], load: impl FnOnce() -> T) {
+        if self.0.iter().any(|e| e.0 == key) {
+            return;
+        }
+        if self.0.len() >= CACHE {
+            // When every entry is attached, the rest show their names instead.
+            let Some(old) = self
+                .0
+                .iter()
+                .position(|e| !in_use.iter().any(|a| a.path == e.0))
+            else {
+                return;
+            };
+            self.0.remove(old);
+        }
+        self.0.push((key.into(), load()));
+    }
+}
 
 #[derive(Clone)]
 struct Item {
@@ -27,7 +112,7 @@ struct Item {
 #[derive(Default)]
 struct State {
     items: Vec<Item>,
-    cache: HashMap<String, SharedImage>,
+    cache: Cache<Result<Thumb, &'static str>>,
 }
 
 pub struct ThumbStrip {
@@ -86,17 +171,23 @@ impl ThumbStrip {
                     theme.radius,
                 );
                 if item.is_image {
-                    if let Some(img) = s.cache.get_mut(&item.path) {
-                        let iw = img.w().min(THUMB_SIZE);
-                        let ih = img.h().min(THUMB_SIZE);
-                        img.draw(x + (THUMB_SIZE - iw) / 2 + 1, y + (CHIP_H - ih) / 2, iw, ih);
+                    let entry = s.cache.get_mut(&item.path);
+                    if let Some(Ok(thumb)) = entry {
+                        (thumb.draw)(
+                            x + (THUMB_SIZE - thumb.w) / 2 + 1,
+                            y + (CHIP_H - thumb.h) / 2,
+                        );
                     } else {
+                        let why = match entry {
+                            Some(Err(why)) if !why.is_empty() => *why,
+                            _ => &item.name,
+                        };
                         set_font(Font::Helvetica, theme.size - 2);
                         paint::label(
-                            &paint::truncate(&item.name, item.w - 22),
-                            x + 6,
+                            &paint::truncate(why, item.w - 8),
+                            x + 4,
                             y,
-                            item.w - 22,
+                            item.w - 8,
                             CHIP_H,
                             theme.color("dim"),
                             Align::Left,
@@ -139,14 +230,9 @@ impl ThumbStrip {
                 a.mime.as_str(),
                 "image/png" | "image/jpeg" | "image/gif" | "image/bmp"
             );
-            if is_image && !s.cache.contains_key(&a.path) {
-                if s.cache.len() >= 24 {
-                    s.cache.clear();
-                }
-                if let Ok(mut img) = SharedImage::load(&a.path) {
-                    img.scale(THUMB_SIZE, THUMB_SIZE, true, true);
-                    s.cache.insert(a.path.clone(), img);
-                }
+            if is_image {
+                s.cache
+                    .add(&a.path, atts, || load_thumb(Path::new(&a.path)));
             }
             let w = if is_image {
                 THUMB_SIZE + 18
@@ -164,7 +250,58 @@ impl ThumbStrip {
         }
         // Evict cached thumbnails no longer attached to keep memory low.
         if atts.is_empty() {
-            s.cache.clear();
+            s.cache.0.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bmp(w: i32, h: i32) -> Vec<u8> {
+        let row = (w as usize * 3 + 3) / 4 * 4;
+        let size = 54 + row * h as usize;
+        let mut b = vec![0x55; size];
+        b[..54].fill(0);
+        b[..2].copy_from_slice(b"BM");
+        b[2..6].copy_from_slice(&(size as u32).to_le_bytes());
+        b[10] = 54;
+        b[14] = 40;
+        b[18..22].copy_from_slice(&w.to_le_bytes());
+        b[22..26].copy_from_slice(&h.to_le_bytes());
+        b[26] = 1;
+        b[28] = 24;
+        b
+    }
+
+    #[test]
+    fn keeps_only_small_pixels() {
+        let path = std::env::temp_dir().join(format!("fc-thumb-{}.bmp", std::process::id()));
+        std::fs::write(&path, bmp(600, 300)).unwrap();
+        let thumb = load_thumb(&path).unwrap();
+        assert_eq!((thumb.w, thumb.h), (44, 22));
+        assert_eq!(thumb.pixels, (88, 44));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn evicts_one_unused_entry_at_a_time() {
+        let att = |path: &str| Attachment {
+            path: path.into(),
+            name: path.into(),
+            mime: "image/png".into(),
+        };
+        let mut cache = Cache::default();
+        for i in 0..CACHE {
+            cache.add(&i.to_string(), &[], || i);
+        }
+        cache.add("new", &[att("0")], || 99);
+        assert_eq!(cache.0.len(), CACHE);
+        assert!(cache.get_mut("0").is_some() && cache.get_mut("new").is_some());
+        assert!(cache.get_mut("1").is_none() && cache.get_mut("2").is_some());
+        let all: Vec<_> = cache.0.iter().map(|e| att(&e.0)).collect();
+        cache.add("extra", &all, || 1);
+        assert!(cache.get_mut("extra").is_none());
     }
 }

@@ -318,6 +318,15 @@ pub fn style_table(theme: &Theme) -> Vec<StyleTableEntryExt> {
     ]
 }
 
+/// Keeps a path from being read as a command-line option.
+pub fn not_an_option(path: &std::path::Path) -> std::path::PathBuf {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        std::path::Path::new(".").join(path)
+    } else {
+        path.into()
+    }
+}
+
 fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
     use std::path::Path;
     if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {

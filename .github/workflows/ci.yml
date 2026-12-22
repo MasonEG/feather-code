@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: feather-code
+            dir: .
+          - name: mcp-share
+            dir: mcp/mcp-share
+          - name: pdf-mcp
+            dir: mcp/pdf-mcp
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config python3 curl ca-certificates \
+            libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev \
+            libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev libdecor-0-dev
+
+      - name: Ensure CMake 3.28 or newer
+        # fltk-sys/cfltk requires cmake_minimum_required(3.28). Use pip's CMake if the package is older.
+        run: |
+          have=$(cmake --version | head -n1 | awk '{print $3}')
+          if [ "$(printf '%s\n' 3.28 "$have" | sort -V | head -n1)" != "3.28" ]; then
+            echo "cmake $have is too old, installing a newer one with pip"
+            python3 -m pip install --user --break-system-packages 'cmake>=3.28'
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          echo "using cmake $have"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ matrix.dir }}/target
+          key: ${{ runner.os }}-cargo-${{ matrix.name }}-${{ hashFiles(format('{0}/Cargo.lock', matrix.dir)) }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ matrix.name }}-
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings

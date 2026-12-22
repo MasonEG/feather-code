@@ -1,3 +1,5 @@
+> Historical: this describes the retired Tauri app (`app/`), not the current FLTK front end.
+
 # Existing code
 None of this area exists yet, so nothing gets rebuilt. Here is what the work builds on (line numbers are from the current working tree, with the user's uncommitted changes in it):
 

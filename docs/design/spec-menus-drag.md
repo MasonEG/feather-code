@@ -1,3 +1,5 @@
+> Historical: this describes the retired Tauri app (`app/`), not the current FLTK front end.
+
 # Existing code
 This list covers what already exists so nobody rebuilds it. All of it was checked against the working tree, including the user's uncommitted edits: themes-extra import, reveal(), the .hl span in folder headings, and the main window built in setup().
 

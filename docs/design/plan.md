@@ -1,3 +1,5 @@
+> Historical: this describes the retired Tauri app (`app/`), not the current FLTK front end.
+
 # feather-code: one plan for menus/drag, attachments, multi-agent and gaps
 
 I checked the code and the dependencies on this machine:

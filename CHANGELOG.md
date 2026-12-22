@@ -1,0 +1,74 @@
+# Changelog
+
+All notable changes to feather-code are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+
+- Project trust: plugins, schemas and project agents from a project folder run only after you accept their exact
+  content. Changes ask again, and **Agent → Plugins…** shows the status of each item.
+- Plugin installs and updates are staged and reviewed before they take effect.
+- Rewind restores files and the transcript to before a turn. Files that did not exist then go to the Trash, the
+  present state is saved, and **Undo last rewind (files)** brings it back.
+- **Kept worktrees…** in the command palette lists subagent worktrees that hold unapplied work, with open and
+  discard actions. The app announces them when it closes.
+- Keyboard: Ctrl+1 to Ctrl+9 switch tabs, F3 and Shift+F3 find next and previous, Up and Down recall sent
+  messages, Backspace removes the last attachment in an empty composer, and the Menu key opens the tab menu.
+- Find in transcript searches in both directions and includes subagent work in search and export.
+- A bundled teamwork plugin is included.
+- Both MCP companion crates (`mcp-share`, `pdf-mcp`) ship the MIT licence text.
+
+### Changed
+
+- Dialogs have their own message queue, so an open dialog no longer drops agent events.
+- Quitting or closing asks first when agents are running, and waits briefly for them to stop.
+- Cost is counted across processes and restarts.
+- Subagent worktrees are removed automatically only when git proves they are clean.
+- Rewind keeps text you typed, and repeated rewinds do not lose it.
+- MCP servers started during a Codex or Gemini turn outlive that turn, and are ended when you stop the agent.
+- Orchestrator callers are identified by a per-child token. Depth, parent and reachable targets no longer come
+  from arguments, and grandchildren inherit the caller's working folder, model and a capped permission mode.
+- The inspector no longer rescans files every three seconds, and shows permission requests in full.
+- Streaming replies redraw at most every 40 ms; long replies and subagent lanes are capped with a visible note.
+- Theme catalogue is cached, and small thumbnails are kept as real small copies.
+
+### Fixed
+
+- Hooks no longer hang the app: a hook that leaves a background process holding its output no longer blocks, and
+  hook process groups are killed as a whole. PostToolUse hooks match tool names as regular expressions.
+- Agent startup and interrupt for ACP agents (startup failure, interrupt, resume and modes), and a permission
+  request withdrawn by the agent is honoured.
+- A turn that is interrupted clears its pending permission flags.
+- An agent that never reads its input can no longer block the app, and its exit is always noticed and cleaned up.
+- Unreadable config and tab files are moved aside and reported instead of overwritten. Failed tab saves are shown
+  and retried. A second running copy no longer undoes the first one's tabs or settings.
+- Schema editor keeps unsaved edits on reload and never overwrites another schema's file. Interviews ask before
+  discarding answers and show long text in full.
+- Inspector git actions pass file names literally, so reverting `[id].js` leaves `i.js` alone. Reverting a staged
+  rename restores both paths, and conflicted files are refused.
+- Rewind no longer loses files; checks run before anything changes.
+- Saved history loads past damaged lines, and every copy of a chat is moved to the Trash when you trash it.
+- Drafts, broadcasts, tab switches and the slash palette keep unsent text.
+- Bare URLs stay whole in Markdown.
+- Theme menu duplicates, doubled `%` characters and system theme detection.
+- Images: thumbnails keep their real size, and oversized images are refused before they are decoded.
+- Quitting on a signal no longer handles queued events after the window has closed.
+- Clipboard helper tools time out instead of hanging.
+
+### Security
+
+- Project content cannot replace your plugins or the built-in schema. Permission modes granted by a plugin never
+  exceed the session's own. Links that leave the repository are rejected, and MCP configs are private to each
+  session.
+- Writes are safer: atomic writes keep modes and symlinks and clean up after themselves, and secrets are written
+  0600 from the first byte.
+- Transcript links that start with `-` are refused.
+- Inspector never follows untracked links.
+- `pdf-mcp`: file access is confined to real paths (symlinks are resolved before reading or writing), every
+  redirect on a remote fetch is checked, and private and local addresses are blocked. Hostile PDFs cannot make the
+  parser allocate or recurse without bound.
+- `mcp-share`: the daemon checks ownership of its runtime folder, redacts secrets from `--status` and logs, bounds
+  per-client queues, and fails pending requests cleanly when the daemon dies.
+- The orchestrator keeps its caller token off the command line.

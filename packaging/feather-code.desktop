@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=feather-code
+GenericName=Coding agent front end
+Comment=Dense, low-memory desktop front end for coding-agent CLIs
+Exec=feather-code
+Icon=feather-code
+Terminal=false
+Categories=Development;
+Keywords=AI;agent;coding;Claude;Codex;Gemini;
+StartupNotify=true

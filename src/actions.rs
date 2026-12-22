@@ -1,6 +1,6 @@
 //! Operations use stable session and tab IDs so reordering never retargets a live agent.
 use crate::{
-    config_dir, history,
+    history,
     navigation::{Gesture, Row, Target, Target::*},
     sys, Action, Desktop, Session,
 };
@@ -292,11 +292,14 @@ impl Desktop {
     }
 
     pub fn persist(&mut self) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&self.cfg).map_err(|e| e.to_string())?;
-        sys::write_atomic(&config_dir().join("config.json"), &bytes)
+        self.store.save_config(&mut self.cfg)
     }
 
     pub fn close_tabs(&mut self, ids: &[usize]) {
+        if !self.confirm_stop(|t| ids.contains(&t.id), false) {
+            return;
+        }
+        self.keep_draft();
         let active = self.tabs[self.active].id;
         let mut i = 0;
         while i < self.tabs.len() {

@@ -5,15 +5,18 @@ use crate::orchestrator::{
     build_interview_summary, InterviewAnswer, InterviewOption, InterviewQuestion, InterviewRequest,
     InterviewResponse, QuestionKind, DEFAULT_INTERVIEW_TIMEOUT_MS,
 };
-use crate::theme::{self, Theme};
+use crate::modal::{self, EmitTo};
+use crate::theme::Theme;
 use fltk::{
     app,
     button::{Button, CheckButton, RadioRoundButton},
-    enums::{Align, Color, Event, Font, FrameType, Key, Shortcut},
+    dialog, draw,
+    enums::{Align, Color, Event, Font, FrameType, Key},
     frame::Frame,
     group::{Group, Scroll, ScrollType},
     input::{Input, MultilineInput},
     prelude::*,
+    text::{TextBuffer, TextDisplay, WrapMode},
     window::Window,
 };
 use serde_json::Value;
@@ -150,11 +153,13 @@ pub struct InterviewModalState {
     pub request: InterviewRequest,
     pub current: usize,
     pub answers: Vec<QuestionAnswerState>,
+    /// The answers as first shown, defaults included.
+    initial: Vec<QuestionAnswerState>,
 }
 
 impl InterviewModalState {
     pub fn new(request: InterviewRequest) -> Self {
-        let answers = request
+        let answers: Vec<_> = request
             .questions
             .iter()
             .map(QuestionAnswerState::from_question)
@@ -162,8 +167,14 @@ impl InterviewModalState {
         Self {
             request,
             current: 0,
+            initial: answers.clone(),
             answers,
         }
+    }
+
+    /// True once the user has changed any answer.
+    pub fn is_answered(&self) -> bool {
+        self.answers != self.initial
     }
 
     pub fn len(&self) -> usize {
@@ -485,7 +496,53 @@ enum ModalMsg {
     Prev,
     Next,
     Submit,
+    SubmitKey,
     Cancel,
+}
+
+/// Decides whether Ctrl+Enter may submit. The window can open while the user is typing a message, so
+/// that key press, and the text before it, may have been meant for the message box.
+#[derive(Default)]
+struct SubmitGuard {
+    /// The user picked an option or moved between questions.
+    engaged: bool,
+    typed: bool,
+    warned: Option<Duration>,
+}
+
+impl SubmitGuard {
+    /// `now` is the time since the window opened.
+    fn allow(&mut self, now: Duration) -> bool {
+        let typed_here = self.typed && now >= Duration::from_secs(3);
+        // Key repeat must not count as a second press.
+        let confirmed = self
+            .warned
+            .is_some_and(|at| now.saturating_sub(at) >= Duration::from_millis(600));
+        if self.engaged || typed_here || confirmed {
+            return true;
+        }
+        self.warned.get_or_insert(now);
+        false
+    }
+}
+
+/// Height of `text` wrapped to `width` in the given font.
+fn wrapped_height(text: &str, font: Font, size: i32, width: i32) -> i32 {
+    draw::set_font(font, size);
+    draw::wrap_measure(text, width, false).1.max(size + 4)
+}
+
+/// Read-only wrapped text that scrolls when it is taller than its box.
+fn text_view(x: i32, y: i32, w: i32, h: i32, text: &str, theme: &Theme) -> TextDisplay {
+    let mut buf = TextBuffer::default();
+    buf.set_text(&text.replace('\0', "?"));
+    let mut view = TextDisplay::new(x, y, w, h, "");
+    view.set_buffer(buf);
+    view.wrap_mode(WrapMode::AtBounds, 0);
+    view.set_frame(FrameType::FlatBox);
+    view.set_scrollbar_size(12);
+    view.set_text_size(theme.size);
+    view
 }
 
 struct QuestionPage {
@@ -500,6 +557,16 @@ fn format_remaining(rem: Duration) -> String {
     } else {
         format!("{secs}s")
     }
+}
+
+fn submit_key(ev: Event, tx: &modal::Sender<ModalMsg>) -> bool {
+    let hit = matches!(ev, Event::KeyDown | Event::Shortcut)
+        && matches!(app::event_key(), Key::Enter | Key::KPEnter)
+        && app::is_event_ctrl();
+    if hit {
+        tx.send(ModalMsg::SubmitKey);
+    }
+    hit
 }
 
 /// Show a native FLTK modal interview window for `req`, automatically closing with
@@ -593,19 +660,21 @@ pub fn show_with_deadline(
 
     let mut body_y = 64;
     if !req.description.trim().is_empty() {
-        let mut desc_lbl = Frame::new(18, 62, 644, 38, "");
-        desc_lbl.set_label(&theme::safe_dialog_text(&req.description));
-        desc_lbl.set_label_size((theme.size - 1).max(11));
-        desc_lbl.set_label_color(theme.color("dim"));
-        desc_lbl.set_align(Align::Inside | Align::Left | Align::TopLeft | Align::Wrap | Align::Clip);
-        body_y = 104;
+        let text = req.description.trim();
+        let size = (theme.size - 1).max(11);
+        let h = (wrapped_height(text, Font::Helvetica, size, 616) + 8).min(84);
+        let mut desc = text_view(18, 60, 644, h, text, theme);
+        desc.set_color(theme.color("panel"));
+        desc.set_text_size(size);
+        desc.set_text_color(theme.color("dim"));
+        body_y = 60 + h + 4;
     }
 
     let body_h = 414 - body_y;
     let body_container = Group::new(18, body_y, 644, body_h, None);
     win.resizable(&body_container);
 
-    let (tx, rx) = app::channel::<ModalMsg>();
+    let (tx, rx) = modal::channel::<ModalMsg>();
 
     let mut pages = Vec::with_capacity(state.len());
     for (qi, q) in state.request.questions.iter().enumerate() {
@@ -627,16 +696,14 @@ pub fn show_with_deadline(
 
         let prompt_suffix = if q.required { " *" } else { " (optional)" };
         let prompt_full = format!("{}{}", q.prompt.trim(), prompt_suffix);
-        let mut prompt_lbl = Frame::new(32, header_y, 616, 48, "");
-        prompt_lbl.set_label(&theme::safe_dialog_text(&prompt_full));
-        prompt_lbl.set_label_font(Font::HelveticaBold);
-        prompt_lbl.set_label_size(theme.size);
-        prompt_lbl.set_label_color(theme.color("heading"));
-        prompt_lbl.set_align(
-            Align::Inside | Align::Left | Align::TopLeft | Align::Wrap | Align::Clip,
-        );
+        let prompt_h = (wrapped_height(&prompt_full, Font::HelveticaBold, theme.size, 588) + 8)
+            .min((body_y + body_h - header_y - 124).max(48));
+        let mut prompt = text_view(32, header_y, 616, prompt_h, &prompt_full, theme);
+        prompt.set_color(theme.color("bg"));
+        prompt.set_text_font(Font::HelveticaBold);
+        prompt.set_text_color(theme.color("heading"));
 
-        let content_y = header_y + 54;
+        let content_y = header_y + prompt_h + 6;
         let content_h = (body_y + body_h - 12 - content_y).max(100);
         let mut other_input_opt: Option<Input> = None;
 
@@ -650,10 +717,13 @@ pub fn show_with_deadline(
                 ml.set_text_size(theme.size);
                 ml.set_value(&ans.free_text);
                 ml.set_trigger(fltk::enums::CallbackTrigger::Changed);
-                let t = tx;
+                let t = tx.clone();
                 ml.set_callback(move |w| {
                     t.send(ModalMsg::FreeText(qi, w.value()));
                 });
+                // A multi-line field would insert a line instead of submitting.
+                let t = tx.clone();
+                ml.handle(move |_, ev| submit_key(ev, &t));
             }
             QuestionKind::SingleChoice | QuestionKind::MultiChoice => {
                 let mut scroll = Scroll::new(32, content_y, 616, content_h, None);
@@ -663,39 +733,47 @@ pub fn show_with_deadline(
 
                 let mut cy = content_y + 4;
                 for (oi, opt) in q.options.iter().enumerate() {
-                    let row_lbl = bound_label(&opt.label, 90);
-                    let row_h = if opt.description.trim().is_empty() { 26 } else { 44 };
+                    let row_lbl = bound_label(&opt.label, 1000);
+                    let label_h =
+                        (wrapped_height(&row_lbl, Font::Helvetica, theme.size, 560) + 6).max(24);
                     if q.kind == QuestionKind::SingleChoice {
-                        let mut rb = RadioRoundButton::new(38, cy, 592, 24, "");
+                        let mut rb = RadioRoundButton::new(38, cy, 592, label_h, "");
                         rb.set_label(&row_lbl);
+                        rb.set_align(Align::Inside | Align::Left | Align::Wrap);
                         rb.set_label_size(theme.size);
                         rb.set_label_color(theme.color("text"));
                         rb.set_selection_color(theme.color("accent"));
                         rb.set_value(ans.selected_indices.contains(&oi));
-                        let t = tx;
+                        let t = tx.clone();
                         rb.set_callback(move |_| {
                             t.send(ModalMsg::SelectSingle(qi, oi));
                         });
                     } else {
-                        let mut cb = CheckButton::new(38, cy, 592, 24, "");
+                        let mut cb = CheckButton::new(38, cy, 592, label_h, "");
                         cb.set_label(&row_lbl);
+                        cb.set_align(Align::Inside | Align::Left | Align::Wrap);
                         cb.set_label_size(theme.size);
                         cb.set_label_color(theme.color("text"));
                         cb.set_selection_color(theme.color("accent"));
                         cb.set_value(ans.selected_indices.contains(&oi));
-                        let t = tx;
+                        let t = tx.clone();
                         cb.set_callback(move |w| {
                             t.send(ModalMsg::ToggleMulti(qi, oi, w.value()));
                         });
                     }
+                    cy += label_h;
                     if !opt.description.trim().is_empty() {
-                        let mut d = Frame::new(62, cy + 22, 568, 18, "");
-                        d.set_label(&bound_label(&opt.description, 120));
-                        d.set_label_size((theme.size - 2).max(10));
+                        let text = bound_label(&opt.description, 2000);
+                        let size = (theme.size - 2).max(10);
+                        let h = wrapped_height(&text, Font::Helvetica, size, 550) + 4;
+                        let mut d = Frame::new(62, cy, 568, h, "");
+                        d.set_label(&text);
+                        d.set_label_size(size);
                         d.set_label_color(theme.color("dim"));
-                        d.set_align(Align::Inside | Align::Left | Align::Clip);
+                        d.set_align(Align::Inside | Align::TopLeft | Align::Wrap);
+                        cy += h;
                     }
-                    cy += row_h + 4;
+                    cy += 4;
                 }
 
                 if q.allow_other {
@@ -705,7 +783,7 @@ pub fn show_with_deadline(
                         orb.set_label_color(theme.color("text"));
                         orb.set_selection_color(theme.color("accent"));
                         orb.set_value(ans.other_selected);
-                        let t = tx;
+                        let t = tx.clone();
                         orb.set_callback(move |_| {
                             t.send(ModalMsg::SelectOtherSingle(qi));
                         });
@@ -715,7 +793,7 @@ pub fn show_with_deadline(
                         ocb.set_label_color(theme.color("text"));
                         ocb.set_selection_color(theme.color("accent"));
                         ocb.set_value(ans.other_selected);
-                        let t = tx;
+                        let t = tx.clone();
                         ocb.set_callback(move |w| {
                             t.send(ModalMsg::ToggleOtherMulti(qi, w.value()));
                         });
@@ -731,7 +809,7 @@ pub fn show_with_deadline(
                         oin.deactivate();
                     }
                     oin.set_trigger(fltk::enums::CallbackTrigger::Changed);
-                    let t = tx;
+                    let t = tx.clone();
                     oin.set_callback(move |w| {
                         t.send(ModalMsg::OtherText(qi, w.value()));
                     });
@@ -766,26 +844,26 @@ pub fn show_with_deadline(
     crate::paint::button(&mut back_btn, theme, false);
     crate::paint::button(&mut next_btn, theme, false);
     crate::paint::button(&mut submit_btn, theme, true);
-    submit_btn.set_shortcut(Shortcut::Ctrl | Key::Enter);
+    submit_btn.set_tooltip("Submit (Ctrl+Enter)");
 
     win.end();
 
-    cancel_btn.emit(tx, ModalMsg::Cancel);
-    back_btn.emit(tx, ModalMsg::Prev);
-    next_btn.emit(tx, ModalMsg::Next);
-    submit_btn.emit(tx, ModalMsg::Submit);
+    cancel_btn.emit_to(&tx, ModalMsg::Cancel);
+    back_btn.emit_to(&tx, ModalMsg::Prev);
+    next_btn.emit_to(&tx, ModalMsg::Next);
+    submit_btn.emit_to(&tx, ModalMsg::Submit);
 
-    win.set_callback(move |w| {
-        tx.send(ModalMsg::Cancel);
-        w.hide();
+    // The loop below closes the window, after asking when there are answers to lose.
+    win.set_callback({
+        let tx = tx.clone();
+        move |_| tx.send(ModalMsg::Cancel)
     });
-    win.handle(move |w, ev| {
+    win.handle(move |_, ev| {
         if ev == Event::KeyDown && app::event_key() == Key::Escape {
             tx.send(ModalMsg::Cancel);
-            w.hide();
             return true;
         }
-        false
+        submit_key(ev, &tx)
     });
 
     let update_chrome = |st: &InterviewModalState,
@@ -841,6 +919,8 @@ pub fn show_with_deadline(
 
     let mut result: Option<InterviewResponse> = None;
     let mut last_tick = Instant::now();
+    let mut guard = SubmitGuard::default();
+    let opened = Instant::now();
     win.show();
 
     while win.shown() {
@@ -871,6 +951,18 @@ pub fn show_with_deadline(
         }
 
         while let Some(msg) = rx.recv() {
+            if result.is_some() {
+                break;
+            }
+            match msg {
+                ModalMsg::OtherText(..) | ModalMsg::FreeText(..) => guard.typed = true,
+                ModalMsg::SubmitKey | ModalMsg::Submit | ModalMsg::Cancel => {}
+                _ => guard.engaged = true,
+            }
+            let msg = match msg {
+                ModalMsg::SubmitKey if guard.allow(opened.elapsed()) => ModalMsg::Submit,
+                other => other,
+            };
             match msg {
                 ModalMsg::SelectSingle(qi, oi) => {
                     state.go_to(qi);
@@ -966,7 +1058,20 @@ pub fn show_with_deadline(
                         win.redraw();
                     }
                 },
+                ModalMsg::SubmitKey => {
+                    err_lbl.set_label("Press Ctrl+Enter again to send these answers.");
+                }
                 ModalMsg::Cancel => {
+                    if state.is_answered()
+                        && dialog::choice2_default(
+                            "Discard your answers?\nThe agent will continue without them.",
+                            "Keep answering",
+                            "Discard",
+                            "",
+                        ) != Some(1)
+                    {
+                        continue;
+                    }
                     result = Some(state.cancel());
                     win.hide();
                 }
@@ -1130,6 +1235,33 @@ mod tests {
         assert!(timed.timed_out);
         assert!(timed.answers.is_empty());
         assert!(timed.summary.is_empty());
+    }
+
+    #[test]
+    fn answers_are_worth_a_question_only_once_changed() {
+        let mut st = InterviewModalState::new(sample_request());
+        // Defaults and moving around are not answers.
+        assert!(!st.is_answered());
+        st.next();
+        assert!(!st.is_answered());
+        st.toggle_multi(1);
+        assert!(st.is_answered());
+        st.toggle_multi(1);
+        assert!(!st.is_answered());
+    }
+
+    #[test]
+    fn ctrl_enter_meant_for_the_message_box_does_not_submit() {
+        let ms = Duration::from_millis;
+        // Opened mid-sentence: the rest of it lands in the field, then Ctrl+Enter.
+        let mut g = SubmitGuard { typed: true, ..Default::default() };
+        assert!(!g.allow(ms(400)));
+        assert!(!g.allow(ms(450)), "key repeat");
+        assert!(g.allow(ms(1100)), "pressed again");
+
+        assert!(!SubmitGuard::default().allow(ms(60_000)), "defaults need a second press");
+        assert!(SubmitGuard { typed: true, ..Default::default() }.allow(ms(3000)));
+        assert!(SubmitGuard { engaged: true, ..Default::default() }.allow(ms(100)));
     }
 
     #[test]

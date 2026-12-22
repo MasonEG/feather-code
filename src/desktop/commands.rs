@@ -1,0 +1,675 @@
+//! `handle`: what each `Action` does.
+use super::*;
+
+impl Desktop {
+    pub(crate) fn handle(&mut self, a: Action) -> Result<(), String> {
+        match a {
+            Action::TranscriptClick(id, pos) => {
+                let mut load_lane: Option<(String, String)> = None;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    if let Some(log) = &mut tab.log {
+                        if let transcript::ClickAction::LoadSubagent(tool_use_id) =
+                            log.click(pos, &tab.session.cwd)?
+                        {
+                            let path = if !tab.session.history_path.is_empty() {
+                                tab.session.history_path.clone()
+                            } else if !tab.session.resume.is_empty() {
+                                history::find_for_backend(&tab.session.backend, &tab.session.resume)
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            if !path.is_empty() {
+                                load_lane = Some((path, tool_use_id));
+                            }
+                        }
+                    }
+                }
+                if let Some((path, tool_use_id)) = load_lane {
+                    let tx = self.tx;
+                    std::thread::spawn(move || {
+                        let _ = history::replay_subagents(&path, Some(&tool_use_id), &|mut ev| {
+                            ev["replay"] = json!(true);
+                            tx.send(Action::Event(id, ev));
+                        });
+                    });
+                }
+                return Ok(());
+            }
+            Action::InterviewRequest {
+                tab_id,
+                caller_label,
+                request,
+                reply_slot,
+                shutdown_flag,
+                deadline,
+            } => {
+                self.interview_queue.push_back(PendingInterview {
+                    tab_id,
+                    caller_label,
+                    request,
+                    reply_slot,
+                    shutdown_flag,
+                    deadline,
+                });
+                self.drain_interviews();
+                return Ok(());
+            }
+            Action::WindowFocus(focused) => {
+                self.ui.window_focused = focused;
+                return Ok(());
+            }
+            Action::AtFileComplete => {
+                let text = self.ui.message.value();
+                let pos = (self.ui.message.position().max(0) as usize).min(text.len());
+                let cwd = self.tabs[self.active].session.cwd.clone();
+                let token = files::extract_at_token(&text, pos);
+                let initial_query = token.as_ref().map(|(_, _, q)| q.as_str()).unwrap_or("");
+                if let Some(chosen) = files::pick_file(&cwd, initial_query, &self.theme) {
+                    let mention = format!("{} ", files::format_at_mention(&chosen));
+                    let (replace_start, replace_end) =
+                        token.map(|(s, e, _)| (s, e)).unwrap_or((pos, pos));
+                    let mut new_text = String::with_capacity(text.len() + mention.len());
+                    new_text.push_str(&text[..replace_start]);
+                    new_text.push_str(&mention);
+                    new_text.push_str(&text[replace_end..]);
+                    let new_cursor = (replace_start + mention.len()) as i32;
+                    self.ui.message.set_value(&new_text);
+                    let _ = self.ui.message.set_position(new_cursor);
+                    self.tabs[self.active].session.draft = new_text;
+                    if self.ui.compose_height_changed(&self.theme) {
+                        self.ui.layout(
+                            &mut self.tabs,
+                            self.active,
+                            self.peer,
+                            self.side,
+                            &self.theme,
+                        );
+                    }
+                }
+                self.ui.message.take_focus().ok();
+                return Ok(());
+            }
+            Action::TabNumber(n) => {
+                if let Some(id) = n.checked_sub(1).and_then(|i| self.tabs.get(i)).map(|t| t.id) {
+                    return self.handle(Action::Tab(id));
+                }
+                return Ok(());
+            }
+            Action::FindAgain(forward) => return self.find_again(forward),
+            Action::Recall(older, pos) => {
+                if self.ui.message.position() != pos || self.ui.message.mark() != pos {
+                    return Ok(());
+                }
+                let current = self.ui.message.value();
+                let tab = &mut self.tabs[self.active];
+                if let Some(text) = tab.sent.step(older, &current) {
+                    // Stay on the first row going up, so the next Up goes on to an older message.
+                    let caret = if older {
+                        text.find('\n').unwrap_or(text.len())
+                    } else {
+                        text.len()
+                    };
+                    self.ui.message.set_value(&text);
+                    let _ = self.ui.message.set_position(caret as i32);
+                    tab.session.draft = text;
+                    return self.handle(Action::ComposeChanged);
+                }
+                return Ok(());
+            }
+            Action::JumpAttention => {
+                let candidates: Vec<AttentionCandidate> = self
+                    .tabs
+                    .iter()
+                    .map(|t| AttentionCandidate {
+                        tab_id: t.id,
+                        pending_orch_perms: t
+                            .session
+                            .orchestrator
+                            .as_ref()
+                            .map_or(0, |o| o.pending_permissions().len()),
+                        pending_main_perms: t.session.pending_main_perms.len(),
+                        unread: t.unread,
+                    })
+                    .collect();
+                if let Some(target) = next_attention_target(&candidates, self.active) {
+                    self.select(target.tab_index);
+                    if target.has_pending_perm {
+                        self.ui.inspector_open = true;
+                        self.ui.inspector.set_active_tab(InspectorTab::Status);
+                    }
+                    self.refresh();
+                }
+                return Ok(());
+            }
+            Action::Event(id, ev) => {
+                self.event(id, ev);
+                return Ok(());
+            }
+            Action::Resize => {
+                self.refresh();
+                return Ok(());
+            }
+            Action::ComposeChanged => {
+                if self.ui.compose_height_changed(&self.theme) {
+                    self.ui.layout(
+                        &mut self.tabs,
+                        self.active,
+                        self.peer,
+                        self.side,
+                        &self.theme,
+                    );
+                }
+                return Ok(());
+            }
+            Action::ComposeResize(my, done) => {
+                if self.ui.resize_compose(my, done, &self.theme) || done {
+                    self.ui.layout(
+                        &mut self.tabs,
+                        self.active,
+                        self.peer,
+                        self.side,
+                        &self.theme,
+                    );
+                }
+                return Ok(());
+            }
+            Action::ComposeReset => {
+                self.ui.reset_compose_height();
+                self.ui.layout(
+                    &mut self.tabs,
+                    self.active,
+                    self.peer,
+                    self.side,
+                    &self.theme,
+                );
+                return Ok(());
+            }
+            Action::ToggleEditMode => {
+                self.ui.toggle_edit_mode();
+                self.ui.layout(
+                    &mut self.tabs,
+                    self.active,
+                    self.peer,
+                    self.side,
+                    &self.theme,
+                );
+                return Ok(());
+            }
+            Action::FilterKey(Key::Escape) => {
+                self.ui.filter.set_value("");
+                self.ui.update_filter_placeholder();
+                self.filter(true);
+                self.ui.message.take_focus().ok();
+                return Ok(());
+            }
+            Action::FilterKey(key @ (Key::Up | Key::Down)) => {
+                self.ui.nav.filter_target(key);
+                return Ok(());
+            }
+            Action::Filter => {
+                self.ui.update_filter_placeholder();
+                self.filter(true);
+                return Ok(());
+            }
+            Action::History(items) => {
+                self.history = items;
+                self.filter(true);
+                return Ok(());
+            }
+            Action::ChangesLoaded(tab_id, gen, snap) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.tabs[idx].changes_running = false;
+                    if self.tabs[idx].changes_gen == gen {
+                        self.tabs[idx].changes_snapshot = Some(snap.clone());
+                        if idx == self.active {
+                            self.ui.inspector.set_changes(&snap);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Action::ToggleInspector => {
+                self.ui.inspector_open = !self.ui.inspector_open;
+                self.refresh();
+                return Ok(());
+            }
+            Action::OpenSchemas => {
+                self.open_schemas_dialog();
+                return Ok(());
+            }
+            Action::SelectSchema(slug) => {
+                self.select_schema(&slug);
+                self.refresh();
+                return Ok(());
+            }
+            Action::InspectorCmd(cmd) => return self.inspector_command(cmd),
+            _ => {}
+        }
+        if let Action::Tab(id) = a {
+            if self.tabs[self.active].id == id {
+                return Ok(());
+            }
+        }
+        if let Action::ModelEffort(model, effort) = a {
+            self.ui.model.set_value(if model.is_empty() {
+                "Default"
+            } else {
+                &model
+            });
+            let s = &mut self.tabs[self.active].session;
+            let model_res = s.set_model(&model);
+            let effort_res = if model_res.is_ok() {
+                s.set_effort(&effort)
+            } else {
+                Ok(())
+            };
+            self.ui.update_efforts(s);
+            model_res?;
+            effort_res?;
+            self.refresh();
+            return Ok(());
+        }
+        if matches!(a, Action::Effort) {
+            if let Some(value) = self.ui.effort_value().map(str::to_owned) {
+                let s = &mut self.tabs[self.active].session;
+                let result = s.set_effort(&value);
+                self.ui.update_efforts(s);
+                result?;
+                self.refresh();
+            }
+            return Ok(());
+        }
+        if matches!(a, Action::Mode) {
+            if let Some(value) = self.ui.mode_value().map(str::to_owned) {
+                let s = &mut self.tabs[self.active].session;
+                let result = s.set_mode(&value);
+                self.ui.update_modes(s);
+                result?;
+                self.refresh();
+            }
+            return Ok(());
+        }
+        self.capture()?;
+        let i = self.active;
+        let tab = &mut self.tabs[i];
+        let s = &mut tab.session;
+        match a {
+            Action::New => {
+                self.open(Session::new(&self.cfg));
+                self.select(self.tabs.len() - 1);
+            }
+            Action::Reopen => {
+                if let Some(v) = self.closed.pop() {
+                    self.open(Session::restore(&v, &self.cfg));
+                    self.select(self.tabs.len() - 1);
+                }
+            }
+            Action::Close => self.close_tabs(&[self.tabs[i].id]),
+            Action::Next => self.select((i + 1) % self.tabs.len()),
+            Action::Previous => self.select((i + self.tabs.len() - 1) % self.tabs.len()),
+            Action::Tab(id) => {
+                if let Some(j) = self.tabs.iter().position(|t| t.id == id) {
+                    self.select(j)
+                }
+            }
+            Action::Navigate(g) => self.navigate(g)?,
+            Action::DropFiles(x, y, data) => {
+                self.navigate(Gesture::Files(self.ui.nav.target(x, y), data))?
+            }
+            Action::FilterKey(key) => {
+                if let Some(target) = self.ui.nav.filter_target(key) {
+                    self.navigate(Gesture::Click(target))?;
+                }
+            }
+            Action::TabMenu => {
+                let selected = if self.ui.filter.has_focus() {
+                    self.ui.nav.filter_target(Key::Enter)
+                } else {
+                    None
+                };
+                self.navigate(Gesture::Menu(
+                    selected.unwrap_or(Target::Tab(self.tabs[i].id)),
+                ))?
+            }
+            Action::Split => self.toggle_split(),
+            Action::MovePane => self.move_pane(),
+            Action::Rename => self.rename(&Target::Tab(self.tabs[i].id))?,
+            Action::Backend => {
+                let Some(name) = self.ui.backend_value().map(str::to_owned) else {
+                    return Ok(());
+                };
+                let name = name.as_str();
+                s.switch_backend(name, &self.cfg);
+                self.ui.load(tab, &self.cfg);
+                self.ensure_orchestrator(i);
+                if connections::cached_models(&self.cfg, name).is_empty()
+                    && connections::quick_warning(name, &self.cfg).is_none()
+                {
+                    let cfg = self.cfg.clone();
+                    let backend = name.to_owned();
+                    let tx = self.tx;
+                    std::thread::spawn(move || {
+                        let res = connections::probe(&backend, &cfg);
+                        tx.send(Action::ProbeDone(false, res));
+                    });
+                }
+            }
+            Action::Effort | Action::Mode => {}
+            Action::Send => {
+                let cmp_group = if s.broadcast {
+                    s.compare_group.clone()
+                } else {
+                    None
+                };
+                let targets = if let Some(group) = cmp_group.as_deref() {
+                    self.tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.session.compare_group.as_deref() == Some(group))
+                        .map(|(idx, _)| idx)
+                        .collect()
+                } else {
+                    vec![i]
+                };
+                self.dispatch_prompt_to_targets(&targets)?;
+            }
+            Action::SendBroadcastSplit => {
+                let cmp_group = s.compare_group.clone();
+                let targets = if let Some(group) = cmp_group.as_deref() {
+                    self.tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.session.compare_group.as_deref() == Some(group))
+                        .map(|(idx, _)| idx)
+                        .collect()
+                } else if let Some(peer_id) = self.peer {
+                    if let Some(peer_idx) = self.tabs.iter().position(|t| t.id == peer_id) {
+                        if peer_idx != i {
+                            vec![i, peer_idx]
+                        } else {
+                            vec![i]
+                        }
+                    } else {
+                        vec![i]
+                    }
+                } else {
+                    vec![i]
+                };
+                self.dispatch_prompt_to_targets(&targets)?;
+            }
+            Action::Compare => {
+                self.open_compare_dialog();
+            }
+            Action::ToggleBroadcast => {
+                if s.compare_group.is_some() {
+                    s.broadcast = !s.broadcast;
+                }
+            }
+            Action::RewindToTurn(turn_index) => {
+                self.rewind_tab_to_turn(i, turn_index)?;
+            }
+            Action::OpenBudget => {
+                let eff = s.effective_budget(&self.cfg);
+                let cur = inspector::BudgetInputValues {
+                    warn_cost_usd: eff.warn_cost_usd,
+                    max_cost_usd: eff.max_cost_usd,
+                    warn_tokens: eff.warn_tokens,
+                    max_tokens: eff.max_tokens,
+                };
+                if let Some(vals) = inspector::prompt_budget_dialog(&cur, &self.theme) {
+                    let tab_id = self.tabs[i].id;
+                    self.tabs[i].session.set_budget(
+                        vals.warn_cost_usd,
+                        vals.max_cost_usd,
+                        vals.warn_tokens,
+                        vals.max_tokens,
+                    );
+                    let _ = self.tabs[i]
+                        .session
+                        .evaluate_budget(&self.cfg, &emitter(self.tx, tab_id));
+                }
+            }
+            Action::Stop if self.ui.nav.cancel_drag() => {}
+            Action::Stop if !s.running && self.ui.in_edit_mode() => {
+                self.ui.set_edit_mode(false);
+            }
+            Action::Stop => {
+                if let Some(orch) = &s.orchestrator {
+                    orch.stop_running("Stopped by you");
+                }
+                let result = s.interrupt();
+                // Queued messages are back in the draft even when the interrupt failed.
+                self.ui.message.set_value(&s.draft);
+                result?;
+            }
+            Action::ChatMenu => {
+                self.chat_menu()?;
+                return Ok(());
+            }
+            Action::Restart => {
+                s.stop();
+                if let Some(orch) = &s.orchestrator {
+                    orch.stop_all();
+                }
+                self.ui.load(tab, &self.cfg);
+            }
+            Action::Refresh => {
+                self.inspector_scan = None;
+                scan(self.tx)
+            }
+            Action::ChooseFolder => {
+                if let Some(dir) = dialog::dir_chooser("Working folder", &s.cwd, false) {
+                    s.cwd = dir;
+                    s.attribution.clear();
+                    self.ui.cwd.set_value(&s.cwd);
+                    self.ui.load(&self.tabs[self.active], &self.cfg);
+                    self.ensure_orchestrator(self.active);
+                    self.schedule_changes_refresh(self.active, true);
+                }
+            }
+            Action::Attach => {
+                let mut chooser =
+                    dialog::NativeFileChooser::new(dialog::FileDialogType::BrowseMultiFile);
+                chooser.set_title("Attach files");
+                chooser.show();
+                for path in chooser.filenames() {
+                    if path.is_file() {
+                        s.attachments.push(Attachment {
+                            path: path.to_string_lossy().into(),
+                            name: path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into(),
+                            mime: sys::mime_of(&path).into(),
+                        });
+                    }
+                }
+            }
+            Action::Clear => s.attachments.clear(),
+            Action::RemoveAttachment(idx) => {
+                if idx < s.attachments.len() {
+                    s.attachments.remove(idx);
+                }
+            }
+            Action::RemoveLastAttachment => {
+                s.attachments.pop();
+            }
+            Action::PreviewAttachment(idx) => {
+                if let Some(att) = s.attachments.get(idx) {
+                    let p = Path::new(&att.path);
+                    if matches!(
+                        att.mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/gif" | "image/bmp"
+                    ) {
+                        let gallery: Vec<String> = s
+                            .attachments
+                            .iter()
+                            .filter(|a| {
+                                matches!(
+                                    a.mime.as_str(),
+                                    "image/png" | "image/jpeg" | "image/gif" | "image/bmp"
+                                )
+                            })
+                            .map(|a| a.path.clone())
+                            .collect();
+                        preview::show_gallery(p, &gallery)?;
+                    } else {
+                        sys::reveal(p)?;
+                    }
+                }
+            }
+            Action::PasteImage => {
+                if let Some((bytes, ext, mime)) = sys::clipboard_image() {
+                    let path = sys::save_pasted_image(&bytes, ext)?;
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    s.attachments.push(Attachment {
+                        path: path.to_string_lossy().into_owned(),
+                        name,
+                        mime: mime.into(),
+                    });
+                } else {
+                    return Err("No image found on the clipboard".into());
+                }
+            }
+            Action::BackgroundWork => {
+                if s.backend == "claude" && s.running {
+                    s.task_action("background", "")?;
+                } else {
+                    return Err("Only a running Claude tab can send work to the background".into());
+                }
+            }
+            Action::Connections => {
+                self.inspector_scan = None;
+                if connections::dialog(&mut self.cfg) {
+                    self.persist()?;
+                    self.ui.load(&self.tabs[self.active], &self.cfg);
+                    self.ensure_orchestrator(self.active);
+                }
+            }
+            Action::TestConnection => {
+                let backend = s.backend.clone();
+                let cfg = self.cfg.clone();
+                let tx = self.tx;
+                std::thread::spawn(move || {
+                    let res = connections::probe(&backend, &cfg);
+                    tx.send(Action::ProbeDone(true, res));
+                });
+            }
+            Action::ProbeDone(notify_user, res) => {
+                if res.ok && !res.models.is_empty() {
+                    connections::store_models(&mut self.cfg, &res.backend, &res.models);
+                    let _ = self.persist();
+                    if self.tabs[self.active].session.backend == res.backend {
+                        self.ui.update_models(&self.tabs[self.active], &self.cfg);
+                    }
+                }
+                if notify_user {
+                    if res.ok {
+                        let msg = if res.models.is_empty() {
+                            res.status
+                        } else {
+                            format!("{}\n\nLoaded models: {}", res.status, res.models.join(", "))
+                        };
+                        dialog::message_default(&theme::safe_dialog_text(&msg));
+                    } else {
+                        let detail = res.warning.unwrap_or_default();
+                        dialog::alert_default(&theme::safe_dialog_text(&format!(
+                            "{}: {}\n{}",
+                            res.backend, res.status, detail
+                        )));
+                    }
+                }
+            }
+            Action::Plugins => {
+                let cwd = self.tabs[self.active].session.cwd.clone();
+                self.inspector_scan = None;
+                if plugins_ui::dialog(&mut self.cfg, &cwd) {
+                    self.persist()?;
+                    self.ui.load(&self.tabs[self.active], &self.cfg);
+                    self.ensure_orchestrator(self.active);
+                    for i in 0..self.tabs.len() {
+                        self.tabs[i].session.refresh_plugins(&self.cfg);
+                        if self.tabs[i].session.orchestrator.is_some() {
+                            self.ensure_orchestrator(i);
+                        }
+                    }
+                }
+            }
+            Action::McpSettings => {
+                let cwd = self.tabs[self.active].session.cwd.clone();
+                if theme::mcp_settings(&mut self.cfg, &cwd) {
+                    self.persist()?;
+                    self.ensure_orchestrator(self.active);
+                }
+            }
+            Action::Palette => {
+                self.open_palette()?;
+            }
+            Action::Find => {
+                if let Some(q) = dialog::input_default("Find in transcript", &self.query) {
+                    self.query = q;
+                    find_in(tab.log.as_mut().unwrap(), &self.query, true);
+                }
+            }
+            Action::Save => {
+                let path = sys::save_text("feather-code.md", &tab.log.as_ref().unwrap().text())?;
+                dialog::message_default(&theme::safe_dialog_text(&format!(
+                    "Saved {}",
+                    path.display()
+                )));
+            }
+            Action::Copy => app::copy(&tab.log.as_ref().unwrap().text()),
+            Action::Sidebar => self.side = !self.side,
+            Action::FocusFilter => {
+                self.side = true;
+                self.refresh();
+                self.ui.filter.take_focus().ok();
+            }
+            Action::Settings | Action::ToggleTheme | Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
+                match a {
+                    Action::Settings => {
+                        let cwd = self.tabs[self.active].session.cwd.clone();
+                        if !theme::settings(&mut self.cfg, &cwd) {
+                            return Ok(());
+                        }
+                    }
+                    Action::ToggleTheme => {
+                        let dark = match self.cfg["appearance"].as_str() {
+                            Some("dark") => true,
+                            Some("light") => false,
+                            _ => theme::system_dark(),
+                        };
+                        self.cfg["appearance"] = json!(if dark { "light" } else { "dark" });
+                    }
+                    Action::ZoomIn => {
+                        let cur = theme::font_size_from_config(&self.cfg);
+                        self.cfg["font_size"] = json!(theme::clamp_font_size(cur + 1));
+                    }
+                    Action::ZoomOut => {
+                        let cur = theme::font_size_from_config(&self.cfg);
+                        self.cfg["font_size"] = json!(theme::clamp_font_size(cur - 1));
+                    }
+                    Action::ZoomReset => {
+                        self.cfg["font_size"] = json!(theme::default_font_size());
+                    }
+                    _ => unreachable!(),
+                }
+                self.persist()?;
+                self.ensure_orchestrator(self.active);
+                self.restyle(Theme::from_config(&self.cfg));
+                return Ok(());
+            }
+            Action::PickTheme => return self.pick_theme(),
+            _ => {}
+        }
+        self.refresh();
+        Ok(())
+    }
+}

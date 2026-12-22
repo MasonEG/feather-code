@@ -2,7 +2,7 @@
 //!
 //! `fltk::app::channel` is one global queue shared by every message type, and `recv` drops a message
 //! whose type does not match. A dialog that used it would swallow the agent events meant for the main
-//! loop. Only `Action` in main.rs may use it; dialogs use this instead, so the main loop's messages
+//! loop. Only `Action` (the main loop) may use it; dialogs use this instead, so the main loop's messages
 //! wait in their own queue until the dialog closes.
 use fltk::{app, prelude::*};
 use std::sync::mpsc;

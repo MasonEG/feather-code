@@ -564,7 +564,7 @@ impl Backend for Acp {
 
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String> {
         let (id, opts) = self.st.lock().unwrap().perms.remove(request_id)
-            .ok_or("The agent is no longer waiting for this answer")?;
+            .ok_or(super::NOT_WAITING)?;
         let want: &[&str] = match decision {
             "always" => &["allow_always", "allow_once"],
             "allow" => &["allow_once", "allow_always"],

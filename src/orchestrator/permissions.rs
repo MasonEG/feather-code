@@ -1,5 +1,6 @@
 //! Permission modes across backends, and relaying children's permission requests.
 
+use crate::backends::NOT_WAITING;
 use super::*;
 
 /// How much a mode lets an agent do without asking, comparable across backends.
@@ -50,21 +51,29 @@ impl Orchestrator {
     ) -> Result<(), String> {
         let live = {
             let (lock, _) = &*self.inner.state;
-            let mut st = lock.lock().unwrap();
+            let st = lock.lock().unwrap();
             let rec = st
                 .subagents
                 .iter()
                 .find(|r| r.id == subagent_id)
                 .ok_or_else(|| format!("Unknown subagent id: {subagent_id}"))?;
-            let live = rec
-                .live
+            rec.live
                 .clone()
-                .ok_or_else(|| format!("Subagent '{subagent_id}' is not running"))?;
-            st.pending_permissions
-                .retain(|p| !(p.subagent_id == subagent_id && p.request_id == request_id));
-            live
+                .ok_or_else(|| format!("Subagent '{subagent_id}' is not running"))?
         };
+        // Not with the state locked: the backend may emit while it answers.
         let res = live.respond(request_id, decision);
+        if res.as_ref().is_err_and(|e| e != NOT_WAITING) {
+            // The answer did not get through, so the request stays for another try.
+            return res;
+        }
+        {
+            let (lock, _) = &*self.inner.state;
+            lock.lock()
+                .unwrap()
+                .pending_permissions
+                .retain(|p| !(p.subagent_id == subagent_id && p.request_id == request_id));
+        }
         (self.inner.parent_emit)(json!({
             "kind": "orch_permission_resolved",
             "subagent_id": subagent_id,

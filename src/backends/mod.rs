@@ -45,6 +45,9 @@ use std::time::{Duration, Instant};
 
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 
+/// `Backend::respond` error for a permission request that has already ended; asking again cannot help.
+pub const NOT_WAITING: &str = "The agent is no longer waiting for this answer";
+
 /// What the UI asks a running session to do.
 pub trait Backend: Send + Sync {
     /// One user turn: text plus attached files (images go as image blocks where the agent takes them).

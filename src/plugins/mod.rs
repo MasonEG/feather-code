@@ -34,7 +34,7 @@ pub use config::{
     add_plugin_dir, is_plugin_enabled, registered_dir_of, remove_plugin_dir, set_plugin_enabled, user_plugins_dir,
 };
 use builtin::builtin_plugins;
-use config::expand_tilde;
+use crate::util::expand_tilde;
 pub use import::{scan_importable, stage_candidate};
 use install::{refuse_existing, TempDirGuard};
 pub use install::{
@@ -42,7 +42,7 @@ pub use install::{
 };
 pub use manifest::load_plugin;
 pub(crate) use manifest::{extract_path_list, resolve_inside_root};
-use manifest::{expand_plugin_vars, expand_plugin_vars_in_json, normalize_lexical, sanitize_id};
+use manifest::{expand_plugin_vars, expand_plugin_vars_in_json, normalize_for_containment, sanitize_id};
 pub use registry::project_plugins_in;
 pub use types::{
     CommandDef, ExpandedPrompt, HookCommand, HookEntry, ImportCandidate, Plugin, PluginManifest, PluginMcpServer,

@@ -508,18 +508,12 @@ pub fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<std::path::PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::temp_dir;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
     use std::time::{Duration, Instant};
-
-    fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("feather-sys-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
@@ -527,7 +521,7 @@ mod tests {
 
     #[test]
     fn write_atomic_keeps_modes_and_links_and_cleans_up() {
-        let d = temp("atomic");
+        let d = temp_dir("atomic");
         for m in [0o600, 0o755, 0o444] {
             let f = d.join(format!("m{m:o}"));
             std::fs::write(&f, "old").unwrap();
@@ -561,7 +555,7 @@ mod tests {
 
     #[test]
     fn prune_keeps_images_that_saved_tabs_use() {
-        let d = temp("prune");
+        let d = temp_dir("prune");
         let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86400);
         for n in ["paste-1.png", "paste-2.png", "new.png"] {
             std::fs::write(d.join(n), "x").unwrap();

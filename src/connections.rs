@@ -1,4 +1,5 @@
 //! Connection discovery, live connection testing, model auto-loading, and the Connection Manager UI.
+use crate::util::expand;
 use crate::{
     backends,
     modal::{self, EmitTo},
@@ -38,17 +39,6 @@ pub struct ProbeResult {
     pub models: Vec<String>,
 }
 
-fn expand(path: &str) -> String {
-    let p = path.trim();
-    if p == "~" {
-        backends::home().to_string_lossy().into_owned()
-    } else if let Some(rest) = p.strip_prefix("~/") {
-        backends::home().join(rest).to_string_lossy().into_owned()
-    } else {
-        p.to_owned()
-    }
-}
-
 fn looks_like_agy(program: &str) -> bool {
     let base = Path::new(program)
         .file_name()
@@ -61,7 +51,7 @@ fn looks_like_agy(program: &str) -> bool {
 pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
     match backend {
         "claude" => {
-            let explicit = expand(cfg["claude_path"].as_str().unwrap_or(""));
+            let explicit = expand(cfg["claude_path"].as_str().unwrap_or("").trim());
             if backends::claude::locate(&explicit).is_none() {
                 Some("Claude CLI not found — configure in Agent → Connections…".into())
             } else {
@@ -69,7 +59,7 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
             }
         }
         "codex" => {
-            let explicit = expand(cfg["codex_path"].as_str().unwrap_or(""));
+            let explicit = expand(cfg["codex_path"].as_str().unwrap_or("").trim());
             if backends::codex::locate(&explicit).is_none() {
                 Some("Codex CLI not found — configure in Agent → Connections…".into())
             } else {
@@ -77,7 +67,7 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
             }
         }
         "antigravity" => {
-            let explicit = expand(cfg["agy_path"].as_str().unwrap_or(""));
+            let explicit = expand(cfg["agy_path"].as_str().unwrap_or("").trim());
             if explicit.is_empty() && backends::acp::locate_agy("").is_none() {
                 Some("Antigravity CLI (agy) not found — configure in Agent → Connections…".into())
             } else {
@@ -85,7 +75,7 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
             }
         }
         "gemini" => {
-            let explicit = expand(cfg["gemini_path"].as_str().unwrap_or(""));
+            let explicit = expand(cfg["gemini_path"].as_str().unwrap_or("").trim());
             if !explicit.is_empty() && looks_like_agy(&explicit) {
                 return Some(
                     "Gemini path points to 'agy' — switch this tab to Antigravity instead".into(),
@@ -381,10 +371,10 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
 
 /// Tests one backend connection and auto-discovers available models when possible.
 pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
-    let cwd = expand(cfg["cwd"].as_str().filter(|s| !s.is_empty()).unwrap_or("~"));
+    let cwd = expand(cfg["cwd"].as_str().filter(|s| !s.is_empty()).unwrap_or("~").trim());
     match backend {
         "claude" => {
-            let explicit = expand(cfg["claude_path"].as_str().unwrap_or(""));
+            let explicit = expand(cfg["claude_path"].as_str().unwrap_or("").trim());
             let Some(prog) = backends::claude::locate(&explicit) else {
                 return ProbeResult {
                     backend: "claude".into(),
@@ -433,7 +423,7 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
             }
         }
         "codex" => {
-            let explicit = expand(cfg["codex_path"].as_str().unwrap_or(""));
+            let explicit = expand(cfg["codex_path"].as_str().unwrap_or("").trim());
             let Some(prog) = backends::codex::locate(&explicit) else {
                 return ProbeResult {
                     backend: "codex".into(),
@@ -485,7 +475,7 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
             }
         }
         "antigravity" => {
-            let explicit = expand(cfg["agy_path"].as_str().unwrap_or(""));
+            let explicit = expand(cfg["agy_path"].as_str().unwrap_or("").trim());
             let argv: Vec<String> = if explicit.is_empty() || explicit == "agy" {
                 let Some(prog) = backends::acp::locate_agy("") else {
                     return ProbeResult {
@@ -509,7 +499,7 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
             probe_acp("antigravity", &argv, &cwd)
         }
         "gemini" => {
-            let explicit = expand(cfg["gemini_path"].as_str().unwrap_or(""));
+            let explicit = expand(cfg["gemini_path"].as_str().unwrap_or("").trim());
             if !explicit.is_empty() && looks_like_agy(&explicit) {
                 return ProbeResult {
                     backend: "gemini".into(),

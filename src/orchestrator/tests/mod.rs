@@ -8,6 +8,7 @@ mod spawn;
 mod worktree;
 
 use super::*;
+use crate::util::temp_dir;
 use crate::backends::Attachment;
 use crate::orchestrator_schema::{default_same_model, PermissionModePolicy};
 use std::io::{BufRead, BufReader, Write};
@@ -15,17 +16,6 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicU64;
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn temp_dir(prefix: &str) -> PathBuf {
-    let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "feather-orch-test-{prefix}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 #[derive(Clone, Copy)]
 enum MockBehavior {

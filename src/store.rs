@@ -213,19 +213,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn temp_dir() -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "feather-store-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::util::temp_dir;
 
     fn bad_copies(dir: &Path) -> Vec<String> {
         let mut out: Vec<String> = std::fs::read_dir(dir)
@@ -240,7 +228,7 @@ mod tests {
 
     #[test]
     fn unreadable_files_are_kept_and_reported() {
-        let dir = temp_dir();
+        let dir = temp_dir("store");
         std::fs::write(dir.join(CONFIG), "{\"font_size\": 1").unwrap();
         std::fs::write(dir.join(STATE), "[1]").unwrap();
         // The older app's file must not come back in place of the broken one.
@@ -266,7 +254,7 @@ mod tests {
 
     #[test]
     fn missing_files_load_quietly_and_import_the_older_state() {
-        let dir = temp_dir();
+        let dir = temp_dir("store");
         std::fs::write(dir.join("state.json"), "{\"old\": true}").unwrap();
         let mut store = Store::open(dir.clone());
         assert_eq!(store.load_config(), json!({}));
@@ -277,7 +265,7 @@ mod tests {
 
     #[test]
     fn second_copy_warns_leaves_tabs_alone_and_merges_settings() {
-        let dir = temp_dir();
+        let dir = temp_dir("store");
         std::fs::write(dir.join(CONFIG), r#"{"theme":"a","drop":1,"titles":{"x":"1"}}"#).unwrap();
         let mut first = Store::open(dir.clone());
         let mut second = Store::open(dir.clone());
@@ -308,7 +296,7 @@ mod tests {
 
     #[test]
     fn failed_state_save_is_an_error_and_can_be_retried() {
-        let dir = temp_dir();
+        let dir = temp_dir("store");
         let mut store = Store::open(dir.clone());
         // A file cannot replace a directory.
         std::fs::create_dir_all(dir.join(STATE).join("x")).unwrap();

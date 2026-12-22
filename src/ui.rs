@@ -1,3 +1,4 @@
+use crate::util::escape_menu_label;
 use crate::{
     app, backends,
     inspector::{Inspector, DEFAULT_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH},
@@ -102,14 +103,6 @@ const ALL_BACKENDS: [(&str, &str); 5] = [
     ("gemini", "Gemini"),
     ("acp", "ACP"),
 ];
-
-fn escape_menu_label(label: &str) -> String {
-    label
-        .replace(['|', '\t'], " ")
-        .replace('\\', "\\\\")
-        .replace('/', "\\/")
-        .replace('&', "&&")
-}
 
 pub fn backend_choices_for(current: &str, cfg: &serde_json::Value) -> Vec<(String, String)> {
     ALL_BACKENDS

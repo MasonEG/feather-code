@@ -64,16 +64,6 @@ impl Drop for PendingSpawnGuard {
     }
 }
 
-fn expand_tilde(path: &str) -> String {
-    if path == "~" {
-        home().to_string_lossy().into_owned()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        home().join(rest).to_string_lossy().into_owned()
-    } else {
-        path.to_string()
-    }
-}
-
 /// Default production backend spawner calling `Claude::start`, `Codex::start`, `Gemini::start`, or `Acp::start`.
 pub fn spawn_real_backend(opts: &StartOpts, emit: Emit) -> Result<Arc<dyn Backend>, String> {
     match opts.backend.as_str() {
@@ -429,7 +419,7 @@ impl OrchestratorInner {
             cwd: effective_cwd.clone(),
             model: model.clone(),
             effort: effort.clone(),
-            program: expand_tilde(parent_ctx.cfg[path_key].as_str().unwrap_or_default()),
+            program: crate::util::expand(parent_ctx.cfg[path_key].as_str().unwrap_or_default()),
             extra_args,
             ..Default::default()
         };

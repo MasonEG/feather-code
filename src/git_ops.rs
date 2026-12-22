@@ -227,7 +227,7 @@ fn run_git_string(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn git_has_head(root: &Path) -> bool {
+pub(crate) fn git_has_head(root: &Path) -> bool {
     git_cmd(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()

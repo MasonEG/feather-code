@@ -75,6 +75,7 @@ fn resolve_path_against_cwd(raw: &str, cwd: &str) -> PathBuf {
     }
 }
 
+/// A map key for a path: `.` and `..` resolved as the filesystem would without symlinks, so `/..` is `/`.
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {

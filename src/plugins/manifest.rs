@@ -1,7 +1,10 @@
 //! Loading one plugin from its folder, and the path and name rules its manifest has to follow.
 use super::*;
 
-pub(super) fn normalize_lexical(path: &Path) -> PathBuf {
+/// Resolves `.` and `..` without touching the disk, for "is this still inside the plugin" checks. A `..` that
+/// climbs above `/` is kept, so such a path never passes as inside (unlike the inspector's `normalize_lexical`,
+/// which follows the filesystem and drops it).
+pub(super) fn normalize_for_containment(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -38,7 +41,7 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
         return Err(format!("plugin at {} has empty id", root.display()));
     }
 
-    let canon_root = root.canonicalize().unwrap_or_else(|_| normalize_lexical(root));
+    let canon_root = root.canonicalize().unwrap_or_else(|_| normalize_for_containment(root));
     let mut plugin = Plugin {
         id: id.clone(),
         manifest: manifest.clone(),
@@ -235,7 +238,7 @@ pub(crate) fn resolve_inside_root(canon_root: &Path, rel: &str) -> Result<PathBu
     if rel_path.is_absolute() {
         return Err(format!("absolute path not allowed: {rel_trimmed}"));
     }
-    let joined = normalize_lexical(&canon_root.join(rel_path));
+    let joined = normalize_for_containment(&canon_root.join(rel_path));
     if !joined.starts_with(canon_root) {
         return Err(format!("path escapes plugin root: {rel_trimmed}"));
     }

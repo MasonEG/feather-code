@@ -1,5 +1,6 @@
 //! Capped diff text for one file or commit, including previews of untracked files.
 
+use crate::git_ops::git_has_head;
 use crate::git_ops::git_cmd;
 use std::{io::Read, path::Path};
 use super::snapshot::worktree_of;
@@ -76,13 +77,6 @@ pub(super) fn preview_untracked_file(abs_path: &Path, rel_path: &str) -> String 
         out.push_str("… (untracked preview truncated) …\n");
     }
     out
-}
-
-pub(super) fn git_has_head(root: &Path) -> bool {
-    git_cmd(root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 pub(super) fn run_git_diff(root: &Path, args: &[&str], rel_path: &str) -> String {

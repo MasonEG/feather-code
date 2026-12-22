@@ -2,7 +2,7 @@
 
 use crate::{git_ops::git_cmd, sys};
 use std::path::{Component, Path, PathBuf};
-use super::diff::git_has_head;
+use crate::git_ops::git_has_head;
 use super::snapshot::worktree_of;
 use super::types::{ChangeEntry, WorktreeInfo};
 

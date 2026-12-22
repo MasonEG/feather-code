@@ -1,6 +1,7 @@
 //! Plugins Manager FLTK dialog, external backend plugin importer UI,
 //! and project trust prompt.
 
+use crate::util::shorten_home;
 use crate::modal::{self, EmitTo};
 use crate::paint;
 use crate::plugins::{
@@ -26,19 +27,6 @@ use std::sync::{Arc, Mutex};
 
 fn esc(s: &str) -> String {
     s.replace('@', "@@")
-}
-
-fn shorten_home(path: &Path) -> String {
-    let h = crate::backends::home();
-    if let Ok(rel) = path.strip_prefix(&h) {
-        if rel.as_os_str().is_empty() {
-            "~".to_string()
-        } else {
-            format!("~/{}", rel.display())
-        }
-    } else {
-        path.display().to_string()
-    }
 }
 
 fn format_list_row(p: &Plugin) -> String {

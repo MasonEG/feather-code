@@ -1279,22 +1279,12 @@ mod tests {
     use std::collections::BTreeMap;
     use crate::orchestrator_schema::{default_same_model, WorkerSlot};
     use std::io::Cursor;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::util::temp_dir;
 
-    fn temp_dir(prefix: &str) -> PathBuf {
-        let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "feather-orch-mcp-test-{prefix}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[derive(Clone, Copy)]
     enum MockBehavior {

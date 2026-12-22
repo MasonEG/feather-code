@@ -34,6 +34,7 @@ mod thumbs;
 mod transcript;
 mod trust;
 mod ui;
+mod util;
 mod worktrees;
 
 use backends::Attachment;

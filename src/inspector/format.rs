@@ -1,5 +1,6 @@
 //! Pure text, label and diff-buffer formatting for the inspector widgets.
 
+use crate::util::escape_menu_label;
 use crate::{git_ops::ContextEntry, markdown};
 use std::collections::HashSet;
 use super::types::{BudgetInputValues, CheckpointListItem, InspectorStatusData, PendingPermissionItem, SubagentListItem};
@@ -66,14 +67,6 @@ pub(super) fn next_permission_selection(
 
 pub(super) fn esc(s: &str) -> String {
     s.replace('@', "@@")
-}
-
-pub(super) fn escape_menu_label(label: &str) -> String {
-    label
-        .replace(['|', '\t'], " ")
-        .replace('\\', "\\\\")
-        .replace('/', "\\/")
-        .replace('&', "&&")
 }
 
 pub(super) fn format_commas(n: u64) -> String {

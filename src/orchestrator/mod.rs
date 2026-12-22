@@ -8,7 +8,7 @@ use crate::backends::acp::Acp;
 use crate::backends::claude::Claude;
 use crate::backends::codex::Codex;
 use crate::backends::gemini::Gemini;
-use crate::backends::{home, Backend, Emit, StartOpts};
+use crate::backends::{Backend, Emit, StartOpts};
 use crate::hooks;
 use crate::mcp;
 use crate::orchestrator_schema::{MultiAgentSchema, WorkerSlot};

@@ -1,4 +1,5 @@
 //! Staged installs, and installing and updating plugins from Git.
+use crate::git_ops::git_cmd;
 use super::*;
 
 /// A plugin that is ready to install but still outside the scanned folders, so nothing of it runs yet.
@@ -98,7 +99,7 @@ fn reject_escaping_links(root: &Path) -> Result<(), String> {
                 let inside = !to.is_absolute()
                     && match path.canonicalize() {
                         Ok(real) => real.starts_with(&root),
-                        Err(_) => normalize_lexical(&dir.join(&to)).starts_with(&root),
+                        Err(_) => normalize_for_containment(&dir.join(&to)).starts_with(&root),
                     };
                 if !inside {
                     let name = path.strip_prefix(&root).unwrap_or(&path);
@@ -345,11 +346,8 @@ pub fn stage_plugin_from_git(url: &str, dest_plugins_dir: &Path) -> Result<Stage
 }
 
 fn git_head_short(repo: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let out = git_cmd(repo)
         .args(["rev-parse", "--short", "HEAD"])
-        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
@@ -369,9 +367,7 @@ pub struct PluginUpdate {
 }
 
 fn plugin_git(repo: &Path) -> std::process::Command {
-    let mut c = std::process::Command::new("git");
-    c.env("GIT_TERMINAL_PROMPT", "0").arg("-C").arg(repo).stdin(std::process::Stdio::null());
-    c
+    git_cmd(repo)
 }
 
 fn git_ok(what: &str, cmd: &mut std::process::Command) -> Result<String, String> {

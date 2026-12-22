@@ -1,9 +1,10 @@
 //! Collects changed files and their diffs for the repository and its worktrees.
 
+use crate::git_ops::git_has_head;
 use crate::git_ops::git_cmd;
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}};
 use super::attribution::AgentAttribution;
-use super::diff::{DIFF_NOT_LOADED, MAX_DIFF_BYTES, git_has_head, git_ref_exists, load_entry_diff};
+use super::diff::{DIFF_NOT_LOADED, MAX_DIFF_BYTES, git_ref_exists, load_entry_diff};
 use super::status::{ParsedStatusLine, cap_text, parse_git_status_porcelain};
 use super::types::{ChangeEntry, ChangesSnapshot, WorktreeInfo};
 

@@ -1,0 +1,435 @@
+//! Subagents tab: callbacks, layout and the selected subagent's details.
+
+use fltk::{app, button::Button, dialog, enums::{Event, Key}, frame::Frame, input::Input, text::{TextBuffer, TextDisplay}};
+use fltk::prelude::*;
+use super::Inspector;
+use super::drafts::swap_input_draft;
+use super::format::{esc, format_duration_ms, format_subagent_detail_text};
+use super::types::{InspectorCommand, SubagentListItem, SubagentsViewData};
+
+impl Inspector {
+    pub(super) fn wire_subagent_callbacks(&mut self) {
+        // 5. Subagents Tab callbacks
+        {
+            let st = self.state.clone();
+            let mut lbl_meta = self.lbl_sub_meta.clone();
+            let mut buf = self.sub_buf.clone();
+            let mut disp = self.sub_display.clone();
+            let mut inp_msg = self.input_sub_msg.clone();
+            let mut b_msg = self.btn_sub_msg.clone();
+            let mut b_stop = self.btn_sub_stop.clone();
+            let mut b_copy = self.btn_sub_copy.clone();
+            let mut b_open = self.btn_sub_open.clone();
+            self.list_subagents.set_callback(move |br| {
+                let line = br.value();
+                let mut s = st.borrow_mut();
+                if line > 0 {
+                    if let Some(item) = s.subagents.get((line - 1) as usize).cloned() {
+                        s.selected_subagent_key = Some((item.is_native, item.id.clone()));
+                        let text = format_subagent_detail_text(&item);
+                        s.last_subagent_text = text.clone();
+                        let key = (s.subagent_context.clone(), item.is_native, item.id.clone());
+                        swap_input_draft(&mut s.subagent_drafts, Some(key), &mut inp_msg);
+                        drop(s);
+                        update_subagent_widgets(
+                            Some(&item),
+                            &text,
+                            true,
+                            &mut lbl_meta,
+                            &mut buf,
+                            &mut disp,
+                            &mut inp_msg,
+                            &mut b_msg,
+                            &mut b_stop,
+                            &mut b_copy,
+                            &mut b_open,
+                        );
+                        return;
+                    }
+                }
+                s.selected_subagent_key = None;
+                s.last_subagent_text.clear();
+                swap_input_draft(&mut s.subagent_drafts, None, &mut inp_msg);
+                drop(s);
+                update_subagent_widgets(
+                    None,
+                    "",
+                    false,
+                    &mut lbl_meta,
+                    &mut buf,
+                    &mut disp,
+                    &mut inp_msg,
+                    &mut b_msg,
+                    &mut b_stop,
+                    &mut b_copy,
+                    &mut b_open,
+                );
+            });
+        }
+        {
+            let st = self.state.clone();
+            let cmd_cb = self.on_cmd.clone();
+            let list = self.list_subagents.clone();
+            let mut inp = self.input_sub_msg.clone();
+            self.input_sub_msg.handle(move |w, ev| {
+                if ev == Event::KeyDown && matches!(app::event_key(), Key::Enter | Key::KPEnter) {
+                    let text = w.value().trim().to_string();
+                    if text.is_empty() {
+                        return true;
+                    }
+                    let line = list.value();
+                    if line <= 0 {
+                        return true;
+                    }
+                    let item = st.borrow().subagents.get((line - 1) as usize).cloned();
+                    if let Some(it) = item.filter(|i| !i.is_native) {
+                        w.set_value("");
+                        if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                            (cb)(InspectorCommand::MessageSubagent {
+                                id: it.id,
+                                is_native: it.is_native,
+                                text,
+                            });
+                        }
+                    }
+                    return true;
+                }
+                false
+            });
+            let st2 = self.state.clone();
+            let cmd_cb2 = self.on_cmd.clone();
+            let list2 = self.list_subagents.clone();
+            self.btn_sub_msg.set_callback(move |_| {
+                let line = list2.value();
+                if line <= 0 {
+                    return;
+                }
+                let item = st2.borrow().subagents.get((line - 1) as usize).cloned();
+                let Some(it) = item.filter(|i| !i.is_native) else {
+                    return;
+                };
+                let inline_text = inp.value().trim().to_string();
+                let text = if !inline_text.is_empty() {
+                    inp.set_value("");
+                    inline_text
+                } else {
+                    let Some(entered) = dialog::input_default("Message subagent", "") else {
+                        return;
+                    };
+                    let t = entered.trim().to_string();
+                    if t.is_empty() {
+                        return;
+                    }
+                    t
+                };
+                if let Ok(mut cb) = cmd_cb2.try_borrow_mut() {
+                    (cb)(InspectorCommand::MessageSubagent {
+                        id: it.id,
+                        is_native: it.is_native,
+                        text,
+                    });
+                }
+            });
+        }
+        {
+            let st = self.state.clone();
+            let cmd_cb = self.on_cmd.clone();
+            let list = self.list_subagents.clone();
+            self.btn_sub_stop.set_callback(move |_| {
+                let line = list.value();
+                if line <= 0 {
+                    return;
+                }
+                if let Some(it) = st.borrow().subagents.get((line - 1) as usize).cloned() {
+                    if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                        (cb)(InspectorCommand::StopSubagent {
+                            id: it.id,
+                            is_native: it.is_native,
+                        });
+                    }
+                }
+            });
+        }
+        {
+            let st = self.state.clone();
+            let list = self.list_subagents.clone();
+            self.btn_sub_copy.set_callback(move |_| {
+                let line = list.value();
+                if line <= 0 {
+                    return;
+                }
+                if let Some(it) = st.borrow().subagents.get((line - 1) as usize) {
+                    let text = if !it.output.is_empty() {
+                        &it.output
+                    } else {
+                        &it.transcript
+                    };
+                    app::copy(text);
+                }
+            });
+        }
+        {
+            let st = self.state.clone();
+            let cmd_cb = self.on_cmd.clone();
+            let list = self.list_subagents.clone();
+            self.btn_sub_open.set_callback(move |_| {
+                let line = list.value();
+                if line <= 0 {
+                    return;
+                }
+                if let Some(it) = st.borrow().subagents.get((line - 1) as usize).cloned() {
+                    if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                        (cb)(InspectorCommand::OpenSubagentTab {
+                            id: it.id,
+                            is_native: it.is_native,
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    pub(super) fn layout_subagents_tab(&mut self, cx: i32, body_y: i32, cw: i32, body_h: i32, t_size: i32) {
+        self.subagents_group.resize(cx, body_y, cw, body_h);
+        let row_h = (t_size + 11).max(24);
+        let line_h = (t_size + 5).max(17);
+        let pad = 6;
+        let mut sy = body_y;
+
+        let usage_h = line_h * 2 + pad * 2 + 6;
+        self.card_sub_usage.resize(cx, sy, cw, usage_h);
+        self.lbl_sub_usage
+            .resize(cx + pad, sy + pad - 1, (cw - pad * 2).max(40), line_h);
+        self.lbl_sub_slots.resize(
+            cx + pad,
+            sy + pad + line_h,
+            (cw - pad * 2).max(40),
+            line_h + 6,
+        );
+        sy += usage_h + 6;
+
+        let list_h = ((body_h - usage_h - row_h * 2 - line_h - 32) * 35 / 100).clamp(70, 170);
+        self.list_subagents.resize(cx, sy, cw, list_h);
+        sy += list_h + 4;
+
+        self.lbl_sub_meta.resize(cx, sy, cw, line_h);
+        sy += line_h + 4;
+
+        let bottom_controls_h = row_h * 2 + 10;
+        let disp_h = (body_y + body_h - sy - bottom_controls_h).max(50);
+        self.sub_display.resize(cx, sy, cw, disp_h);
+        sy += disp_h + 6;
+
+        let msg_btn_w = (t_size * 5 + 8).min(cw / 3).max(62);
+        self.input_sub_msg
+            .resize(cx, sy, (cw - msg_btn_w - 4).max(50), row_h);
+        self.btn_sub_msg
+            .resize(cx + cw - msg_btn_w, sy, msg_btn_w, row_h);
+        sy += row_h + 4;
+
+        let bw = ((cw - 8) / 3).max(48);
+        self.btn_sub_stop.resize(cx, sy, bw, row_h);
+        self.btn_sub_copy.resize(cx + bw + 4, sy, bw, row_h);
+        self.btn_sub_open
+            .resize(cx + (bw + 4) * 2, sy, (cw - (bw + 4) * 2).max(48), row_h);
+    }
+
+    pub fn set_subagents(&mut self, data: &SubagentsViewData) {
+        let usage = if data.usage_summary.trim().is_empty() {
+            "Cap: — · Session: —".to_string()
+        } else {
+            data.usage_summary.trim().to_string()
+        };
+        self.lbl_sub_usage.set_label(&esc(&usage));
+
+        let slots_txt = if data.slot_usage.is_empty() {
+            "No worker slots".to_string()
+        } else {
+            data.slot_usage
+                .iter()
+                .map(|(name, active, limit)| format!("{name}: {active}/{limit}"))
+                .collect::<Vec<_>>()
+                .join("  ·  ")
+        };
+        self.lbl_sub_slots.set_label(&esc(&slots_txt));
+
+        let running_count = data
+            .items
+            .iter()
+            .filter(|i| i.status == "running")
+            .count();
+        self.tab_subagents.set_label(&if running_count == 0 {
+            "Subagents".to_string()
+        } else {
+            format!("Subagents ({running_count})")
+        });
+
+        let prev_key = self.state.borrow().selected_subagent_key.clone();
+        self.list_subagents.clear();
+        for item in &data.items {
+            let glyph = match item.status.as_str() {
+                "running" => "●",
+                "failed" => "✕",
+                "stopped" => "■",
+                _ => "✓",
+            };
+            let scope = if item.is_native {
+                "Task"
+            } else {
+                item.slot_id.as_str()
+            };
+            let wt = if item.worktree_path.is_some() {
+                " [wt]"
+            } else {
+                ""
+            };
+            self.list_subagents.add(&esc(&format!(
+                "{glyph} [{scope}] {} · {} · {}t{wt}",
+                item.label, item.status, item.tool_count
+            )));
+        }
+
+        let (selected_idx, switched) = if data.items.is_empty() {
+            (None, prev_key.is_some())
+        } else if let Some((was_native, ref old_id)) = prev_key {
+            if let Some(pos) = data
+                .items
+                .iter()
+                .position(|i| i.is_native == was_native && &i.id == old_id)
+            {
+                (Some(pos), false)
+            } else {
+                (Some(0), true)
+            }
+        } else {
+            (Some(0), true)
+        };
+
+        {
+            let mut st = self.state.borrow_mut();
+            st.subagents = data.items.clone();
+            st.selected_subagent_key =
+                selected_idx.map(|i| (data.items[i].is_native, data.items[i].id.clone()));
+            st.subagent_context = data.context.clone();
+            let key = st
+                .selected_subagent_key
+                .clone()
+                .map(|(native, id)| (data.context.clone(), native, id));
+            swap_input_draft(&mut st.subagent_drafts, key, &mut self.input_sub_msg);
+        }
+
+        if let Some(idx) = selected_idx {
+            self.list_subagents.select((idx + 1) as i32);
+            let item = &data.items[idx];
+            let next_text = format_subagent_detail_text(item);
+            let text_changed = self.state.borrow().last_subagent_text != next_text;
+            let at_bottom = self.sub_buf.length() == 0
+                || !self.sub_display.visible_r()
+                || self.sub_display.position_to_xy(self.sub_buf.length()) != (0, 0);
+            if text_changed {
+                self.state.borrow_mut().last_subagent_text = next_text.clone();
+            }
+            update_subagent_widgets(
+                Some(item),
+                &next_text,
+                switched || (text_changed && at_bottom),
+                &mut self.lbl_sub_meta,
+                &mut self.sub_buf,
+                &mut self.sub_display,
+                &mut self.input_sub_msg,
+                &mut self.btn_sub_msg,
+                &mut self.btn_sub_stop,
+                &mut self.btn_sub_copy,
+                &mut self.btn_sub_open,
+            );
+        } else {
+            self.state.borrow_mut().last_subagent_text.clear();
+            update_subagent_widgets(
+                None,
+                "",
+                false,
+                &mut self.lbl_sub_meta,
+                &mut self.sub_buf,
+                &mut self.sub_display,
+                &mut self.input_sub_msg,
+                &mut self.btn_sub_msg,
+                &mut self.btn_sub_stop,
+                &mut self.btn_sub_copy,
+                &mut self.btn_sub_open,
+            );
+        }
+
+        self.tab_subagents.redraw();
+        self.subagents_group.redraw();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn update_subagent_widgets(
+    item: Option<&SubagentListItem>,
+    text: &str,
+    scroll_to_end: bool,
+    lbl_meta: &mut Frame,
+    buf: &mut TextBuffer,
+    disp: &mut TextDisplay,
+    inp_msg: &mut Input,
+    btn_msg: &mut Button,
+    btn_stop: &mut Button,
+    btn_copy: &mut Button,
+    btn_open: &mut Button,
+) {
+    if let Some(it) = item {
+        let dur = format_duration_ms(it.duration_ms);
+        let mut parts = Vec::new();
+        if !it.backend.is_empty() {
+            parts.push(it.backend.as_str());
+        }
+        if !it.model.is_empty() {
+            parts.push(it.model.as_str());
+        }
+        parts.push(&dur);
+        let meta = if let Some(wt) = &it.worktree_path {
+            format!("{} · wt: {wt}", parts.join(" · "))
+        } else {
+            parts.join(" · ")
+        };
+        lbl_meta.set_label(&esc(&meta));
+        lbl_meta.set_tooltip(&format!("cwd: {}", it.cwd));
+
+        if buf.text() != text {
+            buf.set_text(text);
+        }
+        if scroll_to_end {
+            disp.set_insert_position(buf.length());
+            disp.show_insert_position();
+        }
+
+        if it.status == "running" {
+            btn_stop.activate();
+        } else {
+            btn_stop.deactivate();
+        }
+        if !it.is_native && it.status != "stopped" {
+            inp_msg.activate();
+            btn_msg.activate();
+        } else {
+            inp_msg.deactivate();
+            btn_msg.deactivate();
+        }
+        btn_copy.activate();
+        btn_open.activate();
+    } else {
+        lbl_meta.set_label("No subagents yet.");
+        lbl_meta.set_tooltip("");
+        if buf.length() > 0 {
+            buf.set_text("");
+        }
+        inp_msg.deactivate();
+        btn_msg.deactivate();
+        btn_stop.deactivate();
+        btn_copy.deactivate();
+        btn_open.deactivate();
+    }
+    lbl_meta.redraw();
+    disp.redraw();
+}

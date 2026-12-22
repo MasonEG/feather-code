@@ -1,0 +1,222 @@
+//! View-model structs, `InspectorCommand` callbacks and permission behaviour values.
+
+use crate::git_ops::ContextEntry;
+use std::path::PathBuf;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Status,
+    Subagents,
+    Changes,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InspectorCommand {
+    SetBackend(String),
+    SetModel(String),
+    SetEffort(String),
+    SetMode(String),
+    SetAgent(String),
+    SelectSchema(String),
+    OpenSchemas,
+    RespondPermission {
+        subagent_id: Option<String>,
+        request_id: String,
+        behavior: String,
+    },
+    StopSubagent {
+        id: String,
+        is_native: bool,
+    },
+    MessageSubagent {
+        id: String,
+        is_native: bool,
+        text: String,
+    },
+    OpenSubagentTab {
+        id: String,
+        is_native: bool,
+    },
+    RefreshChanges,
+    OpenChangedFile {
+        abs_path: PathBuf,
+    },
+    RevertChangedFile {
+        root: PathBuf,
+        rel_path: String,
+        status_code: String,
+        is_untracked: bool,
+    },
+    ApplyWorktree(String),
+    CreateWorktreePatch(String),
+    DiscardWorktree(String),
+    StageFile(String),
+    UnstageFile(String),
+    StageAll,
+    UnstageAll,
+    OpenCommits,
+    DraftCommitMessage,
+    CommitChanges(String),
+    RewindCheckpoint(usize),
+    SetBudget {
+        warn_cost_usd: Option<f64>,
+        max_cost_usd: Option<f64>,
+        warn_tokens: Option<u64>,
+        max_tokens: Option<u64>,
+    },
+    ClearBudgetCap,
+    EditContextFile(PathBuf),
+    RevealContextFile(PathBuf),
+    WidthPreview(i32),
+    WidthCommitted(i32),
+    TabChanged(InspectorTab),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingPermissionItem {
+    pub request_id: String,
+    pub subagent_id: Option<String>,
+    pub source_label: String,
+    pub tool_name: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointListItem {
+    pub turn_index: usize,
+    pub label: String,
+    pub timestamp_label: String,
+    pub has_storage: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BudgetInputValues {
+    pub warn_cost_usd: Option<f64>,
+    pub max_cost_usd: Option<f64>,
+    pub warn_tokens: Option<u64>,
+    pub max_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InspectorStatusData {
+    pub backend: String,
+    pub model: String,
+    pub effort: String,
+    pub mode: String,
+    pub plugin_agent: String,
+    pub schema_slug: String,
+    pub live_locked: bool,
+    pub backend_choices: Vec<(String, String)>,
+    pub model_choices: Vec<String>,
+    pub effort_choices: Vec<(String, String)>,
+    pub mode_choices: Vec<(String, String)>,
+    pub agent_choices: Vec<String>,
+    pub schema_choices: Vec<(String, String)>,
+    pub state_label: String,
+    pub native_session_id: String,
+    pub pid: Option<u32>,
+    pub rss_kb: Option<u64>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub billed_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_cost_usd: f64,
+    pub last_duration_ms: u64,
+    pub rate_limits_summary: String,
+    pub budget_warn_cost: Option<f64>,
+    pub budget_max_cost: Option<f64>,
+    pub budget_warn_tokens: Option<u64>,
+    pub budget_max_tokens: Option<u64>,
+    pub budget_warned: bool,
+    pub budget_exceeded: bool,
+    pub budget_unpriced: Vec<String>,
+    pub plugins_summary: String,
+    pub mcp_summary: String,
+    pub pending_permissions: Vec<PendingPermissionItem>,
+    pub checkpoints: Vec<CheckpointListItem>,
+    pub context_entries: Vec<ContextEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentListItem {
+    pub id: String,
+    pub slot_id: String,
+    pub label: String,
+    pub status: String,
+    pub backend: String,
+    pub model: String,
+    pub tool_count: usize,
+    pub is_native: bool,
+    pub cwd: String,
+    pub worktree_path: Option<String>,
+    pub transcript: String,
+    pub output: String,
+    pub error: Option<String>,
+    pub duration_ms: u64,
+    pub files_touched: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentsViewData {
+    /// Identifies the tab, so drafts typed for one tab's subagent stay with it.
+    pub context: String,
+    pub usage_summary: String,
+    pub slot_usage: Vec<(String, usize, usize)>,
+    pub items: Vec<SubagentListItem>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeEntry {
+    pub status_code: String,
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub root: PathBuf,
+    pub worktree_label: Option<String>,
+    pub attribution: String,
+    pub diff_text: String,
+    pub is_untracked: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub id: String,
+    pub label: String,
+    pub repo_root: String,
+    pub worktree_path: String,
+    pub base_oid: Option<String>,
+    pub changed_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangesSnapshot {
+    pub cwd: String,
+    pub entries: Vec<ChangeEntry>,
+    pub full_diff: String,
+    pub error: Option<String>,
+    pub refreshed_label: String,
+    pub worktrees: Vec<WorktreeInfo>,
+}
+
+pub const PERM_BEHAVIOR_ALLOW: &str = "allow";
+pub const PERM_BEHAVIOR_ALWAYS: &str = "always";
+pub const PERM_BEHAVIOR_DENY: &str = "deny";
+
+/// Canonical permission response behavior values expected by `Backend::respond` and `Orchestrator`.
+pub fn permission_button_behaviors() -> [&'static str; 3] {
+    [PERM_BEHAVIOR_ALLOW, PERM_BEHAVIOR_ALWAYS, PERM_BEHAVIOR_DENY]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_button_behaviors_match_backend_decisions() {
+        assert_eq!(PERM_BEHAVIOR_ALLOW, "allow");
+        assert_eq!(PERM_BEHAVIOR_ALWAYS, "always");
+        assert_eq!(PERM_BEHAVIOR_DENY, "deny");
+        assert_eq!(permission_button_behaviors(), ["allow", "always", "deny"]);
+    }
+}

@@ -372,6 +372,7 @@ pub fn reveal(p: &std::path::Path) -> Result<(), String> {
 }
 
 /// Moves paths to the freedesktop Trash with `gio trash` (per-volume trash included). Never deletes outright.
+#[cfg(not(test))]
 pub fn trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
     // In parts, for the limit on the length of a command line.
     for part in paths.chunks(200) {
@@ -385,6 +386,19 @@ pub fn trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
         if !out.status.success() {
             return Err(format!("gio trash failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
+    }
+    Ok(())
+}
+
+/// Test builds move into a temporary folder instead, so no test touches the person's real Trash.
+#[cfg(test)]
+pub fn trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let bin = std::env::temp_dir().join(format!("feather-test-trash-{}", std::process::id()));
+    std::fs::create_dir_all(&bin).map_err(|e| format!("fake trash: {e}"))?;
+    for path in paths {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::fs::rename(path, bin.join(n.to_string())).map_err(|e| format!("fake trash {}: {e}", path.display()))?;
     }
     Ok(())
 }

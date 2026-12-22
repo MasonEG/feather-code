@@ -12,6 +12,7 @@ mod inspector;
 mod interview_ui;
 mod markdown;
 mod mcp;
+mod modal;
 mod navigation;
 mod orch_mcp;
 mod orchestrator;

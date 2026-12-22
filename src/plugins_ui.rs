@@ -1,6 +1,7 @@
 //! Plugins Manager FLTK dialog, external backend plugin importer UI,
 //! and project hook trust prompt.
 
+use crate::modal::{self, EmitTo};
 use crate::paint;
 use crate::plugins::{
     self, ImportCandidate, Plugin, PluginRegistry, PluginScope,
@@ -343,8 +344,8 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
         Reload,
         Close,
     }
-    let (tx, rx) = app::channel::<Msg>();
-    list.emit(tx.clone(), Msg::Select);
+    let (tx, rx) = modal::channel::<Msg>();
+    list.emit_to(&tx, Msg::Select);
 
     let mut toggle_btn = Button::new(14, 492, 76, 30, "Enable");
     let mut add_btn = Button::new(96, 492, 96, 30, "Add folder…");
@@ -366,15 +367,15 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
     paint::button(&mut reload_btn, &theme, false);
     paint::button(&mut close_btn, &theme, true);
 
-    toggle_btn.emit(tx.clone(), Msg::Toggle);
-    add_btn.emit(tx.clone(), Msg::AddFolder);
-    git_btn.emit(tx.clone(), Msg::InstallGit);
-    update_btn.emit(tx.clone(), Msg::UpdatePlugin);
-    import_btn.emit(tx.clone(), Msg::Import);
-    remove_btn.emit(tx.clone(), Msg::Remove);
-    open_btn.emit(tx.clone(), Msg::OpenFolder);
-    reload_btn.emit(tx.clone(), Msg::Reload);
-    close_btn.emit(tx.clone(), Msg::Close);
+    toggle_btn.emit_to(&tx, Msg::Toggle);
+    add_btn.emit_to(&tx, Msg::AddFolder);
+    git_btn.emit_to(&tx, Msg::InstallGit);
+    update_btn.emit_to(&tx, Msg::UpdatePlugin);
+    import_btn.emit_to(&tx, Msg::Import);
+    remove_btn.emit_to(&tx, Msg::Remove);
+    open_btn.emit_to(&tx, Msg::OpenFolder);
+    reload_btn.emit_to(&tx, Msg::Reload);
+    close_btn.emit_to(&tx, Msg::Close);
 
     win.end();
     win.set_callback(|w| w.hide());
@@ -959,7 +960,7 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
         Import,
         Close,
     }
-    let (tx, rx) = app::channel::<Msg>();
+    let (tx, rx) = modal::channel::<Msg>();
 
     let mut select_all_btn = Button::new(14, 416, 104, 30, "Select all");
     let mut import_btn = Button::new(426, 416, 134, 30, "Import selected");
@@ -972,9 +973,9 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
         select_all_btn.deactivate();
         import_btn.deactivate();
     }
-    select_all_btn.emit(tx, Msg::SelectAll);
-    import_btn.emit(tx, Msg::Import);
-    close_btn.emit(tx, Msg::Close);
+    select_all_btn.emit_to(&tx, Msg::SelectAll);
+    import_btn.emit_to(&tx, Msg::Import);
+    close_btn.emit_to(&tx, Msg::Close);
 
     win.end();
     win.set_callback(|w| w.hide());

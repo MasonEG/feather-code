@@ -1,5 +1,10 @@
 //! Connection discovery, live connection testing, model auto-loading, and the Connection Manager UI.
-use crate::{backends, paint, theme::Theme};
+use crate::{
+    backends,
+    modal::{self, EmitTo},
+    paint,
+    theme::Theme,
+};
 use fltk::{
     app,
     button::Button,
@@ -764,7 +769,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
         ImportPlugins(usize),
         Done(usize, ProbeResult),
     }
-    let (tx, rx) = app::channel::<Msg>();
+    let (tx, rx) = modal::channel::<Msg>();
 
     let mut cards: Vec<CardWidgets> = Vec::new();
     let mut y = 46;
@@ -802,12 +807,12 @@ pub fn dialog(cfg: &mut Value) -> bool {
         if can_import {
             let mut import_btn = Button::new(504, y + 5, 126, 24, "Import plugins…");
             paint::button(&mut import_btn, &theme, false);
-            import_btn.emit(tx, Msg::ImportPlugins(idx));
+            import_btn.emit_to(&tx, Msg::ImportPlugins(idx));
         }
 
         let mut test_btn = Button::new(636, y + 5, 94, 24, "Test");
         paint::button(&mut test_btn, &theme, false);
-        test_btn.emit(tx, Msg::Test(idx));
+        test_btn.emit_to(&tx, Msg::Test(idx));
 
         let mut path = Input::new(184, y + 34, 466, 26, spec.path_label);
         path.set_label_size(12);
@@ -821,7 +826,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
 
         let mut browse = Button::new(656, y + 34, 74, 26, "Browse…");
         paint::button(&mut browse, &theme, false);
-        browse.emit(tx, Msg::Browse(idx));
+        browse.emit_to(&tx, Msg::Browse(idx));
 
         let mut model = InputChoice::new(184, y + 66, 210, 26, "Default model");
         model.set_label_size(12);
@@ -918,7 +923,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
 
     let mut test_all = Button::new(310, 534, 108, 30, "Test all");
     paint::button(&mut test_all, &theme, false);
-    test_all.emit(tx, Msg::TestAll);
+    test_all.emit_to(&tx, Msg::TestAll);
 
     let mut cancel = Button::new(560, 534, 96, 30, "Cancel");
     let mut save = Button::new(666, 534, 96, 30, "Save");
@@ -979,6 +984,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     cards[idx].status.set_label_color(theme.color("dim"));
                     cards[idx].warning.set_label("");
                     win.redraw();
+                    let tx = tx.clone();
                     std::thread::spawn(move || {
                         let res = probe(id, &c);
                         tx.send(Msg::Done(idx, res));
@@ -992,6 +998,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
                         card.warning.set_label("");
                         let id = card.spec.id;
                         let c2 = c.clone();
+                        let tx = tx.clone();
                         std::thread::spawn(move || {
                             let res = probe(id, &c2);
                             tx.send(Msg::Done(idx, res));

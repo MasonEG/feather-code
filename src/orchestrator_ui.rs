@@ -2,6 +2,7 @@
 
 use crate::agents::AgentDef;
 use crate::connections;
+use crate::modal::{self, EmitTo};
 use crate::orchestrator_schema::{
     self, default_same_model, delete_schema, discover_schemas_with_cfg, save_schema, slugify,
     validate_slug, LoadedSchema, MultiAgentSchema, PermissionModePolicy, SchemaScope, WorkerSlot,
@@ -345,16 +346,21 @@ impl EditorState {
         let unsaved: Vec<SchemaEntry> = self
             .entries
             .iter()
-            .filter(|e| !e.persisted && !matches!(e.scope, SchemaScope::Builtin | SchemaScope::Plugin))
+            .filter(|e| e.is_dirty())
             .cloned()
             .collect();
         let mut next: Vec<SchemaEntry> = loaded.into_iter().map(SchemaEntry::from_loaded).collect();
         for draft in unsaved {
-            if !next
-                .iter()
-                .any(|e| e.slug == draft.slug && e.scope == draft.scope)
+            match next
+                .iter_mut()
+                .find(|e| e.slug == draft.slug && e.scope == draft.scope)
             {
-                next.push(draft);
+                // Edits to a saved schema stay on top of the copy just read from disk.
+                Some(entry) if draft.persisted || draft.disk_snapshot.is_some() => {
+                    entry.schema = draft.schema;
+                }
+                // The name was taken on disk meanwhile; saving picks a free one.
+                _ => next.push(draft),
             }
         }
         if next.is_empty() {
@@ -576,6 +582,24 @@ pub fn available_models_for_backend(cfg: &Value, backend: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// `model` if the newly chosen backend offers it, else empty for its default.
+pub fn model_for_backend(cfg: &Value, backend: &str, model: &str) -> String {
+    let model = model.trim();
+    available_models_for_backend(cfg, backend)
+        .into_iter()
+        .find(|m| m == model)
+        .unwrap_or_default()
+}
+
+/// `effort` if the newly chosen backend and model offer it, else empty for the default.
+pub fn effort_for_backend(backend: &str, model: &str, effort: &str) -> String {
+    available_efforts_for_backend(backend, model, "")
+        .into_iter()
+        .map(|(value, _)| value)
+        .find(|v| v == effort.trim())
+        .unwrap_or_default()
 }
 
 pub fn available_efforts_for_backend(
@@ -1259,6 +1283,19 @@ fn persist_current_entry(
     persist_current_entry_with_cfg(state, explicit_scope, cwd, config_dir, &Value::Null)
 }
 
+/// True when saving entry `idx` as `slug` would overwrite or hide a schema other than itself.
+fn slug_taken(state: &EditorState, idx: usize, plan: &SavePlan, dir: &Path, slug: &str) -> bool {
+    let path = dir.join(format!("{slug}.json"));
+    let own = state.entries[idx].path.as_deref() == Some(path.as_path());
+    let known = plan.slug_override.is_none()
+        && state
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(i, e)| i != idx && e.slug == slug && e.disk_snapshot.is_some());
+    known || (!own && path.symlink_metadata().is_ok())
+}
+
 fn persist_current_entry_with_cfg(
     state: &mut EditorState,
     explicit_scope: Option<SchemaScope>,
@@ -1273,14 +1310,34 @@ fn persist_current_entry_with_cfg(
         .ok_or_else(|| "No schema selected.".to_string())?
         .clone();
 
-    let normalized = normalize_schema_for_save(&entry.schema);
+    let mut normalized = normalize_schema_for_save(&entry.schema);
     validate_schema(&normalized)?;
 
     let normalized_entry = SchemaEntry {
         schema: normalized.clone(),
         ..entry
     };
-    let plan = resolve_save_plan(&normalized_entry, explicit_scope, cwd)?;
+    let mut plan = resolve_save_plan(&normalized_entry, explicit_scope, cwd)?;
+    let dir = match plan.scope {
+        SchemaScope::Project => orchestrator_schema::project_schemas_dir(cwd),
+        _ => orchestrator_schema::user_schemas_dir(config_dir),
+    };
+    let slug = plan
+        .slug_override
+        .clone()
+        .unwrap_or_else(|| slugify(&normalized.name));
+    if slug_taken(state, idx, &plan, &dir, &slug) {
+        let base = normalized.name.clone();
+        let mut n = 2usize;
+        plan.slug_override = None;
+        loop {
+            normalized.name = format!("{base} {n}");
+            if !slug_taken(state, idx, &plan, &dir, &slugify(&normalized.name)) {
+                break;
+            }
+            n += 1;
+        }
+    }
     let saved = save_schema(
         &normalized,
         plan.slug_override.as_deref(),
@@ -1356,7 +1413,7 @@ pub fn dialog(
         Cancel,
         UseSchema,
     }
-    let (tx, rx) = app::channel::<Msg>();
+    let (tx, rx) = modal::channel::<Msg>();
 
     let body_group = Group::new(14, 38, 852, 524, None);
 
@@ -1368,7 +1425,7 @@ pub fn dialog(
     schema_list.set_selection_color(theme.color("sel_bg"));
     schema_list.set_text_size((theme.size - 1).max(12));
     schema_list.set_frame(FrameType::ThinDownBox);
-    schema_list.emit(tx, Msg::SelectSchema);
+    schema_list.emit_to(&tx, Msg::SelectSchema);
 
     let mut new_btn = Button::new(14, 534, 74, 28, "New");
     let mut dup_btn = Button::new(94, 534, 82, 28, "Duplicate");
@@ -1376,9 +1433,9 @@ pub fn dialog(
     paint::button(&mut new_btn, &theme, false);
     paint::button(&mut dup_btn, &theme, false);
     paint::button(&mut del_btn, &theme, false);
-    new_btn.emit(tx, Msg::NewSchema);
-    dup_btn.emit(tx, Msg::DuplicateSchema);
-    del_btn.emit(tx, Msg::DeleteSchema);
+    new_btn.emit_to(&tx, Msg::NewSchema);
+    dup_btn.emit_to(&tx, Msg::DuplicateSchema);
+    del_btn.emit_to(&tx, Msg::DeleteSchema);
     left_group.end();
     left_group.resizable(&schema_list);
 
@@ -1407,7 +1464,7 @@ pub fn dialog(
     y += 32;
 
     let mut conc_cap_cb = make_check(280, y, 224, 26, "Enable concurrent max cap", &theme);
-    conc_cap_cb.emit(tx, Msg::ToggleConcurrentCap);
+    conc_cap_cb.emit_to(&tx, Msg::ToggleConcurrentCap);
     let conc_cap_spin = make_spinner(508, y, 92, 26, 1.0, 100.0, &theme);
     y += 32;
 
@@ -1448,8 +1505,8 @@ pub fn dialog(
     let mut rem_slot_btn = Button::new(730, y - 1, 74, 26, "- Slot");
     paint::button(&mut add_slot_btn, &theme, false);
     paint::button(&mut rem_slot_btn, &theme, false);
-    add_slot_btn.emit(tx, Msg::AddSlot);
-    rem_slot_btn.emit(tx, Msg::RemoveSlot);
+    add_slot_btn.emit_to(&tx, Msg::AddSlot);
+    rem_slot_btn.emit_to(&tx, Msg::RemoveSlot);
     y += 30;
 
     let mut slot_list = HoldBrowser::new(280, y, 524, 88, None);
@@ -1458,7 +1515,7 @@ pub fn dialog(
     slot_list.set_selection_color(theme.color("sel_bg"));
     slot_list.set_text_size((theme.size - 1).max(12));
     slot_list.set_frame(FrameType::ThinDownBox);
-    slot_list.emit(tx, Msg::SelectSlot);
+    slot_list.emit_to(&tx, Msg::SelectSlot);
     y += 96;
 
     let _lbl_sid = make_label(280, y, 152, 26, "Slot ID", &theme);
@@ -1479,7 +1536,7 @@ pub fn dialog(
         "Inherit parent session backend, model & effort",
         &theme,
     );
-    inherit_cb.emit(tx, Msg::ToggleInherit);
+    inherit_cb.emit_to(&tx, Msg::ToggleInherit);
     y += 32;
 
     let _lbl_backend = make_label(280, y, 152, 26, "Backend", &theme);
@@ -1487,7 +1544,7 @@ pub fn dialog(
     for (_, label) in BACKENDS {
         backend_choice.add_choice(label);
     }
-    backend_choice.emit(tx, Msg::BackendChanged);
+    backend_choice.emit_to(&tx, Msg::BackendChanged);
 
     let _lbl_effort = make_label(620, y, 46, 26, "Effort", &theme);
     let effort_choice = make_choice(670, y, 134, 26, &theme);
@@ -1507,11 +1564,11 @@ pub fn dialog(
     y += 32;
 
     let mut slot_limit_cb = make_check(280, y, 174, 26, "Override session limit", &theme);
-    slot_limit_cb.emit(tx, Msg::ToggleSlotLimits);
+    slot_limit_cb.emit_to(&tx, Msg::ToggleSlotLimits);
     let slot_limit_spin = make_spinner(458, y, 78, 26, 1.0, 100.0, &theme);
 
     let mut slot_cap_cb = make_check(548, y, 174, 26, "Per-slot concurrent cap", &theme);
-    slot_cap_cb.emit(tx, Msg::ToggleSlotLimits);
+    slot_cap_cb.emit_to(&tx, Msg::ToggleSlotLimits);
     let slot_cap_spin = make_spinner(726, y, 78, 26, 1.0, 100.0, &theme);
     y += 32;
 
@@ -1551,10 +1608,10 @@ pub fn dialog(
         save_proj_btn.deactivate();
     }
 
-    save_user_btn.emit(tx, Msg::SaveUser);
-    save_proj_btn.emit(tx, Msg::SaveProject);
-    cancel_btn.emit(tx, Msg::Cancel);
-    use_btn.emit(tx, Msg::UseSchema);
+    save_user_btn.emit_to(&tx, Msg::SaveUser);
+    save_proj_btn.emit_to(&tx, Msg::SaveProject);
+    cancel_btn.emit_to(&tx, Msg::Cancel);
+    use_btn.emit_to(&tx, Msg::UseSchema);
     footer_group.end();
     footer_group.resizable(&status_frame);
 
@@ -1674,6 +1731,7 @@ pub fn dialog(
                     if dialog::choice2_default(&prompt, "Cancel", "Delete", "") == Some(1) {
                         match delete_schema(&entry.slug, entry.scope, cwd, config_dir) {
                             Ok(()) => {
+                                state.entries.remove(state.selected_schema);
                                 let fresh = discover_schemas_with_cfg(cwd, config_dir, cfg);
                                 state.reload_preserving_unsaved(fresh, DEFAULT_SCHEMA_SLUG);
                                 load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
@@ -1760,6 +1818,8 @@ pub fn dialog(
                         .get(widgets.effort_choice.value() as usize)
                         .cloned()
                         .unwrap_or_default();
+                    let cur_model = model_for_backend(cfg, backend, &cur_model);
+                    let cur_effort = effort_for_backend(backend, &cur_model, &cur_effort);
                     populate_models_widget(&mut widgets.model_choice, cfg, backend, &cur_model);
                     widgets.effort_values = populate_efforts_widget(
                         &mut widgets.effort_choice,
@@ -2054,6 +2114,78 @@ mod tests {
         assert!(resolve_save_plan(state.current_entry().unwrap(), Some(SchemaScope::Project), "").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reload_keeps_unsaved_edits_to_saved_schemas() {
+        let root = temp_test_dir("reload-dirty");
+        let cfg_dir = root.join("cfg");
+        let mut state = EditorState::from_discovered(discover_schemas("", &cfg_dir), "");
+        for name in ["Alpha", "Beta"] {
+            state.add_new_schema();
+            state.current_entry_mut().unwrap().schema.name = name.into();
+            persist_current_entry(&mut state, None, "", &cfg_dir).unwrap();
+        }
+        let at = |st: &EditorState, slug: &str| st.entries.iter().position(|e| e.slug == slug).unwrap();
+        // Edit Alpha, then save Beta.
+        let alpha = at(&state, "alpha");
+        state.entries[alpha].schema.description = "unsaved".into();
+        state.entries[0].schema.max_depth = 5;
+        state.selected_schema = at(&state, "beta");
+        state.current_entry_mut().unwrap().schema.max_depth = 3;
+        persist_current_entry(&mut state, None, "", &cfg_dir).unwrap();
+
+        let alpha = &state.entries[at(&state, "alpha")];
+        assert_eq!(alpha.schema.description, "unsaved");
+        assert!(alpha.is_dirty() && alpha.persisted);
+        assert_eq!(state.entries[0].schema.max_depth, 5);
+        assert!(state.entries[0].is_dirty());
+        assert!(!state.entries[at(&state, "beta")].is_dirty());
+        assert_eq!(state.entries.len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saving_a_new_schema_never_overwrites_another() {
+        let root = temp_test_dir("slug-clash");
+        let cfg_dir = root.join("cfg");
+        let mut state = EditorState::from_discovered(discover_schemas("", &cfg_dir), "");
+        state.add_new_schema();
+        state.current_entry_mut().unwrap().schema.name = "Team".into();
+        persist_current_entry(&mut state, None, "", &cfg_dir).unwrap();
+        let first = std::fs::read(cfg_dir.join("schemas/team.json")).unwrap();
+
+        // Same name, and the same name once turned into a file name.
+        for (name, slug) in [("Team", "team-2"), ("team!", "team-3")] {
+            state.add_new_schema();
+            state.current_entry_mut().unwrap().schema.name = name.into();
+            let saved = persist_current_entry(&mut state, None, "", &cfg_dir).unwrap();
+            assert_eq!(saved.slug, slug);
+        }
+        // A file written behind our back is safe too.
+        std::fs::write(cfg_dir.join("schemas/other.json"), "{}").unwrap();
+        state.add_new_schema();
+        state.current_entry_mut().unwrap().schema.name = "Other".into();
+        let saved = persist_current_entry(&mut state, None, "", &cfg_dir).unwrap();
+        assert_eq!(saved.slug, "other-2");
+        assert_eq!(std::fs::read(cfg_dir.join("schemas/other.json")).unwrap(), b"{}");
+        assert_eq!(std::fs::read(cfg_dir.join("schemas/team.json")).unwrap(), first);
+
+        // Saving again goes to its own file.
+        state.current_entry_mut().unwrap().schema.max_depth = 4;
+        let again = persist_current_entry(&mut state, None, "", &cfg_dir).unwrap();
+        assert_eq!(again.slug, "other-2");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn changing_backend_drops_models_it_does_not_offer() {
+        let cfg = json!({"cached_models": {"claude": ["opus"], "acp": ["m1"]}});
+        assert_eq!(model_for_backend(&cfg, "claude", "opus"), "opus");
+        assert_eq!(model_for_backend(&cfg, "acp", "opus"), "");
+        assert_eq!(model_for_backend(&cfg, "acp", "Default"), "");
+        assert_eq!(effort_for_backend("claude", "", "high"), "high");
+        assert_eq!(effort_for_backend("claude", "", "bogus"), "");
     }
 
     #[test]

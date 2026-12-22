@@ -202,11 +202,7 @@ impl Backend for Codex {
         // its exit callback uses, so even a fast exit clears the correct turn.
         *current = Some(proc.clone());
         drop(current);
-        if let Some(mut input) = proc.stdin.lock().unwrap().take() {
-            use std::io::Write;
-            input.write_all(prompt.as_bytes()).map_err(|e| format!("cannot send prompt to Codex: {e}"))?;
-        } // EOF ends the prompt, including when the write fails.
-        Ok(())
+        proc.write_and_close(prompt).map_err(|e| format!("cannot send prompt to Codex: {e}"))
     }
 
     fn set_option(&self, key: &str, value: &str) -> Result<(), String> {

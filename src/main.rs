@@ -62,6 +62,9 @@ use transcript::Transcript;
 use ui::Ui;
 
 fn config_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("feather-config-default-{}", std::process::id()));
+    }
     std::env::var_os("XDG_CONFIG_HOME")
         .map(Into::into)
         .unwrap_or_else(|| backends::home().join(".config"))
@@ -3763,6 +3766,8 @@ fn main() {
     }
     // Everything above only signals; after this process ends nobody could kill an agent that ignored it.
     backends::stop_all_and_wait(Duration::from_millis(1500));
+    // SessionEnd hooks started above would end with the process.
+    hooks::wait_idle(Duration::from_millis(if signals::received() { 200 } else { 1000 }));
     // Logging out: nobody is there to close a dialog. The worktrees stay listed under Kept worktrees.
     if !signals::received() {
         worktrees::announce(&kept);

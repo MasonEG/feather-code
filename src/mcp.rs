@@ -314,7 +314,7 @@ pub fn remove_generated(path: &str) {
 pub fn remove_stale(dir: &std::path::Path) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix(GENERATED).filter(|r| r.contains("json")) else {
+        let Some(rest) = name.strip_prefix(GENERATED).filter(|r| r.ends_with("json")) else {
             continue;
         };
         let pid = rest.strip_prefix('p').and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok());
@@ -322,17 +322,6 @@ pub fn remove_stale(dir: &std::path::Path) {
             let _ = std::fs::remove_file(e.path());
         }
     }
-}
-
-/// Writes a file that only the user can read, replacing any old one in one step.
-fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    f.write_all(data)?;
-    std::fs::rename(&tmp, path)
 }
 
 /// Writes a named `--mcp-config` file. Returns the file's path.
@@ -357,7 +346,7 @@ fn write_named(servers: &Value, dir: &std::path::Path, filename: &str) -> Result
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let p = dir.join(filename);
     let data = serde_json::to_string_pretty(&json!({"mcpServers": out})).map_err(|e| e.to_string())?;
-    write_private(&p, data.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
+    crate::sys::write_atomic_private(&p, data.as_bytes())?;
     Ok(p.to_string_lossy().into())
 }
 

@@ -3460,6 +3460,7 @@ mod tests {
         };
         tab.plugin_registry = Some(crate::plugins::PluginRegistry {
             plugins: vec![crate::plugins::Plugin { enabled: true, hooks: vec![hook], ..Default::default() }],
+            ..Default::default()
         });
         tab.trusted_project = true;
         tab.event(&json!({"kind": "state", "state": "exited"}), &cfg, Arc::new(|_| {}));

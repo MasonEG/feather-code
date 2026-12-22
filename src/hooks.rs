@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Aggregate outcome of running all matching hooks for an event.
@@ -380,6 +380,27 @@ pub fn run_hooks_sync(
     outcome
 }
 
+/// How many [`run_hooks_async`] threads are running.
+static RUNNING: Mutex<usize> = Mutex::new(0);
+static ENDED: Condvar = Condvar::new();
+
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        ENDED.notify_all();
+    }
+}
+
+/// Waits until no background hook runs, at most `limit`, so that hooks fired while quitting are not cut off.
+/// Returns whether all have ended.
+pub fn wait_idle(limit: Duration) -> bool {
+    let n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let (n, _) = ENDED.wait_timeout_while(n, limit, |n| *n > 0).unwrap_or_else(|e| e.into_inner());
+    *n == 0
+}
+
 /// Fire-and-forget execution of matching hooks on a detached background thread.
 /// Returns immediately without spawning a thread if no eligible hooks match.
 pub fn run_hooks_async(
@@ -402,7 +423,10 @@ pub fn run_hooks_async(
     if !has_eligible {
         return;
     }
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let running = Running;
     std::thread::spawn(move || {
+        let _running = running;
         let _ = run_hooks_sync(&entries, &event, &target, &payload, &cwd, trusted_project);
     });
 }
@@ -499,6 +523,19 @@ mod tests {
         let (out, took) = timed("sleep 5 & echo no >&2; exit 2", 10, &json!({}));
         assert!(took < Duration::from_secs(3), "{took:?}");
         assert_eq!(out.reason.as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn wait_idle_waits_for_background_hooks() {
+        let mark = std::env::temp_dir().join(format!("feather-hook-idle-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let command = format!("sleep 0.4; touch '{}'", mark.display());
+        let entry = make_entry("SessionEnd", "", PluginScope::User, &command, 5);
+        run_hooks_async(vec![entry], "SessionEnd".into(), String::new(), json!({}), "/tmp".into(), false);
+        assert!(!wait_idle(Duration::from_millis(20)));
+        assert!(wait_idle(Duration::from_secs(10)));
+        assert!(mark.exists());
+        let _ = std::fs::remove_file(&mark);
     }
 
     #[test]

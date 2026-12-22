@@ -49,16 +49,18 @@ impl PluginRegistry {
             }
         }
 
-        let project_trusted = is_project_trusted(cfg, cwd);
+        let project_files = crate::trust::trusted_snapshot(cfg, cwd);
+        let project_trusted = project_files.is_some();
         let mut project: BTreeMap<String, Plugin> = BTreeMap::new();
         for dir in crate::trust::project_dirs(cwd) {
-            for p in project_plugins_in(&dir) {
+            for p in crate::trust::reading(project_files.as_ref(), || project_plugins_in(&dir)) {
                 project.entry(p.id.clone()).or_insert(p);
             }
         }
         let mut waiting = Vec::new();
         for (id, mut p) in project {
             p.untrusted = !project_trusted;
+            p.hooks.iter_mut().for_each(|h| h.checked = project_files.clone());
             p.enabled = is_plugin_enabled(cfg, &id);
             match by_id.get_mut(&id) {
                 Some(own) if own.scope != PluginScope::Builtin => own.warnings.push(format!(
@@ -75,7 +77,7 @@ impl PluginRegistry {
 
         let mut plugins: Vec<Plugin> = by_id.into_values().collect();
         plugins.extend(waiting);
-        Self { plugins, project_trusted }
+        Self { plugins, project_trusted, project_files }
     }
 
     /// All enabled plugins that may be used here.
@@ -136,7 +138,10 @@ impl PluginRegistry {
             by_key.insert(key, a.clone());
         }
         // `scan_standalone_defs` already resolves project > user precedence.
-        for a in scan_standalone_defs(if self.project_trusted { cwd } else { "" }) {
+        let standalone = crate::trust::reading(self.project_files.as_ref(), || {
+            scan_standalone_defs(if self.project_trusted { cwd } else { "" })
+        });
+        for a in standalone {
             let key = if a.qualified_name.is_empty() {
                 a.name.clone()
             } else {

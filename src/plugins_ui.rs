@@ -304,7 +304,8 @@ fn confirm_plugin(theme: &Theme, verb: &str, id: &str, review: &str) -> bool {
 /// Asks once per run and folder about the project's plugins, schemas and agents, if they are not trusted as they are
 /// now. Until the user agrees, sessions work without them. Returns whether `cfg` changed and must be saved.
 pub fn ask_project_trust(cwd: &str, cfg: &mut Value, declined: &mut std::collections::HashSet<String>) -> bool {
-    if declined.contains(cwd) {
+    // Content that was trusted before is asked about again even so.
+    if declined.contains(cwd) && !crate::trust::lapsed(cfg, cwd) {
         return false;
     }
     let Some(pending) = crate::trust::pending(cwd, cfg) else {
@@ -345,6 +346,7 @@ pub fn ask_project_trust(cwd: &str, cfg: &mut Value, declined: &mut std::collect
         return true;
     }
     declined.insert(cwd.to_string());
+    crate::trust::decline(cwd, pending.hash.as_deref().unwrap_or_default());
     false
 }
 

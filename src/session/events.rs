@@ -34,6 +34,7 @@ impl Session {
                 &self.cwd,
                 self.trusted_project,
                 &mut self.tool_names,
+                &emit,
             );
         }
         match ev["kind"].as_str() {

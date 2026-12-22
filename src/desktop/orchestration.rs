@@ -174,10 +174,10 @@ impl Desktop {
         let tab = &self.tabs[self.active];
         let cwd = tab.session.cwd.clone();
         let active_slug = tab.session.schema.clone();
-        let was_empty = trust::is_empty(&cwd);
+        let empty_hash = trust::empty_hash(&cwd);
         let chosen = orchestrator_ui::dialog_with_cfg(&self.cfg, &cwd, &active_slug, &config_dir());
         // Schemas the user just saved to the project need no question.
-        if trust::absorb_own_edits(&mut self.cfg, &cwd, was_empty) {
+        if trust::absorb_own_edits(&mut self.cfg, &cwd, empty_hash) {
             if let Err(e) = self.persist() {
                 self.push_tab_error(self.active, &e);
             }

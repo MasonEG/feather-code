@@ -353,6 +353,10 @@ impl OrchestratorInner {
                 }
             })
             .unwrap_or_else(|| slot.id.clone());
+        if parent_ctx.trusted_project && crate::trust::lapsed(&session_ctx.cfg, &session_ctx.cwd) {
+            // A SubagentStart hook that might have refused is no longer among them.
+            return Err(crate::trust::LAPSED.to_string());
+        }
         let start_entries = registry.hooks_for("SubagentStart");
         let start_payload = json!({
             "event": "SubagentStart",

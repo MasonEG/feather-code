@@ -3,7 +3,11 @@
 use super::*;
 
 /// Starts the SubagentStop hooks in the background. Nothing uses their verdict, and callers include the UI thread.
-pub(super) fn run_stop_hook(p: StopHookPayload) {
+pub(super) fn run_stop_hook(p: StopHookPayload, emit: &Emit) {
+    if p.trusted_project && crate::trust::lapsed(&p.cfg, &p.parent_cwd) {
+        emit(json!({"kind": "note", "text": crate::trust::LAPSED, "from_hooks": true}));
+        return;
+    }
     let registry = PluginRegistry::discover(&p.parent_cwd, &p.cfg);
     let entries = registry.hooks_for("SubagentStop");
     if entries.is_empty() {
@@ -27,6 +31,7 @@ pub(super) fn run_stop_hook(p: StopHookPayload) {
         payload,
         p.parent_cwd,
         p.trusted_project,
+        Some(hooks::LapseNote { emit: emit.clone(), said: Default::default() }),
     );
 }
 
@@ -352,7 +357,7 @@ impl OrchestratorInner {
         }
 
         if let Some(payload) = stop_hook_payload {
-            run_stop_hook(payload);
+            run_stop_hook(payload, &self.parent_emit);
         }
         if should_notify {
             let (_, cvar) = &*self.state;

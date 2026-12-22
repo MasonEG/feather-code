@@ -417,7 +417,7 @@ impl OrchestratorInner {
 
         self.stop_backends(lives);
         for payload in hook_payloads {
-            run_stop_hook(payload);
+            run_stop_hook(payload, &self.parent_emit);
         }
         let (_, cvar) = &*self.state;
         cvar.notify_all();

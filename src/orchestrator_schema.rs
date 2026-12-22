@@ -549,7 +549,8 @@ pub fn discover_schemas_with_cfg(
 
     scan_schemas_dir(&user_schemas_dir(config_dir), SchemaScope::User, &mut map);
     if reg.project_trusted {
-        map.extend(project_schemas(cwd).into_iter().map(|s| (s.slug.clone(), s)));
+        let found = crate::trust::reading(reg.project_files.as_ref(), || project_schemas(cwd));
+        map.extend(found.into_iter().map(|s| (s.slug.clone(), s)));
     }
 
     let mut out = Vec::with_capacity(map.len());
@@ -622,7 +623,7 @@ pub fn save_schema(
     let mut bytes = serde_json::to_vec_pretty(schema).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     if scope == SchemaScope::Project {
-        crate::trust::own_edit(cwd, || crate::sys::write_atomic(&path, &bytes))?;
+        crate::trust::own_edit(cwd, &path, || crate::sys::write_atomic(&path, &bytes))?;
     } else {
         crate::sys::write_atomic(&path, &bytes)?;
     }
@@ -653,7 +654,7 @@ pub fn delete_schema(
     let path = dir.join(format!("{slug}.json"));
     let delete = || std::fs::remove_file(&path).map_err(|e| format!("Failed to delete {}: {e}", path.display()));
     if scope == SchemaScope::Project {
-        crate::trust::own_edit(cwd, delete)
+        crate::trust::own_edit(cwd, &path, delete)
     } else {
         delete()
     }
@@ -1007,7 +1008,7 @@ mod tests {
         save_schema(&proj_override, Some("squad"), SchemaScope::Project, cwd, &cfg_dir).unwrap();
         // The saved file changed the project's content; the app carries the trust over its own edit.
         assert_eq!(load_schema_with_cfg("squad", cwd, &cfg_dir, &enabled_cfg).unwrap().scope, SchemaScope::User);
-        assert!(crate::trust::absorb_own_edits(&mut enabled_cfg, cwd, false));
+        assert!(crate::trust::absorb_own_edits(&mut enabled_cfg, cwd, None));
         let loaded_proj = load_schema_with_cfg("squad", cwd, &cfg_dir, &enabled_cfg).unwrap();
         assert_eq!(loaded_proj.scope, SchemaScope::Project);
         assert_eq!(loaded_proj.schema.name, "Project Squad");

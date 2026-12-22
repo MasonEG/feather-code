@@ -161,6 +161,9 @@ pub struct HookEntry {
     pub event: String,
     pub matcher: String,
     pub hooks: Vec<HookCommand>,
+    /// The project content the user accepted; a project's hook runs only while that is still what is there.
+    #[serde(skip)]
+    pub checked: Option<std::sync::Arc<crate::trust::Snapshot>>,
 }
 
 /// An MCP server entry contributed by a plugin.
@@ -215,6 +218,8 @@ pub struct PluginRegistry {
     pub plugins: Vec<Plugin>,
     /// Whether project content as a whole (see `trust.rs`) may be used.
     pub project_trusted: bool,
+    /// What was accepted, if so. Project content read later has to be part of it.
+    pub project_files: Option<std::sync::Arc<crate::trust::Snapshot>>,
 }
 
 /// A plugin/skill/extension discovered in another backend's directory that can be imported.

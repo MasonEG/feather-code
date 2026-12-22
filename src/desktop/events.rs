@@ -2,7 +2,15 @@
 use super::*;
 
 impl Desktop {
+    fn note_withdrawn(&mut self, i: usize, tool: &str) {
+        self.tabs[i].show(&json!({
+            "kind": "note",
+            "text": format!("The agent no longer needs an answer about {tool}."),
+        }));
+    }
+
     pub(super) fn event(&mut self, id: usize, ev: Value) {
+        WITHDRAWN.handled(id, &ev);
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
@@ -176,6 +184,11 @@ impl Desktop {
                         format!("{tool} requires approval")
                     } else {
                         format!("{tool}: {reason}")
+            // The agent may have been interrupted before this request got its turn.
+            if WITHDRAWN.contains(id, &ev) {
+                self.note_withdrawn(i, tool);
+                return;
+            }
                     };
                     let _ = sys::desktop_notify(&format!("Permission needed: {title}"), &body);
                 }
@@ -190,7 +203,12 @@ impl Desktop {
                 };
                 let _ = sys::desktop_notify(&format!("Permission needed: {title}"), &body);
             }
+                &|| WITHDRAWN.contains(id, &ev),
             let decision = theme::permission_dialog(
+            let Some(decision) = decision else {
+                self.note_withdrawn(i, tool);
+                return;
+            };
                 &title,
                 tool,
                 reason,

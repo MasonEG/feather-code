@@ -18,6 +18,7 @@ mod tab;
 mod tabs;
 mod view;
 
+mod withdrawn;
 use crate::{
     backends::{Attachment, Emit},
     checkpoint, composer, config_dir, connections, files, git_ops, history, inspector,
@@ -65,10 +66,14 @@ use notify::{
 use tab::store_draft;
 use view::find_in;
 
+use withdrawn::WITHDRAWN;
 pub(crate) type Sender = app::Sender<Action>;
 
 fn emitter(tx: Sender, id: usize) -> Emit {
-    Arc::new(move |ev| tx.send(Action::Event(id, ev)))
+    Arc::new(move |ev| {
+        WITHDRAWN.sent(id, &ev);
+        tx.send(Action::Event(id, ev))
+    })
 }
 
 pub(crate) struct Tab {

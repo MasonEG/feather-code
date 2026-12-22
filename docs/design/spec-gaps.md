@@ -1,3 +1,5 @@
+> Historical: this describes the retired Tauri app (`app/`), not the current FLTK front end.
+
 # Existing code
 Read in full: app/ui/app.js (921 lines, including the uncommitted working-tree changes: reveal() at 192, themes-extra import, .hl heading span), index.html, app.css, md.js, src-tauri/src/main.rs, history.rs, backends/mod.rs, plus the send() code in claude.rs, codex.rs and acp.rs. Versions: tauri 2.13.1, tauri-runtime-wry 2.14.0, wry 0.58.2. The system WebKitGTK is 2.52.6, so the CSS Custom Highlight API and Selection ranges are available.
 
@@ -261,13 +263,13 @@ Claude Code and Codex both understand `@path` in prompt text.
 1 → 2 → 4 → 6 → 7 (all cheap), then 3 (builds on 2's snapTab and restoreTab), then 5, 8, 9, 11, 10, and 12 last, after the attachments area lands.
 
 # Files
-/home/mgil/Develop/feather-code/app/ui/app.js
-/home/mgil/Develop/feather-code/app/ui/md.js
-/home/mgil/Develop/feather-code/app/ui/app.css
-/home/mgil/Develop/feather-code/app/ui/index.html
-/home/mgil/Develop/feather-code/app/src-tauri/src/main.rs
-/home/mgil/Develop/feather-code/app/src-tauri/src/history.rs
-/home/mgil/Develop/feather-code/README.md
+app/ui/app.js
+app/ui/md.js
+app/ui/app.css
+app/ui/index.html
+app/src-tauri/src/main.rs
+app/src-tauri/src/history.rs
+README.md
 
 # Risks
 Risks to settle before or during implementation:

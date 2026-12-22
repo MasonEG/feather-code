@@ -456,10 +456,14 @@ fn read_dir_agent_defs(dir: &Path, source: &str, out: &mut BTreeMap<String, Agen
     // A project's own agents may not be links to files elsewhere.
     let project = dir.parent().and_then(Path::parent);
     for p in files {
-        if source == "project" && !project.is_some_and(|root| crate::trust::is_inside(root, &p)) {
-            continue;
-        }
-        if let Some(def) = parse_agent_file(&p, source, None) {
+        let def = if source == "project" {
+            project
+                .and_then(|root| crate::trust::read_inside(root, &p).ok())
+                .and_then(|text| parse_agent_text(&text, &p, source, None))
+        } else {
+            parse_agent_file(&p, source, None)
+        };
+        if let Some(def) = def {
             out.insert(def.name.clone(), def);
         }
     }

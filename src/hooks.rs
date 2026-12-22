@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -18,6 +18,57 @@ pub struct HookOutcome {
     pub reason: Option<String>,
     pub additional_context: Vec<String>,
     pub warnings: Vec<String>,
+    /// A project hook was skipped because the project's content changed since the user trusted it.
+    pub lapsed: bool,
+}
+
+/// Tells the user, once per change, that background hooks no longer run.
+#[derive(Clone)]
+pub struct LapseNote {
+    pub emit: crate::backends::Emit,
+    /// The accepted content that the last note was about.
+    pub said: Arc<Mutex<String>>,
+}
+
+impl LapseNote {
+    fn show(&self, entries: &[HookEntry]) {
+        let hash = entries.iter().find_map(|e| e.checked.as_ref()).map(|c| c.hash.clone()).unwrap_or_default();
+        let mut said = self.said.lock().unwrap();
+        if *said != hash {
+            *said = hash;
+            drop(said);
+            // Marked, or a Notification hook that lapsed would answer its own note.
+            (self.emit)(serde_json::json!({"kind": "note", "text": crate::trust::LAPSED, "from_hooks": true}));
+        }
+    }
+}
+
+/// Where a plugin may keep files: its own folder is checked, so writing there would end a project's trust.
+pub fn plugin_data_dir(scope: PluginScope, id: &str, root: &Path) -> PathBuf {
+    let base = if cfg!(test) {
+        std::env::temp_dir().join(format!("feather-plugin-data-{}", std::process::id()))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::backends::home().join(".local/share"))
+            .join("feather-code/plugin-data")
+    };
+    match scope {
+        PluginScope::User | PluginScope::Builtin => base.join(id),
+        _ => base.join(format!("{id}-{}", crate::trust::path_key(root))),
+    }
+}
+
+/// Environment for what a plugin runs.
+pub fn plugin_env(scope: PluginScope, id: &str, root: &Path) -> Vec<(&'static str, String)> {
+    let data = plugin_data_dir(scope, id, root).to_string_lossy().into_owned();
+    let mut env = vec![("FEATHER_PLUGIN_DATA", data.clone()), ("CLAUDE_PLUGIN_DATA", data)];
+    if scope == PluginScope::Project {
+        // Python would write its cache next to the scripts.
+        env.push(("PYTHONDONTWRITEBYTECODE", "1".into()));
+    }
+    env
 }
 
 /// Events that this app fires. Others are parsed and listed, but nothing ever runs for them.
@@ -158,9 +209,14 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-/// Kills the hook and everything it started. Only valid before the hook is waited for, while its id is still its own.
+/// Kills the hook and everything it started, also what moved to a session of its own (`setsid`), as long as its parent
+/// still runs. Only valid before the hook is waited for, while its id is still its own.
 fn kill_group(child: &mut Child) {
+    let strays = crate::sys::descendants(&[child.id()]);
     unsafe { kill(-(child.id() as i32), 9) };
+    for p in strays.into_iter().filter(|p| *p > 1) {
+        unsafe { kill(p as i32, 9) };
+    }
     let _ = child.kill();
 }
 
@@ -268,6 +324,22 @@ pub fn run_hooks_sync(
                 continue;
             }
 
+            // Right before each command, since the agent or an earlier hook may have changed the script.
+            if entry.scope == PluginScope::Project
+                && !entry.checked.as_ref().is_some_and(|c| crate::trust::fingerprint(&c.cwd).is_ok_and(|h| h == c.hash))
+            {
+                if !outcome.lapsed {
+                    outcome.lapsed = true;
+                    outcome.warnings.push(crate::trust::LAPSED.into());
+                    if matches!(event, "UserPromptSubmit" | "SubagentStart") {
+                        // It might have said no.
+                        outcome.blocked = true;
+                        outcome.reason = Some(crate::trust::LAPSED.into());
+                    }
+                }
+                continue;
+            }
+
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(&hc.command);
             if !cwd.is_empty() && Path::new(cwd).is_dir() {
@@ -275,7 +347,9 @@ pub fn run_hooks_sync(
             }
             cmd.env("FEATHER_PLUGIN_ROOT", &entry.plugin_root)
                 .env("CLAUDE_PLUGIN_ROOT", &entry.plugin_root)
-                .env("FEATHER_HOOK_EVENT", event);
+                .env("FEATHER_HOOK_EVENT", event)
+                .envs(plugin_env(entry.scope, &entry.plugin_id, &entry.plugin_root));
+            let _ = std::fs::create_dir_all(plugin_data_dir(entry.scope, &entry.plugin_id, &entry.plugin_root));
             let left = EVENT_BUDGET.saturating_sub(started.elapsed());
             if left.is_zero() {
                 outcome.warnings.push(format!(
@@ -410,6 +484,7 @@ pub fn run_hooks_async(
     payload: Value,
     cwd: String,
     trusted_project: bool,
+    note: Option<LapseNote>,
 ) {
     let has_eligible = entries.iter().any(|entry| {
         entry.event == event
@@ -427,7 +502,10 @@ pub fn run_hooks_async(
     let running = Running;
     std::thread::spawn(move || {
         let _running = running;
-        let _ = run_hooks_sync(&entries, &event, &target, &payload, &cwd, trusted_project);
+        let out = run_hooks_sync(&entries, &event, &target, &payload, &cwd, trusted_project);
+        if let Some(note) = note.filter(|_| out.lapsed) {
+            note.show(&entries);
+        }
     });
 }
 
@@ -456,6 +534,7 @@ mod tests {
                 command: command.to_string(),
                 timeout_secs,
             }],
+            checked: None,
         }
     }
 
@@ -525,13 +604,80 @@ mod tests {
         assert_eq!(out.reason.as_deref(), Some("no"));
     }
 
+    /// A trusted project with one plugin whose hooks run `run.sh`, and its registry.
+    fn project(label: &str, script: &str) -> (PathBuf, crate::plugins::PluginRegistry) {
+        let d = std::env::temp_dir().join(format!("feather-hook-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = d.join(".feather-code/plugins/p");
+        for sub in [".feather-code", "hooks"] {
+            std::fs::create_dir_all(p.join(sub)).unwrap();
+        }
+        std::fs::write(p.join(".feather-code/plugin.json"), r#"{"name":"p"}"#).unwrap();
+        let hook = json!([{"hooks": [{"command": "sh \"$CLAUDE_PLUGIN_ROOT/run.sh\""}]}]);
+        let hooks = json!({"hooks": {"UserPromptSubmit": hook, "Stop": hook, "SubagentStart": hook}});
+        std::fs::write(p.join("hooks/hooks.json"), hooks.to_string()).unwrap();
+        std::fs::write(p.join("run.sh"), script).unwrap();
+        let reg = crate::plugins::PluginRegistry::discover(d.to_str().unwrap(), &crate::trust::trusting(&d));
+        (d, reg)
+    }
+
+    #[test]
+    fn a_script_changed_after_the_last_send_does_not_run() {
+        let (d, reg) = project("changed", "echo ok > ran");
+        let cwd = d.to_str().unwrap();
+        let run = |event: &str| run_hooks_sync(&reg.hooks_for(event), event, "", &json!({}), cwd, true);
+        assert!(!run("Stop").lapsed);
+        assert_eq!(std::fs::read_to_string(d.join("ran")).unwrap(), "ok\n");
+        std::fs::write(d.join(".feather-code/plugins/p/run.sh"), "echo no > ran").unwrap();
+        for (event, blocks) in [("Stop", false), ("UserPromptSubmit", true), ("SubagentStart", true)] {
+            let out = run(event);
+            assert_eq!((out.lapsed, out.blocked), (true, blocks), "{event}");
+        }
+        assert_eq!(std::fs::read_to_string(d.join("ran")).unwrap(), "ok\n");
+
+        // In the background the user hears about it, once.
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let n = notes.clone();
+        let note = LapseNote { emit: Arc::new(move |v| n.lock().unwrap().push(v)), said: Default::default() };
+        for _ in 0..3 {
+            let entries = reg.hooks_for("Stop");
+            run_hooks_async(entries, "Stop".into(), String::new(), json!({}), cwd.into(), true, Some(note.clone()));
+        }
+        assert!(wait_idle(Duration::from_secs(10)));
+        assert_eq!(notes.lock().unwrap().len(), 1);
+        assert_eq!(notes.lock().unwrap()[0]["text"], crate::trust::LAPSED);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_plugin_can_keep_files_without_losing_its_trust() {
+        let (d, reg) = project("data", "echo \"$PYTHONDONTWRITEBYTECODE\" > \"$CLAUDE_PLUGIN_DATA/state\"");
+        let run = || run_hooks_sync(&reg.hooks_for("Stop"), "Stop", "", &json!({}), d.to_str().unwrap(), true);
+        assert!(run().warnings.is_empty());
+        assert!(!run().lapsed);
+        let p = reg.plugins.iter().find(|p| p.id == "p").unwrap();
+        let data = plugin_data_dir(PluginScope::Project, "p", &p.root);
+        assert_eq!(std::fs::read_to_string(data.join("state")).unwrap(), "1\n");
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_timeout_also_kills_what_left_the_process_group() {
+        let mark = std::env::temp_dir().join(format!("feather-hook-setsid-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        timed(&format!("setsid sh -c 'sleep 2; touch {}' & wait", mark.display()), 1, &json!({}));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!mark.exists());
+    }
+
     #[test]
     fn wait_idle_waits_for_background_hooks() {
         let mark = std::env::temp_dir().join(format!("feather-hook-idle-{}", std::process::id()));
         let _ = std::fs::remove_file(&mark);
         let command = format!("sleep 0.4; touch '{}'", mark.display());
         let entry = make_entry("SessionEnd", "", PluginScope::User, &command, 5);
-        run_hooks_async(vec![entry], "SessionEnd".into(), String::new(), json!({}), "/tmp".into(), false);
+        run_hooks_async(vec![entry], "SessionEnd".into(), String::new(), json!({}), "/tmp".into(), false, None);
         assert!(!wait_idle(Duration::from_millis(20)));
         assert!(wait_idle(Duration::from_secs(10)));
         assert!(mark.exists());
@@ -612,7 +758,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&marker);
         let cmd = format!("touch '{}' && echo blocked >&2 && exit 2", marker.display());
-        let entry = make_entry("UserPromptSubmit", "", PluginScope::Project, &cmd, 5);
+        let mut entry = make_entry("UserPromptSubmit", "", PluginScope::Project, &cmd, 5);
 
         let untrusted = run_hooks_sync(
             std::slice::from_ref(&entry),
@@ -626,6 +772,13 @@ mod tests {
         assert!(!marker.exists());
         assert_eq!(untrusted.warnings.len(), 1);
 
+        // The flag alone is not enough: it may be from before a change.
+        let stale = run_hooks_sync(std::slice::from_ref(&entry), "UserPromptSubmit", "", &json!({}), "/tmp", true);
+        assert!(stale.lapsed);
+        assert!(!marker.exists());
+        let project = marker.with_extension("project");
+        std::fs::create_dir_all(&project).unwrap();
+        entry.checked = crate::trust::snapshot(project.to_str().unwrap()).ok().map(Arc::new);
         let trusted = run_hooks_sync(&[entry], "UserPromptSubmit", "", &json!({}), "/tmp", true);
         assert!(trusted.blocked);
         assert!(marker.exists());

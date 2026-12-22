@@ -341,6 +341,7 @@ pub(super) fn parse_hooks_value(
                     event: event.clone(),
                     matcher,
                     hooks: cmds,
+                    checked: None,
                 });
             }
         }

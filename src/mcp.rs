@@ -142,6 +142,25 @@ pub fn is_plugin_entry(registry: &crate::plugins::PluginRegistry, name: &str, en
             .any(|s| s.name == name && s.config == entry["config"])
 }
 
+/// A plugin server's configuration, plus the environment that keeps a project's server from writing into its own folder,
+/// which would end the project's trust.
+fn live_config(registry: &crate::plugins::PluginRegistry, srv: &crate::plugins::PluginMcpServer) -> Value {
+    let mut config = srv.config.clone();
+    let owner = registry.enabled_plugins().into_iter().find(|p| p.id == srv.plugin_id);
+    let owner = owner.filter(|p| srv.local && config.is_object() && p.scope == crate::plugins::PluginScope::Project);
+    if let Some(p) = owner {
+        if config["env"].is_null() {
+            config["env"] = json!({});
+        }
+        if let Some(env) = config["env"].as_object_mut() {
+            for (k, v) in crate::hooks::plugin_env(p.scope, &p.id, &p.root) {
+                env.entry(k).or_insert(v.into());
+            }
+        }
+    }
+    config
+}
+
 /// Combines the user's enabled servers from `cfg["mcp"]` (when `cfg["mcp_enabled"] == true`)
 /// with those of the plugins in use. For a plugin's server `cfg["mcp"][name]` only holds choices
 /// (disabled/shared/native); what runs always comes from the plugin itself, so a removed, disabled or
@@ -168,7 +187,7 @@ pub fn merged_servers_for_session(registry: &crate::plugins::PluginRegistry, cfg
                 "enabled": true,
                 "shared": choice["shared"].as_bool().unwrap_or(false),
                 "native": choice["native"].as_bool().unwrap_or(false),
-                "config": srv.config.clone(),
+                "config": live_config(registry, srv),
                 "plugin_id": srv.plugin_id,
             })
         });
@@ -450,6 +469,13 @@ mod tests {
             let m = merged_servers_for_session(&r, &cfg);
             assert!(m.get("srv").is_none() && m.get("mine").is_some());
         }
+        // A project's server gets a place to write that is not checked; its own settings win.
+        let mut project = reg(true, "new");
+        project.plugins[0].scope = crate::plugins::PluginScope::Project;
+        project.plugins[0].mcp_servers[0].local = true;
+        project.plugins[0].mcp_servers[0].config["env"] = json!({"CLAUDE_PLUGIN_DATA": "own"});
+        let env = &merged_servers_for_session(&project, &cfg)["srv"]["config"]["env"];
+        assert_eq!((&env["CLAUDE_PLUGIN_DATA"], &env["PYTHONDONTWRITEBYTECODE"]), (&json!("own"), &json!("1")));
         // Saved before plugin_id was recorded.
         let mut old = cfg.clone();
         old["mcp"]["srv"].as_object_mut().unwrap().remove("plugin_id");

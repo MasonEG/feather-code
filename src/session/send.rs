@@ -58,7 +58,21 @@ impl Session {
             let registry = crate::plugins::PluginRegistry::discover(&self.cwd, cfg);
             self.trusted_project = registry.project_trusted;
             self.plugin_registry = Some(registry);
+        } else {
+            self.trusted_project = crate::trust::is_project_trusted(cfg, &self.cwd);
         }
+    }
+
+    /// Refreshes, and holds the messages back if project content changed that this session had been using: a hook that
+    /// might have stopped them is gone. The next send asks about it, see `plugins_ui::ask_project_trust`.
+    fn hold_if_trust_lapsed(&mut self, cfg: &Value) -> Result<(), String> {
+        let was_trusted = self.trusted_project;
+        self.refresh_plugins(cfg);
+        if was_trusted && !self.trusted_project && crate::trust::lapsed(cfg, &self.cwd) {
+            self.unqueue();
+            return Err(format!("Not sent. {}", crate::trust::LAPSED));
+        }
+        Ok(())
     }
 
     pub(super) fn dispatch(&mut self, cfg: &Value, emit: Emit) -> Result<(), String> {
@@ -79,6 +93,7 @@ impl Session {
                 }
             }
         }
+        self.hold_if_trust_lapsed(cfg)?;
         if self.live.is_none() {
             if let Err(err) = self.start(cfg, emit.clone()) {
                 self.stop();
@@ -89,7 +104,7 @@ impl Session {
             let front = self.queue.front().unwrap();
             (front.0.clone(), front.1.clone())
         };
-        self.refresh_plugins(cfg);
+        self.hold_if_trust_lapsed(cfg)?;
         let trusted = self.trusted_project;
         let is_first_turn = self.turns_sent == 0;
         let prepared = if let Some(reg) = &self.plugin_registry {
@@ -264,6 +279,47 @@ impl Session {
 mod tests {
     use super::*;
     use crate::session::tests_support::*;
+
+    #[test]
+    fn queued_messages_are_held_when_the_projects_trust_lapses() {
+        let dir = temp_session_dir("lapse");
+        let plugin = dir.join(".feather-code/plugins/guard");
+        std::fs::create_dir_all(plugin.join(".feather-code")).unwrap();
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::write(plugin.join(".feather-code/plugin.json"), r#"{"name":"guard"}"#).unwrap();
+        let hooks = plugin.join("hooks/hooks.json");
+        std::fs::write(&hooks, r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"grep -q bad && exit 2; exit 0"}]}]}}"#)
+            .unwrap();
+        let cfg = crate::trust::trusting(&dir);
+        let cwd = dir.to_string_lossy().into_owned();
+        let mut tab = Session::new(&cfg);
+        tab.cwd = cwd.clone();
+        let mock = MockBackend::new(false);
+        tab.live = Some(mock.clone());
+        tab.plugin_registry = Some(crate::plugins::PluginRegistry::discover(&cwd, &cfg));
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let emit: Emit = Arc::new(move |v| sink.lock().unwrap().push(v));
+
+        tab.draft = "one".into();
+        tab.send(&cfg, emit.clone()).unwrap();
+        tab.draft = "bad".into();
+        tab.send(&cfg, emit.clone()).unwrap();
+        assert_eq!(mock.sent_prompts().len(), 1);
+        // The agent removes the guard, then its turn ends and the queued message is due.
+        std::fs::remove_file(&hooks).unwrap();
+        tab.event(&json!({"kind": "state", "state": "idle"}), &cfg, emit.clone());
+        assert_eq!(mock.sent_prompts().len(), 1);
+        assert_eq!(tab.draft, "bad");
+        assert!(events.lock().unwrap().iter().any(|e| {
+            e["kind"] == "error" && e["text"].as_str().is_some_and(|t| t.contains(crate::trust::LAPSED))
+        }));
+        // Once the user has seen it and said no, the session goes on without the plugin.
+        crate::trust::decline(&cwd, &crate::trust::fingerprint(&cwd).unwrap());
+        tab.send(&cfg, emit).unwrap();
+        assert_eq!(mock.sent_prompts().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn queued_messages_reopen_as_a_draft_in_order() {

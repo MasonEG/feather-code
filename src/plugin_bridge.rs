@@ -360,10 +360,15 @@ fn run_prompt_hooks(
 /// Which tool each running tool call uses. Backends name the tool only when it starts, but hooks match on it when it
 /// ends. Keeps the newest calls only, in case results never arrive.
 #[derive(Default)]
-pub struct ToolNames(std::collections::VecDeque<(String, String)>);
+pub struct ToolNames(std::collections::VecDeque<(String, String)>, std::sync::Arc<std::sync::Mutex<String>>);
 
 impl ToolNames {
     const MAX: usize = 256;
+
+    /// For telling the user, once per change and session, that project hooks stopped running.
+    pub fn lapse_note(&self, emit: &crate::backends::Emit) -> crate::hooks::LapseNote {
+        crate::hooks::LapseNote { emit: emit.clone(), said: self.1.clone() }
+    }
 
     fn started(&mut self, ev: &Value) {
         if let (Some(id), Some(name)) = (ev["id"].as_str(), ev["name"].as_str()) {
@@ -458,6 +463,7 @@ pub fn fire_session_start(
     backend: &str,
     cwd: &str,
     trusted_project: bool,
+    note: crate::hooks::LapseNote,
 ) {
     let entries = registry.hooks_for("SessionStart");
     let payload = json!({
@@ -472,6 +478,7 @@ pub fn fire_session_start(
         payload,
         cwd.to_string(),
         trusted_project,
+        Some(note),
     );
 }
 
@@ -495,6 +502,7 @@ pub fn fire_session_end(
         payload,
         cwd.to_string(),
         trusted_project,
+        None,
     );
 }
 
@@ -506,6 +514,7 @@ pub fn on_session_event(
     cwd: &str,
     trusted_project: bool,
     tools: &mut ToolNames,
+    emit: &crate::backends::Emit,
 ) {
     let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
     match kind {
@@ -547,6 +556,7 @@ pub fn on_session_event(
                 payload,
                 cwd.to_string(),
                 trusted_project,
+                Some(tools.lapse_note(emit)),
             );
         }
         "result" => {
@@ -565,9 +575,10 @@ pub fn on_session_event(
                 payload,
                 cwd.to_string(),
                 trusted_project,
+                Some(tools.lapse_note(emit)),
             );
         }
-        "permission" | "note" => {
+        "permission" | "note" if ev["from_hooks"] != true => {
             let entries = registry.hooks_for("Notification");
             let target = ev.get("tool").and_then(Value::as_str).unwrap_or("");
             let payload = json!({
@@ -586,6 +597,7 @@ pub fn on_session_event(
                 payload,
                 cwd.to_string(),
                 trusted_project,
+                Some(tools.lapse_note(emit)),
             );
         }
         _ => {}
@@ -716,6 +728,7 @@ mod tests {
                     command: "echo 'nope' >&2; exit 2".to_string(),
                     timeout_secs: 5,
                 }],
+                checked: None,
             }],
             ..Default::default()
         });
@@ -746,9 +759,10 @@ mod tests {
             ..Default::default()
         });
         let mut tools = ToolNames::default();
+        let emit: crate::backends::Emit = std::sync::Arc::new(|_| {});
         for (id, name) in [("1", "Bash"), ("2", "mcp:gh:list"), ("3", "Read")] {
             for ev in [json!({"kind":"tool","id":id,"name":name}), json!({"kind":"tool_result","id":id,"content":""})] {
-                on_session_event(&ev, &reg, "claude", "/tmp", false, &mut tools);
+                on_session_event(&ev, &reg, "claude", "/tmp", false, &mut tools, &emit);
             }
         }
         assert!(tools.0.is_empty());

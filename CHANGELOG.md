@@ -25,9 +25,12 @@ All notable changes to feather-code are documented here. The format follows
 - Dialogs have their own message queue, so an open dialog no longer drops agent events.
 - Quitting or closing asks first when agents are running, and waits briefly for them to stop.
 - Cost is counted across processes and restarts.
-- Subagent worktrees are removed automatically only when git proves they are clean.
+- Subagent worktrees are removed automatically only when git proves they are clean and they hold no ignored files
+  other than build output.
 - Rewind keeps text you typed, and repeated rewinds do not lose it.
-- MCP servers started during a Codex or Gemini turn outlive that turn, and are ended when you stop the agent.
+- Servers an agent starts during a Codex or Gemini turn outlive that turn. They are ended when you stop the agent or
+  quit, even when they were started detached.
+- `git commit` from the inspector runs in the background, and a failed commit keeps your message.
 - Orchestrator callers are identified by a per-child token. Depth, parent and reachable targets no longer come
   from arguments, and grandchildren inherit the caller's working folder, model and a capped permission mode.
 - The inspector no longer rescans files every three seconds, and shows permission requests in full.
@@ -48,7 +51,11 @@ All notable changes to feather-code are documented here. The format follows
   discarding answers and show long text in full.
 - Inspector git actions pass file names literally, so reverting `[id].js` leaves `i.js` alone. Reverting a staged
   rename restores both paths, and conflicted files are refused.
-- Rewind no longer loses files; checks run before anything changes.
+- Rewind no longer loses files; checks run before anything changes. Line endings and private file modes come back
+  exactly, and partial clones work.
+- A message queued while a budget cap trips returns to the message box instead of being lost.
+- A chat whose conversation can no longer be resumed gives the message back instead of failing on every try.
+- Stopping subagents no longer waits for their SubagentStop hooks.
 - Saved history loads past damaged lines, and every copy of a chat is moved to the Trash when you trash it.
 - Drafts, broadcasts, tab switches and the slash palette keep unsent text.
 - Bare URLs stay whole in Markdown.
@@ -59,6 +66,8 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Security
 
+- A project hook is checked again right before it runs, so an edited script does not run unseen. The trust prompt
+  shows everything that takes effect, and links to a parent folder make a project untrustable.
 - Project content cannot replace your plugins or the built-in schema. Permission modes granted by a plugin never
   exceed the session's own. Links that leave the repository are rejected, and MCP configs are private to each
   session.

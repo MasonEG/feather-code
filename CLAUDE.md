@@ -34,6 +34,6 @@ cargo test --manifest-path mcp/pdf-mcp/Cargo.toml               # needs curl
 ## Conventions
 
 - Memory is the product: no new dependencies or long-lived timers without a clear reason.
-- MSRV is Rust 1.89 (`rust-version` in `Cargo.toml`), because `File::try_lock` is used in `src/store.rs`.
+- MSRV is Rust 1.91 (`rust-version` in `Cargo.toml`): `File::try_lock` needs 1.89, `str::floor_char_boundary` 1.91.
 - User-facing docs go in `README.md`; design history goes in `docs/design/` (Tauri-era files are marked historical).
 - Never put personal paths (home folders, usernames) in code, tests, docs or commit messages.

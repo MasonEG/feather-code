@@ -160,20 +160,21 @@ Run `update-desktop-database ~/.local/share/applications` if your desktop does n
 
 Plugins, schemas and agents can come with a project folder: `.feather-code/plugins`, `.feather-code/schemas`, `.feather-code/agents` and `.claude/agents`. They can run commands and instruct the agent, so nothing from a project is used until you trust it.
 
-When a project brings content that is new or has changed, **Trust this project?** lists it. **Trust project** accepts that exact content. **Don't trust** leaves it out, and the session works without it. Any later change to the content asks again. You can decide later in **Agent → Plugins…**, where untrusted items show **Trust…**. Plugin installs and updates are staged and shown before they take effect.
+When a project brings content that is new or has changed, **Trust this project?** lists it. **Trust project** accepts that exact content. **Don't trust** leaves it out, and the session works without it. Any later change to the content asks again, and a project hook is checked once more right before it runs. The commands of a trusted plugin can run other files of the project, which are not checked. A plugin that keeps logs or state must write them to the folder in `FEATHER_PLUGIN_DATA`: writing into its own folder counts as a change. You can decide later in **Agent → Plugins…**, where untrusted items show **Trust…**. Plugin installs and updates are staged and shown before they take effect.
 
 ### Rewind
 
 Before each turn the working folder is saved. Rewind restores the files and the transcript to before a chosen turn, from the palette (`Rewind: …`) or the inspector's **Rewind to Before Turn** button.
 
 - Files that did not exist at that checkpoint go to the Trash. Nothing is deleted outright.
+- Files come back byte for byte, line endings included. Files behind Git LFS, git-annex, git-crypt or transcrypt are restored through git's own filters instead.
 - The present state is saved first, in git (a private ref) or as a folder copy. **Undo last rewind (files)** in the palette restores it.
 - Rewind needs the agent to have exited, and no other chat working in that folder. Unsent text survives.
 - Branches, commits and the stash are never touched. The home folder and very large folders are not saved, and rewind says so.
 
 ### Kept worktrees
 
-A subagent runs in its own git worktree. When the tab closes, the worktree is removed only if git proves it holds nothing you have not kept. Otherwise it stays on disk, is announced when the app closes, and is listed under **Kept worktrees…** in the palette. From there you can open it in your file manager or discard it.
+A subagent runs in its own git worktree. When the tab closes, the worktree is removed only if git proves it holds nothing you have not kept. Files that git ignores count too, except build output such as `target` or `node_modules`. Otherwise it stays on disk, is announced when the app closes, and is listed under **Kept worktrees…** in the palette. From there you can open it in your file manager or discard it.
 
 ### Multiple app instances
 

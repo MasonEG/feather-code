@@ -94,4 +94,6 @@ pub(crate) enum Action {
     ToggleBroadcast,
     SendBroadcastSplit,
     OpenBudget,
+    Compact,
+    ContinueInNewChat,
 }

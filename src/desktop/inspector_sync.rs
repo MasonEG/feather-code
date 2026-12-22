@@ -278,6 +278,16 @@ impl Desktop {
         }
 
         let eff_budget = s.effective_budget(&self.cfg);
+        let context = s.context_use();
+        let context_tooltip = match context {
+            Some(c) if c.compact_at > 0 => format!(
+                "{} tokens in use. The agent compacts by itself at {}.",
+                c.used,
+                session::short_tokens(c.compact_at)
+            ),
+            Some(c) => format!("{} tokens in use", c.used),
+            None => "This agent has not said how full its context is".into(),
+        };
         let checkpoints: Vec<CheckpointListItem> = s
             .checkpoints
             .iter()
@@ -316,6 +326,10 @@ impl Desktop {
             total_cost_usd: s.total_cost_usd(),
             last_duration_ms: s.last_duration_ms,
             rate_limits_summary: s.rate_limits_summary.clone(),
+            context_label: context.map(|c| c.label()).unwrap_or_default(),
+            context_tooltip,
+            can_compact: s.compact_command().is_some(),
+            can_shorten: !s.running && !s.resume.is_empty(),
             budget_warn_cost: eff_budget.warn_cost_usd,
             budget_max_cost: eff_budget.max_cost_usd,
             budget_warn_tokens: eff_budget.warn_tokens,

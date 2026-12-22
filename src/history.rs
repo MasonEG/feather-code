@@ -474,6 +474,44 @@ fn is_codex_rollout(path: &Path) -> bool {
             .is_some_and(|n| n.starts_with("rollout-"))
 }
 
+/// Tokens in a Codex thread's context after its last request, and the size of the context (0 = not known).
+pub fn codex_context(codex_home: &Path, thread: &str) -> Option<(u64, u64)> {
+    use std::io::{Seek, SeekFrom};
+    if thread.is_empty() {
+        return None;
+    }
+    let ending = format!("-{thread}.jsonl");
+    let mut files = Vec::new();
+    let is_thread = |p: &Path| {
+        is_codex_rollout(p)
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(&ending))
+    };
+    walk_files(&codex_home.join("sessions"), 0, 8, &is_thread, &mut files);
+    // Only the end: these files can be large, and the count comes after every request.
+    const TAIL: u64 = 1024 * 1024;
+    let mut f = fs::File::open(files.into_iter().max()?).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+    let mut last = None;
+    for line in lines_lossy(BufReader::new(f)) {
+        if !line.contains("token_count") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let info = &v["payload"]["info"];
+        if v["payload"]["type"] == "token_count" {
+            if let Some(used) = info["last_token_usage"]["total_tokens"].as_u64() {
+                last = Some((used, info["model_context_window"].as_u64().unwrap_or(0)));
+            }
+        }
+    }
+    last
+}
+
 fn collect_codex(dirs: &HistoryDirs, out: &mut Vec<DiscoveredEntry>) {
     let Some(codex_home) = &dirs.codex_home else {
         return;
@@ -1905,6 +1943,29 @@ pub fn is_allowed_session_path_in(path: &Path, dirs: &HistoryDirs) -> bool {
 mod tests {
     use super::*;
     use crate::util::temp_dir;
+
+    #[test]
+    fn a_codex_threads_context_is_read_from_the_end_of_its_file() {
+        let home = std::env::temp_dir().join(format!("feather-codex-ctx-{}", std::process::id()));
+        let day = home.join("sessions/2026/01/02");
+        fs::create_dir_all(&day).unwrap();
+        let count = |n: u64| {
+            json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"total_tokens": 999_999}, "last_token_usage": {"total_tokens": n},
+                "model_context_window": 272_000}}})
+        };
+        let filler = json!({"type": "response_item", "payload": {"text": "x".repeat(1_500_000)}});
+        let empty = json!({"type": "event_msg", "payload": {"type": "token_count", "info": null}});
+        fs::write(
+            day.join("rollout-2026-01-02T03-04-05-abc.jsonl"),
+            format!("{}\n{filler}\n{}\n{empty}\n", count(1_000), count(68_000)),
+        )
+        .unwrap();
+        assert_eq!(codex_context(&home, "abc"), Some((68_000, 272_000)));
+        assert_eq!(codex_context(&home, "bc"), None);
+        assert_eq!(codex_context(&home, ""), None);
+        let _ = fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn replay_goes_on_after_a_damaged_line() {

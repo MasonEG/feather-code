@@ -37,6 +37,8 @@ pub fn locate(explicit: &str) -> Option<String> {
     super::find_program(explicit, "claude", &fb)
 }
 
+const CONTEXT_REQUEST: &str = "fc-context";
+
 /// Shared by live sessions and by history replay: turns one stream-json line into UI events.
 #[derive(Default)]
 pub struct Mapper {
@@ -105,7 +107,26 @@ impl Mapper {
                     "permission_mode": o["permissionMode"],
                 })),
                 Some("compact_boundary") => {
-                    emit(json!({"kind": "note", "text": "Context compacted"}))
+                    // Live and in transcripts the names differ.
+                    let m = o
+                        .get("compact_metadata")
+                        .or(o.get("compactMetadata"))
+                        .unwrap_or(&Value::Null);
+                    let tokens = |a: &str, b: &str| m[a].as_u64().or(m[b].as_u64());
+                    let before = tokens("pre_tokens", "preTokens");
+                    let after = tokens("post_tokens", "postTokens");
+                    let short = crate::session::short_tokens;
+                    let text = match (before, after) {
+                        (Some(b), Some(a)) => {
+                            format!("Context compacted: {} → {} tokens", short(b), short(a))
+                        }
+                        (Some(b), None) => format!("Context compacted, from {} tokens", short(b)),
+                        _ => "Context compacted".into(),
+                    };
+                    emit(json!({"kind": "note", "text": text}));
+                    if live {
+                        emit(json!({"kind": "context", "used": after.unwrap_or(0)}));
+                    }
                 }
                 Some("task_started") => emit(json!({
                     "kind": "task", "op": "start", "task_id": o["task_id"], "tool_use_id": o["tool_use_id"],
@@ -174,6 +195,21 @@ impl Mapper {
             }
             "assistant" => {
                 let m = &o["message"];
+                if live && parent.is_null() {
+                    // Keeps the meter moving in a long turn; the exact figures come after it.
+                    let used: u64 = [
+                        "input_tokens",
+                        "cache_creation_input_tokens",
+                        "cache_read_input_tokens",
+                        "output_tokens",
+                    ]
+                    .iter()
+                    .filter_map(|k| m["usage"][*k].as_u64())
+                    .sum();
+                    if used > 0 {
+                        emit(json!({"kind": "context", "used": used}));
+                    }
+                }
                 let id = m["id"].as_str().unwrap_or("").to_string();
                 let was_streamed = self.streamed.contains(&id);
                 if let Some(content) = m["content"].as_array() {
@@ -268,6 +304,13 @@ impl Mapper {
                     "stop_reason": o["stop_reason"],
                 }));
                 self.set_state("idle", emit);
+                if live {
+                    // "summary" is worked out locally; "full" would make requests to the API.
+                    return Some(
+                        json!({"type": "control_request", "request_id": CONTEXT_REQUEST,
+                        "request": {"subtype": "get_context_usage", "detail": "summary"}}),
+                    );
+                }
             }
             "rate_limit_event" => {
                 emit(json!({"kind": "limits", "windows": o["rate_limit_info"]["unifiedWindows"]}));
@@ -326,6 +369,15 @@ impl Mapper {
                         json!({"kind": "commands", "commands": cmds, "models": models,
                                 "efforts": model_efforts(models), "agents": agents}),
                     );
+                } else if rid == CONTEXT_REQUEST {
+                    // Older CLIs refuse it, and the meter does without.
+                    let c = &r["response"];
+                    if let Some(used) = c["totalTokens"].as_u64() {
+                        let auto = c["isAutoCompactEnabled"] == true;
+                        emit(json!({"kind": "context", "used": used,
+                            "window": c["maxTokens"].as_u64().unwrap_or(0),
+                            "compact_at": c["autoCompactThreshold"].as_u64().filter(|_| auto).unwrap_or(0)}));
+                    }
                 } else if rid == "fc-init" {
                     // An older CLI may refuse the newer initialize fields: ask again without them.
                     return Some(
@@ -705,6 +757,54 @@ mod tests {
             (&json!("error"), &json!("h1"))
         );
         assert_eq!(replies[1]["request"], json!({"subtype": "initialize"}));
+    }
+
+    #[test]
+    fn context_use_is_asked_for_after_each_turn_and_reported() {
+        let context = |ev: &[Value]| -> Vec<Value> {
+            ev.iter()
+                .filter(|v| v["kind"] == "context")
+                .cloned()
+                .collect()
+        };
+        let usage = json!({"input_tokens": 2, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 100, "output_tokens": 5});
+        let lines = [
+            json!({"type": "assistant", "message": {"id": "a", "content": [], "usage": usage}}),
+            json!({"type": "assistant", "parent_tool_use_id": "t", "message": {"id": "b", "content": [], "usage": usage}}),
+            json!({"type": "result"}),
+            json!({"type": "control_response", "response": {"subtype": "success", "request_id": "fc-context", "response":
+                {"totalTokens": 29_494, "maxTokens": 1_000_000, "autoCompactThreshold": 967_000, "isAutoCompactEnabled": true}}}),
+            json!({"type": "control_response", "response": {"subtype": "error", "request_id": "fc-context", "error": "unknown"}}),
+            json!({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "manual", "pre_tokens": 367_394, "post_tokens": 52_193}}),
+            json!({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto", "pre_tokens": 9_000}}),
+        ];
+        let (ev, replies) = run(&mut Mapper::default(), &lines, true);
+        assert_eq!(
+            context(&ev),
+            [
+                json!({"kind": "context", "used": 117}),
+                json!({"kind": "context", "used": 29_494, "window": 1_000_000, "compact_at": 967_000}),
+                json!({"kind": "context", "used": 52_193}),
+                json!({"kind": "context", "used": 0}),
+            ]
+        );
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0]["request"],
+            json!({"subtype": "get_context_usage", "detail": "summary"})
+        );
+        assert_eq!(ev.iter().filter(|v| v["kind"] == "error").count(), 0);
+        let notes: Vec<&Value> = ev.iter().filter(|v| v["kind"] == "note").collect();
+        assert_eq!(notes[0]["text"], "Context compacted: 367k → 52k tokens");
+        assert_eq!(notes[1]["text"], "Context compacted, from 9k tokens");
+
+        let old = [
+            json!({"type": "system", "subtype": "compact_boundary", "compactMetadata": {"preTokens": 9_000, "postTokens": 1_000}}),
+            json!({"type": "result"}),
+        ];
+        let (ev, replies) = run(&mut Mapper::default(), &old, false);
+        assert!(context(&ev).is_empty() && replies.is_empty());
+        assert_eq!(ev[0]["text"], "Context compacted: 9k → 1k tokens");
     }
 
     #[test]

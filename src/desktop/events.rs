@@ -68,8 +68,9 @@ impl Desktop {
             }
             return;
         }
-        if kind == "limits" {
+        if matches!(kind, "limits" | "context") {
             if i == self.active {
+                self.ui.status(&self.tabs[i], &self.memory, &self.cfg);
                 self.sync_inspector_status();
             }
             return;

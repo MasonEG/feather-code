@@ -432,6 +432,7 @@ impl Desktop {
                     .evaluate_budget(&self.cfg, &emitter(self.tx, tab_id));
                 self.sync_inspector_status();
             }
+            InspectorCommand::Compact => self.handle(Action::Compact)?,
             InspectorCommand::ClearBudgetCap => {
                 self.tabs[self.active].session.clear_budget_cap();
                 self.sync_inspector_status();

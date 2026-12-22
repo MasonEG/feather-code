@@ -273,6 +273,13 @@ impl Backend for Codex {
         let th = self.thread.clone();
         let (model, cwd) = (o.model.clone(), o.cwd.clone());
         let cur = self.cur.clone();
+        let th2 = self.thread.clone();
+        let home = o
+            .env
+            .iter()
+            .find(|(k, _)| *k == "CODEX_HOME")
+            .map(|(_, v)| std::path::PathBuf::from(v))
+            .or_else(|| crate::history::HistoryDirs::real().codex_home);
         let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let proc = Proc::spawn_turn(
             cmd,
@@ -296,6 +303,14 @@ impl Backend for Codex {
                     e3(
                         json!({"kind": "error", "text": format!("codex exited with status {}", code.unwrap_or(-1))}),
                     );
+                }
+                // `codex exec` prints what a turn used, not how full the context is; its session file has that.
+                let thread = th2.lock().unwrap().clone();
+                if let Some((used, window)) = home
+                    .as_deref()
+                    .and_then(|h| crate::history::codex_context(h, &thread))
+                {
+                    e3(json!({"kind": "context", "used": used, "window": window}));
                 }
                 e3(json!({"kind": "state", "state": "idle", "failed": code != Some(0)}));
             },

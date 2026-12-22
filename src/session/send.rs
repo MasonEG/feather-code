@@ -7,6 +7,7 @@ pub(super) struct SentTurn {
     pub(super) files: Vec<Attachment>,
     pub(super) fork: bool,
     pub(super) fork_context: String,
+    pub(super) preamble_due: bool,
 }
 
 impl Session {
@@ -18,6 +19,7 @@ impl Session {
         self.turns_sent = self.turns_sent.saturating_sub(1);
         self.fork = turn.fork;
         self.fork_context = turn.fork_context;
+        self.preamble_due = turn.preamble_due;
         self.queue.push_front((turn.text, turn.files));
         self.unqueue();
     }
@@ -106,7 +108,7 @@ impl Session {
         };
         self.hold_if_trust_lapsed(cfg)?;
         let trusted = self.trusted_project;
-        let is_first_turn = self.turns_sent == 0;
+        let is_first_turn = self.turns_sent == 0 || self.preamble_due;
         let prepared = if let Some(reg) = &self.plugin_registry {
             let selected_agent = if self.agent.is_empty() {
                 None
@@ -131,11 +133,15 @@ impl Session {
         } else {
             None
         };
+        // A plugin's command of the same name has been expanded into a prompt and is one.
+        let compacting = self.is_compact_command(&text)
+            && prepared.as_ref().is_none_or(|p| p.display_note.is_none());
         let mut send_text = prepared
             .as_ref()
             .map(|p| p.text.clone())
             .unwrap_or_else(|| text.clone());
         let inject_fork_ctx = is_first_turn
+            && !compacting
             && !self.fork_context.trim().is_empty()
             && (self.backend != "claude" || self.resume.is_empty());
         if inject_fork_ctx {
@@ -155,6 +161,9 @@ impl Session {
                 &orch_ctx,
             );
         }
+        if compacting {
+            send_text = text.trim().to_string();
+        }
 
         self.ensure_archive_key();
 
@@ -172,8 +181,10 @@ impl Session {
             files: files.clone(),
             fork: self.fork,
             fork_context: self.fork_context.clone(),
+            preamble_due: self.preamble_due,
         });
-        if inject_fork_ctx || (is_first_turn && self.backend != "claude") {
+        self.preamble_due = is_first_turn && compacting;
+        if inject_fork_ctx || (is_first_turn && !compacting && self.backend != "claude") {
             self.fork = false;
             self.fork_context.clear();
         }
@@ -222,7 +233,7 @@ impl Session {
                 emit(json!({"kind": "note", "text": w}));
             }
         }
-        if self.title.is_empty() {
+        if self.title.is_empty() && !compacting {
             self.title = text
                 .trim()
                 .lines()

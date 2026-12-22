@@ -199,6 +199,29 @@ impl Inspector {
             "Cost: {cost_str}  ·  Last: {}",
             format_duration_ms(data.last_duration_ms)
         )));
+        let context = if data.context_label.is_empty() {
+            "Context: —"
+        } else {
+            &format!("Context: {}", data.context_label)
+        };
+        self.lbl_context.set_label(&esc(context));
+        self.lbl_context.set_tooltip(&data.context_tooltip);
+        if data.can_compact {
+            self.btn_compact.set_label("Compact");
+            self.btn_compact.set_tooltip(
+                "Have the agent replace the older part of the conversation with a summary",
+            );
+        } else {
+            self.btn_compact.set_label("Continue…");
+            self.btn_compact.set_tooltip(
+                "Continue in a new chat that starts with the first request and the newest messages",
+            );
+        }
+        if data.can_shorten {
+            self.btn_compact.activate();
+        } else {
+            self.btn_compact.deactivate();
+        }
         let rl = if data.rate_limits_summary.trim().is_empty() {
             "Limits: —".to_string()
         } else {

@@ -57,6 +57,10 @@ impl Session {
                     }
                 }
             }
+            Some("context") => self.note_context(ev),
+            Some("commands") if matches!(self.backend.as_str(), "acp" | "antigravity") => {
+                self.note_commands(ev)
+            }
             Some("commands") if self.backend == "claude" => {
                 self.claude_efforts = ev["efforts"].clone()
             }

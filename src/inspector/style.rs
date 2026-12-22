@@ -262,6 +262,7 @@ impl Inspector {
             &mut self.lbl_tokens,
             &mut self.lbl_cache_tokens,
             &mut self.lbl_cost_dur,
+            &mut self.lbl_context,
             &mut self.lbl_budget,
             &mut self.lbl_rate_limits,
             &mut self.lbl_plugins,
@@ -292,6 +293,7 @@ impl Inspector {
         for b in [
             &mut self.btn_manage_schemas,
             &mut self.btn_budget,
+            &mut self.btn_compact,
             &mut self.btn_clear_budget,
             &mut self.btn_perm_always,
             &mut self.btn_perm_deny,

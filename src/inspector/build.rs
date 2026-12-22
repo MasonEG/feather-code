@@ -84,6 +84,9 @@ impl Inspector {
         let lbl_tokens = make_info_line(false);
         let lbl_cache_tokens = make_info_line(false);
         let lbl_cost_dur = make_info_line(false);
+        let lbl_context = make_info_line(false);
+        let mut btn_compact = Button::default().with_label("Compact");
+        btn_compact.deactivate();
         let lbl_budget = make_info_line(true);
         let mut btn_budget = Button::default().with_label("Budget…");
         btn_budget.set_tooltip("Configure session cost & token guardrails");
@@ -254,6 +257,8 @@ impl Inspector {
             lbl_tokens,
             lbl_cache_tokens,
             lbl_cost_dur,
+            lbl_context,
+            btn_compact,
             lbl_budget,
             btn_budget,
             btn_clear_budget,

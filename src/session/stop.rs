@@ -75,6 +75,8 @@ impl Session {
         self.running = false;
         self.turn_started_at = None;
         self.turns_sent = 0;
+        self.preamble_due = false;
+        self.compact_command = None;
         self.bg_tasks.clear();
         self.pending_main_perms.clear();
         for trace in self.native_subagents.values_mut() {

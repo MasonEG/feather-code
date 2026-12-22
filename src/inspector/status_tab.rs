@@ -145,6 +145,14 @@ impl Inspector {
         }
         {
             let cmd_cb = self.on_cmd.clone();
+            self.btn_compact.set_callback(move |_| {
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(InspectorCommand::Compact);
+                }
+            });
+        }
+        {
+            let cmd_cb = self.on_cmd.clone();
             self.btn_clear_budget.set_callback(move |_| {
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                     (cb)(InspectorCommand::ClearBudgetCap);
@@ -381,7 +389,7 @@ impl Inspector {
         // Card 2: Usage, Budget & Rate Limits
         let budget_lbl_h = line_h * 2;
         let rate_h = line_h * 2;
-        let usage_h = card_pad * 2 + line_h * 4 + budget_lbl_h + row_h + rate_h + 12;
+        let usage_h = card_pad * 2 + line_h * 4 + budget_lbl_h + row_h * 2 + rate_h + 16;
         self.card_usage.resize(cx, sy, sw, usage_h);
         self.hdr_usage
             .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
@@ -391,7 +399,21 @@ impl Inspector {
             .resize(cx + card_pad, sy + card_pad + line_h * 2, inner_w, line_h);
         self.lbl_cost_dur
             .resize(cx + card_pad, sy + card_pad + line_h * 3, inner_w, line_h);
-        let budget_y = sy + card_pad + line_h * 4 + 2;
+        let context_y = sy + card_pad + line_h * 4 + 2;
+        let compact_w = (t_size * 6 + 10).min(inner_w / 2).max(66);
+        self.lbl_context.resize(
+            cx + card_pad,
+            context_y,
+            (inner_w - compact_w - 4).max(40),
+            row_h,
+        );
+        self.btn_compact.resize(
+            cx + card_pad + inner_w - compact_w,
+            context_y,
+            compact_w,
+            row_h,
+        );
+        let budget_y = context_y + row_h + 4;
         self.lbl_budget
             .resize(cx + card_pad, budget_y, inner_w, budget_lbl_h);
         let bbtn_y = budget_y + budget_lbl_h + 2;

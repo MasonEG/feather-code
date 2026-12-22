@@ -17,6 +17,7 @@
 //! | `task`          | op ("start", "progress", "update", "end"), task_id, … — Claude subagents and background work |
 //! | `tasks`         | tasks — the full set of live background tasks (replaces the last one)           |
 //! | `limits`        | windows (rate-limit use)                                                        |
+//! | `context`       | used?, window?, compact_at? (tokens; 0 = not known)  — how full the context is  |
 //! | `stderr`        | text                                                                            |
 //! | `error`         | text                                                                            |
 //! | `note`          | text                                                                            |

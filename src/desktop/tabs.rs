@@ -1,4 +1,5 @@
 //! Closing, splitting, reordering, dropping and renaming. Stable IDs keep reordering from retargeting a live agent.
+use super::emitter;
 use super::saved::{encode_saved_key, parse_saved_key, prepare_saved_session};
 use crate::{
     handoff, history,
@@ -8,6 +9,40 @@ use crate::{
 use fltk::{dialog, prelude::*};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+
+/// What a new chat is told about this one. The open transcript has the newest turns; the file may not.
+fn handoff_text(tab: &super::Tab) -> String {
+    let shown = tab
+        .log
+        .as_ref()
+        .filter(|_| tab.replay.is_none())
+        .map(|l| l.export_blocks_summary(handoff::MAX_CHARS))
+        .unwrap_or_default();
+    if !shown.is_empty() || tab.session.history_path.is_empty() {
+        return shown;
+    }
+    let s = &tab.session;
+    history::summarize_for_fork(&s.backend, &s.history_path, handoff::MAX_CHARS)
+}
+
+/// The saved form of a chat that goes on from `s` with the same settings but a conversation of its own.
+fn continued(s: &Session, summary: &str) -> Value {
+    let mut v = s.snapshot();
+    let old = s.title.strip_prefix("Continued · ").unwrap_or(&s.title);
+    v["title"] = json!(format!("Continued · {old}"));
+    v["fork_context"] = json!(summary);
+    v["draft"] = json!("");
+    v["attachments"] = json!([]);
+    v["resume"] = json!("");
+    v["historyPath"] = json!("");
+    v["fork"] = json!(false);
+    v["compare_group"] = Value::Null;
+    v["broadcast"] = json!(false);
+    for key in ["usage", "context", "selections"] {
+        v[key] = json!({});
+    }
+    v
+}
 
 pub(super) fn strings(value: &Value) -> Vec<String> {
     value
@@ -135,6 +170,41 @@ impl Desktop {
         }
     }
 
+    /// Asks the active tab's agent to compact its context.
+    pub(super) fn compact(&mut self) -> Result<(), String> {
+        let i = self.active;
+        if self.tabs[i].replay.is_some() {
+            return Err("Transcript is still loading".into());
+        }
+        let cwd = self.tabs[i].session.cwd.clone();
+        self.ask_project_trust(&cwd, false);
+        self.ensure_orchestrator(i);
+        self.ensure_tab_log(i);
+        let tab = &mut self.tabs[i];
+        let result = tab.session.compact(&self.cfg, emitter(self.tx, tab.id));
+        self.ui.lock_options(self.tabs[i].session.live.is_some());
+        result
+    }
+
+    /// Opens a new chat that is told about this one. This one stays as it is.
+    pub(super) fn continue_in_new_chat(&mut self) -> Result<(), String> {
+        let tab = &self.tabs[self.active];
+        let summary = handoff_text(tab);
+        if summary.is_empty() {
+            return Err("There is no conversation to continue yet.".into());
+        }
+        let next = Session::restore(&continued(&tab.session, &summary), &self.cfg);
+        self.open(next);
+        let i = self.tabs.len() - 1;
+        self.select(i);
+        self.ensure_tab_log(i);
+        self.tabs[i].show(&json!({"kind": "note", "text":
+            "This chat continues an earlier one. Your first message goes out with its first request and newest messages; \
+             the rest is not known here."}));
+        self.ui.message.take_focus().ok();
+        Ok(())
+    }
+
     fn resolve(&mut self, target: &Target, fork: bool) -> Option<usize> {
         match target {
             Tab(id) | BgTask(id, _) if !fork => self.tabs.iter().position(|t| t.id == *id),
@@ -148,15 +218,7 @@ impl Desktop {
                 v["fork"] = json!(true);
                 if s.backend != "claude" {
                     v["resume"] = json!("");
-                    let ctx = if !s.history_path.is_empty() {
-                        history::summarize_for_fork(&s.backend, &s.history_path, handoff::MAX_CHARS)
-                    } else {
-                        tab.log
-                            .as_ref()
-                            .map(|l| l.export_blocks_summary(handoff::MAX_CHARS))
-                            .unwrap_or_default()
-                    };
-                    v["fork_context"] = json!(ctx);
+                    v["fork_context"] = json!(handoff_text(tab));
                 }
                 let mut forked_tab = Session::restore(&v, &self.cfg);
                 forked_tab.reset_archive_key_for_fork();
@@ -457,6 +519,28 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_continued_chat_keeps_the_settings_but_not_the_conversation() {
+        let cfg = json!({});
+        let mut old = Session::new(&cfg);
+        old.title = "Continued · Parser".into();
+        old.model = "opus".into();
+        old.resume = "s1".into();
+        old.history_path = "/x.jsonl".into();
+        old.draft = "typed".into();
+        old.input_tokens = 5;
+        let new = Session::restore(&continued(&old, "what happened"), &cfg);
+        assert_eq!(new.title, "Continued · Parser");
+        assert_eq!(
+            (new.model.as_str(), new.backend.as_str()),
+            ("opus", "claude")
+        );
+        assert_eq!(new.fork_context, "what happened");
+        assert!(new.resume.is_empty() && new.history_path.is_empty() && new.draft.is_empty());
+        assert!(!new.fork && new.input_tokens == 0);
+        assert_eq!(old.draft, "typed");
+    }
 
     #[test]
     fn placing_a_pin_removes_it_before_resolving_the_anchor() {

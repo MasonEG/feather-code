@@ -432,6 +432,8 @@ impl Desktop {
             Action::RewindToTurn(turn_index) => {
                 self.rewind_tab_to_turn(i, turn_index)?;
             }
+            Action::Compact if s.compact_command().is_some() => self.compact()?,
+            Action::Compact | Action::ContinueInNewChat => self.continue_in_new_chat()?,
             Action::OpenBudget => {
                 let eff = s.effective_budget(&self.cfg);
                 let cur = inspector::BudgetInputValues {

@@ -618,6 +618,7 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                         "config_option_update"
                             | "current_mode_update"
                             | "available_commands_update"
+                            | "usage_update"
                     )
                 );
             if old && !st.show_replay {
@@ -670,6 +671,9 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                         st.mode = mid.to_string();
                         emit(json!({"kind": "mode_changed", "mode": mid}));
                     }
+                }
+                "usage_update" => {
+                    emit(json!({"kind": "context", "used": u["used"], "window": u["size"]}))
                 }
                 "available_commands_update" => {
                     emit(json!({"kind": "commands", "commands": u["availableCommands"]}))
@@ -869,6 +873,7 @@ for line in sys.stdin:
         if how == "load_fail": out(id=i, error={"code": -32602, "message": "unknown session"}); continue
         if how == "load_auth": out(id=i, error={"code": -32000, "message": "log in first"}); continue
         update("available_commands_update", availableCommands=[{"name": "c"}])
+        update("usage_update", used=53000, size=200000)
         update("user_message_chunk", content=text("old question"))
         update("agent_message_chunk", content=text("old answer"))
         update("tool_call", toolCallId="t0", title="old tool", status="completed")
@@ -1034,6 +1039,11 @@ for line in sys.stdin:
             0
         );
         assert_eq!(f.ev.count(|v| v["kind"] == "commands"), 1);
+        let context = f.ev.wait("context", |v| v["kind"] == "context");
+        assert_eq!(
+            context,
+            json!({"kind": "context", "used": 53_000, "window": 200_000})
+        );
         let ev = f.ev.all();
         let texts: Vec<&Value> = ev.iter().filter(|v| v["kind"] == "delta").collect();
         assert_eq!(

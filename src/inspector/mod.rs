@@ -209,6 +209,8 @@ pub struct Inspector {
     lbl_tokens: Frame,
     lbl_cache_tokens: Frame,
     lbl_cost_dur: Frame,
+    lbl_context: Frame,
+    btn_compact: Button,
     lbl_budget: Frame,
     btn_budget: Button,
     btn_clear_budget: Button,

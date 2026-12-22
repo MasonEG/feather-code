@@ -45,6 +45,8 @@ pub struct SessionSnap {
     pub budget: BudgetConfig,
     #[serde(default)]
     pub usage: UsageTotals,
+    #[serde(default)]
+    pub context: ContextUse,
 }
 
 impl Session {
@@ -98,6 +100,7 @@ impl Session {
                 subagent_input_tokens: self.subagent_input_tokens,
                 subagent_output_tokens: self.subagent_output_tokens,
             },
+            context: self.context.clone(),
         }
     }
 

@@ -475,6 +475,12 @@ impl Ui {
                 Shortcut::None,
                 Action::BackgroundWork,
             ),
+            ("Agent/Compact context", Shortcut::None, Action::Compact),
+            (
+                "Agent/Continue in a new chat",
+                Shortcut::None,
+                Action::ContinueInNewChat,
+            ),
             ("Agent/Restart", Shortcut::None, Action::Restart),
             (
                 "Agent/Multi-agent schemas…",
@@ -1299,6 +1305,11 @@ impl Ui {
         } else {
             format!("   {bg} bg")
         };
+        let context = s
+            .context_use()
+            .and_then(|c| c.percent())
+            .map(|p| format!("   context {p}%"))
+            .unwrap_or_default();
         let warn_text = warn
             .as_deref()
             .map(|w| format!("   ⚠ {w}"))
@@ -1324,7 +1335,7 @@ impl Ui {
         }
         self.memory.set_label(&format!("{mem}   "));
         self.status.set_label(&format!(
-            "   {}   ·   {state}{queue}{bg_text}{attn_text}{warn_text}   {}",
+            "   {}   ·   {state}{queue}{bg_text}{context}{attn_text}{warn_text}   {}",
             s.backend,
             files.replace('@', "@@")
         ));

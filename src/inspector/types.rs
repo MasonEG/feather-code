@@ -66,6 +66,8 @@ pub enum InspectorCommand {
         max_tokens: Option<u64>,
     },
     ClearBudgetCap,
+    /// Compact the context, or continue in a new chat where the agent cannot.
+    Compact,
     EditContextFile(PathBuf),
     RevealContextFile(PathBuf),
     WidthPreview(i32),
@@ -125,6 +127,12 @@ pub struct InspectorStatusData {
     pub total_cost_usd: f64,
     pub last_duration_ms: u64,
     pub rate_limits_summary: String,
+    /// Empty when the agent does not say how full its context is.
+    pub context_label: String,
+    pub context_tooltip: String,
+    pub can_compact: bool,
+    /// Compacting or continuing makes sense now.
+    pub can_shorten: bool,
     pub budget_warn_cost: Option<f64>,
     pub budget_max_cost: Option<f64>,
     pub budget_warn_tokens: Option<u64>,

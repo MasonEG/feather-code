@@ -19,6 +19,7 @@ use std::{
 
 mod archive;
 mod checkpoints;
+mod context;
 mod events;
 mod permissions;
 mod send;
@@ -32,6 +33,8 @@ mod usage;
 
 use crate::util::expand;
 use archive::{next_archive_session_key, ArchiveDelta};
+pub use context::short_tokens;
+use context::ContextUse;
 use permissions::PendingMainPermission;
 use send::SentTurn;
 use traces::{BgTask, NativeSubagentTrace};
@@ -85,6 +88,9 @@ pub struct Session {
     pub native_subagent_order: Vec<String>,
     pub rate_limits_summary: String,
     pub last_duration_ms: u64,
+    context: ContextUse,
+    /// What an ACP agent calls its command for compacting.
+    compact_command: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -120,6 +126,8 @@ pub struct Session {
     last_turn_is_error: bool,
     generation: u64,
     turns_sent: u64,
+    /// A command went out first, so what belongs before the first message still has to go.
+    preamble_due: bool,
     plugin_registry: Option<crate::plugins::PluginRegistry>,
     trusted_project: bool,
     tool_names: crate::plugin_bridge::ToolNames,
@@ -214,6 +222,12 @@ impl Session {
             native_subagent_order: Vec::new(),
             rate_limits_summary: String::new(),
             last_duration_ms: 0,
+            context: s
+                .get("context")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            compact_command: None,
+            preamble_due: false,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,

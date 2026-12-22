@@ -3,6 +3,7 @@ mod actions;
 mod agents;
 mod backends;
 mod checkpoint;
+mod composer;
 mod connections;
 mod files;
 mod git_ops;
@@ -25,6 +26,7 @@ mod plugins;
 mod plugins_ui;
 mod preview;
 mod session;
+mod store;
 mod sys;
 mod theme;
 mod thumbs;
@@ -63,10 +65,6 @@ fn config_dir() -> PathBuf {
         .join("feather-code")
 }
 
-fn read_json(file: &str) -> Option<Value> {
-    serde_json::from_slice(&std::fs::read(config_dir().join(file)).ok()?).ok()
-}
-
 #[derive(Clone)]
 enum Action {
     New,
@@ -87,6 +85,7 @@ enum Action {
     BackgroundWork,
     PasteImage,
     RemoveAttachment(usize),
+    RemoveLastAttachment,
     PreviewAttachment(usize),
     Sidebar,
     ToggleInspector,
@@ -104,6 +103,9 @@ enum Action {
     Split,
     MovePane,
     Tab(usize),
+    TabNumber(usize),
+    /// Up (true) or Down pressed in the message box with the caret at this position.
+    Recall(bool, i32),
     TranscriptClick(usize, i32),
     Send,
     Stop,
@@ -121,6 +123,8 @@ enum Action {
     Effort,
     Mode,
     Find,
+    /// Next match when true, else the previous one.
+    FindAgain(bool),
     Save,
     Copy,
     Event(usize, Value),
@@ -301,6 +305,9 @@ struct Tab {
     log: Option<Transcript>,
     unread: bool,
     replay: Option<mpsc::Receiver<Value>>,
+    /// Lines that arrived while the saved history was still loading; they go after it.
+    held: Vec<Value>,
+    sent: composer::SentHistory,
     models: Vec<String>,
     commands: Vec<(String, String)>,
     changes_due: Option<Instant>,
@@ -312,7 +319,161 @@ struct Tab {
     compare_reported_seq: Option<u64>,
 }
 
+/// Longest permission request shown in the inspector.
+const MAX_PERMISSION_TEXT: usize = 16 * 1024;
+
+/// What a permission request is for: the reason first, then always the tool and its input.
+fn permission_summary(tool: &str, reason: &str, input: &Value) -> String {
+    let input = match input {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        v => serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
+    };
+    let mut text = reason.trim().to_owned();
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(tool);
+    if !input.is_empty() {
+        text.push_str(":\n");
+        text.push_str(&input);
+    }
+    if text.len() > MAX_PERMISSION_TEXT {
+        let mut cut = MAX_PERMISSION_TEXT;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let rest = text.len() - cut;
+        text.truncate(cut);
+        text.push_str(&format!("\n… {rest} more bytes not shown"));
+    }
+    text
+}
+
+fn discard_worktree_prompt(id: &str, wt: Option<&orchestrator::WorktreeRecord>) -> String {
+    let (name, path) = match wt {
+        Some(w) if w.label.trim().is_empty() => (id, w.worktree_path.as_str()),
+        Some(w) => (w.label.trim(), w.worktree_path.as_str()),
+        None => (id, ""),
+    };
+    format!("Discard worktree \"{name}\" and all its uncommitted or detached changes?\n{path}")
+        .trim_end()
+        .to_owned()
+}
+
+/// What the inspector shows from files on disk, kept so the 3-second refresh does not rescan them.
+struct InspectorScan {
+    cwd: String,
+    backend: String,
+    cfg: Value,
+    at: Instant,
+    plugins_summary: String,
+    mcp_names: Vec<String>,
+    agents: Vec<String>,
+    schemas: Vec<(String, String)>,
+    context: Vec<git_ops::ContextEntry>,
+}
+
+impl InspectorScan {
+    /// Changes made in the app clear the scan; this bounds how long outside edits go unseen.
+    const MAX_AGE: Duration = Duration::from_secs(20);
+
+    fn is_current(&self, cwd: &str, backend: &str, cfg: &Value, now: Instant) -> bool {
+        self.cwd == cwd
+            && self.backend == backend
+            && now.saturating_duration_since(self.at) < Self::MAX_AGE
+            && self.cfg == *cfg
+    }
+
+    fn read(cwd: &str, backend: &str, cfg: &Value) -> Self {
+        let reg = plugins::PluginRegistry::discover(cwd, cfg);
+        let enabled: Vec<String> = reg
+            .plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.clone())
+            .collect();
+        Self {
+            cwd: cwd.into(),
+            backend: backend.into(),
+            cfg: cfg.clone(),
+            at: Instant::now(),
+            plugins_summary: if enabled.is_empty() {
+                "None".to_string()
+            } else {
+                format!("{} ({})", enabled.len(), enabled.join(", "))
+            },
+            mcp_names: mcp::merged_servers_for_session(&reg, cfg)
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, v)| v["enabled"].as_bool() == Some(true))
+                .map(|(k, _)| k.clone())
+                .collect(),
+            agents: reg
+                .all_agents(cwd)
+                .into_iter()
+                .map(|a| a.qualified_name)
+                .collect(),
+            schemas: orchestrator_schema::discover_schemas_with_cfg(cwd, &config_dir(), cfg)
+                .into_iter()
+                .map(|ls| (ls.slug, ls.schema.name))
+                .collect(),
+            context: git_ops::discover_active_context(cwd, backend, &reg),
+        }
+    }
+}
+
+/// Gives the message box's text back to the tab it was typed for, wherever that tab is now.
+/// Does nothing when that tab has been closed.
+fn store_draft(tabs: &mut [Tab], owner: Option<usize>, text: String) {
+    if let Some(tab) = tabs.iter_mut().find(|t| Some(t.id) == owner) {
+        tab.session.draft = text;
+    }
+}
+
 impl Tab {
+    fn new(id: usize, session: Session) -> Self {
+        let sent = session.checkpoints.iter().map(|c| c.prompt_text.clone());
+        Self {
+            id,
+            sent: composer::SentHistory::new(sent),
+            session,
+            log: None,
+            unread: false,
+            replay: None,
+            held: vec![],
+            models: vec![],
+            commands: vec![],
+            changes_due: None,
+            changes_gen: 0,
+            changes_snapshot: None,
+            rss_kb: None,
+            notified_subagents: HashSet::new(),
+            last_notified_turn_seq: 0,
+            compare_reported_seq: None,
+        }
+    }
+
+    /// Adds to the transcript, after any saved history that is still loading.
+    fn show(&mut self, ev: &Value) {
+        if self.replay.is_some() {
+            self.held.push(ev.clone());
+        } else if let Some(log) = &mut self.log {
+            log.push(ev);
+        }
+    }
+
+    /// Loads the rest of the saved history now instead of in the background.
+    fn finish_replay(&mut self) {
+        let (Some(rx), Some(log)) = (self.replay.take(), &mut self.log) else {
+            return;
+        };
+        for ev in rx.iter().chain(self.held.drain(..)) {
+            log.push(&ev);
+        }
+    }
+
     fn title(&self) -> String {
         let s = &self.session;
         if !s.title.is_empty() {
@@ -352,6 +513,10 @@ struct Desktop {
     interview_queue: VecDeque<PendingInterview>,
     interview_active: bool,
     compare_seq: u64,
+    store: store::Store,
+    /// The tab whose draft is in the message box.
+    composer_tab: Option<usize>,
+    inspector_scan: Option<std::rc::Rc<InspectorScan>>,
 }
 
 fn scan(tx: Sender) {
@@ -373,22 +538,7 @@ impl Desktop {
     fn open(&mut self, session: Session) {
         self.next += 1;
         let id = self.next;
-        self.tabs.push(Tab {
-            id,
-            session,
-            log: None,
-            unread: false,
-            replay: None,
-            models: vec![],
-            commands: vec![],
-            changes_due: None,
-            changes_gen: 0,
-            changes_snapshot: None,
-            rss_kb: None,
-            notified_subagents: HashSet::new(),
-            last_notified_turn_seq: 0,
-            compare_reported_seq: None,
-        });
+        self.tabs.push(Tab::new(id, session));
         let idx = self.tabs.len() - 1;
         self.ensure_orchestrator(idx);
     }
@@ -657,6 +807,7 @@ impl Desktop {
         } else {
             self.select_schema(&active_slug);
         }
+        self.inspector_scan = None;
         self.refresh();
     }
 
@@ -732,33 +883,66 @@ impl Desktop {
         }
     }
 
+    /// Asks before stopping agents that are still working in the tabs `which` picks.
+    fn confirm_stop(&self, which: impl Fn(&Tab) -> bool, quitting: bool) -> bool {
+        let running: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| which(t))
+            .filter(|t| {
+                t.session.running
+                    || t.session.running_bg() > 0
+                    || t.session
+                        .orchestrator
+                        .as_ref()
+                        .is_some_and(|o| o.session_active_count() > 0)
+            })
+            .map(Tab::title)
+            .collect();
+        let Some(text) = composer::stop_prompt(&running, quitting) else {
+            return true;
+        };
+        let verb = if quitting { "Quit" } else { "Close" };
+        dialog::choice2_default(&theme::safe_dialog_text(&text), "Cancel", verb, "") == Some(1)
+    }
+
+    fn keep_draft(&mut self) {
+        store_draft(&mut self.tabs, self.composer_tab, self.ui.message.value());
+    }
+
+    fn find_again(&mut self, forward: bool) -> Result<(), String> {
+        if self.query.is_empty() {
+            return self.handle(Action::Find);
+        }
+        if let Some(log) = &mut self.tabs[self.active].log {
+            find_in(log, &self.query, forward);
+        }
+        Ok(())
+    }
+
+    fn scan_for_inspector(&mut self) -> std::rc::Rc<InspectorScan> {
+        let s = &self.tabs[self.active].session;
+        if let Some(scan) = &self.inspector_scan {
+            if scan.is_current(&s.cwd, &s.backend, &self.cfg, Instant::now()) {
+                return scan.clone();
+            }
+        }
+        let scan = std::rc::Rc::new(InspectorScan::read(&s.cwd, &s.backend, &self.cfg));
+        self.inspector_scan = Some(scan.clone());
+        scan
+    }
+
     fn sync_inspector_status(&mut self) {
+        self.ui.last_schema_slug = self.tabs[self.active].session.schema.clone();
+        // Opening the inspector refreshes it.
+        if !self.ui.inspector_open {
+            return;
+        }
+        let scan = self.scan_for_inspector();
         let tab = &self.tabs[self.active];
         let s = &tab.session;
-        let cfg_dir = config_dir();
-        let reg = plugins::PluginRegistry::discover(&s.cwd, &self.cfg);
-        let enabled_plugins: Vec<String> = reg
-            .plugins
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| p.id.clone())
-            .collect();
-        let plugins_summary = if enabled_plugins.is_empty() {
-            "None".to_string()
-        } else {
-            format!("{} ({})", enabled_plugins.len(), enabled_plugins.join(", "))
-        };
-
-        let merged_mcp = mcp::merged_servers_for_session(&reg, &self.cfg);
-        let mut mcp_names: Vec<String> = merged_mcp
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, v)| v["enabled"].as_bool() == Some(true))
-                    .map(|(k, _)| k.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let plugins_summary = scan.plugins_summary.clone();
+        let mut mcp_names = scan.mcp_names.clone();
         if s.orchestrator.is_some() && !mcp_names.iter().any(|n| n == "feather-orchestrator") {
             mcp_names.push("feather-orchestrator".to_string());
         }
@@ -801,23 +985,13 @@ impl Desktop {
         .to_string();
 
         let pid = s.live.as_ref().and_then(|b| b.pids().into_iter().next());
-        let schema_choices: Vec<(String, String)> =
-            orchestrator_schema::discover_schemas_with_cfg(&s.cwd, &cfg_dir, &self.cfg)
-                .into_iter()
-                .map(|ls| (ls.slug, ls.schema.name))
-                .collect();
+        let schema_choices = scan.schemas.clone();
 
         let mut pending_permissions: Vec<PendingPermissionItem> = s
             .pending_main_perms
             .iter()
             .map(|p| {
-                let summary = if !p.reason.trim().is_empty() {
-                    p.reason.clone()
-                } else if !p.input.is_null() {
-                    p.input.to_string()
-                } else {
-                    p.tool.clone()
-                };
+                let summary = permission_summary(&p.tool, &p.reason, &p.input);
                 PendingPermissionItem {
                     request_id: p.request_id.clone(),
                     subagent_id: None,
@@ -829,13 +1003,7 @@ impl Desktop {
             .collect();
         if let Some(o) = &s.orchestrator {
             pending_permissions.extend(o.pending_permissions().into_iter().map(|p| {
-                let summary = if !p.reason.trim().is_empty() {
-                    p.reason
-                } else if !p.input.is_null() {
-                    p.input.to_string()
-                } else {
-                    p.tool.clone()
-                };
+                let summary = permission_summary(&p.tool, &p.reason, &p.input);
                 PendingPermissionItem {
                     request_id: p.request_id,
                     subagent_id: Some(p.subagent_id),
@@ -857,7 +1025,7 @@ impl Desktop {
                 has_storage: !matches!(cp.storage, checkpoint::CheckpointStorage::None),
             })
             .collect();
-        let context_entries = git_ops::discover_active_context(&s.cwd, &s.backend, &reg);
+        let context_entries = scan.context.clone();
 
         let data = InspectorStatusData {
             backend: s.backend.clone(),
@@ -871,11 +1039,7 @@ impl Desktop {
             model_choices: ui::model_list_for(tab, &self.cfg),
             effort_choices: ui::effort_choices_for(s, &s.model),
             mode_choices: ui::mode_choices_for(s),
-            agent_choices: reg
-                .all_agents(&s.cwd)
-                .into_iter()
-                .map(|a| a.qualified_name)
-                .collect(),
+            agent_choices: scan.agents.clone(),
             schema_choices,
             state_label,
             native_session_id: s.resume.clone(),
@@ -901,11 +1065,13 @@ impl Desktop {
             checkpoints,
             context_entries,
         };
-        self.ui.last_schema_slug = s.schema.clone();
         self.ui.inspector.set_status(&data);
     }
 
     fn sync_inspector_subagents(&mut self) {
+        if !self.ui.inspector_open {
+            return;
+        }
         let s = &self.tabs[self.active].session;
         let mut items: Vec<SubagentListItem> = Vec::new();
         let (usage_summary, slot_usage) = if let Some(orch) = &s.orchestrator {
@@ -1022,6 +1188,7 @@ impl Desktop {
             false
         });
         tab.log = Some(log);
+        self.start_replay(i);
     }
 
     fn push_tab_error(&mut self, idx: usize, err: &str) {
@@ -1029,12 +1196,11 @@ impl Desktop {
             return;
         }
         self.ensure_tab_log(idx);
-        if let Some(log) = &mut self.tabs[idx].log {
-            log.push(&json!({"kind":"error","text":err}));
-        }
+        self.tabs[idx].show(&json!({"kind":"error","text":err}));
     }
 
     fn select(&mut self, i: usize) {
+        self.keep_draft();
         if let Some(log) = self.tabs[self.active].log.as_mut() {
             log.display.hide();
         }
@@ -1047,52 +1213,54 @@ impl Desktop {
         }
         self.active = i;
         self.tabs[i].unread = false;
-        let need_replay = self.tabs[i].log.is_none();
         self.ensure_tab_log(i);
-        if need_replay {
-            let tab = &mut self.tabs[i];
-            let s = &tab.session;
-            if !s.history_path.is_empty() || !s.resume.is_empty() {
-                let backend = s.backend.clone();
-                let path = s.history_path.clone();
-                let resume = s.resume.clone();
-                // Backpressure prevents a large replay from filling the global UI queue.
-                let (sender, receiver) = mpsc::sync_channel(32);
-                tab.replay = Some(receiver);
-                std::thread::spawn(move || {
-                    let path = if path.is_empty() {
-                        history::find_for_backend(&backend, &resume)
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    } else {
-                        path
-                    };
-                    if path.is_empty() {
-                        let _ = sender.send(json!({
-                            "kind": "note",
-                            "text": format!("Next message resumes {backend} thread {resume}")
-                        }));
-                        app::awake();
-                        return;
-                    }
-                    let result = history::replay_for_backend(&backend, &path, &|ev| {
-                        if sender.send(ev).is_ok() {
-                            app::awake();
-                        }
-                    });
-                    if let Err(e) = result {
-                        let _ = sender.send(json!({"kind":"error","text":e}));
-                    }
-                    app::awake();
-                });
-            }
-        }
         self.tabs[i].log.as_mut().unwrap().display.show();
         self.ui.set_edit_mode(false);
         self.ui.load(&self.tabs[i], &self.cfg);
+        self.composer_tab = Some(self.tabs[i].id);
         self.ui.message.take_focus().ok();
         self.schedule_changes_refresh(i, false);
         self.refresh();
+    }
+
+    /// Loads a tab's saved conversation into its new, empty transcript.
+    fn start_replay(&mut self, i: usize) {
+        let tab = &mut self.tabs[i];
+        let s = &tab.session;
+        if !s.history_path.is_empty() || !s.resume.is_empty() {
+            let backend = s.backend.clone();
+            let path = s.history_path.clone();
+            let resume = s.resume.clone();
+            // Backpressure prevents a large replay from filling the global UI queue.
+            let (sender, receiver) = mpsc::sync_channel(32);
+            tab.replay = Some(receiver);
+            std::thread::spawn(move || {
+                let path = if path.is_empty() {
+                    history::find_for_backend(&backend, &resume)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    path
+                };
+                if path.is_empty() {
+                    let _ = sender.send(json!({
+                        "kind": "note",
+                        "text": format!("Next message resumes {backend} thread {resume}")
+                    }));
+                    app::awake();
+                    return;
+                }
+                let result = history::replay_for_backend(&backend, &path, &|ev| {
+                    if sender.send(ev).is_ok() {
+                        app::awake();
+                    }
+                });
+                if let Err(e) = result {
+                    let _ = sender.send(json!({"kind":"error","text":e}));
+                }
+                app::awake();
+            });
+        }
     }
 
     fn replay_pending(&mut self) {
@@ -1106,6 +1274,9 @@ impl Desktop {
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         tab.replay = None;
+                        for ev in tab.held.drain(..) {
+                            log.push(&ev);
+                        }
                         log.scroll_to_end();
                         if tab.session.backend != "claude"
                             && tab.session.resume.is_empty()
@@ -1158,19 +1329,14 @@ impl Desktop {
         self.sync_inspector();
     }
 
-    fn save_state(&mut self) {
+    fn save_state(&mut self) -> Result<(), String> {
         self.tabs[self.active].session.draft = self.ui.message.value();
         let tabs: Vec<_> = self.tabs.iter().map(|t| t.session.snapshot()).collect();
         let peer = self
             .peer
             .and_then(|id| self.tabs.iter().position(|t| t.id == id));
         let state = json!({"v":1,"peer":peer,"rightActive":self.ui.right==Some(self.tabs[self.active].id),"panes":[{"active":self.active,"tabs":tabs}],"closed":self.closed,"sidebar":self.side,"inspector":self.ui.inspector_open});
-        if let Err(e) = sys::write_atomic(
-            &config_dir().join("native-state.json"),
-            state.to_string().as_bytes(),
-        ) {
-            eprintln!("Saving tabs: {e}");
-        }
+        self.store.save_state(&state)
     }
 
     fn capture(&mut self) -> Result<(), String> {
@@ -1250,9 +1416,7 @@ impl Desktop {
         for &m in &members {
             self.tabs[m].compare_reported_seq = Some(round_seq);
             self.ensure_tab_log(m);
-            if let Some(log) = &mut self.tabs[m].log {
-                log.push(&json!({"kind": "note", "text": &note_text}));
-            }
+            self.tabs[m].show(&json!({"kind": "note", "text": &note_text}));
         }
     }
 
@@ -1348,6 +1512,9 @@ impl Desktop {
             let tab = &mut self.tabs[active_idx];
             let s = &mut tab.session;
             let result = s.send(&self.cfg, emitter(self.tx, tab.id));
+            if result.is_ok() {
+                s.draft = tab.sent.sent(&draft);
+            }
             self.ui.set_edit_mode(false);
             self.ui.message.set_value(&s.draft);
             self.ui.message.take_focus().ok();
@@ -1366,6 +1533,7 @@ impl Desktop {
             }
         }
         let mut checked_cwds = HashSet::new();
+        let mut any_sent = false;
         for &idx in target_indices {
             if idx >= self.tabs.len() {
                 continue;
@@ -1390,22 +1558,33 @@ impl Desktop {
             }
             self.ensure_orchestrator(idx);
             self.ensure_tab_log(idx);
-            self.tabs[idx].session.draft = draft.clone();
-            self.tabs[idx].session.attachments = attachments.clone();
+            // The saved conversation has to be in place before the new message goes below it.
+            self.tabs[idx].finish_replay();
             let tab_id = self.tabs[idx].id;
-            let res = self.tabs[idx]
-                .session
-                .send(&self.cfg, emitter(self.tx, tab_id));
-            if let Err(e) = res {
-                self.tabs[idx].session.draft.clear();
-                self.tabs[idx].session.attachments.clear();
-                self.push_tab_error(idx, &e);
+            let res = composer::send_copy(
+                &mut self.tabs[idx].session,
+                &draft,
+                &attachments,
+                &self.cfg,
+                emitter(self.tx, tab_id),
+            );
+            match res {
+                Ok(()) => {
+                    any_sent = true;
+                    if idx != active_idx {
+                        self.tabs[idx].sent.push(&draft);
+                    }
+                }
+                Err(e) => self.push_tab_error(idx, &e),
             }
         }
-        self.tabs[active_idx].session.draft.clear();
-        self.tabs[active_idx].session.attachments.clear();
-        self.ui.set_edit_mode(false);
-        self.ui.message.set_value("");
+        if any_sent {
+            let tab = &mut self.tabs[active_idx];
+            tab.session.draft = tab.sent.sent(&draft);
+            tab.session.attachments.clear();
+            self.ui.set_edit_mode(false);
+        }
+        self.ui.message.set_value(&self.tabs[active_idx].session.draft);
         self.ui.message.take_focus().ok();
         self.ui.lock_options(self.tabs[active_idx].session.live.is_some());
         Ok(())
@@ -1532,9 +1711,7 @@ impl Desktop {
                         .finalize_checkpoint_blocks(turn_idx as usize, blocks);
                 }
             }
-            if let Some(log) = &mut self.tabs[i].log {
-                log.push(&ev);
-            }
+            self.tabs[i].show(&ev);
         }
         let tab = &mut self.tabs[i];
         let s = &mut tab.session;
@@ -1875,6 +2052,33 @@ impl Desktop {
                     }
                 }
                 self.ui.message.take_focus().ok();
+                return Ok(());
+            }
+            Action::TabNumber(n) => {
+                if let Some(id) = n.checked_sub(1).and_then(|i| self.tabs.get(i)).map(|t| t.id) {
+                    return self.handle(Action::Tab(id));
+                }
+                return Ok(());
+            }
+            Action::FindAgain(forward) => return self.find_again(forward),
+            Action::Recall(older, pos) => {
+                if self.ui.message.position() != pos || self.ui.message.mark() != pos {
+                    return Ok(());
+                }
+                let current = self.ui.message.value();
+                let tab = &mut self.tabs[self.active];
+                if let Some(text) = tab.sent.step(older, &current) {
+                    // Stay on the first row going up, so the next Up goes on to an older message.
+                    let caret = if older {
+                        text.find('\n').unwrap_or(text.len())
+                    } else {
+                        text.len()
+                    };
+                    self.ui.message.set_value(&text);
+                    let _ = self.ui.message.set_position(caret as i32);
+                    tab.session.draft = text;
+                    return self.handle(Action::ComposeChanged);
+                }
                 return Ok(());
             }
             Action::JumpAttention => {
@@ -2302,8 +2506,15 @@ impl Desktop {
                         }
                     }
                     InspectorCommand::DiscardWorktree(id) => {
+                        let records = self.tabs[self.active]
+                            .session
+                            .orchestrator
+                            .as_ref()
+                            .map(|o| o.worktree_records())
+                            .unwrap_or_default();
+                        let wt = records.iter().find(|w| w.subagent_id == id);
                         if dialog::choice2_default(
-                            "Discard this worktree and all its uncommitted/detached changes?",
+                            &theme::safe_dialog_text(&discard_worktree_prompt(&id, wt)),
                             "Cancel",
                             "Discard",
                             "",
@@ -2434,6 +2645,7 @@ impl Desktop {
                     }
                     InspectorCommand::EditContextFile(path) => {
                         if inspector::edit_context_file_dialog(&path, &self.theme)? {
+                            self.inspector_scan = None;
                             self.sync_inspector_status();
                         }
                     }
@@ -2668,8 +2880,10 @@ impl Desktop {
                 self.ui.set_edit_mode(false);
             }
             Action::Stop => {
-                s.interrupt()?;
+                let result = s.interrupt();
+                // Queued messages are back in the draft even when the interrupt failed.
                 self.ui.message.set_value(&s.draft);
+                result?;
             }
             Action::ChatMenu => {
                 self.chat_menu()?;
@@ -2682,7 +2896,10 @@ impl Desktop {
                 }
                 self.ui.load(tab, &self.cfg);
             }
-            Action::Refresh => scan(self.tx),
+            Action::Refresh => {
+                self.inspector_scan = None;
+                scan(self.tx)
+            }
             Action::ChooseFolder => {
                 if let Some(dir) = dialog::dir_chooser("Working folder", &s.cwd, false) {
                     s.cwd = dir;
@@ -2717,6 +2934,9 @@ impl Desktop {
                 if idx < s.attachments.len() {
                     s.attachments.remove(idx);
                 }
+            }
+            Action::RemoveLastAttachment => {
+                s.attachments.pop();
             }
             Action::PreviewAttachment(idx) => {
                 if let Some(att) = s.attachments.get(idx) {
@@ -2767,6 +2987,7 @@ impl Desktop {
                 }
             }
             Action::Connections => {
+                self.inspector_scan = None;
                 if connections::dialog(&mut self.cfg) {
                     self.persist()?;
                     self.ui.load(&self.tabs[self.active], &self.cfg);
@@ -2809,6 +3030,7 @@ impl Desktop {
             }
             Action::Plugins => {
                 let cwd = self.tabs[self.active].session.cwd.clone();
+                self.inspector_scan = None;
                 if plugins_ui::dialog(&mut self.cfg, &cwd) {
                     self.persist()?;
                     self.ui.load(&self.tabs[self.active], &self.cfg);
@@ -2827,7 +3049,7 @@ impl Desktop {
             Action::Find => {
                 if let Some(q) = dialog::input_default("Find in transcript", &self.query) {
                     self.query = q;
-                    tab.log.as_mut().unwrap().find(&self.query);
+                    find_in(tab.log.as_mut().unwrap(), &self.query, true);
                 }
             }
             Action::Save => {
@@ -3006,6 +3228,8 @@ impl Desktop {
             ("Copy transcript", "session", "", "cmd:copy"),
             ("Save transcript", "session", "Ctrl+S", "cmd:save"),
             ("Find in transcript", "view", "Ctrl+Shift+F", "cmd:find"),
+            ("Find next", "view", "F3", "cmd:find-next"),
+            ("Find previous", "view", "Shift+F3", "cmd:find-prev"),
             ("Jump to tab needing attention", "view", "Ctrl+J", "cmd:jump-attention"),
             ("Compare in parallel…", "session", "", "cmd:compare"),
             ("Toggle split view", "view", "Ctrl+\\", "cmd:split"),
@@ -3067,7 +3291,10 @@ impl Desktop {
             return Ok(());
         };
         if let Some(cmd) = tag.strip_prefix("slash:") {
-            self.ui.message.set_value(&format!("{cmd} "));
+            let known = |s: &str| entries.iter().any(|e| e.tag.strip_prefix("slash:") == Some(s));
+            let text = composer::with_slash_command(cmd, &self.ui.message.value(), &known);
+            self.ui.message.set_value(&text);
+            self.tabs[self.active].session.draft = text;
             self.ui.message.take_focus().ok();
             return Ok(());
         }
@@ -3111,6 +3338,8 @@ impl Desktop {
             "cmd:copy" => self.handle(Action::Copy),
             "cmd:save" => self.handle(Action::Save),
             "cmd:find" => self.handle(Action::Find),
+            "cmd:find-next" => self.handle(Action::FindAgain(true)),
+            "cmd:find-prev" => self.handle(Action::FindAgain(false)),
             "cmd:jump-attention" => self.handle(Action::JumpAttention),
             "cmd:compare" => self.handle(Action::Compare),
             "cmd:split" => self.handle(Action::Split),
@@ -3137,6 +3366,12 @@ impl Desktop {
             _ => Ok(()),
         }
     }
+}
+
+/// TODO(merge): transcript.rs gains `find_prev` on another branch. Call it when `forward` is false;
+/// until then both directions search forward.
+fn find_in(log: &mut Transcript, query: &str, _forward: bool) {
+    log.find(query);
 }
 
 fn main() {
@@ -3178,14 +3413,11 @@ fn main() {
     // persistent UI scaling (font_size + scaled layout metrics) owns those keys.
     app::keyboard_screen_scaling(false);
     let (tx, rx) = app::channel::<Action>();
-    let cfg = read_json("config.json")
-        .filter(Value::is_object)
-        .unwrap_or(json!({}));
+    let mut store = store::Store::open(config_dir());
+    let cfg = store.load_config();
     let theme = Theme::from_config(&cfg);
     theme.apply();
-    let state = read_json("native-state.json")
-        .or_else(|| read_json("state.json"))
-        .unwrap_or_default();
+    let state = store.load_state();
     let mut ui = Ui::new(tx);
     ui.sidebar_width = cfg["side_width"].as_i64().map(|v| v.clamp(150, 520) as i32);
     ui.inspector_width = cfg["inspector_width"]
@@ -3218,6 +3450,9 @@ fn main() {
         interview_queue: VecDeque::new(),
         interview_active: false,
         compare_seq: 0,
+        store,
+        composer_tab: None,
+        inspector_scan: None,
     };
     let mut active = 0;
     let mut peer = state["peer"].as_u64().map(|v| v as usize);
@@ -3266,6 +3501,10 @@ fn main() {
     std::thread::spawn(|| sys::prune_old(&backends::img_cache_dir(), 14));
     let mut last = Instant::now() - Duration::from_secs(3);
     let mut dirty = true;
+    let mut save_failed = false;
+    for text in std::mem::take(&mut desktop.store.warnings) {
+        dialog::alert_default(&theme::safe_dialog_text(&text));
+    }
     while desktop.ui.window.shown() {
         let has_pending_changes = desktop.tabs.iter().any(|t| t.changes_due.is_some());
         app::wait_for(if has_pending_changes { 0.05 } else { 0.2 }).ok();
@@ -3278,6 +3517,21 @@ fn main() {
                 app::awake();
             }
             if matches!(a, Action::Quit) {
+                if !desktop.confirm_stop(|_| true, true) {
+                    continue;
+                }
+                if let Err(e) = desktop.save_state() {
+                    let text = format!("Your open tabs could not be saved.\n{e}");
+                    if dialog::choice2_default(
+                        &theme::safe_dialog_text(&text),
+                        "Keep open",
+                        "Quit anyway",
+                        "",
+                    ) != Some(1)
+                    {
+                        continue;
+                    }
+                }
                 desktop.ui.window.hide();
                 break;
             }
@@ -3317,9 +3571,19 @@ fn main() {
         }
         if last.elapsed() >= Duration::from_secs(3) {
             if dirty || desktop.ui.message.changed() {
-                desktop.save_state();
+                let result = desktop.save_state();
                 desktop.ui.message.clear_changed();
-                dirty = false;
+                // A failed save stays due, and is reported once until one works again.
+                dirty = result.is_err();
+                if let Err(e) = result {
+                    if !std::mem::replace(&mut save_failed, true) {
+                        dialog::alert_default(&theme::safe_dialog_text(&format!(
+                            "Your open tabs could not be saved. feather-code will keep trying.\n{e}"
+                        )));
+                    }
+                } else {
+                    save_failed = false;
+                }
             }
             let table = sys::ProcTable::read();
             let total = table.tree_rss_kb(std::process::id());
@@ -3353,7 +3617,9 @@ fn main() {
         }
     }
     desktop.capture().ok();
-    desktop.save_state();
+    if let Err(e) = desktop.save_state() {
+        eprintln!("Saving tabs: {e}");
+    }
     while let Some(item) = desktop.interview_queue.pop_front() {
         let (lock, cvar) = &*item.reply_slot;
         if let Ok(mut guard) = lock.lock() {
@@ -3648,6 +3914,87 @@ mod tests {
         });
         assert!(s2.finalize_checkpoint_blocks(1, 3));
         assert_eq!(s2.find_checkpoint(1).unwrap().transcript_blocks, 3);
+    }
+
+    #[test]
+    fn typed_text_returns_to_the_tab_it_was_typed_for() {
+        let mut tabs: Vec<Tab> = (1..=3)
+            .map(|id| Tab::new(id, Session::new(&json!({}))))
+            .collect();
+        tabs[1].session.draft = "old".into();
+        // Moved since it was shown.
+        tabs.swap(0, 1);
+        store_draft(&mut tabs, Some(2), "typed".into());
+        assert_eq!(tabs[0].session.draft, "typed");
+        assert!(tabs[1..].iter().all(|t| t.session.draft.is_empty()));
+        // Closed since, or nothing shown yet.
+        store_draft(&mut tabs, Some(9), "lost".into());
+        store_draft(&mut tabs, None, String::new());
+        assert_eq!(tabs[0].session.draft, "typed");
+        assert!(tabs[1..].iter().all(|t| t.session.draft.is_empty()));
+    }
+
+    #[test]
+    fn lines_wait_for_history_that_is_still_loading() {
+        let mut tab = Tab::new(1, Session::new(&json!({})));
+        let (_tx, rx) = mpsc::sync_channel(1);
+        tab.replay = Some(rx);
+        tab.show(&json!({"kind": "note"}));
+        assert_eq!(tab.held.len(), 1);
+        tab.replay = None;
+        tab.show(&json!({"kind": "note"}));
+        assert_eq!(tab.held.len(), 1);
+    }
+
+    #[test]
+    fn permission_summary_always_shows_tool_and_input() {
+        let input = json!({"command": "rm -rf build"});
+        let text = permission_summary("Bash", " Clean up ", &input);
+        assert!(text.starts_with("Clean up\n\nBash:\n"));
+        assert!(text.contains("rm -rf build"));
+        assert_eq!(permission_summary("Read", "", &Value::Null), "Read");
+        assert_eq!(permission_summary("Run", "", &json!("ls")), "Run:\nls");
+        let long = permission_summary("Bash", "", &json!("é".repeat(20_000)));
+        assert!(long.len() < MAX_PERMISSION_TEXT + 60);
+        assert!(long.ends_with("more bytes not shown"));
+    }
+
+    #[test]
+    fn discard_prompt_names_the_worktree() {
+        let mut wt = orchestrator::WorktreeRecord {
+            subagent_id: "sub-1".into(),
+            label: "Reviewer".into(),
+            repo_root: "/r".into(),
+            worktree_path: "/w/sub-1".into(),
+            base_oid: None,
+        };
+        let text = discard_worktree_prompt("sub-1", Some(&wt));
+        assert!(text.contains("\"Reviewer\"") && text.ends_with("/w/sub-1"));
+        wt.label.clear();
+        assert!(discard_worktree_prompt("sub-1", Some(&wt)).contains("\"sub-1\""));
+        assert!(discard_worktree_prompt("gone", None).contains("\"gone\""));
+    }
+
+    #[test]
+    fn inspector_scan_expires_with_age_and_context() {
+        let cfg = json!({"a": 1});
+        let scan = InspectorScan {
+            cwd: "/p".into(),
+            backend: "claude".into(),
+            cfg: cfg.clone(),
+            at: Instant::now(),
+            plugins_summary: String::new(),
+            mcp_names: vec![],
+            agents: vec![],
+            schemas: vec![],
+            context: vec![],
+        };
+        let now = scan.at + Duration::from_secs(3);
+        assert!(scan.is_current("/p", "claude", &cfg, now));
+        assert!(!scan.is_current("/q", "claude", &cfg, now));
+        assert!(!scan.is_current("/p", "codex", &cfg, now));
+        assert!(!scan.is_current("/p", "claude", &json!({"a": 2}), now));
+        assert!(!scan.is_current("/p", "claude", &cfg, scan.at + InspectorScan::MAX_AGE));
     }
 
     #[test]

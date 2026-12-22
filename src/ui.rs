@@ -308,6 +308,20 @@ fn button(label: &str, tip: &str, tx: Sender, action: Action) -> Button {
     b
 }
 
+fn field_shortcut(tx: Sender) -> bool {
+    if !app::is_event_ctrl() || app::is_event_alt() {
+        return false;
+    }
+    let action = app::event_key()
+        .to_char()
+        .and_then(|key| crate::composer::field_shortcut(key, app::is_event_shift()));
+    let found = action.is_some();
+    if let Some(action) = action {
+        tx.send(action);
+    }
+    found
+}
+
 // FLTK routes DndRelease and the subsequent Paste to the child under the pointer.
 pub fn file_drop(tx: Sender) -> impl FnMut(Event) -> bool {
     let mut drop_pos = None;
@@ -374,6 +388,17 @@ impl Ui {
                         tx.send(Action::ZoomReset);
                         return true;
                     }
+                    if let Some(n) = (1..=9).find(|n| key == Key::from_char((b'0' + n) as char)) {
+                        tx.send(Action::TabNumber(n as usize));
+                        return true;
+                    }
+                }
+                if field_shortcut(tx) {
+                    return true;
+                }
+                if app::event_key() == Key::Menu {
+                    tx.send(Action::TabMenu);
+                    return true;
                 }
             }
             false
@@ -420,6 +445,8 @@ impl Ui {
             ("View/Compare in parallel…", Shortcut::None, Action::Compare),
             ("View/Filter sessions", ctrl | 'f', Action::FocusFilter),
             ("View/Find in transcript", shift | 'f', Action::Find),
+            ("View/Find next", Shortcut::None | Key::F3, Action::FindAgain(true)),
+            ("View/Find previous", Shortcut::Shift | Key::F3, Action::FindAgain(false)),
             (
                 "View/Switch light and dark",
                 shift | 'l',
@@ -456,7 +483,7 @@ impl Ui {
                 tx.send(Action::FilterKey(key));
                 return true;
             }
-            false
+            e == Event::KeyDown && field_shortcut(tx)
         });
         let mut filter_label = Frame::default().with_label("Filter");
         filter_label.set_align(Align::Left | Align::Inside | Align::Clip);
@@ -563,9 +590,13 @@ impl Ui {
         let edit_mode_key = edit_mode.clone();
         let mut box_focus = compose_box.clone();
         let mut expand_focus = expand.clone();
+        let mut backspace_held = false;
         message.handle(move |inp, ev| {
             if message_drop(ev) {
                 return true;
+            }
+            if matches!(ev, Event::KeyUp | Event::Unfocus) {
+                backspace_held = false;
             }
             if matches!(ev, Event::Focus | Event::Unfocus) {
                 box_focus.redraw();
@@ -573,7 +604,23 @@ impl Ui {
                 expand_focus.redraw();
             }
             if ev == Event::KeyDown {
+                if field_shortcut(tx) {
+                    return true;
+                }
                 let key = app::event_key();
+                let plain = !app::is_event_ctrl() && !app::is_event_alt() && !app::is_event_shift();
+                if plain && matches!(key, Key::Up | Key::Down) {
+                    // FLTK moves the caret after this. If it cannot, the caret was on the first or
+                    // last row and Recall steps through the sent messages.
+                    tx.send(Action::Recall(key == Key::Up, inp.position()));
+                }
+                if key == Key::BackSpace {
+                    // Holding the key to clear the text must not go on to the attachments.
+                    if plain && !backspace_held && inp.value().is_empty() {
+                        tx.send(Action::RemoveLastAttachment);
+                    }
+                    backspace_held = true;
+                }
                 if matches!(key, Key::Enter | Key::KPEnter) {
                     let ctrl = app::is_event_ctrl();
                     let shift = app::is_event_shift();

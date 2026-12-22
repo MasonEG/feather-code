@@ -204,9 +204,9 @@ fn subagent_start_and_stop_hooks_dispatch() {
         )
         .unwrap();
         assert!(prompts.lock().unwrap()[0].contains("HOOK_CTX_LINE"));
-        assert!(stop_marker.is_file());
-        let stop_payload: Value =
-            serde_json::from_str(&std::fs::read_to_string(&stop_marker).unwrap()).unwrap();
+        let stop_payload: Value = eventually(|| {
+            serde_json::from_str(&std::fs::read_to_string(&stop_marker).ok()?).ok()
+        });
         assert_eq!(stop_payload["event"], "SubagentStop");
         assert_eq!(stop_payload["slot_id"], "ctx-slot");
         assert_eq!(stop_payload["status"], "completed");
@@ -500,7 +500,8 @@ fn subagent_stop_matches_agent_def_when_slot_id_differs() {
     )
     .unwrap();
     assert!(start_marker.is_file(), "SubagentStart should match agent_def");
-    assert!(stop_marker.is_file(), "SubagentStop should match agent_def");
+    // SubagentStop should match agent_def too; it runs in the background.
+    eventually(|| stop_marker.is_file().then_some(()));
 
     orch.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

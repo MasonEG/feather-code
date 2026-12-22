@@ -1,0 +1,164 @@
+//! Per-child record keeping: snapshots, live lines, and which children a caller may control.
+
+use super::*;
+
+impl SubagentRecord {
+    pub(super) fn stop_hook_payload(&self) -> StopHookPayload {
+        StopHookPayload {
+            subagent_id: self.id.clone(),
+            slot_id: self.slot_id.clone(),
+            hook_target: self.hook_target.clone(),
+            label: self.label.clone(),
+            backend: self.backend.clone(),
+            model: self.model.clone(),
+            cwd: self.cwd.clone(),
+            parent_cwd: self.parent_cwd.clone(),
+            trusted_project: self.trusted_project,
+            cfg: self.cfg.clone(),
+            status: self.status.clone(),
+            duration_ms: self.effective_duration_ms(),
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> SubagentSnapshot {
+        SubagentSnapshot {
+            id: self.id.clone(),
+            slot_id: self.slot_id.clone(),
+            label: self.label.clone(),
+            parent_id: self.parent_id.clone(),
+            depth: self.depth,
+            backend: self.backend.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            permission_mode: self.permission_mode.clone(),
+            cwd: self.cwd.clone(),
+            worktree_path: self.worktree_path.clone(),
+            repo_root: self.repo_root.clone(),
+            base_oid: self.base_oid.clone(),
+            status: self.status.clone(),
+            tool_count: self.tool_count,
+            duration_ms: self.effective_duration_ms(),
+            output: self.output.clone(),
+            live_lines: self.live_lines.clone(),
+            files_touched: self.files_touched.clone(),
+            error: self.error.clone(),
+        }
+    }
+
+    fn effective_duration_ms(&self) -> u64 {
+        if self.duration_ms > 0 {
+            self.duration_ms
+        } else if let Some(fin) = self.finished_at {
+            fin.saturating_duration_since(self.started_at).as_millis() as u64
+        } else {
+            self.started_at.elapsed().as_millis() as u64
+        }
+    }
+
+    pub(super) fn push_live_line(&mut self, line: String) {
+        if line.is_empty() {
+            return;
+        }
+        if self.live_lines.len() >= MAX_LIVE_LINES {
+            self.live_lines.remove(0);
+        }
+        self.live_lines.push(line);
+    }
+
+    pub(super) fn add_touched_file(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.files_touched.iter().any(|p| p == trimmed) {
+            self.files_touched.push(trimmed.to_string());
+        }
+    }
+
+    pub(super) fn summary_json(&self) -> Value {
+        let mut obj = json!({
+            "id": self.id,
+            "slot_id": self.slot_id,
+            "label": self.label,
+            "parent_id": self.parent_id,
+            "depth": self.depth,
+            "backend": self.backend,
+            "model": self.model,
+            "effort": self.effort,
+            "permission_mode": self.permission_mode,
+            "cwd": self.cwd,
+            "status": self.status,
+            "tool_count": self.tool_count,
+            "duration_ms": self.effective_duration_ms(),
+            "files_touched": self.files_touched,
+            "error": self.error,
+        });
+        if let Some(wt) = &self.worktree_path {
+            obj["worktree_path"] = json!(wt);
+        }
+        obj
+    }
+
+    pub(super) fn wait_result_json(&self) -> Value {
+        let mut obj = json!({
+            "id": self.id,
+            "slot_id": self.slot_id,
+            "label": self.label,
+            "status": self.status,
+            "output": self.output,
+            "error": self.error,
+            "duration_ms": self.effective_duration_ms(),
+            "files_touched": self.files_touched,
+        });
+        if let Some(wt) = &self.worktree_path {
+            obj["worktree_path"] = json!(wt);
+        }
+        obj
+    }
+}
+
+impl Caller {
+    pub(super) fn key(&self) -> &str {
+        self.id.as_deref().unwrap_or("")
+    }
+}
+
+/// `id` and everything spawned below it, parents before children.
+pub(super) fn subtree(subagents: &[SubagentRecord], id: &str) -> Vec<String> {
+    let mut out = vec![id.to_string()];
+    // A parent is always recorded before its children, so one pass finds every level.
+    for r in subagents {
+        if r.parent_id.as_ref().is_some_and(|p| out.contains(p)) {
+            out.push(r.id.clone());
+        }
+    }
+    out
+}
+
+impl OrchState {
+    /// Subagents the caller may see and control: all of them for the main session, else its own descendants.
+    pub(super) fn permitted(&self, caller: &Caller) -> Vec<String> {
+        match &caller.id {
+            None => self.subagents.iter().map(|r| r.id.clone()).collect(),
+            Some(id) => subtree(&self.subagents, id).split_off(1),
+        }
+    }
+
+    /// Position of a subagent the caller may control. Others look the same as unknown ones.
+    pub(super) fn target(&self, caller: &Caller, id: &str) -> Result<usize, String> {
+        self.subagents
+            .iter()
+            .position(|r| r.id == id)
+            .filter(|_| caller.id.is_none() || self.permitted(caller).iter().any(|p| p == id))
+            .ok_or_else(|| format!("Unknown subagent id: {id}"))
+    }
+}
+
+#[allow(dead_code)]
+impl Orchestrator {
+    pub fn subagent_snapshots(&self) -> Vec<SubagentSnapshot> {
+        let (lock, _) = &*self.inner.state;
+        let st = lock.lock().unwrap();
+        st.subagents.iter().map(SubagentRecord::snapshot).collect()
+    }
+}

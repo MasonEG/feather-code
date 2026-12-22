@@ -1,0 +1,76 @@
+//! Permission modes across backends, and relaying children's permission requests.
+
+use super::*;
+
+/// How much a mode lets an agent do without asking, comparable across backends.
+fn permission_rank(backend: &str, mode: &str) -> Option<u8> {
+    Some(match mode {
+        "plan" | "read-only" => 0,
+        "dontAsk" => 1,
+        "default" => 2,
+        "acceptEdits" | "accept-edits" | "auto_edit" | "workspace-write" => 3,
+        "auto" if backend == "claude" => 4,
+        "auto" | "bypassPermissions" | "yolo" | "danger-full-access" => 5,
+        _ => return None,
+    })
+}
+
+/// `mode` for `backend`, lowered to the broadest one that is no broader than what the calling subagent has.
+pub(super) fn cap_permission_mode(backend: &str, mode: String, caller_backend: &str, caller_mode: &str) -> String {
+    let limit = permission_rank(caller_backend, caller_mode).unwrap_or(0);
+    if permission_rank(backend, &mode).is_some_and(|r| r <= limit) {
+        return mode;
+    }
+    let broadest_first: &[&str] = match backend {
+        "codex" => &["danger-full-access", "workspace-write", "read-only"],
+        "gemini" => &["yolo", "auto_edit", "default", "plan"],
+        "claude" => &["bypassPermissions", "auto", "acceptEdits", "default", "dontAsk", "plan"],
+        _ => &["auto", "accept-edits", "default", "plan"],
+    };
+    broadest_first
+        .iter()
+        .find(|m| permission_rank(backend, m).is_some_and(|r| r <= limit))
+        .unwrap_or(&"plan")
+        .to_string()
+}
+
+#[allow(dead_code)]
+impl Orchestrator {
+    pub fn pending_permissions(&self) -> Vec<PendingPermission> {
+        let (lock, _) = &*self.inner.state;
+        let st = lock.lock().unwrap();
+        st.pending_permissions.clone()
+    }
+
+    pub fn respond_permission(
+        &self,
+        subagent_id: &str,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<(), String> {
+        let live = {
+            let (lock, _) = &*self.inner.state;
+            let mut st = lock.lock().unwrap();
+            let rec = st
+                .subagents
+                .iter()
+                .find(|r| r.id == subagent_id)
+                .ok_or_else(|| format!("Unknown subagent id: {subagent_id}"))?;
+            let live = rec
+                .live
+                .clone()
+                .ok_or_else(|| format!("Subagent '{subagent_id}' is not running"))?;
+            st.pending_permissions
+                .retain(|p| !(p.subagent_id == subagent_id && p.request_id == request_id));
+            live
+        };
+        let res = live.respond(request_id, decision);
+        (self.inner.parent_emit)(json!({
+            "kind": "orch_permission_resolved",
+            "subagent_id": subagent_id,
+            "request_id": request_id,
+            "decision": decision,
+        }));
+        res
+    }
+}

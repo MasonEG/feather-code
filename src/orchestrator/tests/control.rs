@@ -1,0 +1,350 @@
+//! Waiting, messaging, unloading and budget stops.
+
+use super::*;
+
+#[test]
+fn wait_without_ids_returns_each_result_once_per_caller() {
+    let dir = temp_dir("wait-once");
+    let (spawner, _, emits) = manual_spawner();
+    let (orch, _) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+    let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
+    let wait = || orch.dispatch_rpc("wait_subagents", &json!({"timeout_ms": 30})).unwrap();
+
+    finish(&emits, 0, "first");
+    assert_eq!(wait()["completed"][0]["id"], a.as_str());
+    let again = wait();
+    assert_eq!(again["timed_out"], true, "the old result must not end the next wait");
+    assert_eq!(again["completed"], json!([]));
+    assert_eq!(again["still_running"], json!([b]));
+    // Asking by id still returns it, and nothing left to wait for returns at once.
+    let by_id = orch.dispatch_rpc("wait_subagents", &json!({"ids": [a]})).unwrap();
+    assert_eq!(by_id["completed"][0]["output"], "first");
+    finish(&emits, 1, "second");
+    let result = wait();
+    assert_eq!(result["completed"][0]["id"], b.as_str());
+    assert_eq!(wait()["timed_out"], false);
+
+    // A result the caller never received is handed out again.
+    orch.inner.undeliver(&Caller::default(), &result);
+    assert_eq!(wait()["completed"][0]["id"], b.as_str());
+
+    // A new turn starts clean and counts as new.
+    orch.message_subagent(&a, "more").unwrap();
+    let snap = orch.subagent_snapshots().remove(0);
+    assert_eq!(snap.output, "");
+    assert_ne!(snap.duration_ms, 7);
+    finish(&emits, 0, "third");
+    assert_eq!(wait()["completed"][0]["output"], "third");
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_children_are_unloaded_and_resumed_only_when_possible() {
+    let dir = temp_dir("idle");
+    let mut schema = default_same_model();
+    schema.workers.push(WorkerSlot {
+        id: "other".into(),
+        backend: "acp".into(),
+        ..Default::default()
+    });
+    let (spawner, starts, emits) = manual_spawner();
+    let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let loaded = |orch: &Orchestrator| {
+        let st = orch.inner.state.0.lock().unwrap();
+        st.subagents.iter().filter(|r| r.live.is_some()).map(|r| r.id.clone()).collect::<Vec<_>>()
+    };
+
+    let acp = json!({"slot_id": "other", "prompt": "p"});
+    let acp = orch.dispatch_rpc("spawn_subagent", &acp).unwrap()["id"].as_str().unwrap().to_string();
+    finish(&emits, 0, "acp");
+    let mut ids = Vec::new();
+    for n in 1..=MAX_IDLE_LIVE + 1 {
+        ids.push(orch.dispatch_rpc("spawn_subagent", &json!({"slot_id": "worker", "prompt": "p"}))
+            .unwrap()["id"].as_str().unwrap().to_string());
+        finish(&emits, n, "done");
+    }
+    assert_eq!(loaded(&orch), ids[1..]);
+
+    // The exit of an unloaded process is expected and does not turn its result into a failure.
+    emits.lock().unwrap()[1].clone()(json!({"kind": "state", "state": "exited", "code": 143}));
+    assert_eq!(status_of(&orch, &ids[0]), "completed");
+
+    assert!(orch.message_subagent(&acp, "hi").unwrap_err().contains("cannot be resumed"));
+    orch.message_subagent(&ids[0], "hi").unwrap();
+    assert_eq!(starts.lock().unwrap().last().unwrap().resume, "native-1");
+    assert!(loaded(&orch).contains(&ids[0]));
+    // The new process counts its cost from zero; the total must not drop.
+    finish(&emits, MAX_IDLE_LIVE + 2, "again");
+    let last_cost = events.lock().unwrap().iter().rev().find_map(|e| e["cost"].as_f64());
+    assert_eq!(last_cost, Some(2.0));
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn budget_cap_stops_running_children() {
+    let dir = temp_dir("budget-stop");
+    let (spawner, _, emits) = manual_spawner();
+    let (orch, _) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+    let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
+    finish(&emits, 0, "done");
+    orch.set_budget_exceeded(true);
+    assert_eq!(status_of(&orch, &a), "completed");
+    assert_eq!(status_of(&orch, &b), "stopped");
+    assert_eq!(orch.global_active_count(), 0);
+    assert!(orch.subagent_snapshots()[1].error.as_ref().unwrap().contains("budget cap"));
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn message_subagent_reincrements_global_active_respects_limits_and_refires_stop_hook() {
+    let dir = temp_dir("msg-stop-hook");
+    let plugin_dir = dir.join(".feather-code/plugins/stop-counter");
+    std::fs::create_dir_all(plugin_dir.join(".feather-code")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join("hooks")).unwrap();
+    std::fs::write(
+        plugin_dir.join(".feather-code/plugin.json"),
+        r#"{"name": "stop-counter"}"#,
+    )
+    .unwrap();
+
+    let stop_log = dir.join("stops.log");
+    let hooks_json = json!({
+        "hooks": {
+            "SubagentStop": [{
+                "matcher": "worker",
+                "hooks": [{"type": "command", "command": format!("echo stop >> '{}'", stop_log.display())}]
+            }]
+        }
+    });
+    std::fs::write(
+        plugin_dir.join("hooks/hooks.json"),
+        serde_json::to_string_pretty(&hooks_json).unwrap(),
+    )
+    .unwrap();
+
+    let emits: Arc<Mutex<Vec<Emit>>> = Arc::new(Mutex::new(Vec::new()));
+    let emits_ref = Arc::clone(&emits);
+    let fail_next_send = Arc::new(AtomicBool::new(false));
+    let fail_ref = Arc::clone(&fail_next_send);
+
+    let spawner: BackendSpawner = Arc::new(move |_opts, emit| {
+        emit(json!({"kind": "state", "state": "idle", "program": "mock"}));
+        emits_ref.lock().unwrap().push(emit.clone());
+        struct TwoTurnMock {
+            emit: Emit,
+            fail_send: Arc<AtomicBool>,
+        }
+        impl Backend for TwoTurnMock {
+            fn send(&self, _text: &str, _atts: &[Attachment]) -> Result<(), String> {
+                if self.fail_send.swap(false, Ordering::AcqRel) {
+                    return Err("turn send error".to_string());
+                }
+                (self.emit)(json!({"kind": "state", "state": "running"}));
+                Ok(())
+            }
+            fn respond(&self, _request_id: &str, _decision: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn interrupt(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop(&self) {}
+            fn pids(&self) -> Vec<u32> {
+                vec![1]
+            }
+        }
+        Ok(Arc::new(TwoTurnMock {
+            emit,
+            fail_send: Arc::clone(&fail_ref),
+        }))
+    });
+
+    let mut schema = default_same_model();
+    schema.concurrent_cap_enabled = true;
+    schema.concurrent_cap = 2;
+    schema.session_limit = 1;
+
+    let shared_global = Arc::new(AtomicUsize::new(0));
+    let (orch, _) = start_test_orch(
+        &dir,
+        schema,
+        ParentContext {
+            backend: "claude".into(),
+            cwd: dir.to_string_lossy().into(),
+            cfg: crate::trust::trusting(&dir),
+            trusted_project: true,
+            config_dir: dir.join("cfg"),
+            ..Default::default()
+        },
+        Some(Arc::clone(&shared_global)),
+        spawner,
+    );
+
+    let spawned = orch
+        .dispatch_rpc("spawn_subagent", &json!({"prompt": "turn 1"}))
+        .unwrap();
+    let sub_id = spawned["id"].as_str().unwrap().to_string();
+    assert_eq!(shared_global.load(Ordering::Acquire), 1);
+
+    // Messaging while still running must fail cleanly
+    let running_err = orch.message_subagent(&sub_id, "too early").unwrap_err();
+    assert!(running_err.contains("already running"));
+
+    // Finish turn 1 -> global_active drops to 0 and SubagentStop fires (count = 1)
+    let child_emit = emits.lock().unwrap()[0].clone();
+    child_emit(json!({"kind": "result", "is_error": false, "text": "t1"}));
+    assert_eq!(shared_global.load(Ordering::Acquire), 0);
+    assert_eq!(
+        std::fs::read_to_string(&stop_log).unwrap().lines().count(),
+        1
+    );
+
+    // Simulate SendError on turn 2 -> global_active rolls back to 0 and status remains completed
+    fail_next_send.store(true, Ordering::Release);
+    let send_err = orch.message_subagent(&sub_id, "will fail").unwrap_err();
+    assert!(send_err.contains("turn send error"));
+    assert_eq!(shared_global.load(Ordering::Acquire), 0);
+    assert_eq!(orch.subagent_snapshots()[0].status, "completed");
+
+    // Now send turn 2 successfully -> global_active re-increments to 1
+    orch.message_subagent(&sub_id, "turn 2").unwrap();
+    assert_eq!(shared_global.load(Ordering::Acquire), 1);
+    assert_eq!(orch.session_active_count(), 1);
+
+    // Finish turn 2 -> global_active returns to 0 and SubagentStop fires AGAIN (count = 2)
+    child_emit(json!({"kind": "result", "is_error": false, "text": "t2"}));
+    assert_eq!(shared_global.load(Ordering::Acquire), 0);
+    assert_eq!(
+        std::fs::read_to_string(&stop_log).unwrap().lines().count(),
+        2
+    );
+
+    // Verify session_limit = 1 blocks messaging a completed subagent while another subagent is active
+    let sub2 = orch
+        .dispatch_rpc("spawn_subagent", &json!({"prompt": "occupies session"}))
+        .unwrap();
+    let sub2_id = sub2["id"].as_str().unwrap().to_string();
+    assert_eq!(shared_global.load(Ordering::Acquire), 1);
+    let sess_err = orch.message_subagent(&sub_id, "turn 3").unwrap_err();
+    assert!(sess_err.contains("Per-session subagent limit reached"));
+    assert_eq!(shared_global.load(Ordering::Acquire), 1);
+    orch.stop_subagent(&sub2_id).unwrap();
+
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wait_subagents_concurrent_completions_wait_all_vs_any_and_empty_ids() {
+    let dir = temp_dir("wait-conc");
+    let emits: Arc<Mutex<Vec<Emit>>> = Arc::new(Mutex::new(Vec::new()));
+    let emits_ref = Arc::clone(&emits);
+
+    let spawner: BackendSpawner = Arc::new(move |_opts, emit| {
+        emit(json!({"kind": "state", "state": "idle", "program": "mock"}));
+        emits_ref.lock().unwrap().push(emit.clone());
+        struct HoldMock {
+            emit: Emit,
+        }
+        impl Backend for HoldMock {
+            fn send(&self, _text: &str, _atts: &[Attachment]) -> Result<(), String> {
+                (self.emit)(json!({"kind": "state", "state": "running"}));
+                Ok(())
+            }
+            fn respond(&self, _request_id: &str, _decision: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn interrupt(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop(&self) {}
+            fn pids(&self) -> Vec<u32> {
+                vec![1]
+            }
+        }
+        Ok(Arc::new(HoldMock { emit }))
+    });
+
+    let (orch, _) = start_test_orch(
+        &dir,
+        default_same_model(),
+        ParentContext {
+            backend: "claude".into(),
+            cwd: dir.to_string_lossy().into(),
+            config_dir: dir.join("cfg"),
+            ..Default::default()
+        },
+        None,
+        spawner,
+    );
+    let orch = Arc::new(orch);
+
+    // Explicit empty ids array when 0 subagents exist returns immediately
+    let empty_arr = orch
+        .dispatch_rpc("wait_subagents", &json!({"ids": [], "wait_all": true}))
+        .unwrap();
+    assert_eq!(empty_arr["timed_out"], false);
+    assert_eq!(empty_arr["completed"], json!([]));
+    assert_eq!(empty_arr["still_running"], json!([]));
+
+    let id1 = orch
+        .dispatch_rpc("spawn_subagent", &json!({"prompt": "w1"}))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id2 = orch
+        .dispatch_rpc("spawn_subagent", &json!({"prompt": "w2"}))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Unknown id mixed with valid id errors immediately
+    let err = orch
+        .dispatch_rpc("wait_subagents", &json!({"ids": [id1, "sub-missing"]}))
+        .unwrap_err();
+    assert!(err.contains("Unknown subagent id: sub-missing"));
+
+    let e1 = emits.lock().unwrap()[0].clone();
+    let e2 = emits.lock().unwrap()[1].clone();
+
+    // Complete e1 after 25ms -> wait_all = false wakes up with 1 completed, 1 still_running
+    let t1 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        e1(json!({"kind": "result", "is_error": false, "text": "one"}));
+    });
+    let any_res = orch
+        .dispatch_rpc(
+            "wait_subagents",
+            &json!({"wait_all": false, "timeout_ms": 2000}),
+        )
+        .unwrap();
+    t1.join().unwrap();
+    assert_eq!(any_res["timed_out"], false);
+    assert_eq!(any_res["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(any_res["completed"][0]["id"], id1);
+    assert_eq!(any_res["still_running"], json!([id2]));
+
+    // Complete e2 after 25ms -> wait_all = true blocks until both are done
+    let t2 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        e2(json!({"kind": "result", "is_error": false, "text": "two"}));
+    });
+    let all_res = orch
+        .dispatch_rpc(
+            "wait_subagents",
+            &json!({"wait_all": true, "timeout_ms": 2000}),
+        )
+        .unwrap();
+    t2.join().unwrap();
+    assert_eq!(all_res["timed_out"], false);
+    assert_eq!(all_res["completed"].as_array().unwrap().len(), 2);
+    assert_eq!(all_res["still_running"], json!([]));
+
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

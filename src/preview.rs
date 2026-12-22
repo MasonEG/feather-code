@@ -10,9 +10,167 @@ use fltk::{
 };
 use std::{
     cell::RefCell,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     rc::Rc,
 };
+
+/// Decoding takes about 4 bytes per pixel, so 64 MP is already 256 MB.
+pub const MAX_PIXELS: u64 = 64_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Png,
+    Jpeg,
+    Gif,
+    Bmp,
+}
+
+/// Reads a few header bytes to learn the format and size without decoding.
+fn dimensions(r: &mut (impl Read + Seek)) -> Option<(Kind, u32, u32)> {
+    fn bytes<const N: usize>(r: &mut impl Read) -> Option<[u8; N]> {
+        let mut b = [0; N];
+        r.read_exact(&mut b).ok()?;
+        Some(b)
+    }
+    fn skip(r: &mut impl Seek, n: i64) -> Option<()> {
+        r.seek(SeekFrom::Current(n)).ok().map(drop)
+    }
+    fn le16(r: &mut impl Read) -> Option<u32> {
+        bytes::<2>(r).map(|b| u16::from_le_bytes(b) as u32)
+    }
+    let magic: [u8; 2] = bytes(r)?;
+    match magic {
+        [0x89, b'P'] => {
+            let head: [u8; 22] = bytes(r)?;
+            if head[..6] != *b"NG\r\n\x1a\n" || head[10..14] != *b"IHDR" {
+                return None;
+            }
+            let be = |i: usize| u32::from_be_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+            Some((Kind::Png, be(14), be(18)))
+        }
+        [0xff, 0xd8] => {
+            // Walk the segments up to the frame header.
+            for _ in 0..1024 {
+                if bytes::<1>(r)? != [0xff] {
+                    return None;
+                }
+                let mut marker = 0xff;
+                for _ in 0..64 {
+                    marker = bytes::<1>(r)?[0];
+                    if marker != 0xff {
+                        break;
+                    }
+                }
+                match marker {
+                    0x01 | 0xd0..=0xd8 => continue,
+                    0xd9 | 0xda | 0xff => return None,
+                    _ => {}
+                }
+                let len = u16::from_be_bytes(bytes(r)?) as i64;
+                if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                    let f: [u8; 5] = bytes(r)?;
+                    let h = u16::from_be_bytes([f[1], f[2]]) as u32;
+                    let w = u16::from_be_bytes([f[3], f[4]]) as u32;
+                    return Some((Kind::Jpeg, w, h));
+                }
+                skip(r, (len - 2).max(0))?;
+            }
+            None
+        }
+        [b'G', b'I'] => {
+            let head: [u8; 4] = bytes(r)?;
+            if head != *b"F87a" && head != *b"F89a" {
+                return None;
+            }
+            let (mut w, mut h) = (le16(r)?, le16(r)?);
+            let [flags, _, _] = bytes(r)?;
+            if flags & 0x80 != 0 {
+                skip(r, 3 << ((flags & 7) + 1))?;
+            }
+            // The first frame may be larger than the screen it declares.
+            for _ in 0..4096 {
+                match bytes::<1>(r)?[0] {
+                    0x2c => {
+                        skip(r, 4)?;
+                        w = w.max(le16(r)?);
+                        h = h.max(le16(r)?);
+                        return Some((Kind::Gif, w, h));
+                    }
+                    0x21 => {
+                        skip(r, 1)?;
+                        let mut ended = false;
+                        for _ in 0..4096 {
+                            let n = bytes::<1>(r)?[0];
+                            if n == 0 {
+                                ended = true;
+                                break;
+                            }
+                            skip(r, n as i64)?;
+                        }
+                        if !ended {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        }
+        [b'B', b'M'] => {
+            skip(r, 12)?;
+            if u32::from_le_bytes(bytes(r)?) == 12 {
+                return Some((Kind::Bmp, le16(r)?, le16(r)?));
+            }
+            let w = i32::from_le_bytes(bytes(r)?);
+            let h = i32::from_le_bytes(bytes(r)?);
+            Some((Kind::Bmp, w.unsigned_abs(), h.unsigned_abs()))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Refused {
+    TooLarge(u32, u32),
+    Unreadable,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::TooLarge(w, h) => write!(
+                f,
+                "Image too large to preview: {w} × {h} pixels (limit {} MP). Open it in another app.",
+                MAX_PIXELS / 1_000_000
+            ),
+            Refused::Unreadable => write!(f, "Not a readable PNG, JPEG, GIF or BMP image."),
+        }
+    }
+}
+
+/// Call before handing any file to an image decoder.
+pub fn check_image(path: &Path) -> Result<Kind, Refused> {
+    // Opening a pipe would block the window.
+    if !path.is_file() {
+        return Err(Refused::Unreadable);
+    }
+    let mut file = std::io::BufReader::with_capacity(
+        512,
+        File::open(path).map_err(|_| Refused::Unreadable)?,
+    );
+    match dimensions(&mut file) {
+        Some((_, w, h)) if w as u64 * h as u64 > MAX_PIXELS => Err(Refused::TooLarge(w, h)),
+        Some((kind, w, h)) if w > 0 && h > 0 => Ok(kind),
+        _ => Err(Refused::Unreadable),
+    }
+}
+
+fn load_checked(path: &Path) -> Result<SharedImage, String> {
+    check_image(path).map_err(|e| e.to_string())?;
+    SharedImage::load(path).map_err(|e| format!("Cannot preview {}: {e}", path.display()))
+}
 
 #[derive(Clone)]
 struct State {
@@ -46,7 +204,7 @@ impl State {
         let Some(path) = self.paths.get(idx) else {
             return false;
         };
-        let Ok(img) = SharedImage::load(path) else {
+        let Ok(img) = load_checked(path) else {
             return false;
         };
         self.iw = img.data_w().max(1);
@@ -62,14 +220,14 @@ impl State {
 }
 
 pub fn show_gallery(path: &Path, all: &[String]) -> Result<(), String> {
-    let image =
-        SharedImage::load(path).map_err(|e| format!("Cannot preview {}: {e}", path.display()))?;
+    let image = load_checked(path)?;
     let (iw, ih) = (image.data_w().max(1), image.data_h().max(1));
 
     let mut paths: Vec<PathBuf> = Vec::new();
     for s in all {
         let p = PathBuf::from(s);
-        if p.is_file() && !paths.contains(&p) {
+        // Leave out what cannot be shown, so ←/→ never gets stuck on it.
+        if !paths.contains(&p) && check_image(&p).is_ok() {
             paths.push(p);
         }
     }
@@ -204,7 +362,7 @@ pub fn show_gallery(path: &Path, all: &[String]) -> Result<(), String> {
                         }
                         "o" | "O" => {
                             let mut cmd = std::process::Command::new("xdg-open");
-                            cmd.arg(&s.paths[s.index]);
+                            cmd.arg(crate::transcript::not_an_option(&s.paths[s.index]));
                             let _ = crate::sys::spawn_detached(cmd);
                         }
                         _ => return false,
@@ -226,4 +384,61 @@ pub fn show_gallery(path: &Path, all: &[String]) -> Result<(), String> {
     });
     win.show();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn dims(data: &[u8]) -> Option<(Kind, u32, u32)> {
+        dimensions(&mut Cursor::new(data))
+    }
+
+    #[test]
+    fn reads_sizes_from_headers() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(70_000u32.to_be_bytes());
+        png.extend(3u32.to_be_bytes());
+        assert_eq!(dims(&png), Some((Kind::Png, 70_000, 3)));
+
+        // An APP1 segment (with its own fake frame marker) precedes the frame header.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe1, 0, 6, 0xff, 0xc0, 9, 9, 0xff, 0xff, 0xc2, 0, 11, 8, 1, 2, 3, 4,
+        ];
+        assert_eq!(dims(&jpeg), Some((Kind::Jpeg, 0x304, 0x102)));
+
+        // 1×1 screen, then an extension and a much larger first frame.
+        let gif = [
+            b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0, 0, 0, 0x21, 0xf9, 2, 0, 0, 0, 0x2c,
+            0, 0, 0, 0, 0xff, 0xff, 2, 0,
+        ];
+        assert_eq!(dims(&gif), Some((Kind::Gif, 0xffff, 2)));
+
+        let mut bmp = vec![0; 26];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[14] = 40;
+        bmp[18..22].copy_from_slice(&640i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-480i32).to_le_bytes());
+        assert_eq!(dims(&bmp), Some((Kind::Bmp, 640, 480)));
+
+        assert_eq!(dims(b"<svg width='1'/>"), None);
+        assert_eq!(dims(&[0xff, 0xd8, 0xff]), None);
+    }
+
+    #[test]
+    fn refuses_decode_bombs_and_unknown_files() {
+        let dir = std::env::temp_dir().join(format!("fc-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(30_000u32.to_be_bytes());
+        png.extend(30_000u32.to_be_bytes());
+        let path = dir.join("bomb.png");
+        std::fs::write(&path, &png).unwrap();
+        assert_eq!(check_image(&path), Err(Refused::TooLarge(30_000, 30_000)));
+        assert!(load_checked(&path).unwrap_err().contains("too large"));
+        std::fs::write(&path, b"text").unwrap();
+        assert_eq!(check_image(&path), Err(Refused::Unreadable));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

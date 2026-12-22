@@ -1,6 +1,6 @@
 //! Produce parallel text and style buffers. All action ranges are local UTF-8
 //! byte offsets, so editing one streamed message never invalidates other links.
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, TextMergeStream};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
@@ -91,7 +91,8 @@ impl Rich {
         self.body_start = self.text.len();
         let opts =
             Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-        let mut events = Parser::new_ext(src, opts).peekable();
+        // Merged text keeps URLs such as `/_next/` in one piece.
+        let mut events = TextMergeStream::new(Parser::new_ext(src, opts)).peekable();
         let mut styles = vec![BODY];
         let mut lists: Vec<Option<u64>> = vec![];
         let mut quotes = 0;
@@ -691,6 +692,19 @@ mod tests {
             panic!()
         };
         assert_eq!(&r.text[range.clone()], "  **é**");
+    }
+
+    #[test]
+    fn bare_urls_with_emphasis_characters_stay_whole() {
+        for url in [
+            "https://site.test/_next/x",
+            "https://site.test/a*b?q=[1]&w=_y",
+        ] {
+            let mut r = Rich::default();
+            r.markdown(&format!("See {url} now."));
+            assert!(matches!(&r.hits[..], [(_, Hit::Link(u))] if u == url));
+            assert_eq!(&r.text[r.hits[0].0.clone()], url);
+        }
     }
 
     #[test]

@@ -304,6 +304,7 @@ struct Tab {
     commands: Vec<(String, String)>,
     changes_due: Option<Instant>,
     changes_gen: u64,
+    changes_running: bool,
     changes_snapshot: Option<ChangesSnapshot>,
     rss_kb: Option<u64>,
     notified_subagents: HashSet<String>,
@@ -382,6 +383,7 @@ impl Desktop {
             commands: vec![],
             changes_due: None,
             changes_gen: 0,
+            changes_running: false,
             changes_snapshot: None,
             rss_kb: None,
             notified_subagents: HashSet::new(),
@@ -676,9 +678,11 @@ impl Desktop {
             let Some(due) = tab.changes_due else {
                 continue;
             };
-            if now < due {
+            // One collector per tab: a later request waits for the running one.
+            if now < due || tab.changes_running {
                 continue;
             }
+            tab.changes_running = true;
             tab.changes_due = None;
             tab.changes_gen = tab.changes_gen.wrapping_add(1);
             let tab_id = tab.id;
@@ -1978,6 +1982,7 @@ impl Desktop {
             }
             Action::ChangesLoaded(tab_id, gen, snap) => {
                 if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.tabs[idx].changes_running = false;
                     if self.tabs[idx].changes_gen == gen {
                         self.tabs[idx].changes_snapshot = Some(snap.clone());
                         if idx == self.active {

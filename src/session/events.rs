@@ -461,15 +461,6 @@ impl Session {
                                 .or_else(|| sub_ev["total_cost_usd"].as_f64())
                                 .or_else(|| sub_ev["cost_usd"].as_f64())
                                 .unwrap_or(0.0);
-                            // Gemini runs a process per turn, so each result is that turn's cost alone.
-                            let per_turn = self.orchestrator.as_ref().is_some_and(|o| {
-                                o.subagent_snapshots().iter().any(|s| s.id == sub_id && s.backend == "gemini")
-                            });
-                            let cost = if per_turn {
-                                cost + self.subagent_costs.get(sub_id).copied().unwrap_or(0.0)
-                            } else {
-                                cost
-                            };
                             let usage = ev
                                 .get("usage")
                                 .filter(|v| v.is_object())

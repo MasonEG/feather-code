@@ -66,6 +66,12 @@ pub trait Backend: Send + Sync {
     fn pids(&self) -> Vec<u32>;
 }
 
+/// Whether a `result` event's cost is that of its turn alone, because the agent runs a process per turn. Otherwise it
+/// is the running total of the process.
+pub fn cost_is_per_turn(backend: &str) -> bool {
+    backend == "gemini"
+}
+
 /// A file attached to a message. An empty or non-image `mime` means a plain file reference.
 #[derive(serde::Deserialize, Clone, Debug, Default)]
 pub struct Attachment {

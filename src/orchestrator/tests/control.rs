@@ -378,3 +378,28 @@ fn stopping_does_not_wait_for_stop_hooks() {
     orch.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_gemini_childs_turns_add_up_once_also_after_a_resume() {
+    let dir = temp_dir("gemini-cost");
+    let mut schema = default_same_model();
+    schema.workers.push(WorkerSlot { id: "other".into(), backend: "gemini".into(), ..Default::default() });
+    let (spawner, _, emits) = manual_spawner();
+    let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let last_cost = || events.lock().unwrap().iter().rev().find_map(|e| e["cost"].as_f64());
+    let id = orch.dispatch_rpc("spawn_subagent", &json!({"slot_id": "other", "prompt": "p"})).unwrap()["id"]
+        .as_str().unwrap().to_string();
+    finish(&emits, 0, "one");
+    orch.message_subagent(&id, "more").unwrap();
+    finish(&emits, 0, "two");
+    assert_eq!(last_cost(), Some(2.0), "each turn reports its own cost");
+    {
+        let mut st = orch.inner.state.0.lock().unwrap();
+        // What resuming sets. Only Claude children can be resumed so far.
+        st.subagents[0].cost_base = st.subagents[0].cost_seen;
+    }
+    finish(&emits, 0, "three");
+    assert_eq!(last_cost(), Some(3.0));
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

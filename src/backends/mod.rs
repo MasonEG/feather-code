@@ -34,6 +34,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod gemini;
+mod strays;
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -64,6 +65,17 @@ pub trait Backend: Send + Sync {
     }
     fn stop(&self);
     fn pids(&self) -> Vec<u32>;
+    /// Ids of all process groups that `stop` ends: also servers earlier turns left running, and what moved to a group
+    /// of its own. Ask before stopping, to wait for them afterwards.
+    fn stop_groups(&self) -> Vec<u32> {
+        self.pids()
+    }
+}
+
+/// Whether a `result` event's cost is that of its turn alone, because the agent runs a process per turn. Otherwise it
+/// is the running total of the process.
+pub fn cost_is_per_turn(backend: &str) -> bool {
+    backend == "gemini"
 }
 
 /// A file attached to a message. An empty or non-image `mime` means a plain file reference.
@@ -157,12 +169,41 @@ static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
 /// `live` is false, and nothing is signalled after that: a signal cannot reach a stranger with a reused pid.
 struct Group {
     pid: u32,
+    /// In the environment of everything the agent starts, see `strays`.
+    mark: String,
     live: Mutex<bool>,
     gone: Condvar,
 }
 
 impl Group {
+    /// The group and what left it.
     fn signal(&self, sig: i32) {
+        // Looked up first: a parent that dies of the signal no longer leads to its children.
+        let strays = self.find().strays;
+        self.signal_group(sig);
+        for s in strays {
+            s.signal(sig);
+        }
+    }
+
+    fn find(&self) -> strays::Found {
+        // Held during the search: once reaped, the pid may be anyone's.
+        let live = self.live.lock().unwrap();
+        if *live { strays::find(self.pid, &self.mark) } else { Default::default() }
+    }
+
+    fn has_others(&self) -> bool {
+        self.find().any()
+    }
+
+    fn ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.find().strays.iter().map(|s| s.pgid).chain([self.pid]).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn signal_group(&self, sig: i32) {
         let live = self.live.lock().unwrap();
         if *live {
             #[cfg(unix)]
@@ -179,19 +220,19 @@ impl Group {
         !*self.gone.wait_timeout_while(live, limit, |live| *live).unwrap().0
     }
 
-    /// Ends what the exited leader left behind in its group.
+    /// Ends what the exited leader left behind.
     fn sweep(&self, patience: Duration) {
-        if !group_has_others(self.pid) {
+        if !self.has_others() {
             return;
         }
         self.signal(SIGTERM);
         let end = Instant::now() + patience;
-        while group_has_others(self.pid) {
+        while self.has_others() {
             if Instant::now() >= end {
                 self.signal(SIGKILL);
                 return;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(40));
         }
     }
 
@@ -205,7 +246,7 @@ impl Group {
     }
 }
 
-/// Process groups that outlived their turn: a server the agent started must still be there in the next one. They
+/// Process groups that outlived their turn, with what left them: a server the agent started must still be there in the next one. They
 /// end when the person stops the agent, or when this is dropped.
 ///
 /// A group id cannot be reused while the group has members, but it can the moment the last one exits, which nobody
@@ -233,12 +274,17 @@ impl Leftovers {
     /// Forgets groups whose last member is gone.
     fn prune(&self, list: &mut Vec<(Arc<Group>, Child)>) {
         list.retain_mut(|(g, child)| {
-            let used = group_has_others(g.pid);
+            let used = g.has_others();
             if !used {
                 g.reap(child);
             }
             used
         });
+    }
+
+    /// The groups `stop` would end.
+    pub fn ids(&self) -> Vec<u32> {
+        self.list.lock().unwrap().iter().flat_map(|(g, _)| g.ids()).collect()
     }
 
     /// Ends the remembered groups in the background; later turns may leave new ones.
@@ -270,18 +316,6 @@ fn end_groups(groups: Vec<(Arc<Group>, Child)>) {
             g.reap(&mut child);
         });
     }
-}
-
-/// Whether the group has running members besides its leader.
-fn group_has_others(pid: u32) -> bool {
-    std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
-        let name = e.file_name();
-        let Some(other) = name.to_str().and_then(|n| n.parse::<u32>().ok()).filter(|p| *p != pid) else { return false };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{other}/stat")) else { return false };
-        // "pid (name) state ppid pgrp …"; the name may itself hold spaces and brackets.
-        let mut f = stat.rsplit(')').next().unwrap_or("").split_whitespace();
-        !matches!(f.next(), Some("Z" | "X")) && f.nth(1).and_then(|p| p.parse().ok()) == Some(pid)
-    })
 }
 
 /// Stops every agent still running: signals all of them, waits up to `limit` in total, then kills the rest.
@@ -356,12 +390,14 @@ impl Proc {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        let mark = strays::new_mark();
+        cmd.env(strays::VAR, &mark);
         let mut child = cmd.spawn().map_err(|e| format!("cannot start {:?}: {e}", cmd.get_program()))?;
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        let group = Arc::new(Group { pid, live: Mutex::new(true), gone: Condvar::new() });
+        let group = Arc::new(Group { pid, mark, live: Mutex::new(true), gone: Condvar::new() });
         GROUPS.lock().unwrap().push(group.clone());
         let (input, chunks) = channel::<Vec<u8>>();
         let proc = Arc::new(Proc {
@@ -393,7 +429,10 @@ impl Proc {
         });
 
         let e2 = emit.clone();
+        let (eof_tx, eof) = channel::<()>();
+        let eof_tx2 = eof_tx.clone();
         std::thread::spawn(move || {
+            let _eof = eof_tx2; // so that last words on stderr come before the exit
             let mut r = BufReader::new(stderr);
             let mut buf = Vec::new();
             let mut sent = 0usize;
@@ -418,10 +457,9 @@ impl Proc {
         // `open` is held while a line is handled and turns false before `on_exit`, so no line can follow it.
         let open = Arc::new(Mutex::new(true));
         let lines = Arc::new(AtomicUsize::new(0));
-        let (eof_tx, eof) = channel::<()>();
         let (open2, lines2) = (open.clone(), lines.clone());
         std::thread::spawn(move || {
-            let _eof = eof_tx; // dropped, and so noticed below, when this thread ends
+            let _eof = eof_tx; // dropped, and so noticed below, when both readers have ended
             let mut r = BufReader::with_capacity(1 << 16, stdout);
             let mut buf = Vec::new();
             loop {
@@ -460,7 +498,7 @@ impl Proc {
                     break;
                 }
             }
-            let leftovers = leftovers.filter(|_| !end_group.load(Ordering::Acquire) && group_has_others(pid));
+            let leftovers = leftovers.filter(|_| !end_group.load(Ordering::Acquire) && group.has_others());
             if leftovers.is_none() {
                 group.sweep(SWEEP_AFTER);
             }
@@ -504,10 +542,15 @@ impl Proc {
         sent
     }
 
+    /// All groups that `kill` reaches.
+    pub fn groups(&self) -> Vec<u32> {
+        self.group.ids()
+    }
+
     /// SIGINT to the whole group; what survives it is ended once the agent has exited.
     pub fn interrupt(&self) {
         self.end_group.store(true, Ordering::Release);
-        self.group.signal(SIGINT);
+        self.group.signal_group(SIGINT);
     }
 
     /// Asks the whole group to end and kills it shortly after if it did not. Returns at once.
@@ -567,6 +610,79 @@ fn wait_exit_unreaped(pid: u32) -> Option<i32> {
         && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
     {}
     (info.code == CLD_EXITED).then_some(info.status)
+}
+
+/// What a process said before its conversation was open.
+#[derive(Default)]
+pub struct Opening {
+    opened: bool,
+    /// The turn already ended with a result.
+    result: bool,
+    said: String,
+}
+
+/// Wraps `emit` to follow whether the agent gets as far as opening the conversation.
+pub fn watch_opening(emit: &Emit) -> (Emit, Arc<Mutex<Opening>>) {
+    let state = Arc::new(Mutex::new(Opening::default()));
+    let (s2, emit) = (state.clone(), emit.clone());
+    let watched: Emit = Arc::new(move |ev| {
+        {
+            let mut s = s2.lock().unwrap();
+            if !s.opened {
+                s.result |= ev["kind"] == "result";
+                match ev["kind"].as_str().unwrap_or("") {
+                    "init" | "delta" | "block" | "tool" | "tool_result" | "plan" | "task" => s.opened = true,
+                    "result" if ev["is_error"] != true => s.opened = true,
+                    "result" | "error" | "stderr" if s.said.len() < 8192 => {
+                        s.said.push_str(&ev["text"].as_str().unwrap_or("").to_lowercase());
+                        s.said.push('\n');
+                    }
+                    _ => {}
+                }
+            }
+        }
+        emit(ev)
+    });
+    (watched, state)
+}
+
+impl Opening {
+    /// Whether the conversation itself is the problem. Anything else (no login, no network, a wrong setting) can be
+    /// solved, and then the conversation goes on.
+    fn conversation_lost(&self) -> bool {
+        let said = |words: &[&str]| words.iter().any(|w| self.said.contains(w));
+        said(&["no conversation found", "no rollout found", "session not found", "thread not found"])
+            || !said(&[
+                "log in", "login", "logged in", "authenticat", "unauthorized", "credential", "api key", "api_key",
+                "unexpected argument", "unknown option", "unknown argument", "network", "connection", "connect to",
+                "timed out", "timeout", "rate limit", "quota", "model", "config", "no space", "permission denied",
+            ])
+    }
+
+    /// The process that got a message has exited. If it never opened the conversation, reports that the message was
+    /// not sent and returns true. A conversation it could not continue is given up, or every retry would fail alike.
+    pub fn report_unopened(&self, emit: &Emit, agent: &str, resuming: bool, per_turn: bool, code: Option<i32>) -> bool {
+        if self.opened || (!resuming && code == Some(0)) {
+            return false;
+        }
+        let lost = resuming && code.is_some() && self.conversation_lost();
+        let what = if lost {
+            format!("{agent} could not continue this conversation. The next message starts a new one.")
+        } else {
+            let status = code.map(|c| format!(" with status {c}")).unwrap_or_default();
+            format!("{agent} exited{status} before it answered.")
+        };
+        emit(json!({"kind": "error", "text": format!("{what} Your message was not sent.")}));
+        if !self.result {
+            emit(json!({"kind": "result", "is_error": true}));
+        }
+        emit(if per_turn && !lost {
+            json!({"kind": "state", "state": "idle", "failed": true, "unsent": true})
+        } else {
+            json!({"kind": "state", "state": "exited", "code": code, "unsent": true, "resume_lost": lost})
+        });
+        true
+    }
 }
 
 /// Text of a tool result or content value, whichever shape it comes in.
@@ -760,6 +876,19 @@ pub(crate) mod testing {
         }
     }
 
+    impl TempDir {
+        /// An executable shell script. A child writes it: a file this process had open for writing could be busy when
+        /// another test forks at that moment.
+        pub fn script(&self, body: &str) -> String {
+            let path = self.0.join("agent").display().to_string();
+            let made = Command::new("sh")
+                .args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod +x \"$1\"", "sh", &path, body])
+                .status();
+            assert!(made.unwrap().success());
+            path
+        }
+    }
+
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -842,7 +971,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
         // SIGKILL needs a moment to take effect.
         let end = Instant::now() + Duration::from_secs(5);
-        while group_has_others(p.pid) {
+        while strays::find(p.pid, "").in_group {
             assert!(Instant::now() < end, "the left-over tool still runs");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -932,6 +1061,74 @@ mod tests {
         // A turn that ends after the stop leaves nothing either.
         let (_, late) = turn(&left, "sleep 60");
         eventually("left by a turn that ended after stop", || !running(late));
+    }
+
+    #[test]
+    fn a_process_that_left_the_group_is_remembered_and_ends_on_stop() {
+        // Started by a shell that is gone at once, with its own session: neither group nor parent lead to it.
+        let detached = "sh -c 'setsid sh -c \"echo \\$\\$; exec sleep 60\" & sleep 0.3'; :";
+        let detached = |left: &Arc<Leftovers>| {
+            let ev = Events::default();
+            let (e1, e2) = (ev.emit(), ev.emit());
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", detached]);
+            let line = move |l: &str| e1(json!({"kind": "line", "text": l}));
+            let exit = move |code| e2(json!({"kind": "exit", "code": code}));
+            let p = Proc::spawn_turn(cmd, ev.emit(), left, line, exit).unwrap();
+            ev.wait("exit", is("exit"));
+            (p, ev.all().iter().find_map(|v| v["text"].as_str()?.parse::<u32>().ok()).unwrap())
+        };
+        let left = Arc::new(Leftovers::default());
+        let (p, pid) = detached(&left);
+        assert!(running(pid), "a server must outlive its turn");
+        assert!(!strays::find(p.pid, "").any());
+        assert!(left.ids().contains(&pid) && left.ids().contains(&p.pid), "nobody can wait for it");
+        left.stop();
+        eventually("still running after stop", || !running(pid));
+        eventually("not reaped", || !*p.group.live.lock().unwrap());
+    }
+
+    #[test]
+    fn kill_reaches_a_process_that_left_the_group_and_ignores_term() {
+        let (p, ev) = sh("setsid sh -c 'trap \"\" TERM; echo $$; while :; do sleep 1; done' & wait");
+        let pid: u32 = ev.wait("line", is("line"))["text"].as_str().unwrap().parse().unwrap();
+        assert!(p.groups().contains(&pid));
+        p.kill();
+        eventually("still running after stop", || !running(pid));
+        ev.wait("exit", is("exit"));
+    }
+
+    #[test]
+    fn a_program_opened_on_the_desktop_is_left_alone() {
+        let (p, ev) = sh("GIO_LAUNCHED_DESKTOP_FILE_PID=1 setsid sh -c 'echo $$; exec sleep 20' & wait");
+        let pid: u32 = ev.wait("line", is("line"))["text"].as_str().unwrap().parse().unwrap();
+        p.kill();
+        ev.wait("exit", is("exit"));
+        let alive = running(pid);
+        unsafe { libc_kill(pid as i32, SIGKILL) };
+        assert!(alive, "it belongs to the person");
+    }
+
+    #[test]
+    fn a_conversation_is_only_given_up_when_nothing_else_explains_the_exit() {
+        // (what it said, resuming, code) -> (reported, conversation given up)
+        for (said, resuming, code, want) in [
+            ("No conversation found with session ID: x", true, Some(1), (true, true)),
+            ("something odd", true, Some(1), (true, true)),
+            ("", true, Some(0), (true, true)),
+            ("Please log in", true, Some(1), (true, false)),
+            ("connection refused", true, Some(1), (true, false)),
+            ("", true, None, (true, false)),
+            ("bad flag", false, Some(2), (true, false)),
+            ("", false, Some(0), (false, false)),
+        ] {
+            let ev = Events::default();
+            let (watched, opening) = watch_opening(&ev.emit());
+            watched(json!({"kind": "stderr", "text": said}));
+            let reported = opening.lock().unwrap().report_unopened(&ev.emit(), "X", resuming, false, code);
+            let lost = ev.all().iter().any(|v| v["resume_lost"] == true);
+            assert_eq!((reported, lost), want, "{said:?} {resuming} {code:?}");
+        }
     }
 
     #[test]

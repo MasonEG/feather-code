@@ -101,7 +101,12 @@ impl OrchestratorInner {
                     .iter()
                     .find_map(|k| ev.get(*k).and_then(Value::as_f64));
                 if let Some(cost) = cost {
-                    rec.cost_seen = rec.cost_seen.max(rec.cost_base + cost);
+                    // The only place that adds a child's costs up: what is sent on is its total so far.
+                    rec.cost_seen = if crate::backends::cost_is_per_turn(&rec.backend) {
+                        rec.cost_seen + cost.max(0.0)
+                    } else {
+                        rec.cost_seen.max(rec.cost_base + cost)
+                    };
                     total_cost = Some(rec.cost_seen);
                 }
             }
@@ -289,6 +294,9 @@ impl OrchestratorInner {
                             "exited" => {
                                 rec.live = None;
                                 rec.bg_tasks = 0;
+                                if ev.get("resume_lost") == Some(&Value::Bool(true)) {
+                                    rec.native_id.clear();
+                                }
                                 let code = ev.get("code").and_then(Value::as_i64);
                                 let nonzero = code.is_some_and(|c| c != 0);
                                 if rec.status != "stopped" && (rec.status == "running" || nonzero) {

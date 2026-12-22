@@ -378,3 +378,69 @@ fn stopping_does_not_wait_for_stop_hooks() {
     orch.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_gemini_childs_turns_add_up_once_also_after_a_resume() {
+    let dir = temp_dir("gemini-cost");
+    let mut schema = default_same_model();
+    schema.workers.push(WorkerSlot { id: "other".into(), backend: "gemini".into(), ..Default::default() });
+    let (spawner, _, emits) = manual_spawner();
+    let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let last_cost = || events.lock().unwrap().iter().rev().find_map(|e| e["cost"].as_f64());
+    let id = orch.dispatch_rpc("spawn_subagent", &json!({"slot_id": "other", "prompt": "p"})).unwrap()["id"]
+        .as_str().unwrap().to_string();
+    finish(&emits, 0, "one");
+    orch.message_subagent(&id, "more").unwrap();
+    finish(&emits, 0, "two");
+    assert_eq!(last_cost(), Some(2.0), "each turn reports its own cost");
+    {
+        let mut st = orch.inner.state.0.lock().unwrap();
+        // What resuming sets. Only Claude children can be resumed so far.
+        st.subagents[0].cost_base = st.subagents[0].cost_seen;
+    }
+    finish(&emits, 0, "three");
+    assert_eq!(last_cost(), Some(3.0));
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn servers_from_earlier_turns_are_waited_for_and_a_lost_session_is_forgotten() {
+    struct Idle;
+    impl Backend for Idle {
+        fn send(&self, _: &str, _: &[Attachment]) -> Result<(), String> {
+            Ok(())
+        }
+        fn respond(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop(&self) {}
+        fn pids(&self) -> Vec<u32> {
+            Vec::new()
+        }
+        fn stop_groups(&self) -> Vec<u32> {
+            vec![u32::MAX >> 1]
+        }
+    }
+    let dir = temp_dir("leftover-groups");
+    let emits: Emits = Arc::default();
+    let e2 = Arc::clone(&emits);
+    let spawner: BackendSpawner = Arc::new(move |_, emit| {
+        e2.lock().unwrap().push(emit);
+        Ok(Arc::new(Idle))
+    });
+    let (orch, _) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+    let (a, _b) = (spawn(&orch, "a"), spawn(&orch, "b"));
+    assert_eq!(orch.live_pids().len(), 2);
+    orch.stop_subagent(&a).unwrap();
+    assert_eq!(orch.inner.exiting_pids(&a), [u32::MAX >> 1]);
+
+    finish(&emits, 1, "done");
+    emits.lock().unwrap()[1].clone()(json!({"kind": "state", "state": "exited", "code": 1, "resume_lost": true}));
+    assert_eq!(orch.inner.state.0.lock().unwrap().subagents[1].native_id, "");
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

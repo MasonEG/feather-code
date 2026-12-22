@@ -127,7 +127,7 @@ struct SubagentRecord {
     /// The backend's own session id, for resuming after the process was unloaded.
     native_id: String,
     start_opts: StartOpts,
-    /// Processes of the last stopped backend, which may still be exiting.
+    /// Process groups of the last stopped backend, which may still be exiting.
     last_pids: Vec<u32>,
     bg_tasks: usize,
     /// Cost of earlier processes: a resumed one counts from zero again.

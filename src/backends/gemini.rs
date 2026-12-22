@@ -4,6 +4,7 @@
 use super::{extract_images, home, Attachment, Backend, Emit, Leftovers, Proc, StartOpts};
 use serde_json::{json, Value};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub fn locate(explicit: &str) -> Option<String> {
@@ -43,6 +44,8 @@ pub struct Gemini {
     cur: Arc<Mutex<Option<Arc<Proc>>>>,
     /// Servers and the like that earlier turns left running.
     leftovers: Arc<Leftovers>,
+    /// The person ended this turn, so its exit is no failure.
+    ended: Arc<AtomicBool>,
     turn: std::sync::atomic::AtomicU64,
     emit: Emit,
 }
@@ -62,6 +65,7 @@ impl Gemini {
             session_id: Arc::new(Mutex::new(o.resume.clone())),
             cur: Arc::new(Mutex::new(None)),
             leftovers: Default::default(),
+            ended: Default::default(),
             turn: Default::default(),
             emit,
         })
@@ -204,8 +208,11 @@ impl Backend for Gemini {
         }
 
         (self.emit)(json!({"kind": "state", "state": "running"}));
-        let e2 = self.emit.clone();
-        let e3 = self.emit.clone();
+        let (watched, opening) = super::watch_opening(&self.emit);
+        let (e2, e3) = (watched.clone(), self.emit.clone());
+        let resuming = !sid.is_empty();
+        self.ended.store(false, Ordering::Release);
+        let ended = self.ended.clone();
         let sid_ref = self.session_id.clone();
         let (model, cwd) = (o.model.clone(), o.cwd.clone());
         let cur = self.cur.clone();
@@ -213,7 +220,7 @@ impl Backend for Gemini {
         let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let proc = Proc::spawn_turn(
             cmd,
-            self.emit.clone(),
+            watched,
             &self.leftovers,
             move |line| match serde_json::from_str::<Value>(line) {
                 Ok(v) => map(&v, &*e2, &sid_ref, &model, &cwd, turn, &mut seg),
@@ -221,6 +228,11 @@ impl Backend for Gemini {
             },
             move |code| {
                 cur.lock().unwrap().take();
+                if !ended.load(Ordering::Acquire)
+                    && opening.lock().unwrap().report_unopened(&e3, "Gemini", resuming, true, code)
+                {
+                    return;
+                }
                 if code.unwrap_or(0) != 0 {
                     e3(json!({"kind": "error", "text": format!("gemini exited with status {}", code.unwrap_or(-1))}));
                 }
@@ -251,6 +263,7 @@ impl Backend for Gemini {
 
     fn interrupt(&self) -> Result<(), String> {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
+            self.ended.store(true, Ordering::Release);
             p.interrupt();
         }
         self.leftovers.sweep();
@@ -259,6 +272,7 @@ impl Backend for Gemini {
 
     fn stop(&self) {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
+            self.ended.store(true, Ordering::Release);
             p.kill();
         }
         self.leftovers.stop();
@@ -266,6 +280,12 @@ impl Backend for Gemini {
 
     fn pids(&self) -> Vec<u32> {
         self.cur.lock().unwrap().as_ref().map(|p| vec![p.pid]).unwrap_or_default()
+    }
+
+    fn stop_groups(&self) -> Vec<u32> {
+        let mut ids = self.cur.lock().unwrap().as_ref().map(|p| p.groups()).unwrap_or_default();
+        ids.extend(self.leftovers.ids());
+        ids
     }
 }
 
@@ -383,5 +403,18 @@ mod tests {
         .unwrap();
         assert!(g.set_option("effort", "").is_ok());
         assert!(g.set_option("effort", "high").is_err());
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_resumed_returns_the_message_and_is_given_up() {
+        use super::super::testing::{Events, TempDir};
+        let dir = TempDir::new();
+        let ev = Events::default();
+        let program = dir.script("echo 'Error resuming session' >&2; exit 42");
+        let opts = StartOpts { program, cwd: dir.0.display().to_string(), resume: "gone".into(), ..Default::default() };
+        let g = Gemini::start(&opts, ev.emit()).unwrap();
+        g.send("hi", &[]).unwrap();
+        let end = ev.wait("exit", |v| v["state"] == "exited");
+        assert_eq!((&end["unsent"], &end["resume_lost"]), (&json!(true), &json!(true)));
     }
 }

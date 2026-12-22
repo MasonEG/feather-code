@@ -522,7 +522,7 @@ impl OrchestratorInner {
             };
             if let Some(reason) = refused {
                 drop(st);
-                let pids = backend_handle.pids();
+                let pids = backend_handle.stop_groups();
                 backend_handle.stop();
                 worktrees::wait_for_exit(&pids, Instant::now() + EXIT_WAIT);
                 return Err(reason.to_string());
@@ -585,7 +585,7 @@ impl OrchestratorInner {
         }));
 
         if let Err(err) = backend_handle.send(&initial_prompt, &[]) {
-            let pids = backend_handle.pids();
+            let pids = backend_handle.stop_groups();
             backend_handle.stop();
             let mut removed_wt: Option<worktrees::Record> = None;
             {

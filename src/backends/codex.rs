@@ -4,6 +4,7 @@
 use super::{extract_images, home, Attachment, Backend, Emit, Leftovers, Proc, StartOpts};
 use serde_json::{json, Value};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub fn locate(explicit: &str) -> Option<String> {
@@ -51,6 +52,8 @@ pub struct Codex {
     cur: Arc<Mutex<Option<Arc<Proc>>>>,
     /// Servers and the like that earlier turns left running.
     leftovers: Arc<Leftovers>,
+    /// The person ended this turn, so its exit is no failure.
+    ended: Arc<AtomicBool>,
     turn: std::sync::atomic::AtomicU64,
     emit: Emit,
 }
@@ -62,7 +65,7 @@ impl Codex {
         if !o.resume.is_empty() {
             emit(json!({"kind": "init", "native_id": o.resume, "model": o.model, "cwd": o.cwd}));
         }
-        Ok(Codex { opts: Mutex::new(o.clone()), prog, thread: Arc::new(Mutex::new(o.resume.clone())), cur: Arc::new(Mutex::new(None)), leftovers: Default::default(), turn: Default::default(), emit })
+        Ok(Codex { opts: Mutex::new(o.clone()), prog, thread: Arc::new(Mutex::new(o.resume.clone())), cur: Arc::new(Mutex::new(None)), leftovers: Default::default(), ended: Default::default(), turn: Default::default(), emit })
     }
 }
 
@@ -179,15 +182,18 @@ impl Backend for Codex {
         cmd.arg("-"); // prompt on stdin
 
         (self.emit)(json!({"kind": "state", "state": "running"}));
-        let e2 = self.emit.clone();
-        let e3 = self.emit.clone();
+        let (watched, opening) = super::watch_opening(&self.emit);
+        let (e2, e3) = (watched.clone(), self.emit.clone());
+        let resuming = !thread.is_empty();
+        self.ended.store(false, Ordering::Release);
+        let ended = self.ended.clone();
         let th = self.thread.clone();
         let (model, cwd) = (o.model.clone(), o.cwd.clone());
         let cur = self.cur.clone();
         let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let proc = Proc::spawn_turn(
             cmd,
-            self.emit.clone(),
+            watched,
             &self.leftovers,
             move |line| match serde_json::from_str::<Value>(line) {
                 Ok(v) => map(&v, &*e2, &th, &model, &cwd, turn),
@@ -195,6 +201,11 @@ impl Backend for Codex {
             },
             move |code| {
                 cur.lock().unwrap().take();
+                if !ended.load(Ordering::Acquire)
+                    && opening.lock().unwrap().report_unopened(&e3, "Codex", resuming, true, code)
+                {
+                    return;
+                }
                 if code.unwrap_or(0) != 0 {
                     e3(json!({"kind": "error", "text": format!("codex exited with status {}", code.unwrap_or(-1))}));
                 }
@@ -225,6 +236,7 @@ impl Backend for Codex {
 
     fn interrupt(&self) -> Result<(), String> {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
+            self.ended.store(true, Ordering::Release);
             p.interrupt();
         }
         self.leftovers.sweep();
@@ -233,6 +245,7 @@ impl Backend for Codex {
 
     fn stop(&self) {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
+            self.ended.store(true, Ordering::Release);
             p.kill();
         }
         self.leftovers.stop();
@@ -240,6 +253,12 @@ impl Backend for Codex {
 
     fn pids(&self) -> Vec<u32> {
         self.cur.lock().unwrap().as_ref().map(|p| vec![p.pid]).unwrap_or_default()
+    }
+
+    fn stop_groups(&self) -> Vec<u32> {
+        let mut ids = self.cur.lock().unwrap().as_ref().map(|p| p.groups()).unwrap_or_default();
+        ids.extend(self.leftovers.ids());
+        ids
     }
 }
 
@@ -404,5 +423,65 @@ mod tests {
             assert!(std::time::Instant::now() < end, "still running after stop");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_thread_that_cannot_be_resumed_returns_the_message_and_is_given_up() {
+        use super::super::testing::{Events, TempDir};
+        let dir = TempDir::new();
+        let start = |script: &str| {
+            std::fs::write(dir.0.join("exec"), script).unwrap();
+            let ev = Events::default();
+            let opts = StartOpts {
+                program: "/bin/sh".into(),
+                cwd: dir.0.display().to_string(),
+                resume: "gone".into(),
+                ..Default::default()
+            };
+            let codex = Codex::start(&opts, ev.emit()).unwrap();
+            codex.send("hi", &[]).unwrap();
+            let end = ev.wait("end of turn", |v| {
+                v["state"] == "exited" || (v["state"] == "idle" && v.get("program").is_none())
+            });
+            (codex, ev, end)
+        };
+        let (_c, ev, end) = start("echo 'no rollout found for thread id gone' >&2; exit 1");
+        assert_eq!((&end["state"], &end["unsent"], &end["resume_lost"]), (&json!("exited"), &json!(true), &json!(true)));
+        assert!(ev.wait("error", |v| v["kind"] == "error")["text"].as_str().unwrap().contains("not sent"));
+        // Not the thread's fault: the message comes back, the thread stays.
+        let (_c, _, end) = start("echo 'not logged in' >&2; exit 1");
+        assert_eq!((&end["state"], &end["unsent"]), (&json!("idle"), &json!(true)));
+        assert_ne!(end["resume_lost"], true);
+        // It started, so the message arrived.
+        let (_c, _, end) = start(r#"echo '{"type":"thread.started","thread_id":"gone"}'; exit 1"#);
+        assert_eq!((&end["state"], &end["failed"]), (&json!("idle"), &json!(true)));
+        assert_ne!(end["unsent"], true);
+    }
+
+    #[test]
+    fn a_stopped_turn_is_not_reported_as_unsent_and_leftovers_can_be_waited_for() {
+        use super::super::testing::{Events, TempDir};
+        let dir = TempDir::new();
+        std::fs::write(dir.0.join("exec"), "[ -e second ] && exec sleep 60\ntouch second\nsleep 60 &\n").unwrap();
+        let ev = Events::default();
+        let opts = StartOpts {
+            program: "/bin/sh".into(),
+            cwd: dir.0.display().to_string(),
+            resume: "t".into(),
+            ..Default::default()
+        };
+        let codex = Codex::start(&opts, ev.emit()).unwrap();
+        codex.thread.lock().unwrap().clear();
+        codex.send("one", &[]).unwrap();
+        let first = codex.pids();
+        ev.wait("end of turn", |v| v["state"] == "idle" && v.get("program").is_none());
+        assert!(codex.pids().is_empty());
+        assert_eq!(codex.stop_groups(), first, "the server's group must be waited for");
+        codex.thread.lock().unwrap().push('t');
+        codex.send("two", &[]).unwrap();
+        assert_eq!(codex.stop_groups().len(), 2);
+        codex.stop();
+        ev.wait("end of the stopped turn", |v| v["state"] == "idle" && v["failed"] == true);
+        assert_eq!(ev.count(|v| v["unsent"] == true || v["resume_lost"] == true), 0);
     }
 }

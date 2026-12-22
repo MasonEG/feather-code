@@ -22,3 +22,7 @@ strip = true
 panic = "abort"
 
 [workspace]
+
+# the tests compress and inflate 100 MB
+[profile.dev.package.miniz_oxide]
+opt-level = 3

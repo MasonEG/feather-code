@@ -172,6 +172,13 @@ Before each turn the working folder is saved. Rewind restores the files and the 
 - Rewind needs the agent to have exited, and no other chat working in that folder. Unsent text survives.
 - Branches, commits and the stash are never touched. The home folder and very large folders are not saved, and rewind says so.
 
+### Context and long chats
+
+The inspector's Status tab and the status bar show how full the agent's context is, for agents that report it: Claude, ACP agents that send usage, and Codex. Gemini CLI does not.
+
+- **Compact** (inspector, **Agent** menu, palette) sends the agent's own compact command: `/compact` for Claude, and for ACP agents the one they list. Your unsent text stays in the message box.
+- **Continue in a new chat** opens a second chat with the same settings. Your first message there goes out with the first request and the newest messages of the old one, shortened to about 12,000 characters. The old chat stays as it is. Agents that cannot compact from here use this instead.
+
 ### Kept worktrees
 
 A subagent runs in its own git worktree. When the tab closes, the worktree is removed only if git proves it holds nothing you have not kept. Files that git ignores count too, except build output such as `target` or `node_modules`. Otherwise it stays on disk, is announced when the app closes, and is listed under **Kept worktrees…** in the palette. From there you can open it in your file manager or discard it.

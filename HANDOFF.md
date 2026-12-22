@@ -68,6 +68,8 @@ cargo test --manifest-path mcp/pdf-mcp/Cargo.toml              # needs curl (loo
 - `mcp-share` has not been tested end to end inside a real `claude` session (see `mcp/README.md`). Sharing one
   server makes its state (Blender scene, ComfyUI workflow, log level) global to all sessions.
 - `pdf-mcp` does not port the Node HTTP transport, and its form probe is a re-implementation, not pdf.js.
+- Codex's context use is read from its session file and has not been checked against a real Codex. An ACP agent's
+  Compact command is known only once the agent runs; until then the button continues in a new chat.
 - The app's live behaviour is only partly exercised (see the Status section of `README.md`). Run it by hand
   before a release.
 - `src/orchestrator_ui.rs`, `src/orch_mcp.rs`, `src/history.rs` and `src/checkpoint.rs` are still over 1,700 lines.

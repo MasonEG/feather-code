@@ -7,6 +7,8 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
+- The inspector and the status bar show how full the agent's context is (Claude, Codex and ACP agents that report it).
+- **Compact context** asks the agent to compact, and **Continue in a new chat** carries a summary over to a fresh one.
 - Project trust: plugins, schemas and project agents from a project folder run only after you accept their exact
   content. Changes ask again, and **Agent → Plugins…** shows the status of each item.
 - Plugin installs and updates are staged and reviewed before they take effect.
@@ -51,6 +53,9 @@ All notable changes to feather-code are documented here. The format follows
   discarding answers and show long text in full.
 - Inspector git actions pass file names literally, so reverting `[id].js` leaves `i.js` alone. Reverting a staged
   rename restores both paths, and conflicted files are refused.
+- Forking, or rewinding, a long chat passes on the first request and the newest messages. It used to pass on the
+  oldest and drop the most recent work.
+- `/compact` works as the first message after a chat is reopened with skills enabled.
 - Rewind no longer loses files; checks run before anything changes. Line endings and private file modes come back
   exactly, and partial clones work.
 - A message queued while a budget cap trips returns to the message box instead of being lost.

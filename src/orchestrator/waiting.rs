@@ -1,0 +1,130 @@
+//! Waiting for, listing and taking back children's results.
+
+use super::*;
+
+impl OrchestratorInner {
+    /// Takes back results that a disconnected or cancelled caller never received.
+    pub(super) fn undeliver(&self, caller: &Caller, result: &Value) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        for done in result["completed"].as_array().into_iter().flatten() {
+            if let Some(r) = st.subagents.iter_mut().find(|r| done["id"] == r.id.as_str()) {
+                r.delivered_to.remove(caller.key());
+            }
+        }
+        cvar.notify_all();
+    }
+
+    pub(super) fn wait_subagents(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
+        let explicit_ids: Option<Vec<String>> = params
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+
+        let wait_all = params
+            .get("wait_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let timeout_ms = params
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
+
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap();
+
+        // Without ids, "any" means any result this caller has not seen yet; otherwise every later wait would
+        // return the first finished subagent again at once.
+        let only_new = explicit_ids.is_none() && !wait_all;
+        let target_ids: Vec<String> = match explicit_ids {
+            Some(ids) => {
+                for id in &ids {
+                    st.target(caller, id)?;
+                }
+                ids
+            }
+            None => st.permitted(caller),
+        };
+        let running = |st: &OrchState| -> Vec<String> {
+            st.subagents
+                .iter()
+                .filter(|r| r.status == "running" && target_ids.contains(&r.id))
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        let is_ready = |r: &SubagentRecord| {
+            r.status != "running"
+                && target_ids.contains(&r.id)
+                && !(only_new && r.delivered_to.contains(caller.key()))
+        };
+
+        // A day at most: a larger number of milliseconds could overflow the clock.
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(86_400_000));
+        let timed_out = loop {
+            if running(&st).is_empty() || (!wait_all && st.subagents.iter().any(&is_ready)) {
+                break false;
+            }
+            let now = Instant::now();
+            if now >= deadline || self.shutdown.load(Ordering::Acquire) {
+                break true;
+            }
+            st = cvar.wait_timeout(st, deadline - now).unwrap().0;
+        };
+
+        let still_running = running(&st);
+        let mut completed = Vec::new();
+        for id in &target_ids {
+            if let Some(rec) = st.subagents.iter_mut().find(|r| &r.id == id) {
+                if is_ready(rec) {
+                    completed.push(rec.wait_result_json());
+                    rec.delivered_to.insert(caller.key().to_string());
+                }
+            }
+        }
+
+        Ok(json!({
+            "timed_out": timed_out,
+            "completed": completed,
+            "still_running": still_running,
+        }))
+    }
+
+    pub(super) fn list_subagents(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
+        let include_completed = params
+            .get("include_completed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let (lock, _) = &*self.state;
+        let st = lock.lock().unwrap();
+        let permitted = st.permitted(caller);
+        let active_count = st
+            .subagents
+            .iter()
+            .filter(|r| r.active_counted && r.status == "running" && permitted.contains(&r.id))
+            .count();
+        let subagents: Vec<Value> = st
+            .subagents
+            .iter()
+            .filter(|r| permitted.contains(&r.id))
+            .filter(|r| include_completed || r.status == "running")
+            .map(SubagentRecord::summary_json)
+            .collect();
+        Ok(json!({
+            "active_count": active_count,
+            "global_active": self.global_active.load(Ordering::Acquire),
+            "session_count": permitted.len(),
+            "concurrent_cap_enabled": st.schema.concurrent_cap_enabled,
+            "concurrent_cap": st.schema.concurrent_cap,
+            "session_limit": st.schema.session_limit.max(1),
+            "subagents": subagents,
+        }))
+    }
+}

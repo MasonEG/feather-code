@@ -1,0 +1,625 @@
+//! `spawn_subagent`: slot and limit checks, mode resolution and starting the child backend.
+
+use super::*;
+
+/// RAII guard rolling back a reserved `global_active` slot on any pre-commit failure.
+pub(super) struct ActiveSlotGuard {
+    counter: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl ActiveSlotGuard {
+    pub(super) fn new(counter: Arc<AtomicUsize>) -> Self {
+        Self {
+            counter,
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+            self.armed = false;
+        }
+    }
+}
+
+/// RAII guard removing a reserved `pending_spawns` slot on any pre-commit failure.
+struct PendingSpawnGuard {
+    state: Arc<(Mutex<OrchState>, Condvar)>,
+    seq: usize,
+    armed: bool,
+}
+
+impl PendingSpawnGuard {
+    pub(super) fn new(state: Arc<(Mutex<OrchState>, Condvar)>, seq: usize) -> Self {
+        Self {
+            state,
+            seq,
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSpawnGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let (lock, cvar) = &*self.state;
+            if let Ok(mut st) = lock.lock() {
+                st.pending_spawns.remove(&self.seq);
+            }
+            cvar.notify_all();
+            self.armed = false;
+        }
+    }
+}
+
+fn expand_tilde(path: &str) -> String {
+    if path == "~" {
+        home().to_string_lossy().into_owned()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        home().join(rest).to_string_lossy().into_owned()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Default production backend spawner calling `Claude::start`, `Codex::start`, `Gemini::start`, or `Acp::start`.
+pub fn spawn_real_backend(opts: &StartOpts, emit: Emit) -> Result<Arc<dyn Backend>, String> {
+    match opts.backend.as_str() {
+        "claude" => Ok(Arc::new(Claude::start(opts, emit)?)),
+        "codex" => Ok(Arc::new(Codex::start(opts, emit)?)),
+        "gemini" => Ok(Arc::new(Gemini::start(opts, emit)?)),
+        "acp" | "antigravity" => Ok(Arc::new(Acp::start(opts, emit)?)),
+        other => Err(format!("Unknown backend: {other}")),
+    }
+}
+
+pub(super) fn reserve_global_slot(
+    counter: &Arc<AtomicUsize>,
+    cap_enabled: bool,
+    cap: usize,
+) -> Result<ActiveSlotGuard, String> {
+    if cap_enabled {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= cap {
+                return Err(format!("Concurrent max cap reached ({cur}/{cap})"));
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    } else {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+    Ok(ActiveSlotGuard::new(Arc::clone(counter)))
+}
+
+impl OrchestratorInner {
+    pub(super) fn spawn_subagent(self: &Arc<Self>, caller: &Caller, params: &Value) -> Result<Value, String> {
+        if self.budget_exceeded.load(Ordering::Acquire) {
+            return Err("Session cost/token budget cap exceeded".to_string());
+        }
+        let prompt_raw = params
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing required 'prompt' parameter".to_string())?;
+        if prompt_raw.trim().is_empty() {
+            return Err("Subagent 'prompt' cannot be empty".to_string());
+        }
+
+        let requested_slot = params
+            .get("slot_id")
+            .or_else(|| params.get("profile_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let child_depth = caller.depth.saturating_add(1);
+        let parent_id = caller.id.clone();
+        let worktree_override = params.get("worktree").and_then(Value::as_bool);
+        let label_override = params
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let (
+            subagent_id,
+            slot,
+            schema_snapshot,
+            session_ctx,
+            parent_ctx,
+            stop_epoch,
+            mut pending_guard,
+            mut slot_guard,
+            pending_seq,
+        ) = {
+            let (lock, _) = &*self.state;
+            let mut st = lock.lock().unwrap();
+
+            // 1. Resolve worker slot
+            let slot = resolve_slot(&st.schema, requested_slot)?.clone();
+
+            // 2. Depth check (saturating to prevent overflow/wraparound bypass)
+            let max_depth = st.schema.max_depth.max(1);
+            if child_depth > max_depth {
+                return Err(format!("Max orchestration depth ({max_depth}) exceeded"));
+            }
+
+            // What the child inherits comes from whoever calls: a helper of an isolated subagent works in that
+            // subagent's worktree, never in the user's checkout.
+            let session_ctx = st.parent_ctx.clone();
+            let mut parent_ctx = session_ctx.clone();
+            if let Some(id) = &parent_id {
+                let rec = st
+                    .subagents
+                    .iter()
+                    .find(|r| &r.id == id)
+                    .ok_or_else(|| format!("Unknown subagent id: {id}"))?;
+                parent_ctx.backend = rec.backend.clone();
+                parent_ctx.model = rec.model.clone();
+                parent_ctx.effort = rec.effort.clone();
+                parent_ctx.mode = rec.permission_mode.clone();
+                parent_ctx.cwd = rec.cwd.clone();
+            }
+
+            // 3. Fast concurrent cap check (matches §4.3 order without transient global_active spikes)
+            if st.schema.concurrent_cap_enabled {
+                let cur = self.global_active.load(Ordering::Acquire);
+                if cur >= st.schema.concurrent_cap {
+                    return Err(format!(
+                        "Concurrent max cap reached ({cur}/{})",
+                        st.schema.concurrent_cap
+                    ));
+                }
+            }
+
+            // 4. Per-session limit check (including in-flight pending spawns)
+            let effective_session_limit = st.schema.session_limit.max(1);
+            let session_active = st
+                .subagents
+                .iter()
+                .filter(|r| r.active_counted && r.status == "running")
+                .count()
+                + st.pending_spawns.len();
+            if session_active >= effective_session_limit {
+                return Err(format!(
+                    "Per-session subagent limit reached ({session_active}/{effective_session_limit})"
+                ));
+            }
+
+            // 5. Per-slot limit check (including in-flight pending spawns for this slot)
+            let slot_active = st
+                .subagents
+                .iter()
+                .filter(|r| r.active_counted && r.status == "running" && r.slot_id == slot.id)
+                .count()
+                + st
+                    .pending_spawns
+                    .values()
+                    .filter(|sid| *sid == &slot.id)
+                    .count();
+            let effective_slot_limit = slot.effective_session_limit(effective_session_limit);
+            if slot_active >= effective_slot_limit {
+                return Err(format!(
+                    "Slot '{}' session limit reached ({slot_active}/{effective_slot_limit})",
+                    slot.id
+                ));
+            }
+            if let Some(slot_cap) = slot.concurrent_limit {
+                if slot_active >= slot_cap {
+                    return Err(format!(
+                        "Slot '{}' concurrent limit reached ({slot_active}/{slot_cap})",
+                        slot.id
+                    ));
+                }
+            }
+
+            // 6. Atomic Concurrent Max Cap CAS reservation (with RAII rollback)
+            let guard = reserve_global_slot(
+                &self.global_active,
+                st.schema.concurrent_cap_enabled,
+                st.schema.concurrent_cap,
+            )?;
+
+            st.next_seq += 1;
+            let seq = st.next_seq;
+            let id = format!("sub-{seq}");
+            st.pending_spawns.insert(seq, slot.id.clone());
+            let p_guard = PendingSpawnGuard::new(Arc::clone(&self.state), seq);
+            (
+                id,
+                slot,
+                st.schema.clone(),
+                session_ctx,
+                parent_ctx,
+                st.stop_epoch,
+                p_guard,
+                guard,
+                seq,
+            )
+        };
+
+        let max_depth = schema_snapshot.max_depth.max(1);
+        let label = label_override.unwrap_or_else(|| {
+            if slot.label.trim().is_empty() {
+                format!("{} ({})", slot.id, subagent_id)
+            } else {
+                format!("{} ({})", slot.label.trim(), subagent_id)
+            }
+        });
+
+        // Discover plugins & resolve AgentDef (fail loudly if configured AgentDef is missing)
+        // (from the session's folder: a subagent can write to its own, and hooks run outside its sandbox).
+        let registry = PluginRegistry::discover(&session_ctx.cwd, &session_ctx.cfg);
+        let agent_def: Option<AgentDef> = if let Some(agent_name) = slot
+            .agent_def
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let def = registry
+                .find_agent(&session_ctx.cwd, agent_name)
+                .ok_or_else(|| format!("Configured agent definition '{agent_name}' not found"))?;
+            Some(def)
+        } else {
+            None
+        };
+
+        // Resolve backend, model, effort, permission_mode
+        let backend = if slot.inherit_parent || slot.backend.trim().is_empty() {
+            if parent_ctx.backend.trim().is_empty() {
+                "claude".to_string()
+            } else {
+                parent_ctx.backend.trim().to_string()
+            }
+        } else {
+            slot.backend.trim().to_string()
+        };
+
+        let model = if !slot.inherit_parent && !slot.model.trim().is_empty() {
+            slot.model.trim().to_string()
+        } else if let Some(m) = agent_def
+            .as_ref()
+            .map(|a| a.model.trim())
+            .filter(|s| !s.is_empty())
+        {
+            m.to_string()
+        } else if slot.inherit_parent
+            || slot.backend.trim().is_empty()
+            || backend == parent_ctx.backend
+        {
+            parent_ctx.model.clone()
+        } else {
+            String::new()
+        };
+
+        let effort = if !slot.inherit_parent && !slot.effort.trim().is_empty() {
+            slot.effort.trim().to_string()
+        } else if let Some(e) = agent_def
+            .as_ref()
+            .map(|a| a.effort.trim())
+            .filter(|s| !s.is_empty())
+        {
+            e.to_string()
+        } else {
+            parent_ctx.effort.clone()
+        };
+
+        let raw_mode = slot
+            .permission_mode
+            .as_opt_str()
+            .or_else(|| schema_snapshot.permission_mode.as_opt_str())
+            .or_else(|| {
+                agent_def
+                    .as_ref()
+                    .map(|a| a.permission_mode.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(parent_ctx.mode.as_str());
+        let permission_mode =
+            crate::orchestrator_schema::resolve_permission_mode(&backend, raw_mode, &parent_ctx.mode);
+        let permission_mode = if parent_id.is_some() {
+            cap_permission_mode(&backend, permission_mode, &parent_ctx.backend, &parent_ctx.mode)
+        } else {
+            permission_mode
+        };
+
+        // Run SubagentStart hooks BEFORE creating worktree or spawning backend
+        let hook_target = agent_def
+            .as_ref()
+            .map(|a| {
+                if a.qualified_name.is_empty() {
+                    a.name.clone()
+                } else {
+                    a.qualified_name.clone()
+                }
+            })
+            .unwrap_or_else(|| slot.id.clone());
+        let start_entries = registry.hooks_for("SubagentStart");
+        let start_payload = json!({
+            "event": "SubagentStart",
+            "subagent_id": subagent_id,
+            "slot_id": slot.id,
+            "label": label,
+            "backend": backend,
+            "model": model,
+            "cwd": parent_ctx.cwd,
+            "agent_name": agent_def.as_ref().map(|a| a.qualified_name.as_str()).unwrap_or(""),
+            "depth": child_depth,
+        });
+        let hook_outcome = hooks::run_hooks_sync(
+            &start_entries,
+            "SubagentStart",
+            &hook_target,
+            &start_payload,
+            &session_ctx.cwd,
+            parent_ctx.trusted_project,
+        );
+        if hook_outcome.blocked {
+            return Err(hook_outcome
+                .reason
+                .unwrap_or_else(|| "SubagentStart blocked by plugin hook".to_string()));
+        }
+
+        // Worktree isolation (if enabled by slot, override, or AgentDef)
+        let use_worktree = worktree_override.unwrap_or(slot.worktree_isolation)
+            || agent_def
+                .as_ref()
+                .is_some_and(|a| a.isolation.eq_ignore_ascii_case("worktree"));
+        let mut wt_guard = WorktreeGuard {
+            base: self.worktree_base.clone(),
+            record: None,
+        };
+        let (effective_cwd, repo_root, worktree_path, base_oid) = if use_worktree {
+            let (repo, wt, oid) = create_git_worktree(
+                &parent_ctx.cwd,
+                &self.worktree_base,
+                self.tab_id,
+                &subagent_id,
+            )?;
+            let record = worktrees::register(&self.worktree_base, &wt, oid.clone(), &label).map_err(|e| {
+                let unused = worktrees::Record { path: wt.clone(), ..Default::default() };
+                let _ = worktrees::discard(&self.worktree_base, &unused);
+                format!("Failed to record worktree {wt}: {e}")
+            })?;
+            wt_guard.record = Some(record);
+            (wt.clone(), Some(repo), Some(wt), oid)
+        } else {
+            (parent_ctx.cwd.clone(), None, None, None)
+        };
+
+        // Construct StartOpts
+        let path_key = match backend.as_str() {
+            "codex" => "codex_path",
+            "claude" => "claude_path",
+            "antigravity" => "agy_path",
+            "gemini" => "gemini_path",
+            "acp" => "acp_command",
+            _ => "claude_path",
+        };
+        let extra_args_str = parent_ctx.cfg[format!("{backend}_args")]
+            .as_str()
+            .unwrap_or_default();
+        let extra_args = shell_words::split(extra_args_str).unwrap_or_default();
+
+        let mut start_opts = StartOpts {
+            backend: backend.clone(),
+            cwd: effective_cwd.clone(),
+            model: model.clone(),
+            effort: effort.clone(),
+            program: expand_tilde(parent_ctx.cfg[path_key].as_str().unwrap_or_default()),
+            extra_args,
+            ..Default::default()
+        };
+        if backend == "codex" {
+            start_opts.sandbox = permission_mode.clone();
+        } else {
+            start_opts.permission_mode = permission_mode.clone();
+        }
+        if backend == "claude" && parent_ctx.cfg["mcp_enabled"].as_bool() == Some(true) {
+            start_opts.strict_mcp = parent_ctx.cfg["mcp_strict"] != false;
+        }
+
+        // Attach AgentDef + all discovered agents for Claude, or prompt instructions for non-Claude
+        if backend == "claude" {
+            let all_agents = registry.all_agents(&session_ctx.cwd);
+            let selected = agent_def.as_ref().map(|a| a.qualified_name.as_str()).unwrap_or("");
+            start_opts.agents_json = claude_agents_arg(&all_agents, selected).0.unwrap_or_default();
+            if let Some(def) = &agent_def {
+                let qname = if def.qualified_name.is_empty() {
+                    def.name.clone()
+                } else {
+                    def.qualified_name.clone()
+                };
+                start_opts.agent = qname;
+                if start_opts.agent.is_empty() && !def.system_prompt.trim().is_empty() {
+                    start_opts.system_prompt = def.system_prompt.clone();
+                }
+            }
+        }
+
+        // Inject orchestrator MCP + env vars (+ Claude orchestrator instructions if depth < max_depth)
+        let token = new_token()?;
+        let orch_ctx = OrchestratorContext {
+            token: token.clone(),
+            sock_path: self.sock_path.to_string_lossy().into_owned(),
+            depth: child_depth,
+            max_depth,
+            parent_id: Some(subagent_id.clone()),
+            instructions: schema_snapshot.orchestrator_instructions.clone(),
+            slot_summary: format_slot_summary(&schema_snapshot),
+        };
+        let extra_servers = mcp::merged_servers_for_session(&registry, &parent_ctx.cfg);
+        let mcp_dir = if parent_ctx.config_dir.as_os_str().is_empty() {
+            std::env::temp_dir().join(format!("feather-code-orch-{}", std::process::id()))
+        } else {
+            parent_ctx.config_dir.clone()
+        };
+        let tab_key = format!("p{}-t{}-{}", std::process::id(), self.tab_id, subagent_id);
+        inject_orchestrator_opts(
+            &backend,
+            &mut start_opts,
+            &orch_ctx,
+            &tab_key,
+            &extra_servers,
+            &mcp_dir,
+        )?;
+
+        // Prepare turn-1 prompt (additionalContext -> agent instructions -> orchestrator instructions)
+        let mut initial_prompt = prompt_raw.to_string();
+        let extra_ctx: Vec<String> = hook_outcome
+            .additional_context
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if !extra_ctx.is_empty() {
+            initial_prompt = format!("{}\n\n{}", extra_ctx.join("\n\n"), initial_prompt);
+        }
+        initial_prompt = prepend_agent_instructions(&backend, &initial_prompt, true, agent_def.as_ref());
+        initial_prompt = prepend_orchestrator_instructions(&backend, &initial_prompt, true, &orch_ctx);
+
+        let backend_handle = (self.spawner)(&start_opts, self.child_emit(&subagent_id, 0))?;
+
+        // Commit record to state BEFORE calling send() so synchronous mocks work cleanly
+        let record_snapshot = {
+            let (lock, _) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            // Everything may have been stopped while this child was starting; then it must not be left behind.
+            let refused = if self.shutdown.load(Ordering::Acquire) {
+                Some(SHUTTING_DOWN)
+            } else if self.budget_exceeded.load(Ordering::Acquire) {
+                Some("Session cost/token budget cap exceeded")
+            } else if st.stop_epoch != stop_epoch
+                || parent_id.as_ref().is_some_and(|id| {
+                    !st.subagents.iter().any(|r| &r.id == id && r.live.is_some())
+                })
+            {
+                Some("Stopped while the subagent was starting")
+            } else {
+                None
+            };
+            if let Some(reason) = refused {
+                drop(st);
+                let pids = backend_handle.pids();
+                backend_handle.stop();
+                worktrees::wait_for_exit(&pids, Instant::now() + EXIT_WAIT);
+                return Err(reason.to_string());
+            }
+            let rec = SubagentRecord {
+                id: subagent_id.clone(),
+                slot_id: slot.id.clone(),
+                hook_target,
+                label: label.clone(),
+                parent_id,
+                depth: child_depth,
+                backend: backend.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                permission_mode: permission_mode.clone(),
+                cwd: effective_cwd.clone(),
+                worktree_path: worktree_path.clone(),
+                repo_root,
+                base_oid,
+                status: "running".to_string(),
+                active_counted: true,
+                stop_hook_fired: false,
+                turns_sent: 1,
+                started_at: Instant::now(),
+                finished_at: None,
+                duration_ms: 0,
+                output: String::new(),
+                streaming_delta: false,
+                error: None,
+                tool_count: 0,
+                live_lines: Vec::new(),
+                files_touched: Vec::new(),
+                parent_cwd: session_ctx.cwd.clone(),
+                trusted_project: parent_ctx.trusted_project,
+                cfg: parent_ctx.cfg.clone(),
+                live: Some(Arc::clone(&backend_handle)),
+                token,
+                gen: 0,
+                native_id: String::new(),
+                start_opts,
+                last_pids: Vec::new(),
+                bg_tasks: 0,
+                cost_base: 0.0,
+                cost_seen: 0.0,
+                delivered_to: HashSet::new(),
+                worktree: wt_guard.record.clone(),
+            };
+            let snap = rec.snapshot();
+            st.pending_spawns.remove(&pending_seq);
+            pending_guard.disarm();
+            st.subagents.push(rec);
+            slot_guard.disarm();
+            wt_guard.disarm();
+            snap
+        };
+
+        (self.parent_emit)(json!({
+            "kind": "orch_subagent",
+            "subagent": record_snapshot,
+        }));
+
+        if let Err(err) = backend_handle.send(&initial_prompt, &[]) {
+            let pids = backend_handle.pids();
+            backend_handle.stop();
+            let mut removed_wt: Option<worktrees::Record> = None;
+            {
+                let (lock, cvar) = &*self.state;
+                let mut st = lock.lock().unwrap();
+                if let Some(idx) = st.subagents.iter().position(|r| r.id == subagent_id) {
+                    let mut rec = st.subagents.remove(idx);
+                    if rec.active_counted {
+                        rec.active_counted = false;
+                        self.global_active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    removed_wt = rec.worktree.take();
+                }
+                cvar.notify_all();
+            }
+            if let Some(rec) = removed_wt {
+                let busy = !worktrees::wait_for_exit(&pids, Instant::now() + EXIT_WAIT);
+                worktrees::release(&self.worktree_base, rec, busy);
+            }
+            return Err(err);
+        }
+        self.stop_if_stopped(&subagent_id, &backend_handle)?;
+
+        let mut res = json!({
+            "id": subagent_id,
+            "slot_id": slot.id,
+            "label": label,
+            "backend": backend,
+            "model": model,
+            "effort": effort,
+            "permission_mode": permission_mode,
+            "cwd": effective_cwd,
+            "status": "running",
+            "depth": child_depth,
+        });
+        if let Some(wt) = worktree_path {
+            res["worktree_path"] = json!(wt);
+        }
+        Ok(res)
+    }
+}

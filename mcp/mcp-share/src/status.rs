@@ -91,11 +91,10 @@ pub fn status(as_json: bool) -> i32 {
 pub fn stop(which: &str) -> i32 {
     let mut n = 0;
     for (key, path) in sockets() {
-        if which == "all" || key == which || key.starts_with(&format!("{which}-")) {
-            if query(&path, "stop").is_some() {
-                println!("stopped {key}");
-                n += 1;
-            }
+        let matched = which == "all" || key == which || key.starts_with(&format!("{which}-"));
+        if matched && query(&path, "stop").is_some() {
+            println!("stopped {key}");
+            n += 1;
         }
     }
     if n == 0 {

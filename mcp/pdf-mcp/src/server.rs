@@ -201,7 +201,7 @@ fn client_request(method: &str, params: Option<Value>) -> Result<Value, String> 
 pub fn handle_line(line: &str) {
     let msg: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(_) => return,
+        Err(_) => return respond_err(&Value::Null, -32700, "Parse error", None),
     };
     let m = match msg.as_object() {
         Some(m) => m,
@@ -225,8 +225,8 @@ pub fn handle_line(line: &str) {
             if let Some(Value::Number(n)) = &id {
                 if let Some(n) = n.as_u64() {
                     let mut g = st();
-                    if g.outgoing.contains_key(&n) {
-                        g.outgoing.insert(n, Some(msg.clone()));
+                    if let std::collections::hash_map::Entry::Occupied(mut e) = g.outgoing.entry(n) {
+                        e.insert(Some(msg.clone()));
                         drop(g);
                         CV.notify_all();
                     }
@@ -618,21 +618,14 @@ pub fn timer_thread() {
 }
 
 fn is_writable_path(s: &State, resolved: &str) -> bool {
-    if s.cli_files.iter().any(|f| f == resolved) {
-        return true;
-    }
-    if s.allowed_files.iter().any(|f| f == resolved) {
-        return false;
-    }
-    s.allowed_dirs.iter().any(|dir| {
-        if !is_ancestor_dir(dir, resolved) {
-            return false;
-        }
-        if !s.allow_uploads_root && basename(dir) == "uploads" {
-            return false;
-        }
-        true
-    })
+    crate::paths::write_target(s, resolved).is_some()
+}
+
+/// Check again at write time (links may have changed since) and replace atomically.
+fn write_checked(resolved: &str, bytes: &[u8]) -> Result<(), String> {
+    let target = crate::paths::write_target(&st(), resolved)
+        .ok_or_else(|| format!("refused: {} leads outside the writable roots", resolved))?;
+    crate::paths::atomic_write(&target, bytes).map_err(|e| node_err(&e, "open", Some(resolved)))
 }
 
 /// `validateUrl`; `Err(Err(msg))` = thrown (URIError).
@@ -640,29 +633,12 @@ fn validate_url(url: &str) -> Result<Result<(), String>, String> {
     if is_file_url(url) || is_local_path(url) {
         let file_path = if is_file_url(url) { file_url_to_path(url)? } else { decode_uri_component(url)? };
         let resolved = path_resolve(&file_path);
-        let s = st();
-        let files = s.allowed_files.clone();
-        let dirs = s.allowed_dirs.clone();
-        drop(s);
-        if files.contains(&resolved) {
-            if !exists(&resolved) {
-                return Ok(Err(format!("File not found: {}", resolved)));
-            }
-            return Ok(Ok(()));
-        }
-        let real_resolved = realpath(&resolved);
-        let ok = dirs.iter().any(|dir| {
-            let real_dir = realpath(dir);
-            is_ancestor_dir(dir, &resolved)
-                || real_resolved.as_ref().map(|r| is_ancestor_dir(dir, r)).unwrap_or(false)
-                || real_dir.as_ref().map(|d| is_ancestor_dir(d, &resolved)).unwrap_or(false)
-                || match (&real_dir, &real_resolved) {
-                    (Some(d), Some(r)) => is_ancestor_dir(d, r),
-                    _ => false,
-                }
-        });
-        if ok {
-            if !exists(&resolved) {
+        let (target, dirs) = {
+            let s = st();
+            (crate::paths::read_target(&s, &resolved), s.allowed_dirs.clone())
+        };
+        if let Some(real) = target {
+            if !real.exists() {
                 return Ok(Err(format!("File not found: {}", resolved)));
             }
             return Ok(Ok(()));
@@ -839,10 +815,7 @@ fn read_pdf_bytes(a: &Value) -> ToolResult {
     let url = gs(a, "url").unwrap_or("");
     let offset = gf(a, "offset").unwrap_or(0.0);
     let byte_count = gf(a, "byteCount").unwrap_or(validate::MAX_CHUNK_BYTES);
-    match validate_url(url)? {
-        Err(e) => return Ok(tool_error(e)),
-        Ok(()) => {}
-    }
+    if let Err(e) = validate_url(url)? { return Ok(tool_error(e)) }
     let normalized = normalize_if_arxiv(url);
     match read_pdf_range(&normalized, offset, byte_count) {
         Ok((data, total)) => {
@@ -871,10 +844,7 @@ fn display_pdf(a: &Value) -> ToolResult {
     let page = a.get("page").cloned().unwrap_or(Value::from(1));
     let elicit = a.get("elicit_form_inputs").and_then(|v| v.as_bool()).unwrap_or(false);
     let normalized = normalize_if_arxiv(&url);
-    match validate_url(&normalized)? {
-        Err(e) => return Ok(tool_error(e)),
-        Ok(()) => {}
-    }
+    if let Err(e) = validate_url(&normalized)? { return Ok(tool_error(e)) }
     let (_, total_bytes) = read_pdf_range(&normalized, 0.0, 1.0)?;
     let uuid = uuid_v4();
     touch_view(&mut st(), &uuid);
@@ -893,7 +863,9 @@ fn display_pdf(a: &Value) -> ToolResult {
         if w && access_w_ok(&resolved) {
             writable = true;
         }
-        crate::watch::start_file_watch(&uuid, &local_path);
+        if let Some(real) = crate::paths::read_target(&st(), &resolved) {
+            crate::watch::start_file_watch(&uuid, &real.to_string_lossy());
+        }
     }
     let probe = crate::forms::probe(Box::new(RangeSource { url: normalized.clone(), total: total_bytes.max(0.0) as u64 }));
     let schema_keys: Vec<String> = probe
@@ -1096,7 +1068,7 @@ fn check_elicit_result(r: Value, schema: &Value) -> Result<Value, String> {
                         return Err(format!(
                             "Elicitation response content does not match requested schema: data/{} must be {}",
                             k,
-                            if !good { format!("{}", want) } else { "equal to one of the allowed values".into() }
+                            if !good { want.to_string() } else { "equal to one of the allowed values".into() }
                         ));
                     }
                 }
@@ -1118,13 +1090,12 @@ fn cmd_err(t: impl Into<String>) -> Result<CmdOut, String> {
 }
 
 fn detect_image_dimensions(b: &[u8]) -> Option<(f64, f64)> {
-    if b.len() >= 4 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 {
-        if b.len() >= 24 {
+    if b.len() >= 4 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71
+        && b.len() >= 24 {
             let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
             let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
             return Some((w as f64, h as f64));
         }
-    }
     if b.len() >= 2 && b[0] == 255 && b[1] == 216 {
         let mut off: usize = 2;
         while b.len() >= 8 && off < b.len() - 8 {
@@ -1148,20 +1119,17 @@ fn resolve_image_annotation(ann: &mut Map<String, Value>) -> Result<(), String> 
     let has_data = truthy(ann.get("imageData"));
     if !has_data && truthy(ann.get("imageUrl")) {
         let url = js_display(ann.get("imageUrl").unwrap_or(&Value::Null));
-        match validate_url(&url)? {
-            Err(e) => return Err(format!("imageUrl rejected by validateUrl: {}", e)),
-            Ok(()) => {}
-        }
-        let bytes = if url.starts_with("https://") {
+        if let Err(e) = validate_url(&url)? { return Err(format!("imageUrl rejected by validateUrl: {}", e)) }
+        // Anything that is not a local path is fetched: never treat a URL as a file name.
+        let bytes = if is_file_url(&url) || is_local_path(&url) {
+            let fp = if is_file_url(&url) { file_url_to_path(&url)? } else { decode_uri_component(&url)? };
+            crate::fetch::read_local_image(&path_resolve(&fp))?
+        } else {
             let r = crate::fetch::http_get(&url, None)?;
             if !r.ok() {
                 return Err(format!("HTTP {} for {}", r.status, url));
             }
             r.body
-        } else {
-            let fp = if is_file_url(&url) { file_url_to_path(&url)? } else { decode_uri_component(&url)? };
-            let p = path_resolve(&fp);
-            std::fs::read(&p).map_err(|e| node_err(&e, "open", Some(&p)))?
         };
         ann.insert("imageData".into(), Value::String(b64_encode(&bytes)));
     }
@@ -1561,17 +1529,13 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
                 Err(e) => return cmd_err(format!("save_as failed: {}", e)),
             };
             let bytes = b64_decode(data.as_str().unwrap_or(""));
-            return match std::fs::write(&resolved, &bytes) {
+            return match write_checked(&resolved, &bytes) {
                 Ok(()) => Ok(CmdOut::Ok(vec![text(format!(
                     "Saved annotated PDF to {} ({} bytes)",
                     resolved,
                     bytes.len()
                 ))])),
-                Err(e) => cmd_err(format!(
-                    "save_as: failed to write {}: {}",
-                    resolved,
-                    node_err(&e, "open", Some(&resolved))
-                )),
+                Err(e) => cmd_err(format!("save_as: failed to write {}: {}", resolved, e)),
             };
         }
         "get_viewer_state" => {
@@ -1675,9 +1639,9 @@ fn submit_page_data(a: &Value) -> Value {
     let rid = gs(a, "requestId").unwrap_or("").to_string();
     let pages = a.get("pages").cloned().unwrap_or(Value::Array(vec![]));
     let mut g = st();
-    if g.pending_pages.contains_key(&rid) {
+    if let Some(slot) = g.pending_pages.get_mut(&rid) {
         let n = pages.as_array().map(|p| p.len()).unwrap_or(0);
-        g.pending_pages.insert(rid, Some(Ok(pages)));
+        *slot = Some(Ok(pages));
         drop(g);
         CV.notify_all();
         return obj! { "content" => vec![text(format!("Submitted {} page(s)", n))] };
@@ -1767,10 +1731,7 @@ fn poll_pdf_commands(a: &Value) -> Value {
 fn save_pdf(a: &Value) -> ToolResult {
     let url = gs(a, "url").unwrap_or("").to_string();
     let data = gs(a, "data").unwrap_or("");
-    match validate_url(&url)? {
-        Err(e) => return Ok(tool_error(e)),
-        Ok(()) => {}
-    }
+    if let Err(e) = validate_url(&url)? { return Ok(tool_error(e)) }
     let file_path = if is_file_url(&url) {
         Some(file_url_to_path(&url)?)
     } else if is_local_path(&url) {
@@ -1787,8 +1748,8 @@ fn save_pdf(a: &Value) -> ToolResult {
         return Ok(tool_error("Save refused: file is not under a mounted directory root and was not passed as a CLI argument. MCP file roots are read-only (typically uploaded copies the client doesn't expect to change)."));
     }
     let bytes = b64_decode(data);
-    if let Err(e) = std::fs::write(&resolved, &bytes) {
-        return Ok(tool_error(format!("Failed to save: {}", node_err(&e, "open", Some(&resolved)))));
+    if let Err(e) = write_checked(&resolved, &bytes) {
+        return Ok(tool_error(format!("Failed to save: {}", e)));
     }
     let md = match std::fs::metadata(&resolved) {
         Ok(m) => m,

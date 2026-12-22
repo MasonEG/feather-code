@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tiny fake stdio MCP server used by the mcp-share integration tests."""
-import json, os, sys, threading
+import json, os, subprocess, sys, threading
 
 lock = threading.Lock()
 stats = {"pid": os.getpid(), "initialize": 0, "initialized": 0, "cancelled": [], "ids": [], "roots_changed": 0}
@@ -31,6 +31,10 @@ for line in sys.stdin:
         stats["ids"].append(i)
     if meth == "initialize":
         stats["initialize"] += 1
+        marker = os.environ.get("FAKE_HANG_INIT_ONCE")
+        if marker and not os.path.exists(marker):
+            open(marker, "w").close()
+            continue
         result(i, {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {"listChanged": True}},
                    "serverInfo": {"name": "fake", "version": "1"}})
     elif meth == "notifications/initialized":
@@ -61,6 +65,13 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": sid, "method": "roots/list"})
         elif name == "hang":
             pass  # never answers
+        elif name == "die_orphan":   # exit, leaving a grandchild holding stdout open
+            subprocess.Popen(["sleep", "30"])
+            os._exit(3)
+        elif name == "flood":
+            for _ in range(args["count"]):
+                send({"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "x" * 65536}})
+            text(i, "flooded")
         elif name == "die":
             os._exit(3)
     elif i is not None:

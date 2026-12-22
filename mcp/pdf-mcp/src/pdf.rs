@@ -7,6 +7,18 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+// Limits for hostile files (the process aborts on a failed allocation or stack overflow).
+/// One decoded stream.
+const MAX_STREAM: usize = 64 << 20;
+/// All streams decoded for one document.
+const MAX_DECODED: usize = 256 << 20;
+/// Largest file the recovery scan reads whole.
+const MAX_SCAN: u64 = 256 << 20;
+/// Objects whose loading needs another object (/Length, /Filter, object streams).
+const MAX_FETCH_DEPTH: u32 = 32;
+/// One predictor row.
+const MAX_ROW: usize = 1 << 20;
+
 pub trait ReadAt {
     fn size(&self) -> u64;
     fn read(&mut self, off: u64, len: usize) -> Result<Vec<u8>, String>;
@@ -138,6 +150,11 @@ impl Chunks {
             if off >= self.size {
                 return None;
             }
+            // a remote size is only a claim: stop before fetching without end
+            if self.chunks.len() as u64 >= MAX_SCAN / CHUNK {
+                self.error = Some("too much of the file needed".into());
+                return None;
+            }
             let len = CHUNK.min(self.size - off) as usize;
             match self.src.read(off, len) {
                 Ok(d) => {
@@ -152,8 +169,9 @@ impl Chunks {
         self.chunks.get(&idx)
     }
     pub fn slice(&mut self, off: u64, len: u64) -> Vec<u8> {
-        let end = (off + len).min(self.size);
-        let mut out = Vec::with_capacity(end.saturating_sub(off) as usize);
+        let end = off.saturating_add(len).min(self.size);
+        // the size may be only what a server claims, so do not reserve it all up front
+        let mut out = Vec::with_capacity(end.saturating_sub(off).min(1 << 20) as usize);
         let mut p = off;
         while p < end {
             let idx = p / CHUNK;
@@ -554,24 +572,35 @@ fn parse_obj(lx: &mut Lexer, first: Option<Tok>, depth: u32) -> Obj {
 
 // ------------------------------------------------------------------ filters
 
-fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     if data.len() < 2 {
         return Err("Invalid header in flate stream".into());
     }
     let cmf = data[0];
     let flg = data[1];
-    if cmf & 0x0f != 8 || ((cmf as u32) << 8 | flg as u32) % 31 != 0 || flg & 0x20 != 0 {
+    if cmf & 0x0f != 8 || !((cmf as u32) << 8 | flg as u32).is_multiple_of(31) || flg & 0x20 != 0 {
         return Err("Invalid header in flate stream".into());
     }
-    match miniz_oxide::inflate::decompress_to_vec(&data[2..]) {
+    use miniz_oxide::inflate::{decompress_to_vec_with_limit, TINFLStatus};
+    match decompress_to_vec_with_limit(&data[2..], limit) {
         Ok(v) => Ok(v),
+        Err(e) if e.status == TINFLStatus::HasMoreOutput => Err("FormatError: stream too large".into()),
         Err(e) => Ok(e.output),
     }
 }
 
-fn png_predict(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Vec<u8> {
-    let bpp = ((colors * bpc + 7) / 8).max(1);
-    let row_len = (columns * colors * bpc + 7) / 8;
+/// Bytes in one row and in one pixel, or an error for absurd parameters.
+fn row_size(colors: usize, bpc: usize, columns: usize) -> Result<(usize, usize), String> {
+    let pixel_bits = colors.checked_mul(bpc);
+    let row_bits = pixel_bits.and_then(|b| b.checked_mul(columns));
+    match (pixel_bits, row_bits) {
+        (Some(p), Some(r)) if colors <= 64 && bpc <= 16 && r <= MAX_ROW * 8 => Ok((r.div_ceil(8), p.div_ceil(8).max(1))),
+        _ => Err("FormatError: bad predictor parameters".into()),
+    }
+}
+
+fn png_predict(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Result<Vec<u8>, String> {
+    let (row_len, bpp) = row_size(colors, bpc, columns)?;
     let mut out = Vec::with_capacity(data.len());
     let mut prev = vec![0u8; row_len];
     let mut i = 0;
@@ -610,24 +639,24 @@ fn png_predict(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Vec<u8
         out.extend_from_slice(&row);
         prev = row;
     }
-    out
+    Ok(out)
 }
 
-fn tiff_predict(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Vec<u8> {
+fn tiff_predict(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Result<Vec<u8>, String> {
     if bpc != 8 {
-        return data.to_vec();
+        return Ok(data.to_vec());
     }
-    let row_len = columns * colors;
+    let (row_len, _) = row_size(colors, bpc, columns)?;
     let mut out = data.to_vec();
     if row_len == 0 {
-        return out;
+        return Ok(out);
     }
     for row in out.chunks_mut(row_len) {
         for j in colors..row.len() {
             row[j] = row[j].wrapping_add(row[j - colors]);
         }
     }
-    out
+    Ok(out)
 }
 
 fn ascii_hex(data: &[u8]) -> Vec<u8> {
@@ -736,7 +765,7 @@ fn aes128_cbc_encrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut prev: [u8; 16] = [0; 16];
     prev.copy_from_slice(&iv[..16]);
-    for blk in data.chunks_exact(16) {
+    for blk in data.as_chunks::<16>().0 {
         let mut b = GenericArray::clone_from_slice(blk);
         for k in 0..16 {
             b[k] ^= prev[k];
@@ -786,10 +815,8 @@ impl Crypt {
             Cfm::None => data.to_vec(),
             Cfm::Rc4 => rc4(&self.obj_key(num, gen, false), data),
             Cfm::AesV2 | Cfm::AesV3 => {
-                if data.len() < 32 || data.len() % 16 != 0 {
-                    if data.len() < 16 {
-                        return Vec::new();
-                    }
+                if data.len() < 16 {
+                    return Vec::new();
                 }
                 let key = if cfm == Cfm::AesV2 { self.obj_key(num, gen, true) } else { self.key.clone() };
                 let body = &data[16..];
@@ -852,6 +879,9 @@ pub struct Doc {
     objstms: HashMap<u32, Rc<HashMap<u32, Obj>>>,
     crypt: Option<Crypt>,
     reconstructed: bool,
+    /// bytes decoded so far, against MAX_DECODED
+    decoded: usize,
+    fetch_depth: u32,
     encrypt_ref: Option<u32>,
     last_illegal: bool,
     /// Set once the document is "loaded" (pdf.js getDocument resolved).
@@ -883,6 +913,8 @@ impl Doc {
             top_dict: None,
             crypt: None,
             reconstructed: false,
+            decoded: 0,
+            fetch_depth: 0,
             encrypt_ref: None,
         };
         if d.c.size == 0 {
@@ -986,7 +1018,7 @@ impl Doc {
                                     Some(Tok::Kw(t)) => t,
                                     _ => return Err("bad xref entry".into()),
                                 };
-                                let num = (s as u64 + i) as u32;
+                                let num = (s as u64).saturating_add(i) as u32;
                                 let e = if t == b"n" {
                                     XE::Off(o as u64, g as u32)
                                 } else {
@@ -1046,7 +1078,7 @@ impl Doc {
                         let f2 = rd(&data, p + w[0], w[1]);
                         let f3 = rd(&data, p + w[0] + w[1], w[2]);
                         p += rec;
-                        let num = (pair[0] + i) as u32;
+                        let num = pair[0].wrapping_add(i) as u32;
                         let e = match t {
                             0 => XE::Free,
                             1 => XE::Off(f2, f3 as u32),
@@ -1115,7 +1147,7 @@ impl Doc {
             }
             _ => None,
         };
-        if let Some(l) = len {
+        if let Some(l) = len.filter(|&l| start.saturating_add(l) <= self.c.size) {
             // verify endstream
             let mut p = start + l;
             let mut ok = false;
@@ -1131,6 +1163,8 @@ impl Doc {
             if !ok {
                 len = None;
             }
+        } else {
+            len = None;
         }
         let len = match len {
             Some(l) => l,
@@ -1228,10 +1262,17 @@ impl Doc {
                 .collect(),
             _ => vec![],
         };
+        if filters.len() > 8 {
+            return Err("FormatError: too many filters".into());
+        }
         for (i, f) in filters.iter().enumerate() {
+            let limit = MAX_STREAM.min(MAX_DECODED.saturating_sub(self.decoded));
+            if limit == 0 {
+                return Err("FormatError: document decodes to too much data".into());
+            }
             data = match f.as_slice() {
                 b"FlateDecode" | b"Fl" => {
-                    let raw = inflate(&data)?;
+                    let raw = inflate(&data, limit)?;
                     match parms.get(i).cloned().flatten() {
                         Some(p) => {
                             let pred = p.get_raw("Predictor").and_then(|x| x.num()).unwrap_or(1.0) as u32;
@@ -1239,9 +1280,9 @@ impl Doc {
                             let bpc = p.get_raw("BitsPerComponent").and_then(|x| x.num()).unwrap_or(8.0) as usize;
                             let cols = p.get_raw("Columns").and_then(|x| x.num()).unwrap_or(1.0) as usize;
                             if pred >= 10 {
-                                png_predict(&raw, colors, bpc, cols)
+                                png_predict(&raw, colors, bpc, cols)?
                             } else if pred == 2 {
-                                tiff_predict(&raw, colors, bpc, cols)
+                                tiff_predict(&raw, colors, bpc, cols)?
                             } else {
                                 raw
                             }
@@ -1254,6 +1295,10 @@ impl Doc {
                 b"Crypt" => data,
                 other => return Err(format!("unsupported filter {}", String::from_utf8_lossy(other))),
             };
+            if data.len() > limit {
+                return Err("FormatError: stream too large".into());
+            }
+            self.decoded += data.len();
         }
         Ok(data)
     }
@@ -1267,6 +1312,9 @@ impl Doc {
         self.cache.clear();
         self.objstms.clear();
         let size = self.c.size;
+        if size > MAX_SCAN {
+            return Err("file too large to recover".into());
+        }
         let all = self.c.slice(0, size);
         if let Some(e) = &self.c.error {
             return Err(e.clone());
@@ -1286,9 +1334,9 @@ impl Doc {
         // readXRef(true) for every xref stream found (compressed entries only
         // become reachable this way; entries already present are kept).
         let mut xref_dicts: Vec<Rc<Dict>> = Vec::new();
+        let mut seen = HashSet::new(); // shared, so chains are not walked again
         for off in xref_stms {
             let mut queue = vec![off];
-            let mut seen = HashSet::new();
             while let Some(q) = queue.first().copied() {
                 queue.remove(0);
                 if !seen.insert(q) {
@@ -1356,7 +1404,7 @@ impl Doc {
                 .iter()
                 .filter_map(|(n, e)| match e {
                     XE::Off(o, g) if *o != 0 => Some((*n, *g)),
-                    XE::InStm(s, i) => Some((*n, if *s == 0 { *i } else { *i })),
+                    XE::InStm(_, i) => Some((*n, *i)),
                     _ => None,
                 })
                 .collect();
@@ -1473,8 +1521,8 @@ impl Doc {
         } else {
             (Cfm::Rc4, Cfm::Rc4)
         };
-        let key: Vec<u8>;
-        if r >= 5 {
+        
+        let key: Vec<u8> = if r >= 5 {
             use sha2::{Digest, Sha256};
             if u.len() < 48 {
                 return Err("bad U".into());
@@ -1500,7 +1548,7 @@ impl Doc {
             if ue.len() < 32 {
                 return Err("bad UE".into());
             }
-            key = aes_cbc_decrypt(&ik[..32], &[0u8; 16], &ue[..32], false);
+            aes_cbc_decrypt(&ik[..32], &[0u8; 16], &ue[..32], false)
         } else {
             use md5::{Digest, Md5};
             let n = if r == 2 { 5 } else { (length_bits / 8).clamp(5, 16) };
@@ -1536,8 +1584,8 @@ impl Doc {
             if !ok {
                 return Err("No password given".into());
             }
-            key = k;
-        }
+            k
+        };
         self.crypt = Some(Crypt { key, str_f, stm_f });
         self.cache.clear();
         self.objstms.clear();
@@ -1589,10 +1637,17 @@ impl Doc {
             hdr.push((a, b));
         }
         let mut map = HashMap::new();
+        // Entries may not overlap much, or one large object could be copied for each.
+        let mut parsed = 0u64;
         for (num, off) in hdr {
+            let start = first.saturating_add(off);
             let mut m2 = Mem(&data);
-            let mut lx2 = Lexer { b: &mut m2, pos: first + off, illegal: false, eof: false };
+            let mut lx2 = Lexer { b: &mut m2, pos: start, illegal: false, eof: false };
             let o = parse_obj(&mut lx2, None, 0);
+            parsed += lx2.pos.saturating_sub(start);
+            if parsed > 2 * data.len() as u64 + 4096 {
+                return Err("FormatError: overlapping objects in object stream".into());
+            }
             if lx2.illegal {
                 return Err("FormatError: parse error in object stream".into());
             }
@@ -1611,7 +1666,12 @@ impl Doc {
         if let Some(o) = self.cache.get(&num) {
             return o.clone();
         }
-        // guard against recursion through Length refs
+        // guard against recursion through Length refs: cycles find the Null, long
+        // chains (and cycles that survive a reconstruct) hit the depth limit
+        if self.fetch_depth >= MAX_FETCH_DEPTH {
+            return Obj::Null;
+        }
+        self.fetch_depth += 1;
         self.cache.insert(num, Obj::Null);
         let o = match self.fetch_uncached(num, gen) {
             Ok(o) => o,
@@ -1637,6 +1697,7 @@ impl Doc {
             }
         };
         self.cache.insert(num, o.clone());
+        self.fetch_depth -= 1;
         o
     }
 

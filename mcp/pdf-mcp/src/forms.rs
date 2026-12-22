@@ -50,6 +50,12 @@ impl FieldInfo {
     }
 }
 
+// Limits for hostile files: arrays and strings shared by many objects multiply.
+const MAX_ANNOTS: usize = 20_000;
+const MAX_OPTIONS: usize = 200_000;
+const MAX_STRING: usize = 16 * 1024;
+const MAX_NAME: usize = 4096;
+
 const READONLY: u32 = 1;
 const RADIO: u32 = 1 << 15;
 const PUSHBUTTON: u32 = 1 << 16;
@@ -62,25 +68,29 @@ enum FV {
     Arr(Vec<String>),
 }
 
+fn capped(b: &[u8]) -> String {
+    pdf_string(&b[..b.len().min(MAX_STRING)])
+}
+
 fn decode_form_value(o: Option<&Obj>) -> FV {
     match o {
         Some(Obj::Arr(a)) => FV::Arr(
             a.iter()
                 .filter_map(|x| match x {
-                    Obj::Str(s) => Some(pdf_string(s)),
+                    Obj::Str(s) => Some(capped(s)),
                     _ => None,
                 })
                 .collect(),
         ),
-        Some(Obj::Name(n)) => FV::Str(pdf_string(n)),
-        Some(Obj::Str(s)) => FV::Str(pdf_string(s)),
+        Some(Obj::Name(n)) => FV::Str(capped(n)),
+        Some(Obj::Str(s)) => FV::Str(capped(s)),
         _ => FV::Null,
     }
 }
 
 fn str_of(o: Option<&Obj>) -> String {
     match o {
-        Some(Obj::Str(s)) => pdf_string(s),
+        Some(Obj::Str(s)) => capped(s),
         _ => String::new(),
     }
 }
@@ -126,6 +136,9 @@ struct Ctx<'a> {
     doc: &'a mut Doc,
     orphans: HashMap<(u32, u32), (u32, u32)>,
     acro_da: Option<Vec<u8>>,
+    /// remaining MAX_ANNOTS / MAX_OPTIONS; running out abandons the probe
+    annots_left: usize,
+    options_left: usize,
 }
 
 impl<'a> Ctx<'a> {
@@ -195,7 +208,9 @@ impl<'a> Ctx<'a> {
             visited.insert(r.0);
         }
         let mut cur = d.clone();
-        while cur.has("Parent") {
+        let mut levels = 0;
+        while cur.has("Parent") && levels < 100 && parts.iter().map(String::len).sum::<usize>() < MAX_NAME {
+            levels += 1;
             let raw = cur.get_raw("Parent").cloned();
             let (next, id) = match raw {
                 Some(Obj::Ref(n, g)) => (self.doc.fetch(n, g), Some(n)),
@@ -223,6 +238,7 @@ impl<'a> Ctx<'a> {
     /// AnnotationFactory.create + the constructor work the server depends on.
     fn create(&mut self, r: Option<(u32, u32)>, raw: Rc<Dict>, collect: bool) -> Ann {
         let e0 = self.doc.rt_errors;
+        self.annots_left = self.annots_left.saturating_sub(1);
         let mut a = self.create_inner(r, raw, collect);
         if self.doc.rt_errors != e0 {
             a.failed = true;
@@ -334,7 +350,8 @@ impl<'a> Ctx<'a> {
             Kind::Choice => {
                 let mut options: Vec<Option<String>> = Vec::new();
                 if let Some(Obj::Arr(opts)) = self.inheritable(&d, r, "Opt", false) {
-                    for o in opts.iter() {
+                    self.options_left = self.options_left.saturating_sub(opts.len());
+                    for o in opts.iter().take(self.options_left) {
                         let o = self.doc.resolve(o);
                         let ev = match &o {
                             Obj::Arr(pair) => {
@@ -433,7 +450,10 @@ impl<'a> Ctx<'a> {
             Obj::Ref(n, g) => (*n, *g),
             _ => return true,
         };
-        if depth > 200 || !visited.insert(n) {
+        if self.annots_left == 0 {
+            return false;
+        }
+        if depth > 200 || name.len() > MAX_NAME || !visited.insert(n) {
             return true;
         }
         let e0 = self.doc.rt_errors;
@@ -702,6 +722,9 @@ impl<'a> Ctx<'a> {
         };
         let mut widgets = Vec::new();
         for a in annots.iter() {
+            if self.annots_left == 0 || self.options_left == 0 {
+                return Err(());
+            }
             let (ar, ad) = match a {
                 Obj::Ref(n, g) => match self.doc.fetch(*n, *g) {
                     Obj::Dict(d) => (Some((*n, *g)), d),
@@ -746,7 +769,13 @@ pub fn probe(src: Box<dyn ReadAt>) -> Probe {
         Ok(d) => d,
         Err(_) => return none(),
     };
-    let mut cx = Ctx { doc: &mut doc, orphans: HashMap::new(), acro_da: None };
+    let mut cx = Ctx {
+        doc: &mut doc,
+        orphans: HashMap::new(),
+        acro_da: None,
+        annots_left: MAX_ANNOTS,
+        options_left: MAX_OPTIONS,
+    };
     // numPages must be valid for the document to load at all.
     let pages = match cx.pages() {
         Ok(p) => p,
@@ -804,6 +833,10 @@ pub fn probe(src: Box<dyn ReadAt>) -> Probe {
                 break;
             }
         }
+    }
+
+    if cx.annots_left == 0 || cx.options_left == 0 {
+        return none();
     }
 
     // extractFormSchema
@@ -1071,7 +1104,7 @@ fn da_first_tokens_throw(s: &[u8]) -> bool {
             b')' => return true,
             _ => {
                 let first = ch;
-                if first < 0x20 || first > 0x7f {
+                if !(0x20..=0x7f).contains(&first) {
                     let n = at(i + 1);
                     if (0x20..=0x7f).contains(&n) {
                         i += 1;
@@ -1101,4 +1134,80 @@ fn da_first_tokens_throw(s: &[u8]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+#[path = "../tests/common/pdfgen.rs"]
+mod pdfgen;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Mem(Vec<u8>);
+    impl ReadAt for Mem {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read(&mut self, off: u64, len: usize) -> Result<Vec<u8>, String> {
+            Ok(self.0[off as usize..off as usize + len].to_vec())
+        }
+    }
+
+    /// Same stack as a tool call; a debug build also checks every addition.
+    fn probe_names(data: Vec<u8>) -> Vec<String> {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || probe(Box::new(Mem(data))).fields.into_iter().map(|f| f.name).collect())
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn reads_plain_and_compressed_forms() {
+        assert_eq!(probe_names(pdfgen::form()), ["name"]);
+        assert_eq!(probe_names(pdfgen::compressed_form("", "")), ["name"]);
+    }
+
+    #[test]
+    fn survives_hostile_files() {
+        for (name, data) in pdfgen::hostile() {
+            eprintln!("{name}");
+            probe_names(data);
+        }
+    }
+
+    #[test]
+    fn survives_mutated_files() {
+        let seeds = [pdfgen::form(), pdfgen::compressed_form("", "")];
+        let words: [&[u8]; 8] =
+            [b"99999999999999999999", b"-1", b"4294967295", b" 1 0 R ", b"<<", b"[", b"/Prev 9", b"/Columns 0"];
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for i in 0..4000 {
+            let mut d = seeds[i % seeds.len()].clone();
+            for _ in 0..1 + next(4) {
+                let at = next(d.len());
+                match next(4) {
+                    0 => d[at] = next(256) as u8,
+                    1 => d.truncate(at.max(1)),
+                    2 => drop(d.splice(at..at, words[next(words.len())].iter().copied())),
+                    _ => {
+                        // replace a number
+                        if let Some(s) = (at..d.len()).find(|&k| d[k].is_ascii_digit()) {
+                            let e = (s..d.len()).find(|&k| !d[k].is_ascii_digit()).unwrap_or(d.len());
+                            d.splice(s..e, words[next(3)].iter().copied());
+                        }
+                    }
+                }
+            }
+            probe_names(d);
+        }
+    }
 }

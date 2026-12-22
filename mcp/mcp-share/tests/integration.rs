@@ -12,11 +12,26 @@ fn fake() -> String {
     format!("{}/tests/fake_server.py", env!("CARGO_MANIFEST_DIR"))
 }
 
-fn rt_dir(tag: &str) -> PathBuf {
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rt-{tag}"));
+/// A private runtime dir, removed when the test ends.
+struct Rt(PathBuf);
+impl std::ops::Deref for Rt {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+impl Drop for Rt {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rt_dir(tag: &str) -> Rt {
+    // Not under target/: unix socket paths are limited to about 100 bytes.
+    let d = std::env::temp_dir().join(format!("mcps-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Rt(d)
 }
 
 struct C {
@@ -27,12 +42,16 @@ struct C {
 
 impl C {
     fn new(rt: &PathBuf, extra: &[&str]) -> C {
+        C::with_env(rt, extra, &[])
+    }
+    fn with_env(rt: &PathBuf, extra: &[&str], env: &[(&str, &str)]) -> C {
         let mut args: Vec<String> = vec!["--name".into(), "t".into()];
         args.extend(extra.iter().map(|s| s.to_string()));
         args.extend(["--".into(), "python3".into(), "-u".into(), fake()]);
         let mut child = Command::new(BIN)
             .args(&args)
             .env("XDG_RUNTIME_DIR", rt)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -225,7 +244,7 @@ fn broadcast_progress_and_server_requests_are_routed() {
     assert!(wait_until(5, || status(&rt)[0]["clients"].as_array().unwrap().len() == 1));
     let s = b.stats(20);
     assert_eq!(s["cancelled"].as_array().unwrap().len(), 2, "{s}");
-    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", &rt).status();
+    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", &*rt).status();
     b.close();
 }
 
@@ -252,7 +271,7 @@ fn upstream_crash_errors_inflight_and_respawns() {
     assert_ne!(s["pid"].as_i64().unwrap(), pid1);
     assert_eq!(s["pid"], s2["pid"]);
     assert_eq!(s2["initialize"], 1);
-    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", &rt).status();
+    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", &*rt).status();
     a.close();
     b.close();
 }
@@ -269,8 +288,134 @@ fn concurrent_startup_race_spawns_one_daemon() {
     pids.dedup();
     assert_eq!(pids.len(), 1, "{pids:?}");
     assert_eq!(status(&rt).len(), 1);
-    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", &rt).status();
+    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", &*rt).status();
     for c in cs {
         c.close();
     }
+}
+
+fn stop_all(rt: &PathBuf) {
+    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", rt).status();
+}
+
+#[test]
+fn unanswered_initialize_is_resent_after_the_daemon_dies() {
+    let rt = rt_dir("reinit");
+    let marker = rt.join("hung");
+    let mut a = C::with_env(&rt, &[], &[("FAKE_HANG_INIT_ONCE", marker.to_str().unwrap())]);
+    a.send(json!({"jsonrpc":"2.0","id":41,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}));
+    assert!(wait_until(5, || marker.exists()));
+    stop_all(&rt);
+    let r = a.recv();
+    assert_eq!(r["id"], json!(41));
+    assert_eq!(r["result"]["serverInfo"]["name"], "fake", "{r}");
+    stop_all(&rt);
+    a.close();
+}
+
+#[test]
+fn text_mentioning_the_reinit_id_is_delivered() {
+    let rt = rt_dir("marker");
+    let mut a = C::new(&rt, &[]);
+    a.init(json!(1));
+    let r = a.call(json!(2), "echo", json!({"s":"__mcp_share_reinit__","id":"__mcp_share_reinit__"}));
+    assert_eq!(r["id"], json!(2));
+    stop_all(&rt);
+    a.close();
+}
+
+#[test]
+fn in_flight_requests_fail_when_the_daemon_stops() {
+    let rt = rt_dir("stop");
+    let mut a = C::new(&rt, &[]);
+    a.init(json!(1));
+    a.send(json!({"jsonrpc":"2.0","id":"slow","method":"tools/call","params":{"name":"hang","arguments":{}}}));
+    a.stats(2);
+    stop_all(&rt);
+    let r = a.recv();
+    assert_eq!(r["id"], json!("slow"), "{r}");
+    assert_eq!(r["error"]["code"], -32000, "{r}");
+    assert_eq!(a.stats(3)["initialize"], 1, "the session carries on with a new server");
+
+    let mut b = C::new(&rt, &["--no-reconnect"]);
+    b.init(json!(1));
+    b.send(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"hang","arguments":{}}}));
+    b.stats(2);
+    stop_all(&rt);
+    let r = b.recv();
+    assert_eq!(r["id"], json!(9), "{r}");
+    assert!(r.get("error").is_some());
+    stop_all(&rt);
+    a.close();
+    b.close();
+}
+
+#[test]
+fn clients_arriving_during_idle_shutdown_are_still_served() {
+    let rt = rt_dir("idle0");
+    for i in 0..6 {
+        let mut a = C::new(&rt, &["--idle", "0"]);
+        assert_eq!(a.init(json!(i))["id"], json!(i));
+        a.close();
+        std::thread::sleep(Duration::from_millis(90 * i));
+    }
+}
+
+#[test]
+fn server_death_is_noticed_while_a_grandchild_holds_stdout() {
+    let rt = rt_dir("orphan");
+    let mut a = C::new(&rt, &[]);
+    a.init(json!(1));
+    let r = a.call(json!(2), "die_orphan", json!({}));
+    assert_eq!(r["id"], json!(2));
+    assert!(r.get("error").is_some(), "{r}");
+    stop_all(&rt);
+    a.close();
+}
+
+#[test]
+fn leaving_roots_client_makes_the_server_ask_again() {
+    let rt = rt_dir("leave");
+    let mut a = C::new(&rt, &[]);
+    let mut b = C::new(&rt, &[]);
+    a.init(json!(1));
+    b.init(json!(1));
+    let mut id = 100;
+    let mut changed = |a: &mut C, n: i64| wait_until(5, || { id += 1; a.stats(id)["roots_changed"] == n });
+    assert!(changed(&mut a, 1));
+    b.close();
+    assert!(wait_until(5, || status(&rt)[0]["clients"].as_array().unwrap().len() == 1));
+    assert!(changed(&mut a, 2));
+    stop_all(&rt);
+    a.close();
+}
+
+#[test]
+fn client_that_stops_reading_is_disconnected() {
+    let rt = rt_dir("flood");
+    let env = [("MCP_SHARE_MAX_QUEUE", "200000")];
+    let mut a = C::with_env(&rt, &[], &env);
+    a.init(json!(1));
+    // a second client that never reads its socket, speaking to the daemon directly
+    let sock = std::fs::read_dir(rt.join("mcp-share"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "sock"))
+        .unwrap();
+    let mut mute = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    mute.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").unwrap();
+    assert!(wait_until(5, || status(&rt)[0]["clients"].as_array().unwrap().len() == 2));
+    a.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"flood","arguments":{"count":1}}}));
+    for count in 0..40 {
+        // pace the flood so the reading client keeps up
+        while a.recv().get("method").is_some() {}
+        if status(&rt)[0]["clients"].as_array().unwrap().len() == 1 {
+            break;
+        }
+        assert!(count < 39, "the mute client was never dropped");
+        a.send(json!({"jsonrpc":"2.0","id":3 + count,"method":"tools/call","params":{"name":"flood","arguments":{"count":1}}}));
+    }
+    stop_all(&rt);
+    a.close();
 }

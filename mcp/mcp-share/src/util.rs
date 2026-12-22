@@ -1,19 +1,122 @@
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub fn runtime_dir() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
-    let dir = match base {
-        Some(b) => b.join("mcp-share"),
-        None => PathBuf::from(format!("/tmp/mcp-share-{}", unsafe { libc::getuid() })),
+    match base {
+        Some(b) => {
+            let dir = b.join("mcp-share");
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            dir
+        }
+        None => {
+            // /tmp is shared: someone else may have made this directory first.
+            let uid = unsafe { libc::getuid() };
+            let dir = PathBuf::from(format!("/tmp/mcp-share-{uid}"));
+            if let Err(e) = private_dir(&dir, uid) {
+                eprintln!("mcp-share: {} {e}. Remove it or set XDG_RUNTIME_DIR.", dir.display());
+                std::process::exit(1);
+            }
+            dir
+        }
+    }
+}
+
+/// Create `dir`, or accept it only if it is a real directory owned by `uid` with mode 0700.
+fn private_dir(dir: &Path, uid: u32) -> Result<(), String> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)); // odd umask
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot be created: {e}")),
+    }
+    let m = fs::symlink_metadata(dir).map_err(|e| format!("cannot be read: {e}"))?;
+    if !m.is_dir() {
+        return Err("is not a real directory".into());
+    }
+    if m.uid() != uid {
+        return Err("belongs to another user".into());
+    }
+    if m.mode() & 0o777 != 0o700 {
+        return Err(format!("has mode {:o}, not 700", m.mode() & 0o777));
+    }
+    Ok(())
+}
+
+fn secret_name(n: &str) -> bool {
+    let n = n.to_ascii_lowercase();
+    ["key", "token", "secret", "passw", "pwd", "auth", "credential", "cookie"].iter().any(|w| n.contains(w))
+}
+
+fn secret_value(v: &str) -> bool {
+    let prefixes = ["sk-", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "hf_", "AKIA", "AIza", "eyJ"];
+    v.to_ascii_lowercase().starts_with("bearer ") || (v.len() >= 16 && prefixes.iter().any(|p| v.starts_with(p)))
+}
+
+fn redact_url(u: &str) -> String {
+    let (head, query) = match u.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (u, None),
     };
-    let _ = fs::create_dir_all(&dir);
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    dir
+    let mut out = head.to_string();
+    if let Some(i) = head.find("://") {
+        let rest = &head[i + 3..];
+        let auth = &rest[..rest.find('/').unwrap_or(rest.len())];
+        if let Some(at) = auth.rfind('@') {
+            out = format!("{}***{}", &head[..i + 3], &rest[at..]);
+        }
+    }
+    if let Some(q) = query {
+        let q: Vec<String> = q
+            .split('&')
+            .map(|p| match p.split_once('=') {
+                Some((k, v)) if secret_name(k) || secret_value(v) => format!("{k}=***"),
+                _ => p.to_string(),
+            })
+            .collect();
+        out.push('?');
+        out.push_str(&q.join("&"));
+    }
+    out
+}
+
+/// The command line as shown in `--status` and logs, with secret-looking values hidden.
+pub fn redact(cmd: &[String]) -> Vec<String> {
+    let mut hide_next = false;
+    cmd.iter()
+        .map(|a| {
+            if std::mem::take(&mut hide_next) && !a.starts_with('-') {
+                return "***".to_string();
+            }
+            if a.starts_with('-') && !a.contains('=') && secret_name(a) {
+                hide_next = true;
+                return a.clone();
+            }
+            if secret_value(a) {
+                return "***".to_string();
+            }
+            if let Some((k, v)) = a.split_once(": ") {
+                if !k.contains(' ') && (secret_name(k) || secret_value(v)) {
+                    return format!("{k}: ***"); // HTTP header
+                }
+            }
+            if let Some((k, v)) = a.split_once('=') {
+                if !k.contains(['/', '?', ' ']) && !v.is_empty() && (secret_name(k) || secret_value(v)) {
+                    return format!("{k}=***");
+                }
+            }
+            if a.contains("://") {
+                return redact_url(a);
+            }
+            a.clone()
+        })
+        .collect()
 }
 
 pub fn sock_path(key: &str) -> PathBuf {
@@ -88,7 +191,8 @@ pub fn compute_key(name: Option<&str>, cmd: &[String], key_env: &[String], key_c
         Some(n) => sanitize(n),
         None => {
             // most descriptive word of the command: basename of the last non-flag argument
-            let word = cmd.iter().rev().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("mcp");
+            let shown = redact(cmd); // the label is visible: never take it from a secret
+            let word = shown.iter().rev().find(|a| !a.starts_with('-') && !a.contains("***")).map(String::as_str).unwrap_or("mcp");
             sanitize(Path::new(word).file_name().and_then(|s| s.to_str()).unwrap_or("mcp"))
         }
     };
@@ -159,4 +263,46 @@ pub fn spawn<F: FnOnce() + Send + 'static>(f: F) {
         .stack_size(256 * 1024)
         .spawn(f)
         .expect("spawn thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_dir_rejects_links_owners_and_modes() {
+        let base = std::env::temp_dir().join(format!("mcp-share-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let me = unsafe { libc::getuid() };
+        let d = base.join("d");
+        assert_eq!(private_dir(&d, me), Ok(()));
+        assert_eq!(private_dir(&d, me), Ok(()), "an existing good directory is accepted");
+        assert!(private_dir(&d, me + 1).unwrap_err().contains("another user"));
+        std::os::unix::fs::symlink(&d, base.join("link")).unwrap();
+        assert!(private_dir(&base.join("link"), me).unwrap_err().contains("real directory"));
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(&d, me).unwrap_err().contains("755"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn secrets_are_redacted() {
+        let cmd: Vec<String> = [
+            "node", "server.js", "--api-key", "abc123", "--token=xyz", "API_KEY=zzz", "-H", "Authorization: Bearer t0k",
+            "https://user:pw@host/x?access_token=q&page=2", "ghp_0123456789abcdefghij", "--port", "8080", "MODE=fast",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            redact(&cmd),
+            [
+                "node", "server.js", "--api-key", "***", "--token=***", "API_KEY=***", "-H", "Authorization: ***",
+                "https://***@host/x?access_token=***&page=2", "***", "--port", "8080", "MODE=fast",
+            ]
+        );
+        let key = compute_key(None, &["srv".into(), "--password".into(), "hunter2".into()], &[], false);
+        assert!(key.starts_with("srv-"), "{key}");
+    }
 }

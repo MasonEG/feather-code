@@ -1,11 +1,10 @@
 //! `readPdfRange` and the remote-PDF cache of server-pdf. Remote fetching is
-//! done by spawning `curl` (HTTP/1.1, redirects followed, like Node's fetch).
+//! done by `net::http_get`.
 
 use crate::json::js_num;
 use crate::util::*;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +13,8 @@ pub const CACHE_INACTIVITY: Duration = Duration::from_millis(10_000);
 pub const CACHE_MAX_LIFETIME: Duration = Duration::from_millis(60_000);
 pub const CACHE_MAX_PDF_SIZE: usize = 50 * 1024 * 1024;
 pub const CACHE_MAX_TOTAL: usize = 256 * 1024 * 1024;
+
+pub use crate::net::http_get;
 
 pub struct HttpResp {
     pub status: u16,
@@ -35,74 +36,6 @@ impl HttpResp {
             Some(vals.join(", "))
         }
     }
-}
-
-static HDR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// GET `url` (optionally with a Range header). Errors mirror Node's
-/// `TypeError: fetch failed`.
-pub fn http_get(url: &str, range: Option<String>) -> Result<HttpResp, String> {
-    let seq = HDR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let hdr_path = std::env::temp_dir().join(format!("pdf-mcp-{}-{}.hdr", std::process::id(), seq));
-    let mut cmd = Command::new("curl");
-    cmd.arg("-sS")
-        .arg("-L")
-        .arg("--max-redirs")
-        .arg("20")
-        .arg("--proto")
-        .arg("=http,https")
-        .arg("--proto-redir")
-        .arg("=http,https")
-        .arg("--http1.1")
-        .arg("--compressed")
-        .arg("-A")
-        .arg("node")
-        .arg("-H")
-        .arg("Accept: */*")
-        .arg("-H")
-        .arg("Accept-Language: *")
-        .arg("-H")
-        .arg("Sec-Fetch-Mode: cors")
-        .arg("-D")
-        .arg(&hdr_path)
-        .arg("-o")
-        .arg("-");
-    if let Some(r) = range {
-        cmd.arg("-H").arg(format!("Range: {}", r));
-    }
-    cmd.arg("--").arg(url);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|_| "fetch failed".to_string())?;
-    let mut body = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_end(&mut body);
-    }
-    let status = child.wait().map_err(|_| "fetch failed".to_string())?;
-    let hdr = std::fs::read(&hdr_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&hdr_path);
-    if !status.success() {
-        return Err("fetch failed".into());
-    }
-    let text = String::from_utf8_lossy(&hdr);
-    // last header block
-    let mut last: Option<&str> = None;
-    for block in text.split("\r\n\r\n") {
-        let b = block.trim_start_matches("\r\n");
-        if b.starts_with("HTTP/") {
-            last = Some(b);
-        }
-    }
-    let block = last.ok_or_else(|| "fetch failed".to_string())?;
-    let mut lines = block.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let mut parts = status_line.splitn(3, ' ');
-    let _ver = parts.next();
-    let code: u16 = parts.next().and_then(|c| c.parse().ok()).ok_or_else(|| "fetch failed".to_string())?;
-    let reason = parts.next().unwrap_or("").to_string();
-    let headers = lines
-        .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())))
-        .collect();
-    Ok(HttpResp { status: code, status_text: reason, headers, body })
 }
 
 struct Entry {
@@ -156,6 +89,26 @@ fn slice_to_chunk(full: &[u8], offset: f64, count: f64) -> (Vec<u8>, f64) {
     (full[s..e].to_vec(), total)
 }
 
+/// Open the real file behind `resolved` if it is inside what may be read.
+fn open_allowed(resolved: &str, shown: &str, syscall: &str) -> Result<std::fs::File, String> {
+    let target = crate::paths::read_target(&crate::server::st(), resolved)
+        .ok_or_else(|| format!("Local file not in allowed list: {}", resolved))?;
+    crate::paths::open_real(&target).map_err(|e| node_err(&e, syscall, Some(shown)))
+}
+
+/// A local file for an image annotation.
+pub fn read_local_image(resolved: &str) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    open_allowed(resolved, resolved, "open")?
+        .take(CACHE_MAX_PDF_SIZE as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| node_err(&e, "read", None))?;
+    if data.len() > CACHE_MAX_PDF_SIZE {
+        return Err(format!("Image too large: {} exceeds {} byte limit", resolved, CACHE_MAX_PDF_SIZE));
+    }
+    Ok(data)
+}
+
 /// `readPdfRange(url, offset, byteCount)` -> (data, totalBytes).
 pub fn read_pdf_range(url: &str, offset: f64, byte_count: f64) -> Result<(Vec<u8>, f64), String> {
     let normalized = normalize_if_arxiv(url);
@@ -163,7 +116,8 @@ pub fn read_pdf_range(url: &str, offset: f64, byte_count: f64) -> Result<(Vec<u8
     if is_file_url(&normalized) || is_local_path(&normalized) {
         let file_path =
             if is_file_url(&normalized) { file_url_to_path(&normalized)? } else { decode_uri_component(&normalized)? };
-        let md = std::fs::metadata(&file_path).map_err(|e| node_err(&e, "stat", Some(&file_path)))?;
+        let f = open_allowed(&path_resolve(&file_path), &file_path, "stat")?;
+        let md = f.metadata().map_err(|e| node_err(&e, "stat", Some(&file_path)))?;
         let total = md.len() as f64;
         let start = offset.min(total);
         let end = (start + clamped).min(total);
@@ -178,7 +132,6 @@ pub fn read_pdf_range(url: &str, offset: f64, byte_count: f64) -> Result<(Vec<u8
             ));
         }
         let len = (end - start).max(0.0) as usize;
-        let f = std::fs::File::open(&file_path).map_err(|e| node_err(&e, "open", Some(&file_path)))?;
         let mut buf = vec![0u8; len];
         let mut got = 0;
         // Node issues a single read(); regular files return everything.
@@ -260,7 +213,13 @@ impl crate::pdf::ReadAt for RangeSource {
     }
     fn read(&mut self, off: u64, len: usize) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(len);
+        // a server may split a range, but not dribble it out a byte at a time
+        let mut replies = 0;
         while out.len() < len {
+            replies += 1;
+            if replies > 8 {
+                return Err(format!("short ranges at {} for {}", off, self.url));
+            }
             let want = (len - out.len()).min(MAX_CHUNK_BYTES as usize);
             let (data, _) = read_pdf_range(&self.url, (off + out.len() as u64) as f64, want as f64)?;
             if data.is_empty() {

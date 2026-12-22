@@ -983,6 +983,7 @@ impl Desktop {
         }
 
         let data = SubagentsViewData {
+            context: self.tabs[self.active].id.to_string(),
             usage_summary,
             slot_usage,
             items,

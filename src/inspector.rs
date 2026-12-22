@@ -25,9 +25,11 @@ use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    io::Read,
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 pub const MIN_INSPECTOR_WIDTH: i32 = 220;
@@ -37,6 +39,12 @@ const RESIZE_HANDLE_W: i32 = 5;
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 const MAX_UNTRACKED_BYTES: usize = 64 * 1024;
 const MAX_UNTRACKED_LINES: usize = 400;
+/// Changed files listed per repository or worktree; the rest are only counted.
+const MAX_CHANGE_ENTRIES: usize = 500;
+/// Diff text loaded up front per snapshot; later entries load theirs when selected.
+const MAX_TOTAL_DIFF_BYTES: usize = 2 * 1024 * 1024;
+const MAX_COMMIT_DIFF_BYTES: usize = 512 * 1024;
+const DIFF_NOT_LOADED: &str = "(diff not loaded yet: select the file to load it)\n";
 
 // ---------------------------------------------------------------------------
 // Decoupled View-Model & Command Types
@@ -198,6 +206,8 @@ pub struct SubagentListItem {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SubagentsViewData {
+    /// Identifies the tab, so drafts typed for one tab's subagent stay with it.
+    pub context: String,
     pub usage_summary: String,
     pub slot_usage: Vec<(String, usize, usize)>,
     pub items: Vec<SubagentListItem>,
@@ -551,22 +561,99 @@ fn cap_text(mut s: String, max_bytes: usize) -> String {
     s
 }
 
-fn preview_untracked_file(abs_path: &Path, rel_path: &str) -> String {
-    let Ok(bytes) = std::fs::read(abs_path) else {
-        return format!("(untracked file: {rel_path})\n");
+/// A `git` command for `root` that treats every path literally (so `[id].js` is one
+/// file, not a pattern) and never waits for a prompt. `read_only` background calls
+/// also skip optional index locks so they cannot block the user's or agent's git.
+fn git_command(root: &Path, read_only: bool) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("--literal-pathspecs");
+    if read_only {
+        cmd.arg("--no-optional-locks");
+    }
+    cmd.arg("-C")
+        .arg(root)
+        .args(["-c", "core.quotePath=false"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// Run `cmd` keeping at most `max` bytes of stdout; a child that writes more is killed.
+/// Returns the output, its exit code (`None` when cut off) and whether it was cut off.
+fn bounded_stdout(mut cmd: Command, max: usize) -> std::io::Result<(Vec<u8>, Option<i32>, bool)> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut out = Vec::new();
+    let read = match child.stdout.take() {
+        Some(pipe) => pipe.take(max as u64 + 1).read_to_end(&mut out),
+        None => Ok(0),
     };
+    let cut = out.len() > max;
+    if cut || read.is_err() {
+        out.truncate(max);
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    read?;
+    Ok((out, if cut { None } else { status.code() }, cut))
+}
+
+fn lossy_capped(bytes: Vec<u8>, cut: bool, note: &str) -> String {
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if cut {
+        text.push_str(note);
+    }
+    text
+}
+
+/// `git show --stat --patch`, cut off at a fixed size. `hash` must already be validated.
+pub(crate) fn show_commit_capped(root: &Path, hash: &str) -> Result<String, String> {
+    let mut cmd = git_command(root, true);
+    cmd.args(["show", "--stat", "--patch", hash]);
+    let (bytes, code, cut) = bounded_stdout(cmd, MAX_COMMIT_DIFF_BYTES)
+        .map_err(|e| format!("Failed to run git show: {e}"))?;
+    if !cut && code != Some(0) {
+        return Err(format!("git show failed for {hash}"));
+    }
+    Ok(lossy_capped(
+        bytes,
+        cut,
+        "\n\n… (commit too large: the rest is not shown; use `git show` in a terminal) …\n",
+    ))
+}
+
+fn preview_untracked_file(abs_path: &Path, rel_path: &str) -> String {
+    let fallback = || format!("(untracked file: {rel_path})\n");
+    let Ok(meta) = std::fs::symlink_metadata(abs_path) else {
+        return fallback();
+    };
+    // Never follow links or open devices: `/dev/zero` behind a link has no end.
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(abs_path).unwrap_or_default();
+        return format!("(untracked link: {rel_path} -> {})\n", target.display());
+    }
+    if !meta.is_file() {
+        return format!("(untracked, not a regular file: {rel_path})\n");
+    }
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(abs_path).and_then(|f| {
+        f.take(MAX_UNTRACKED_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+    });
+    if read.is_err() {
+        return fallback();
+    }
     if bytes.is_empty() {
         return format!("--- /dev/null\n+++ b/{rel_path}\n(empty file)\n");
     }
     if bytes.iter().take(8192).any(|&b| b == 0) {
-        return format!("(binary untracked file: {rel_path}, {} bytes)\n", bytes.len());
+        return format!(
+            "(binary untracked file: {rel_path}, {} bytes)\n",
+            meta.len()
+        );
     }
-    let capped = if bytes.len() > MAX_UNTRACKED_BYTES {
-        &bytes[..MAX_UNTRACKED_BYTES]
-    } else {
-        &bytes[..]
-    };
-    let text = String::from_utf8_lossy(capped);
+    let truncated = bytes.len() > MAX_UNTRACKED_BYTES;
+    bytes.truncate(MAX_UNTRACKED_BYTES);
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().take(MAX_UNTRACKED_LINES).collect();
     let total_lines = text.lines().count();
     let mut out = format!(
@@ -578,33 +665,25 @@ fn preview_untracked_file(abs_path: &Path, rel_path: &str) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    if bytes.len() > MAX_UNTRACKED_BYTES || total_lines > MAX_UNTRACKED_LINES {
+    if truncated || total_lines > MAX_UNTRACKED_LINES {
         out.push_str("… (untracked preview truncated) …\n");
     }
     out
 }
 
 fn git_has_head(root: &Path) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+    git_command(root, true)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .is_ok_and(|o| o.status.success())
 }
 
 fn run_git_diff(root: &Path, args: &[&str], rel_path: &str) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["-c", "core.quotePath=false"])
-        .args(args)
-        .arg("--")
-        .arg(rel_path)
-        .output();
-    match out {
-        Ok(o) if o.status.success() || o.status.code() == Some(1) => {
-            String::from_utf8_lossy(&o.stdout).into_owned()
+    let mut cmd = git_command(root, true);
+    cmd.args(args).arg("--").arg(rel_path);
+    match bounded_stdout(cmd, MAX_DIFF_BYTES) {
+        Ok((bytes, code, cut)) if cut || matches!(code, Some(0 | 1)) => {
+            lossy_capped(bytes, cut, "\n\n… (diff truncated) …\n")
         }
         _ => String::new(),
     }
@@ -619,12 +698,83 @@ fn git_ref_exists(root: &Path, rev: &str) -> bool {
     {
         return false;
     }
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+    git_command(root, true)
         .args(["rev-parse", "--verify", trimmed])
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// The diff preview of one changed file. `base` must be a verified ref.
+fn load_entry_diff(
+    root: &Path,
+    base: Option<&str>,
+    has_head: bool,
+    rel_path: &str,
+    status_code: &str,
+    is_untracked: bool,
+) -> String {
+    let abs_path = root.join(rel_path);
+    if is_untracked {
+        return preview_untracked_file(&abs_path, rel_path);
+    }
+    let diff = if let Some(base) = base {
+        run_git_diff(root, &["diff", "--binary", base], rel_path)
+    } else if has_head {
+        let d = run_git_diff(root, &["diff", "--binary", "HEAD"], rel_path);
+        if d.trim().is_empty() {
+            run_git_diff(root, &["diff", "--binary", "--cached"], rel_path)
+        } else {
+            d
+        }
+    } else {
+        let mut combined = run_git_diff(root, &["diff", "--binary", "--cached"], rel_path);
+        let unstaged = run_git_diff(root, &["diff", "--binary"], rel_path);
+        if !unstaged.trim().is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&unstaged);
+        }
+        if combined.trim().is_empty() {
+            return preview_untracked_file(&abs_path, rel_path);
+        }
+        combined
+    };
+    if diff.trim().is_empty() {
+        let against = if base.is_some() { "base" } else { "HEAD" };
+        format!(
+            "({} — no textual diff against {against}: {rel_path})\n",
+            status_code.trim()
+        )
+    } else {
+        cap_text(diff, MAX_DIFF_BYTES)
+    }
+}
+
+/// An entry's diff, loading it now if the collector's budget skipped it.
+fn entry_diff_text(snap: &ChangesSnapshot, entry: &ChangeEntry) -> String {
+    if entry.diff_text != DIFF_NOT_LOADED {
+        return entry.diff_text.clone();
+    }
+    let base = worktree_of(&snap.worktrees, entry)
+        .and_then(|w| w.base_oid.as_deref())
+        .map(str::trim)
+        .filter(|b| git_ref_exists(&entry.root, b));
+    load_entry_diff(
+        &entry.root,
+        base,
+        base.is_none() && git_has_head(&entry.root),
+        &entry.rel_path,
+        &entry.status_code,
+        entry.is_untracked,
+    )
+}
+
+fn worktree_of<'a>(worktrees: &'a [WorktreeInfo], entry: &ChangeEntry) -> Option<&'a WorktreeInfo> {
+    entry.worktree_label.as_ref()?;
+    worktrees
+        .iter()
+        .find(|w| Path::new(&w.worktree_path) == entry.root)
 }
 
 fn parse_diff_name_status_z(bytes: &[u8]) -> Vec<(String, String)> {
@@ -654,6 +804,7 @@ fn parse_diff_name_status_z(bytes: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+/// Returns how many changed files were left out of `entries_out`.
 fn collect_root_changes(
     root: &Path,
     wt_label: Option<&str>,
@@ -661,17 +812,10 @@ fn collect_root_changes(
     attribution: &AgentAttribution,
     entries_out: &mut Vec<ChangeEntry>,
     full_diff_out: &mut String,
-) -> Result<(), String> {
-    let status_out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "status",
-            "--porcelain=v1",
-            "-uall",
-        ])
+    diff_budget: &mut usize,
+) -> Result<usize, String> {
+    let status_out = git_command(root, true)
+        .args(["status", "--porcelain=v1", "-uall"])
         .output()
         .map_err(|e| format!("Failed to run git status: {e}"))?;
     if !status_out.status.success() {
@@ -683,130 +827,74 @@ fn collect_root_changes(
         });
     }
 
-    let parsed_porcelain = parse_git_status_porcelain(&String::from_utf8_lossy(&status_out.stdout));
+    let mut parsed = parse_git_status_porcelain(&String::from_utf8_lossy(&status_out.stdout));
+    let mut base = base_oid.map(str::trim).filter(|s| git_ref_exists(root, s));
 
-    if let Some(base) = base_oid.map(str::trim).filter(|s| git_ref_exists(root, s)) {
-        let status_map: HashMap<String, String> = parsed_porcelain
-            .iter()
-            .filter(|p| !p.is_untracked)
-            .map(|p| (p.rel_path.clone(), p.status_code.clone()))
-            .collect();
-
-        let ns_out = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["-c", "core.quotePath=false", "diff", "--name-status", "-z", base])
+    // Against a base, committed changes count too, so the file list comes from `git diff`.
+    if let Some(rev) = base {
+        let ns_out = git_command(root, true)
+            .args(["diff", "--name-status", "-z", rev])
             .output()
             .map_err(|e| format!("Failed to run git diff --name-status: {e}"))?;
-
         if ns_out.status.success() {
-            for (raw_status, rel_path) in parse_diff_name_status_z(&ns_out.stdout) {
-                let abs_path = root.join(&rel_path);
-                let status_code = status_map.get(&rel_path).cloned().unwrap_or_else(|| {
-                    let ch = raw_status.chars().next().unwrap_or('M');
-                    format!("{ch} ")
-                });
-                let d = run_git_diff(root, &["diff", "--binary", base], &rel_path);
-                let diff_text = if d.trim().is_empty() {
-                    format!(
-                        "({} — no textual diff against base: {})\n",
-                        status_code.trim(),
-                        rel_path
-                    )
-                } else {
-                    cap_text(d, MAX_DIFF_BYTES)
-                };
-                let attr = attribution.attribute(&abs_path, wt_label);
-                if !full_diff_out.is_empty() && !full_diff_out.ends_with('\n') {
-                    full_diff_out.push('\n');
-                }
-                if let Some(lbl) = wt_label {
-                    full_diff_out.push_str(&format!("=== [{lbl}] {rel_path} ===\n"));
-                }
-                full_diff_out.push_str(&diff_text);
-
-                entries_out.push(ChangeEntry {
-                    status_code,
-                    rel_path,
-                    abs_path,
-                    root: root.to_path_buf(),
-                    worktree_label: wt_label.map(String::from),
-                    attribution: attr,
-                    diff_text,
-                    is_untracked: false,
-                });
-            }
-
-            for item in parsed_porcelain.into_iter().filter(|p| p.is_untracked) {
-                let abs_path = root.join(&item.rel_path);
-                let diff_text = preview_untracked_file(&abs_path, &item.rel_path);
-                let attr = attribution.attribute(&abs_path, wt_label);
-                if !full_diff_out.is_empty() && !full_diff_out.ends_with('\n') {
-                    full_diff_out.push('\n');
-                }
-                if let Some(lbl) = wt_label {
-                    full_diff_out.push_str(&format!("=== [{lbl}] {} ===\n", item.rel_path));
-                }
-                full_diff_out.push_str(&diff_text);
-
-                entries_out.push(ChangeEntry {
-                    status_code: item.status_code,
-                    rel_path: item.rel_path,
-                    abs_path,
-                    root: root.to_path_buf(),
-                    worktree_label: wt_label.map(String::from),
-                    attribution: attr,
-                    diff_text,
-                    is_untracked: true,
-                });
-            }
-            return Ok(());
+            let status_map: HashMap<String, String> = parsed
+                .iter()
+                .filter(|p| !p.is_untracked)
+                .map(|p| (p.rel_path.clone(), p.status_code.clone()))
+                .collect();
+            let untracked: Vec<ParsedStatusLine> =
+                parsed.drain(..).filter(|p| p.is_untracked).collect();
+            parsed = parse_diff_name_status_z(&ns_out.stdout)
+                .into_iter()
+                .map(|(raw_status, rel_path)| {
+                    let status_code = status_map.get(&rel_path).cloned().unwrap_or_else(|| {
+                        format!("{} ", raw_status.chars().next().unwrap_or('M'))
+                    });
+                    ParsedStatusLine {
+                        status_code,
+                        rel_path,
+                        old_path: None,
+                        is_untracked: false,
+                    }
+                })
+                .chain(untracked)
+                .collect();
+        } else {
+            base = None;
         }
     }
 
-    let has_head = git_has_head(root);
-    for item in parsed_porcelain {
+    let omitted = parsed.len().saturating_sub(MAX_CHANGE_ENTRIES);
+    parsed.truncate(MAX_CHANGE_ENTRIES);
+
+    let has_head = base.is_none() && git_has_head(root);
+    for item in parsed {
         let abs_path = root.join(&item.rel_path);
-        let diff_text = if item.is_untracked {
-            preview_untracked_file(&abs_path, &item.rel_path)
-        } else if has_head {
-            let mut d = run_git_diff(root, &["diff", "--binary", "HEAD"], &item.rel_path);
-            if d.trim().is_empty() {
-                d = run_git_diff(root, &["diff", "--binary", "--cached"], &item.rel_path);
-            }
-            if d.trim().is_empty() {
-                format!(
-                    "({} — no textual diff against HEAD: {})\n",
-                    item.status_code.trim(),
-                    item.rel_path
-                )
-            } else {
-                cap_text(d, MAX_DIFF_BYTES)
-            }
+        let diff_text = if *diff_budget == 0 {
+            DIFF_NOT_LOADED.to_string()
         } else {
-            let mut combined = run_git_diff(root, &["diff", "--binary", "--cached"], &item.rel_path);
-            let unstaged = run_git_diff(root, &["diff", "--binary"], &item.rel_path);
-            if !unstaged.trim().is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&unstaged);
-            }
-            if combined.trim().is_empty() {
-                preview_untracked_file(&abs_path, &item.rel_path)
-            } else {
-                cap_text(combined, MAX_DIFF_BYTES)
-            }
+            let text = load_entry_diff(
+                root,
+                base,
+                has_head,
+                &item.rel_path,
+                &item.status_code,
+                item.is_untracked,
+            );
+            *diff_budget = diff_budget.saturating_sub(text.len());
+            text
         };
 
         let attr = attribution.attribute(&abs_path, wt_label);
-        if !full_diff_out.is_empty() && !full_diff_out.ends_with('\n') {
-            full_diff_out.push('\n');
+        if diff_text != DIFF_NOT_LOADED {
+            if !full_diff_out.is_empty() && !full_diff_out.ends_with('\n') {
+                full_diff_out.push('\n');
+            }
+            if let Some(lbl) = wt_label {
+                full_diff_out.push_str(&format!("=== [{lbl}] {} ===\n", item.rel_path));
+            }
+            full_diff_out.push_str(&diff_text);
         }
-        if let Some(lbl) = wt_label {
-            full_diff_out.push_str(&format!("=== [{lbl}] {} ===\n", item.rel_path));
-        }
-        full_diff_out.push_str(&diff_text);
 
         entries_out.push(ChangeEntry {
             status_code: item.status_code,
@@ -819,7 +907,7 @@ fn collect_root_changes(
             is_untracked: item.is_untracked,
         });
     }
-    Ok(())
+    Ok(omitted)
 }
 
 /// Collect git status + per-file/full diffs for `cwd` and any isolated worktrees.
@@ -859,8 +947,8 @@ pub fn collect_changes_snapshot_with_base(
     let mut main_error: Option<String> = None;
     let mut main_repo_root: Option<PathBuf> = None;
 
-    let top_out = Command::new("git")
-        .args(["-C", trimmed_cwd, "rev-parse", "--show-toplevel"])
+    let top_out = git_command(Path::new(trimmed_cwd), true)
+        .args(["rev-parse", "--show-toplevel"])
         .output();
     match top_out {
         Ok(o) if o.status.success() => {
@@ -907,18 +995,22 @@ pub fn collect_changes_snapshot_with_base(
     let mut entries = Vec::new();
     let mut full_diff = String::new();
     let mut worktree_infos = Vec::new();
+    let mut diff_budget = MAX_TOTAL_DIFF_BYTES;
+    let mut hidden = 0usize;
 
     if let Some(ref root) = main_repo_root {
-        if let Err(err) = collect_root_changes(
+        match collect_root_changes(
             root,
             None,
             None,
             attribution,
             &mut entries,
             &mut full_diff,
+            &mut diff_budget,
         ) {
-            if main_error.is_none() {
-                main_error = Some(err);
+            Ok(omitted) => hidden += omitted,
+            Err(err) => {
+                main_error.get_or_insert(err);
             }
         }
     }
@@ -930,19 +1022,23 @@ pub fn collect_changes_snapshot_with_base(
 
     for (id, label, wt_root, base_oid) in wt_targets {
         let before = entries.len();
-        if let Err(err) = collect_root_changes(
+        let omitted = match collect_root_changes(
             &wt_root,
             Some(label.as_str()),
             base_oid.as_deref(),
             attribution,
             &mut entries,
             &mut full_diff,
+            &mut diff_budget,
         ) {
-            if main_error.is_none() {
-                main_error = Some(err);
+            Ok(omitted) => omitted,
+            Err(err) => {
+                main_error.get_or_insert(err);
+                0
             }
-        }
-        let changed_count = entries.len().saturating_sub(before);
+        };
+        hidden += omitted;
+        let changed_count = entries.len().saturating_sub(before) + omitted;
         worktree_infos.push(WorktreeInfo {
             id,
             label,
@@ -953,7 +1049,14 @@ pub fn collect_changes_snapshot_with_base(
         });
     }
 
-    let refreshed_label = if entries.is_empty() {
+    let mut full_diff = cap_text(full_diff, MAX_DIFF_BYTES * 2);
+    if hidden > 0 {
+        full_diff.insert_str(0, &format!("… {hidden} more changed files not shown …\n"));
+    }
+
+    let refreshed_label = if hidden > 0 {
+        format!("{} changed files shown, {hidden} more not shown", entries.len())
+    } else if entries.is_empty() {
         "Clean".to_string()
     } else if entries.len() == 1 {
         "1 changed file".to_string()
@@ -965,7 +1068,7 @@ pub fn collect_changes_snapshot_with_base(
     ChangesSnapshot {
         cwd: trimmed_cwd.to_string(),
         entries,
-        full_diff: cap_text(full_diff, MAX_DIFF_BYTES * 2),
+        full_diff,
         error: if no_entries { main_error } else { None },
         refreshed_label,
         worktrees: worktree_infos,
@@ -1039,10 +1142,60 @@ pub fn validate_path_inside_root(root: &Path, rel_path: &str) -> Result<(PathBuf
     Ok((canon_root, candidate))
 }
 
+/// Status codes git uses for unmerged (conflicted) paths.
+fn is_unmerged(status_code: &str) -> bool {
+    matches!(
+        status_code,
+        "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU"
+    )
+}
+
+fn conflict_message(rel_path: &str) -> String {
+    format!("{rel_path} has a merge conflict. Resolve it first, then try again.")
+}
+
+fn has_unmerged_stages(root: &Path, rel_path: &str) -> bool {
+    git_command(root, true)
+        .args(["ls-files", "-u", "--"])
+        .arg(rel_path)
+        .output()
+        .is_ok_and(|o| !o.stdout.is_empty())
+}
+
+/// The path a staged rename moved `rel_path` from.
+fn staged_rename_source(root: &Path, rel_path: &str) -> Option<String> {
+    let out = git_command(root, true)
+        .args(["diff", "--cached", "--name-status", "-z", "-M"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let mut tokens = out.stdout.split(|&b| b == 0);
+    while let Some(status) = tokens.next() {
+        let first = tokens.next()?;
+        if matches!(status.first(), Some(b'R' | b'C')) {
+            let second = tokens.next()?;
+            if status.first() == Some(&b'R') && second == rel_path.as_bytes() {
+                return String::from_utf8(first.to_vec()).ok();
+            }
+        }
+    }
+    None
+}
+
+fn run_git_write(root: &Path, args: &[&str], what: &str) -> Result<(), String> {
+    let out = git_command(root, false)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed to run git {what}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("git {what} failed: {stderr}"));
+    }
+    Ok(())
+}
+
 fn git_file_in_head(root: &Path, rel_path: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+    git_command(root, true)
         .args(["cat-file", "-e"])
         .arg(format!("HEAD:{rel_path}"))
         .output()
@@ -1051,8 +1204,10 @@ fn git_file_in_head(root: &Path, rel_path: &str) -> bool {
 
 /// Safely revert a changed file inside `root`.
 /// - Validates path containment inside `root`.
+/// - Conflicted (unmerged) paths are refused.
 /// - Untracked (`??`): moves to Trash via `sys::trash`.
-/// - Staged-new (`A ` / `AM` / etc., or renamed target not in `HEAD`): unstages (`git reset HEAD`
+/// - Staged rename: restores the old path, unstages the new one and moves it to Trash.
+/// - Staged-new (`A ` / `AM` / etc., or copy target not in `HEAD`): unstages (`git reset HEAD`
 ///   or `git rm --cached -f` when no `HEAD` exists) and moves to Trash via `sys::trash`.
 /// - Tracked in `HEAD` (`M`, `D`, `MM`, etc.): restores index & worktree via `git checkout HEAD --`.
 pub fn revert_changed_file(
@@ -1070,28 +1225,43 @@ pub fn revert_changed_file(
         return Ok(());
     }
 
-    let is_new_staged = status_code.starts_with('A')
-        || ((status_code.starts_with('R') || status_code.starts_with('C'))
-            && !git_file_in_head(&canon_root, rel_path));
+    if is_unmerged(status_code) || has_unmerged_stages(&canon_root, rel_path) {
+        return Err(conflict_message(rel_path));
+    }
+
+    let has_head = git_has_head(&canon_root);
+    let old_path = if status_code.starts_with('R') && has_head {
+        staged_rename_source(&canon_root, rel_path)
+    } else {
+        None
+    };
+    if let Some(old) = &old_path {
+        let (_, old_abs) = validate_path_inside_root(&canon_root, old)?;
+        // A case-only rename finds itself at the old name; that is not another file.
+        let case_only =
+            cfg!(any(windows, target_os = "macos")) && old.eq_ignore_ascii_case(rel_path);
+        if !case_only && std::fs::symlink_metadata(&old_abs).is_ok() {
+            return Err(format!(
+                "Cannot restore {old}: another file is there now. Move it away first."
+            ));
+        }
+    }
+
+    let in_head = has_head && git_file_in_head(&canon_root, rel_path);
+    let is_new_staged = old_path.is_some()
+        || status_code.starts_with('A')
+        || status_code == " A"
+        || ((status_code.starts_with('R') || status_code.starts_with('C')) && !in_head);
 
     if is_new_staged {
-        let out = if git_has_head(&canon_root) {
-            Command::new("git")
-                .arg("-C")
-                .arg(&canon_root)
-                .args(["reset", "HEAD", "--", rel_path])
-                .output()
+        if has_head {
+            run_git_write(&canon_root, &["reset", "-q", "HEAD", "--", rel_path], "unstage")?;
         } else {
-            Command::new("git")
-                .arg("-C")
-                .arg(&canon_root)
-                .args(["rm", "--cached", "-f", "--", rel_path])
-                .output()
+            run_git_write(&canon_root, &["rm", "--cached", "-f", "--", rel_path], "unstage")?;
         }
-        .map_err(|e| format!("Failed to unstage {rel_path}: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("git unstage failed for {rel_path}: {stderr}"));
+        if let Some(old) = &old_path {
+            // Resets the index and the file for the old path together.
+            run_git_write(&canon_root, &["checkout", "HEAD", "--", old], "restore")?;
         }
         if std::fs::symlink_metadata(&abs_path).is_ok() {
             sys::trash(&[abs_path])?;
@@ -1099,30 +1269,160 @@ pub fn revert_changed_file(
         return Ok(());
     }
 
-    let out = if git_has_head(&canon_root) {
-        Command::new("git")
-            .arg("-C")
-            .arg(&canon_root)
-            .args(["checkout", "HEAD", "--", rel_path])
-            .output()
+    if has_head {
+        run_git_write(&canon_root, &["checkout", "HEAD", "--", rel_path], "checkout")
     } else {
-        Command::new("git")
-            .arg("-C")
-            .arg(&canon_root)
-            .args(["checkout", "--", rel_path])
-            .output()
+        run_git_write(&canon_root, &["checkout", "--", rel_path], "checkout")
     }
-    .map_err(|e| format!("Failed to run git checkout: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("git checkout failed for {rel_path}: {stderr}"));
+}
+
+/// Revert is meaningless against a worktree with a base: its changes may be committed.
+fn revert_allowed(worktrees: &[WorktreeInfo], entry: &ChangeEntry) -> bool {
+    entry.worktree_label.is_none()
+        || worktree_of(worktrees, entry).is_some_and(|w| w.base_oid.is_none())
+}
+
+fn revert_prompt(entry: &ChangeEntry) -> String {
+    let question = if entry.is_untracked {
+        "Move untracked file to Trash?"
+    } else if entry.status_code.starts_with('A') {
+        "Unstage and move newly added file to Trash?"
+    } else if entry.status_code.starts_with('R') {
+        "Undo this rename? The old file is restored and the new one goes to Trash."
+    } else {
+        "Revert uncommitted changes to this file?"
+    };
+    format!(
+        "{question}\n\n{}\nin {}",
+        entry.rel_path,
+        entry.root.display()
+    )
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StageAction {
+    Stage,
+    StageRest,
+    Unstage,
+    Conflicted,
+}
+
+fn stage_action(status_code: &str) -> StageAction {
+    if is_unmerged(status_code) {
+        StageAction::Conflicted
+    } else if !is_entry_staged(status_code) {
+        StageAction::Stage
+    } else if status_code.as_bytes().get(1).is_some_and(|&y| y != b' ') {
+        StageAction::StageRest
+    } else {
+        StageAction::Unstage
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Formatting Helpers
 // ---------------------------------------------------------------------------
+
+/// FLTK replaces a menu item whose text is added again, which would shift every later
+/// index onto the wrong value, so make each label unique. Compares what FLTK compares.
+fn unique_labels(items: &[(String, String)]) -> Vec<String> {
+    let menu_key = |label: &str| escape_menu_label(label).replace('&', "");
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .map(|(value, label)| {
+            let mut unique = label.clone();
+            if seen.contains(&menu_key(&unique)) {
+                unique = format!("{label} · {value}");
+            }
+            let mut n = 2;
+            while seen.contains(&menu_key(&unique)) {
+                unique = format!("{label} · {value} ({n})");
+                n += 1;
+            }
+            seen.insert(menu_key(&unique));
+            unique
+        })
+        .collect()
+}
+
+/// Unsent text per owner (a repository, or a subagent) behind one shared input box.
+struct Drafts<K> {
+    key: Option<K>,
+    saved: HashMap<K, String>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash> Drafts<K> {
+    fn new() -> Self {
+        Self {
+            key: None,
+            saved: HashMap::new(),
+        }
+    }
+
+    /// Point the input at `key`. If the owner changes, keeps `current` for the old one
+    /// and returns the text the input should now show.
+    fn switch(&mut self, key: Option<K>, current: &str) -> Option<String> {
+        if self.key == key {
+            return None;
+        }
+        if let Some(old) = self.key.take() {
+            if !current.is_empty() {
+                self.saved.insert(old, current.to_string());
+            }
+        }
+        let next = key.as_ref().and_then(|k| self.saved.remove(k));
+        self.key = key;
+        Some(next.unwrap_or_default())
+    }
+}
+
+/// `(context, is_native, id)`: subagent ids repeat between tabs.
+type SubagentDraftKey = (String, bool, String);
+
+fn swap_input_draft<K: Clone + Eq + std::hash::Hash>(
+    drafts: &mut Drafts<K>,
+    key: Option<K>,
+    input: &mut Input,
+) {
+    if let Some(text) = drafts.switch(key, &input.value()) {
+        input.set_value(&text);
+        input.redraw();
+    }
+}
+
+fn permission_row(p: &PendingPermissionItem) -> String {
+    let mut lines = p.summary.trim().lines();
+    let first = lines.next().unwrap_or_default();
+    let mut short: String = first.chars().take(120).collect();
+    if short.len() < first.len() || lines.next().is_some() {
+        short.push('…');
+    }
+    format!("[{}] {} — {short}", p.source_label, p.tool_name)
+}
+
+fn permission_detail(p: &PendingPermissionItem) -> String {
+    format!(
+        "[{}] {}\n{}",
+        p.source_label,
+        p.tool_name,
+        p.summary.replace('\0', "?")
+    )
+}
+
+/// Which request to select after the list changes. Selection never jumps to a
+/// different request on its own: a click already on its way would answer it.
+fn next_permission_selection(
+    selected: Option<&PendingPermissionItem>,
+    was_empty: bool,
+    just_emptied: bool,
+    items: &[PendingPermissionItem],
+) -> Option<usize> {
+    match selected {
+        Some(sel) => items.iter().position(|p| p == sel),
+        None => (was_empty && !just_emptied && !items.is_empty()).then_some(0),
+    }
+}
 
 fn esc(s: &str) -> String {
     s.replace('@', "@@")
@@ -1364,7 +1664,8 @@ struct SharedState {
     agent_state: ChoiceState,
     schema_state: ChoiceState,
     pending_permissions: Vec<PendingPermissionItem>,
-    selected_perm_key: Option<(Option<String>, String)>,
+    selected_perm: Option<PendingPermissionItem>,
+    perms_emptied_at: Option<Instant>,
     budget_current: BudgetInputValues,
     budget_warned: bool,
     budget_exceeded: bool,
@@ -1377,6 +1678,8 @@ struct SharedState {
     subagents: Vec<SubagentListItem>,
     selected_subagent_key: Option<(bool, String)>,
     last_subagent_text: String,
+    subagent_context: String,
+    subagent_drafts: Drafts<SubagentDraftKey>,
 
     // Changes tab state
     changes: ChangesSnapshot,
@@ -1384,6 +1687,7 @@ struct SharedState {
     selected_wt_id: Option<String>,
     selected_change_key: Option<(PathBuf, String)>,
     last_diff_text: String,
+    commit_drafts: Drafts<String>,
 }
 
 impl Default for SharedState {
@@ -1416,7 +1720,8 @@ impl Default for SharedState {
                 labels: Vec::new(),
             },
             pending_permissions: Vec::new(),
-            selected_perm_key: None,
+            selected_perm: None,
+            perms_emptied_at: None,
             budget_current: BudgetInputValues::default(),
             budget_warned: false,
             budget_exceeded: false,
@@ -1427,6 +1732,8 @@ impl Default for SharedState {
             subagents: Vec::new(),
             selected_subagent_key: None,
             last_subagent_text: String::new(),
+            subagent_context: String::new(),
+            subagent_drafts: Drafts::new(),
             changes: ChangesSnapshot::default(),
             wt_state: ChoiceState {
                 values: Vec::new(),
@@ -1435,6 +1742,7 @@ impl Default for SharedState {
             selected_wt_id: None,
             selected_change_key: None,
             last_diff_text: String::new(),
+            commit_drafts: Drafts::new(),
         }
     }
 }
@@ -1488,7 +1796,8 @@ pub struct Inspector {
     hdr_perms: Frame,
     lbl_perms_empty: Frame,
     list_perms: HoldBrowser,
-    lbl_perm_detail: Frame,
+    perm_detail: TextDisplay,
+    perm_buf: TextBuffer,
     btn_perm_allow: Button,
     btn_perm_always: Button,
     btn_perm_deny: Button,
@@ -1683,7 +1992,12 @@ impl Inspector {
         let mut lbl_perms_empty = make_info_line(false);
         lbl_perms_empty.set_label("No pending permission requests.");
         let list_perms = HoldBrowser::default();
-        let lbl_perm_detail = make_info_line(true);
+        let mut perm_buf = TextBuffer::default();
+        perm_buf.can_undo(false);
+        let mut perm_detail = TextDisplay::default();
+        perm_detail.set_buffer(perm_buf.clone());
+        perm_detail.wrap_mode(WrapMode::AtBounds, 0);
+        perm_detail.show_cursor(false);
         let btn_perm_allow = Button::default().with_label("Allow");
         let btn_perm_always = Button::default().with_label("Always");
         let btn_perm_deny = Button::default().with_label("Deny");
@@ -1842,7 +2156,8 @@ impl Inspector {
             hdr_perms,
             lbl_perms_empty,
             list_perms,
-            lbl_perm_detail,
+            perm_detail,
+            perm_buf,
             btn_perm_allow,
             btn_perm_always,
             btn_perm_deny,
@@ -2272,33 +2587,29 @@ impl Inspector {
         // Pending permissions selection & buttons
         {
             let st = self.state.clone();
-            let mut lbl = self.lbl_perm_detail.clone();
+            let mut buf = self.perm_buf.clone();
             let mut b_allow = self.btn_perm_allow.clone();
             let mut b_always = self.btn_perm_always.clone();
             let mut b_deny = self.btn_perm_deny.clone();
             self.list_perms.set_callback(move |br| {
                 let line = br.value();
                 let mut s = st.borrow_mut();
-                if line > 0 {
-                    if let Some(item) = s.pending_permissions.get((line - 1) as usize).cloned() {
-                        s.selected_perm_key =
-                            Some((item.subagent_id.clone(), item.request_id.clone()));
-                        lbl.set_label(&esc(&format!(
-                            "[{}] {} — {}",
-                            item.source_label, item.tool_name, item.summary
-                        )));
-                        b_allow.activate();
-                        b_always.activate();
-                        b_deny.activate();
-                        lbl.redraw();
-                        return;
-                    }
+                let item = (line > 0)
+                    .then(|| s.pending_permissions.get((line - 1) as usize).cloned())
+                    .flatten();
+                s.selected_perm = item.clone();
+                drop(s);
+                if let Some(item) = item {
+                    buf.set_text(&permission_detail(&item));
+                    b_allow.activate();
+                    b_always.activate();
+                    b_deny.activate();
+                } else {
+                    buf.set_text("");
+                    b_allow.deactivate();
+                    b_always.deactivate();
+                    b_deny.deactivate();
                 }
-                lbl.set_label("");
-                b_allow.deactivate();
-                b_always.deactivate();
-                b_deny.deactivate();
-                lbl.redraw();
             });
         }
         for (btn, behavior) in [
@@ -2308,17 +2619,14 @@ impl Inspector {
         ] {
             let st = self.state.clone();
             let cmd_cb = self.on_cmd.clone();
-            let list = self.list_perms.clone();
             let beh = behavior.to_string();
             btn.set_callback(move |_| {
-                let line = list.value();
+                // Only ever answer the request whose details are on screen.
                 let item = {
                     let s = st.borrow();
-                    if line > 0 {
-                        s.pending_permissions.get((line - 1) as usize).cloned()
-                    } else {
-                        s.pending_permissions.first().cloned()
-                    }
+                    s.selected_perm
+                        .clone()
+                        .filter(|p| s.pending_permissions.contains(p))
                 };
                 if let Some(p) = item {
                     if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
@@ -2351,6 +2659,8 @@ impl Inspector {
                         s.selected_subagent_key = Some((item.is_native, item.id.clone()));
                         let text = format_subagent_detail_text(&item);
                         s.last_subagent_text = text.clone();
+                        let key = (s.subagent_context.clone(), item.is_native, item.id.clone());
+                        swap_input_draft(&mut s.subagent_drafts, Some(key), &mut inp_msg);
                         drop(s);
                         update_subagent_widgets(
                             Some(&item),
@@ -2370,6 +2680,7 @@ impl Inspector {
                 }
                 s.selected_subagent_key = None;
                 s.last_subagent_text.clear();
+                swap_input_draft(&mut s.subagent_drafts, None, &mut inp_msg);
                 drop(s);
                 update_subagent_widgets(
                     None,
@@ -2609,7 +2920,8 @@ impl Inspector {
                 if let Some(idx) = entry_idx {
                     let entry = s.changes.entries[idx].clone();
                     s.selected_change_key = Some((entry.root.clone(), entry.rel_path.clone()));
-                    let diff = entry.diff_text.clone();
+                    let diff = entry_diff_text(&s.changes, &entry);
+                    let can_revert = revert_allowed(&s.changes.worktrees, &entry);
                     s.last_diff_text = diff.clone();
                     drop(s);
                     update_changes_widgets(
@@ -2617,6 +2929,7 @@ impl Inspector {
                         &diff,
                         true,
                         false,
+                        can_revert,
                         &mut lbl_meta,
                         &mut buf,
                         &mut style_buf,
@@ -2642,6 +2955,7 @@ impl Inspector {
                         &diff,
                         is_diff,
                         is_error,
+                        false,
                         &mut lbl_meta,
                         &mut buf,
                         &mut style_buf,
@@ -2686,27 +3000,22 @@ impl Inspector {
                     let s = st.borrow();
                     change_index_for_row(&s.changes.entries, line)
                         .map(|idx| s.changes.entries[idx].clone())
+                        .filter(|e| revert_allowed(&s.changes.worktrees, e))
                 };
                 let Some(entry) = entry else {
                     return;
                 };
+                if is_unmerged(&entry.status_code) {
+                    dialog::alert_default(&theme::safe_dialog_text(&conflict_message(
+                        &entry.rel_path,
+                    )));
+                    return;
+                }
                 if let Err(err) = validate_path_inside_root(&entry.root, &entry.rel_path) {
                     dialog::alert_default(&theme::safe_dialog_text(&err));
                     return;
                 }
-                let prompt = if entry.is_untracked {
-                    format!("Move untracked file to Trash?\n\n{}", entry.rel_path)
-                } else if entry.status_code.starts_with('A') {
-                    format!(
-                        "Unstage and move newly added file to Trash?\n\n{}",
-                        entry.rel_path
-                    )
-                } else {
-                    format!(
-                        "Revert uncommitted changes to this file?\n\n{}",
-                        entry.rel_path
-                    )
-                };
+                let prompt = revert_prompt(&entry);
                 if dialog::choice2_default(&theme::safe_dialog_text(&prompt), "Cancel", "Revert", "")
                     == Some(1)
                 {
@@ -2735,10 +3044,12 @@ impl Inspector {
                 let Some(entry) = entry.filter(|e| e.worktree_label.is_none()) else {
                     return;
                 };
-                let cmd = if is_entry_staged(&entry.status_code) {
-                    InspectorCommand::UnstageFile(entry.rel_path)
-                } else {
-                    InspectorCommand::StageFile(entry.rel_path)
+                let cmd = match stage_action(&entry.status_code) {
+                    StageAction::Stage | StageAction::StageRest => {
+                        InspectorCommand::StageFile(entry.rel_path)
+                    }
+                    StageAction::Unstage => InspectorCommand::UnstageFile(entry.rel_path),
+                    StageAction::Conflicted => return,
                 };
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                     (cb)(cmd);
@@ -3074,7 +3385,6 @@ impl Inspector {
             &mut self.lbl_plugins,
             &mut self.lbl_mcp,
             &mut self.lbl_perms_empty,
-            &mut self.lbl_perm_detail,
             &mut self.lbl_checkpoints_empty,
             &mut self.lbl_context_empty,
             &mut self.lbl_sub_usage,
@@ -3133,6 +3443,7 @@ impl Inspector {
         style_browser(&mut self.list_context, t);
         style_browser(&mut self.list_subagents, t);
         style_browser(&mut self.list_changes, t);
+        style_text_display(&mut self.perm_detail, t, true);
         style_text_display(&mut self.sub_display, t, false);
         style_text_display(&mut self.chg_display, t, true);
         self.chg_display
@@ -3297,7 +3608,7 @@ impl Inspector {
         let has_perms = !self.state.borrow().pending_permissions.is_empty();
         if has_perms {
             let list_h = (line_h * 3 + 4).max(56);
-            let detail_h = line_h * 2 + 4;
+            let detail_h = line_h * 6 + 4;
             let perms_h = card_pad * 2 + line_h + list_h + detail_h + row_h + 12;
             self.card_perms.resize(cx, sy, sw, perms_h);
             self.hdr_perms
@@ -3307,9 +3618,9 @@ impl Inspector {
                 .resize(cx + card_pad, sy + card_pad + line_h + 2, inner_w, list_h);
             self.list_perms.show();
             let det_y = sy + card_pad + line_h + list_h + 6;
-            self.lbl_perm_detail
+            self.perm_detail
                 .resize(cx + card_pad, det_y, inner_w, detail_h);
-            self.lbl_perm_detail.show();
+            self.perm_detail.show();
             let btn_y = det_y + detail_h + 4;
             let bw = ((inner_w - 8) / 3).max(46);
             self.btn_perm_allow.resize(cx + card_pad, btn_y, bw, row_h);
@@ -3334,7 +3645,7 @@ impl Inspector {
                 .resize(cx + card_pad, sy + card_pad + line_h, inner_w, line_h);
             self.lbl_perms_empty.show();
             self.list_perms.hide();
-            self.lbl_perm_detail.hide();
+            self.perm_detail.hide();
             self.btn_perm_allow.hide();
             self.btn_perm_always.hide();
             self.btn_perm_deny.hide();
@@ -3854,10 +4165,18 @@ impl Inspector {
         self.lbl_mcp.set_label(&esc(&mcps));
 
         // Pending Permissions
-        {
+        let (selected, was_empty, just_emptied) = {
             let mut st = self.state.borrow_mut();
+            let was_empty = st.pending_permissions.is_empty();
             st.pending_permissions = data.pending_permissions.clone();
-        }
+            if !was_empty && data.pending_permissions.is_empty() {
+                st.perms_emptied_at = Some(Instant::now());
+            }
+            let just_emptied = st
+                .perms_emptied_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+            (st.selected_perm.take(), was_empty, just_emptied)
+        };
         let n_perms = data.pending_permissions.len();
         self.tab_status.set_label(&if n_perms == 0 {
             "Status".to_string()
@@ -3872,38 +4191,35 @@ impl Inspector {
 
         self.list_perms.clear();
         for p in &data.pending_permissions {
-            self.list_perms.add(&esc(&format!(
-                "[{}] {} — {}",
-                p.source_label, p.tool_name, p.summary
-            )));
+            self.list_perms.add(&esc(&permission_row(p)));
         }
-        if !data.pending_permissions.is_empty() {
-            let sel_key = self.state.borrow().selected_perm_key.clone();
-            let idx = sel_key
-                .and_then(|(sid, rid)| {
-                    data.pending_permissions
-                        .iter()
-                        .position(|p| p.subagent_id == sid && p.request_id == rid)
-                })
-                .unwrap_or(0);
-            self.list_perms.select((idx + 1) as i32);
-            let item = &data.pending_permissions[idx];
-            self.state.borrow_mut().selected_perm_key =
-                Some((item.subagent_id.clone(), item.request_id.clone()));
-            self.lbl_perm_detail.set_label(&esc(&format!(
-                "[{}] {} — {}",
-                item.source_label, item.tool_name, item.summary
-            )));
+        let idx = next_permission_selection(
+            selected.as_ref(),
+            was_empty,
+            just_emptied,
+            &data.pending_permissions,
+        );
+        let item = idx.map(|i| data.pending_permissions[i].clone());
+        let detail = match &item {
+            Some(item) => permission_detail(item),
+            None if n_perms > 0 => "Select a request to review and answer it.".to_string(),
+            None => String::new(),
+        };
+        // Leave the text alone when unchanged, keeping the reader's scroll and selection.
+        if self.perm_buf.text() != detail {
+            self.perm_buf.set_text(&detail);
+        }
+        if let Some(i) = idx {
+            self.list_perms.select((i + 1) as i32);
             self.btn_perm_allow.activate();
             self.btn_perm_always.activate();
             self.btn_perm_deny.activate();
         } else {
-            self.state.borrow_mut().selected_perm_key = None;
-            self.lbl_perm_detail.set_label("");
             self.btn_perm_allow.deactivate();
             self.btn_perm_always.deactivate();
             self.btn_perm_deny.deactivate();
         }
+        self.state.borrow_mut().selected_perm = item;
 
         // Turn Checkpoints
         {
@@ -4054,6 +4370,12 @@ impl Inspector {
             st.subagents = data.items.clone();
             st.selected_subagent_key =
                 selected_idx.map(|i| (data.items[i].is_native, data.items[i].id.clone()));
+            st.subagent_context = data.context.clone();
+            let key = st
+                .selected_subagent_key
+                .clone()
+                .map(|(native, id)| (data.context.clone(), native, id));
+            swap_input_draft(&mut st.subagent_drafts, key, &mut self.input_sub_msg);
         }
 
         if let Some(idx) = selected_idx {
@@ -4122,6 +4444,11 @@ impl Inspector {
     }
 
     pub fn set_changes(&mut self, snap: &ChangesSnapshot) {
+        swap_input_draft(
+            &mut self.state.borrow_mut().commit_drafts,
+            Some(snap.cwd.trim().to_string()),
+            &mut self.input_commit_msg,
+        );
         let had_wt = !self.state.borrow().changes.worktrees.is_empty();
         let has_wt = !snap.worktrees.is_empty();
 
@@ -4228,14 +4555,16 @@ impl Inspector {
             let row = if count > 1 { idx + 2 } else { idx + 1 };
             self.list_changes.select(row as i32);
             let entry = &snap.entries[idx];
-            if self.state.borrow().last_diff_text != entry.diff_text {
-                self.state.borrow_mut().last_diff_text = entry.diff_text.clone();
+            let diff = entry_diff_text(snap, entry);
+            if self.state.borrow().last_diff_text != diff {
+                self.state.borrow_mut().last_diff_text = diff.clone();
             }
             update_changes_widgets(
                 Some(entry),
-                &entry.diff_text,
+                &diff,
                 true,
                 false,
+                revert_allowed(&snap.worktrees, entry),
                 &mut self.lbl_chg_meta,
                 &mut self.chg_buf,
                 &mut self.chg_styles,
@@ -4262,6 +4591,7 @@ impl Inspector {
                 &diff,
                 is_diff,
                 is_error,
+                false,
                 &mut self.lbl_chg_meta,
                 &mut self.chg_buf,
                 &mut self.chg_styles,
@@ -4290,22 +4620,15 @@ fn sync_choice_items(
     items: &[(String, String)],
     selected_value: &str,
 ) {
-    let unchanged = state.values.len() == items.len()
-        && state
-            .values
-            .iter()
-            .zip(state.labels.iter())
-            .zip(items.iter())
-            .all(|((sv, sl), (iv, il))| sv == iv && sl == il);
+    let labels = unique_labels(items);
+    let unchanged = state.labels == labels && state.values.iter().eq(items.iter().map(|i| &i.0));
     if !unchanged {
         choice.clear();
-        state.values.clear();
-        state.labels.clear();
-        for (val, label) in items {
+        for label in &labels {
             choice.add_choice(&escape_menu_label(label));
-            state.values.push(val.clone());
-            state.labels.push(label.clone());
         }
+        state.values = items.iter().map(|i| i.0.clone()).collect();
+        state.labels = labels;
     }
     if !state.values.is_empty() {
         let idx = state
@@ -4475,6 +4798,7 @@ fn update_changes_widgets(
     diff_text: &str,
     is_diff: bool,
     is_error: bool,
+    can_revert: bool,
     lbl_meta: &mut Frame,
     buf: &mut TextBuffer,
     style_buf: &mut TextBuffer,
@@ -4497,15 +4821,33 @@ fn update_changes_widgets(
         lbl_meta.set_label(&esc(&meta));
         lbl_meta.set_tooltip(&e.abs_path.display().to_string());
         btn_open.activate();
-        btn_revert.activate();
+        if can_revert {
+            btn_revert.activate();
+            btn_revert.set_tooltip("Discard changes to selected file");
+        } else {
+            btn_revert.deactivate();
+            btn_revert.set_tooltip("Not for worktree files: use Discard for the whole worktree");
+        }
         if e.worktree_label.is_none() {
             btn_stage.activate();
-            if is_entry_staged(&e.status_code) {
-                btn_stage.set_label("Unstage");
-                btn_stage.set_tooltip("Unstage selected file");
-            } else {
-                btn_stage.set_label("Stage");
-                btn_stage.set_tooltip("Stage selected file");
+            match stage_action(&e.status_code) {
+                StageAction::Unstage => {
+                    btn_stage.set_label("Unstage");
+                    btn_stage.set_tooltip("Unstage selected file");
+                }
+                StageAction::Stage => {
+                    btn_stage.set_label("Stage");
+                    btn_stage.set_tooltip("Stage selected file");
+                }
+                StageAction::StageRest => {
+                    btn_stage.set_label("Stage rest");
+                    btn_stage.set_tooltip("Stage the remaining changes to this file");
+                }
+                StageAction::Conflicted => {
+                    btn_stage.set_label("Stage");
+                    btn_stage.set_tooltip("Merge conflict: resolve it first");
+                    btn_stage.deactivate();
+                }
             }
         } else {
             btn_stage.set_label("Stage");
@@ -4610,17 +4952,48 @@ pub fn edit_context_file_dialog(path: &Path, theme: &Theme) -> Result<bool, Stri
         let mut do_save_btn = do_save.clone();
         btn_save.set_callback(move |_| do_save_btn());
     }
-    btn_cancel.set_callback(|b| {
-        if let Some(mut w) = b.window() {
-            w.hide();
+    // Cancel, Escape and the close button all ask before dropping edits.
+    let may_close = {
+        let buf = buf.clone();
+        let fname = fname.to_string();
+        move || {
+            if buf.text() == initial {
+                return true;
+            }
+            let prompt = format!("Discard your changes to {fname}?");
+            dialog::choice2_default(
+                &theme::safe_dialog_text(&prompt),
+                "Keep editing",
+                "Discard",
+                "",
+            ) == Some(1)
         }
-    });
-    win.set_callback(|w| w.hide());
+    };
+    {
+        let may_close = may_close.clone();
+        btn_cancel.set_callback(move |b| {
+            if let Some(mut w) = b.window() {
+                if may_close() {
+                    w.hide();
+                }
+            }
+        });
+    }
+    {
+        let may_close = may_close.clone();
+        win.set_callback(move |w| {
+            if may_close() {
+                w.hide();
+            }
+        });
+    }
     win.handle(move |w, ev| {
         if ev == Event::KeyDown {
             let key = app::event_key();
             if key == Key::Escape {
-                w.hide();
+                if may_close() {
+                    w.hide();
+                }
                 return true;
             }
             if app::is_event_ctrl() && (key == Key::from_char('s') || key == Key::from_char('S')) {
@@ -5459,5 +5832,269 @@ mod tests {
         assert_eq!(PERM_BEHAVIOR_ALWAYS, "always");
         assert_eq!(PERM_BEHAVIOR_DENY, "deny");
         assert_eq!(permission_button_behaviors(), ["allow", "always", "deny"]);
+    }
+
+    /// A repository with `files` committed, identity set locally.
+    fn repo_with(prefix: &str, files: &[(&str, &str)]) -> PathBuf {
+        let repo = temp_repo_dir(prefix);
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test User"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        for (name, body) in files {
+            std::fs::write(repo.join(name), body).unwrap();
+        }
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+        repo
+    }
+
+    fn read(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn entry<'a>(snap: &'a ChangesSnapshot, rel: &str) -> &'a ChangeEntry {
+        snap.entries.iter().find(|e| e.rel_path == rel).unwrap()
+    }
+
+    #[test]
+    fn paths_with_glob_characters_touch_only_that_file() {
+        let repo = repo_with(
+            "glob",
+            &[("[id].js", "a\n"), ("i.js", "b\n"), ("d.js", "c\n")],
+        );
+        for name in ["[id].js", "i.js", "d.js"] {
+            std::fs::write(repo.join(name), format!("changed {name}\n")).unwrap();
+        }
+        let snap =
+            collect_changes_snapshot(repo.to_str().unwrap(), &[], &AgentAttribution::new());
+        let diff = &entry(&snap, "[id].js").diff_text;
+        assert!(diff.contains("+changed [id].js"));
+        assert!(!diff.contains("changed i.js"), "{diff}");
+
+        revert_changed_file(&repo, "[id].js", " M", false).unwrap();
+        assert_eq!(read(repo.join("[id].js")), "a\n");
+        assert_eq!(read(repo.join("i.js")), "changed i.js\n");
+        assert_eq!(read(repo.join("d.js")), "changed d.js\n");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn reverting_a_staged_rename_restores_the_old_path() {
+        let repo = repo_with("rename", &[("old.txt", "one\ntwo\nthree\n")]);
+        git(&repo, &["mv", "old.txt", "new.txt"]);
+        // Trash may be unavailable for temp dirs; git state must be restored either way.
+        let _ = revert_changed_file(&repo, "new.txt", "R ", false);
+        assert_eq!(read(repo.join("old.txt")), "one\ntwo\nthree\n");
+        let status = git(&repo, &["status", "--porcelain"]);
+        assert!(
+            status.lines().all(|l| l.starts_with("??")),
+            "index should match HEAD: {status}"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn reverting_a_rename_refuses_to_overwrite_a_new_file_at_the_old_path() {
+        let repo = repo_with("rename-clash", &[("old.txt", "one\ntwo\nthree\n")]);
+        git(&repo, &["mv", "old.txt", "new.txt"]);
+        std::fs::write(repo.join("old.txt"), "unrelated\n").unwrap();
+        assert!(revert_changed_file(&repo, "new.txt", "R ", false).is_err());
+        assert_eq!(read(repo.join("old.txt")), "unrelated\n");
+        assert!(repo.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn conflicted_files_are_refused_and_left_alone() {
+        let repo = repo_with("conflict", &[("f.txt", "base\n")]);
+        git(&repo, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(repo.join("f.txt"), "side\n").unwrap();
+        git(&repo, &["commit", "-qam", "side"]);
+        git(&repo, &["checkout", "-q", "-"]);
+        std::fs::write(repo.join("f.txt"), "main\n").unwrap();
+        git(&repo, &["commit", "-qam", "main"]);
+        let merged = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["merge", "side"])
+            .output()
+            .unwrap();
+        assert!(!merged.status.success());
+        let before = read(repo.join("f.txt"));
+        // Also refused when the caller's status code is stale.
+        for code in ["UU", " M"] {
+            let err = revert_changed_file(&repo, "f.txt", code, false).unwrap_err();
+            assert!(err.contains("merge conflict"), "{err}");
+        }
+        assert_eq!(read(repo.join("f.txt")), before);
+        assert_eq!(stage_action("UU"), StageAction::Conflicted);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn partially_staged_files_can_stage_the_rest() {
+        assert_eq!(stage_action("MM"), StageAction::StageRest);
+        assert_eq!(stage_action("AM"), StageAction::StageRest);
+        assert_eq!(stage_action("M "), StageAction::Unstage);
+        assert_eq!(stage_action(" M"), StageAction::Stage);
+        assert_eq!(stage_action("??"), StageAction::Stage);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_previews_are_bounded_and_never_follow_links() {
+        let dir = temp_repo_dir("preview");
+        std::os::unix::fs::symlink("/dev/zero", dir.join("zero")).unwrap();
+        let out = preview_untracked_file(&dir.join("zero"), "zero");
+        assert_eq!(out, "(untracked link: zero -> /dev/zero)\n");
+
+        std::fs::write(dir.join("secret"), "do not show\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("link")).unwrap();
+        assert!(!preview_untracked_file(&dir.join("link"), "link").contains("do not show"));
+        assert!(preview_untracked_file(&dir, "d").contains("not a regular file"));
+
+        // Sparse and huge: reading it whole would take gigabytes of memory.
+        let big = std::fs::File::create(dir.join("big")).unwrap();
+        big.set_len(8 << 30).unwrap();
+        let out = preview_untracked_file(&dir.join("big"), "big");
+        assert!(out.contains("binary untracked file"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_caps_entries_and_loads_later_diffs_on_demand() {
+        let repo = repo_with("many", &[]);
+        let body = format!("{}\n", "x".repeat(200)).repeat(400);
+        let extra = 7;
+        for i in 0..MAX_CHANGE_ENTRIES + extra {
+            std::fs::write(repo.join(format!("f{i:04}.txt")), &body).unwrap();
+        }
+        let snap =
+            collect_changes_snapshot(repo.to_str().unwrap(), &[], &AgentAttribution::new());
+        assert_eq!(snap.entries.len(), MAX_CHANGE_ENTRIES);
+        assert!(snap.refreshed_label.contains("7 more not shown"));
+        assert!(snap.full_diff.starts_with("… 7 more changed files"));
+        let loaded: usize = snap
+            .entries
+            .iter()
+            .filter(|e| e.diff_text != DIFF_NOT_LOADED)
+            .map(|e| e.diff_text.len())
+            .sum();
+        assert!(loaded <= MAX_TOTAL_DIFF_BYTES + MAX_UNTRACKED_BYTES * 2);
+        let last = snap.entries.last().unwrap();
+        assert_eq!(last.diff_text, DIFF_NOT_LOADED);
+        assert!(entry_diff_text(&snap, last).contains("+xxxx"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn huge_diffs_and_commits_are_cut_off() {
+        let repo = repo_with("huge", &[("big.txt", "start\n")]);
+        std::fs::write(repo.join("big.txt"), "line of text\n".repeat(100_000)).unwrap();
+        let diff = run_git_diff(&repo, &["diff", "HEAD"], "big.txt");
+        assert!(diff.len() < MAX_DIFF_BYTES + 100 && diff.ends_with("(diff truncated) …\n"));
+        git(&repo, &["commit", "-qam", "big"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let shown = show_commit_capped(&repo, head.trim()).unwrap();
+        assert!(shown.len() < MAX_COMMIT_DIFF_BYTES + 200);
+        assert!(shown.contains("commit too large"));
+        assert!(show_commit_capped(&repo, "0123456789").is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn revert_is_off_for_worktrees_with_a_base_and_the_prompt_names_the_root() {
+        let entry = ChangeEntry {
+            status_code: " M".into(),
+            rel_path: "src/a.rs".into(),
+            root: PathBuf::from("/w/one"),
+            worktree_label: Some("worker".into()),
+            ..Default::default()
+        };
+        let mut wt = WorktreeInfo {
+            worktree_path: "/w/one".into(),
+            base_oid: Some("abc".into()),
+            ..Default::default()
+        };
+        assert!(!revert_allowed(std::slice::from_ref(&wt), &entry));
+        wt.base_oid = None;
+        assert!(revert_allowed(std::slice::from_ref(&wt), &entry));
+        let main = ChangeEntry {
+            worktree_label: None,
+            ..entry.clone()
+        };
+        assert!(revert_allowed(&[], &main));
+        let prompt = revert_prompt(&main);
+        assert!(prompt.contains("src/a.rs\nin /w/one"), "{prompt}");
+    }
+
+    #[test]
+    fn menu_labels_stay_unique() {
+        let items: Vec<(String, String)> = [
+            ("1", "worker (2)"),
+            ("2", "worker (2)"),
+            ("3", "A&B"),
+            ("4", "AB"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        assert_eq!(
+            unique_labels(&items),
+            ["worker (2)", "worker (2) · 2", "A&B", "AB · 4"]
+        );
+    }
+
+    #[test]
+    fn drafts_stay_with_their_owner() {
+        let mut drafts: Drafts<String> = Drafts::new();
+        assert_eq!(drafts.switch(Some("a".into()), "").as_deref(), Some(""));
+        // Same owner: the input is left alone.
+        assert_eq!(drafts.switch(Some("a".into()), "msg for a"), None);
+        assert_eq!(
+            drafts.switch(Some("b".into()), "msg for a").as_deref(),
+            Some("")
+        );
+        assert_eq!(drafts.switch(None, "msg for b").as_deref(), Some(""));
+        assert_eq!(
+            drafts.switch(Some("a".into()), "").as_deref(),
+            Some("msg for a")
+        );
+        assert_eq!(
+            drafts.switch(Some("b".into()), "").as_deref(),
+            Some("msg for b")
+        );
+    }
+
+    #[test]
+    fn permission_selection_never_jumps_to_another_request() {
+        let item = |id: &str| PendingPermissionItem {
+            request_id: id.into(),
+            tool_name: "Bash".into(),
+            summary: format!("run {id}\nsecond line"),
+            ..Default::default()
+        };
+        let (a, b) = (item("a"), item("b"));
+        let both = [a.clone(), b.clone()];
+        let only_b = [b.clone()];
+        assert_eq!(next_permission_selection(None, true, false, &both), Some(0));
+        assert_eq!(
+            next_permission_selection(Some(&b), false, false, &both),
+            Some(1)
+        );
+        // The selected request resolved: nothing is selected, now or later.
+        assert_eq!(next_permission_selection(Some(&a), false, false, &only_b), None);
+        assert_eq!(next_permission_selection(None, false, false, &only_b), None);
+        // A new request right after the list emptied needs a click too.
+        assert_eq!(next_permission_selection(None, true, true, &only_b), None);
+        // Same id, different request (another tab).
+        let other = PendingPermissionItem {
+            tool_name: "Write".into(),
+            ..a.clone()
+        };
+        assert_eq!(next_permission_selection(Some(&a), false, false, &[other]), None);
+        assert_eq!(permission_row(&a), "[] Bash — run a…");
+        assert!(permission_detail(&a).ends_with("run a\nsecond line"));
     }
 }

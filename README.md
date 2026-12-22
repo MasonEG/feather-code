@@ -41,7 +41,7 @@ It is a **wrapper, not a re-implementation**. Every feature of the CLI underneat
 - **Per-Tab Model, Reasoning Effort & Permission Mode** — Switch models, reasoning effort (`low` / `medium` / `high` / `xhigh` / `max`), and approval/sandbox modes directly from the composer bar, with bounded scrollable permission dialogs for large diffs.
 - **Streaming Markdown & Foldable Transcripts** — Assistant replies render Markdown as tokens arrive, with clickable **Copy code** headers, collapsible thinking/tool/subagent rows (auto-expanding on errors), and bounded tool payloads (first 6 KiB + last 2 KiB) so memory stays flat.
 - **Split View, Drag & Drop, and Image Gallery** — Split panes (`Ctrl+\`), drag tabs/chats/folders to reorder or pin, drop files or paste clipboard images (`Ctrl+V`) with inline thumbnails, and inspect images in a native zoom/pan preview gallery.
-- **22 Built-In Themes + Custom `.theme` Files** — Ships with Codex Dark/Light, Claude Dark, and all 19 [feather-fm](https://github.com/MasonEG/feather-fm) themes (and loads `~/.config/feather-code/themes` and `~/.config/feather-fm/themes`).
+- **60 Built-In Themes + Custom `.theme` Files** — Live-preview theme picker (`Ctrl+Shift+K`) over Codex Dark/Light, Claude Dark, all 19 [feather-fm](https://github.com/MasonEG/feather-fm) themes and 38 from [gpui-kit](https://github.com/longbridge/gpui-kit). Also loads `.theme` files from `~/.config/feather-code/themes` and `~/.config/feather-fm/themes`.
 - **MCP Memory Multiplexer (`mcp-share`) & Native `pdf-mcp`** — Share heavy local MCP servers across sessions or swap in native Rust replacements to reclaim hundreds of megabytes of RAM.
 
 ---
@@ -62,7 +62,7 @@ Warm charcoal and clay accents with collapsible tool calls, inline code copy, an
 
 ### Theme Gallery
 
-22 built-in themes out of the box — shown below: **Fjord**, **Synthwave**, **Bloomberg**, and **Salmon Press**.
+Sample themes — **Fjord**, **Synthwave**, **Bloomberg**, and **Salmon Press**.
 
 <img src="docs/screenshots/themes-gallery.png" alt="Theme gallery showing Fjord, Synthwave, Bloomberg, and Salmon Press themes" width="100%" />
 
@@ -144,6 +144,7 @@ cargo build --release --manifest-path mcp/pdf-mcp/Cargo.toml     # native Rust P
 | `Backspace` (empty composer) | Remove last attachment |
 | `Ctrl+S` | Export transcript as Markdown to Downloads |
 | `Ctrl+Shift+L` | Toggle light / dark appearance |
+| `Ctrl+Shift+K` | Choose theme (searchable, live preview) |
 | `Ctrl+=` / `Ctrl+-` | Increase / decrease text size |
 | `Ctrl+,` | Open Settings and themes |
 | `Shift+F10` / Menu key | Context menu for active tab or selected sidebar row |
@@ -153,11 +154,18 @@ cargo build --release --manifest-path mcp/pdf-mcp/Cargo.toml     # native Rust P
 
 ## Themes
 
-`feather-code` includes **22 built-in themes** (`Codex Dark`, `Codex Light`, `Claude Dark`, plus all 19 themes from [feather-fm](https://github.com/MasonEG/feather-fm) including `Blender Dark/Light`, `Bloomberg`, `Fjord`, `Phosphor`, `Salmon Press`, `Synthwave`, `Tailwind`, and more).
+`feather-code` includes **60 built-in themes**:
+
+- `Codex Dark`, `Codex Light` and `Claude Dark`.
+- All 19 themes from [feather-fm](https://github.com/MasonEG/feather-fm), including `Blender Dark/Light`, `Bloomberg`, `Fjord`, `Phosphor`, `Salmon Press`, `Synthwave` and `Tailwind`.
+- 38 themes converted from [gpui-kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), including `Ayu`, `Catppuccin`, `Everforest`, `Flexoki`, `Gruvbox`, `Solarized` and `Tokyo Night`.
+
+Press `Ctrl+Shift+K` (**View → Choose theme…**) to search them with a live preview. `Enter` keeps the highlighted theme and `Esc` restores the previous one.
 
 - Custom themes live in `~/.config/feather-code/themes/NAME.theme` (and `~/.config/feather-fm/themes` is read automatically so themes work in both apps).
 - Theme format documentation: [feather-fm `docs/theming.md`](https://github.com/MasonEG/feather-fm/blob/main/docs/theming.md).
 - Run `python3 tools/gen-themes.py` to regenerate `assets/themes.js` from `feather-fm` sources.
+- Run `python3 tools/gen-gpui-themes.py [path-to-gpui-kit]` to regenerate `assets/themes-gpui.js` (defaults to `../gpui-kit`).
 
 ---
 

@@ -1,0 +1,2249 @@
+//! Modal FLTK Schema Manager & Editor dialog for multi-agent orchestration schemas.
+
+use crate::agents::AgentDef;
+use crate::connections;
+use crate::orchestrator_schema::{
+    self, default_same_model, delete_schema, discover_schemas_with_cfg, save_schema, slugify,
+    validate_slug, LoadedSchema, MultiAgentSchema, PermissionModePolicy, SchemaScope, WorkerSlot,
+    DEFAULT_SCHEMA_SLUG,
+};
+use crate::paint;
+use crate::plugins::PluginRegistry;
+use crate::theme::{self, Theme};
+use fltk::{
+    app,
+    browser::HoldBrowser,
+    button::{Button, CheckButton},
+    dialog,
+    enums::{Align, Event, Font, FrameType, Key},
+    frame::Frame,
+    group::{Group, Scroll, ScrollType},
+    input::Input,
+    menu::Choice,
+    misc::{InputChoice, Spinner},
+    prelude::*,
+    text::{TextBuffer, TextEditor, WrapMode},
+    window::Window,
+};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+pub const BACKENDS: &[(&str, &str)] = &[
+    ("claude", "Claude"),
+    ("codex", "Codex"),
+    ("antigravity", "Antigravity"),
+    ("gemini", "Gemini"),
+    ("acp", "ACP"),
+];
+
+pub const PERMISSION_MODES: &[&str] = &[
+    "inherit",
+    "default",
+    "acceptEdits",
+    "auto",
+    "plan",
+    "bypassPermissions",
+    "workspace-write",
+    "read-only",
+    "danger-full-access",
+    "auto_edit",
+    "yolo",
+];
+
+pub const STANDARD_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+fn esc(s: &str) -> String {
+    s.replace('@', "@@")
+}
+
+fn escape_choice_label(label: &str) -> String {
+    label
+        .replace(['|', '\t'], " ")
+        .replace('\\', "\\\\")
+        .replace('/', "\\/")
+        .replace('&', "&&")
+}
+
+fn shorten_home(path: &Path) -> String {
+    let h = crate::backends::home();
+    if let Ok(rel) = path.strip_prefix(&h) {
+        if rel.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel.display())
+        }
+    } else {
+        path.display().to_string()
+    }
+}
+
+pub fn scope_tag(scope: SchemaScope) -> &'static str {
+    match scope {
+        SchemaScope::Builtin => "Built-in",
+        SchemaScope::Plugin => "Plugin",
+        SchemaScope::User => "User",
+        SchemaScope::Project => "Project",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchemaEntry {
+    pub slug: String,
+    pub scope: SchemaScope,
+    pub path: Option<PathBuf>,
+    pub persisted: bool,
+    pub disk_snapshot: Option<MultiAgentSchema>,
+    pub schema: MultiAgentSchema,
+}
+
+impl SchemaEntry {
+    pub fn from_loaded(loaded: LoadedSchema) -> Self {
+        let persisted = loaded.path.is_some();
+        let disk_snapshot = Some(loaded.schema.clone());
+        Self {
+            slug: loaded.slug,
+            scope: loaded.scope,
+            path: loaded.path,
+            persisted,
+            disk_snapshot,
+            schema: loaded.schema,
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        if !matches!(self.scope, SchemaScope::Builtin | SchemaScope::Plugin) && !self.persisted {
+            return true;
+        }
+        match &self.disk_snapshot {
+            Some(orig) => &self.schema != orig,
+            None => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavePlan {
+    pub scope: SchemaScope,
+    pub slug_override: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EditorState {
+    pub entries: Vec<SchemaEntry>,
+    pub selected_schema: usize,
+    pub selected_slot: usize,
+}
+
+impl EditorState {
+    pub fn from_discovered(loaded: Vec<LoadedSchema>, active_slug: &str) -> Self {
+        let mut entries: Vec<SchemaEntry> =
+            loaded.into_iter().map(SchemaEntry::from_loaded).collect();
+        if entries.is_empty() {
+            entries.push(SchemaEntry::from_loaded(LoadedSchema {
+                slug: DEFAULT_SCHEMA_SLUG.to_string(),
+                scope: SchemaScope::Builtin,
+                path: None,
+                schema: default_same_model(),
+            }));
+        }
+        let selected_schema = entries
+            .iter()
+            .position(|e| e.slug == active_slug)
+            .unwrap_or(0);
+        Self {
+            entries,
+            selected_schema,
+            selected_slot: 0,
+        }
+    }
+
+    pub fn current_entry(&self) -> Option<&SchemaEntry> {
+        self.entries.get(self.selected_schema)
+    }
+
+    pub fn current_entry_mut(&mut self) -> Option<&mut SchemaEntry> {
+        self.entries.get_mut(self.selected_schema)
+    }
+
+    pub fn current_slot_mut(&mut self) -> Option<&mut WorkerSlot> {
+        let slot_idx = self.selected_slot;
+        self.current_entry_mut()
+            .and_then(|e| e.schema.workers.get_mut(slot_idx))
+    }
+
+    pub fn can_delete_current(&self) -> bool {
+        self.current_entry()
+            .is_some_and(|e| !matches!(e.scope, SchemaScope::Builtin | SchemaScope::Plugin))
+    }
+
+    fn unique_name_and_slug(&self, base_name: &str) -> (String, String) {
+        let existing_slugs: HashSet<&str> = self.entries.iter().map(|e| e.slug.as_str()).collect();
+        let base_trimmed = if base_name.trim().is_empty() {
+            "New Schema"
+        } else {
+            base_name.trim()
+        };
+        let mut n = 1usize;
+        loop {
+            let candidate_name = if n == 1 {
+                base_trimmed.to_string()
+            } else {
+                format!("{base_trimmed} {n}")
+            };
+            let candidate_slug = slugify(&candidate_name);
+            if !existing_slugs.contains(candidate_slug.as_str()) {
+                return (candidate_name, candidate_slug);
+            }
+            n += 1;
+        }
+    }
+
+    pub fn add_new_schema(&mut self) -> usize {
+        let (name, slug) = self.unique_name_and_slug("Custom Schema");
+        let schema = MultiAgentSchema {
+            name,
+            description: String::new(),
+            orchestrator_instructions: String::new(),
+            max_depth: 2,
+            concurrent_cap_enabled: true,
+            concurrent_cap: 10,
+            session_limit: 10,
+            permission_mode: PermissionModePolicy::Inherit,
+            warn_cost_usd: None,
+            max_cost_usd: None,
+            warn_tokens: None,
+            max_tokens: None,
+            workers: vec![WorkerSlot {
+                id: "worker".to_string(),
+                label: "Worker".to_string(),
+                inherit_parent: true,
+                backend: String::new(),
+                model: String::new(),
+                effort: String::new(),
+                purpose: "General-purpose worker slot.".to_string(),
+                session_limit: None,
+                concurrent_limit: None,
+                permission_mode: PermissionModePolicy::Inherit,
+                worktree_isolation: false,
+                agent_def: None,
+            }],
+        };
+        self.entries.push(SchemaEntry {
+            slug,
+            scope: SchemaScope::User,
+            path: None,
+            persisted: false,
+            disk_snapshot: None,
+            schema,
+        });
+        self.selected_schema = self.entries.len() - 1;
+        self.selected_slot = 0;
+        self.selected_schema
+    }
+
+    pub fn duplicate_current_schema(&mut self) -> Option<usize> {
+        let cur = self.current_entry()?.clone();
+        let copy_base = format!("{} Copy", cur.schema.name.trim());
+        let (name, slug) = self.unique_name_and_slug(&copy_base);
+        let mut schema = cur.schema;
+        schema.name = name;
+        if schema.workers.is_empty() {
+            schema.workers.push(WorkerSlot {
+                id: "worker".to_string(),
+                label: "Worker".to_string(),
+                inherit_parent: true,
+                ..WorkerSlot::default()
+            });
+        }
+        let target_scope = match cur.scope {
+            SchemaScope::Builtin | SchemaScope::Plugin => SchemaScope::User,
+            other => other,
+        };
+        self.entries.push(SchemaEntry {
+            slug,
+            scope: target_scope,
+            path: None,
+            persisted: false,
+            disk_snapshot: None,
+            schema,
+        });
+        self.selected_schema = self.entries.len() - 1;
+        self.selected_slot = 0;
+        Some(self.selected_schema)
+    }
+
+    pub fn add_slot(&mut self) -> Option<usize> {
+        let entry = self.current_entry_mut()?;
+        let existing_ids: HashSet<String> = entry
+            .schema
+            .workers
+            .iter()
+            .map(|w| w.id.trim().to_string())
+            .collect();
+        let mut n = 1usize;
+        let id = loop {
+            let candidate = if n == 1 && !existing_ids.contains("worker") {
+                "worker".to_string()
+            } else {
+                format!("worker-{}", n + 1)
+            };
+            if !existing_ids.contains(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let label = format!("Worker {}", entry.schema.workers.len() + 1);
+        entry.schema.workers.push(WorkerSlot {
+            id,
+            label,
+            inherit_parent: true,
+            backend: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            purpose: String::new(),
+            session_limit: None,
+            concurrent_limit: None,
+            permission_mode: PermissionModePolicy::Inherit,
+            worktree_isolation: false,
+            agent_def: None,
+        });
+        self.selected_slot = entry.schema.workers.len() - 1;
+        Some(self.selected_slot)
+    }
+
+    pub fn remove_current_slot(&mut self) -> Result<usize, String> {
+        let slot_idx = self.selected_slot;
+        let Some(entry) = self.current_entry_mut() else {
+            return Err("No schema selected.".to_string());
+        };
+        if entry.schema.workers.len() <= 1 {
+            return Err("A schema must keep at least one worker slot.".to_string());
+        }
+        if slot_idx < entry.schema.workers.len() {
+            entry.schema.workers.remove(slot_idx);
+        }
+        let new_len = entry.schema.workers.len();
+        if self.selected_slot >= new_len {
+            self.selected_slot = new_len.saturating_sub(1);
+        }
+        Ok(self.selected_slot)
+    }
+
+    pub fn apply_saved(&mut self, idx: usize, saved: LoadedSchema) {
+        if let Some(entry) = self.entries.get_mut(idx) {
+            entry.slug = saved.slug;
+            entry.scope = saved.scope;
+            entry.path = saved.path;
+            entry.persisted = true;
+            entry.disk_snapshot = Some(saved.schema.clone());
+            entry.schema = saved.schema;
+        }
+    }
+
+    pub fn reload_preserving_unsaved(&mut self, loaded: Vec<LoadedSchema>, select_slug: &str) {
+        let unsaved: Vec<SchemaEntry> = self
+            .entries
+            .iter()
+            .filter(|e| !e.persisted && !matches!(e.scope, SchemaScope::Builtin | SchemaScope::Plugin))
+            .cloned()
+            .collect();
+        let mut next: Vec<SchemaEntry> = loaded.into_iter().map(SchemaEntry::from_loaded).collect();
+        for draft in unsaved {
+            if !next
+                .iter()
+                .any(|e| e.slug == draft.slug && e.scope == draft.scope)
+            {
+                next.push(draft);
+            }
+        }
+        if next.is_empty() {
+            next.push(SchemaEntry::from_loaded(LoadedSchema {
+                slug: DEFAULT_SCHEMA_SLUG.to_string(),
+                scope: SchemaScope::Builtin,
+                path: None,
+                schema: default_same_model(),
+            }));
+        }
+        let pos = next.iter().position(|e| e.slug == select_slug).unwrap_or(0);
+        self.entries = next;
+        self.selected_schema = pos;
+        let slot_len = self
+            .current_entry()
+            .map(|e| e.schema.workers.len())
+            .unwrap_or(0);
+        if self.selected_slot >= slot_len {
+            self.selected_slot = slot_len.saturating_sub(1);
+        }
+    }
+}
+
+pub fn normalize_schema_for_save(schema: &MultiAgentSchema) -> MultiAgentSchema {
+    let mut out = schema.clone();
+    out.name = out.name.trim().to_string();
+    out.description = out.description.trim().to_string();
+    out.orchestrator_instructions = out.orchestrator_instructions.trim_end().to_string();
+    out.max_depth = out.max_depth.clamp(1, 8);
+    out.concurrent_cap = out.concurrent_cap.clamp(1, 100);
+    out.session_limit = out.session_limit.clamp(1, 100);
+    out.permission_mode = PermissionModePolicy::from_raw(
+        out.permission_mode.as_opt_str().unwrap_or("inherit"),
+    );
+
+    for w in &mut out.workers {
+        w.id = w.id.trim().to_string();
+        w.label = w.label.trim().to_string();
+        w.backend = w.backend.trim().to_string();
+        let trimmed_model = w.model.trim();
+        w.model = if trimmed_model.eq_ignore_ascii_case("default") {
+            String::new()
+        } else {
+            trimmed_model.to_string()
+        };
+        w.effort = w.effort.trim().to_string();
+        w.purpose = w.purpose.trim().to_string();
+        w.session_limit = w.session_limit.map(|v| v.clamp(1, 100));
+        w.concurrent_limit = w.concurrent_limit.map(|v| v.clamp(1, 100));
+        w.permission_mode = PermissionModePolicy::from_raw(
+            w.permission_mode.as_opt_str().unwrap_or("inherit"),
+        );
+        w.agent_def = w
+            .agent_def
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            .map(str::to_string);
+    }
+    out
+}
+
+pub fn validate_schema(schema: &MultiAgentSchema) -> Result<(), String> {
+    let name = schema.name.trim();
+    if name.is_empty() {
+        return Err("Schema name cannot be empty.".to_string());
+    }
+    let slug = slugify(name);
+    validate_slug(&slug)?;
+
+    if schema.max_depth == 0 || schema.max_depth > 8 {
+        return Err("Max depth must be between 1 and 8.".to_string());
+    }
+    if schema.session_limit == 0 || schema.session_limit > 100 {
+        return Err("Per-session limit must be between 1 and 100.".to_string());
+    }
+    if schema.concurrent_cap_enabled && (schema.concurrent_cap == 0 || schema.concurrent_cap > 100)
+    {
+        return Err("Concurrent max cap must be between 1 and 100.".to_string());
+    }
+    if let Some(w) = schema.warn_cost_usd {
+        if !w.is_finite() || w <= 0.0 {
+            return Err("Cost warning must be a finite number greater than 0.".to_string());
+        }
+    }
+    if let Some(m) = schema.max_cost_usd {
+        if !m.is_finite() || m <= 0.0 {
+            return Err("Max cost cap must be a finite number greater than 0.".to_string());
+        }
+    }
+    if let (Some(w), Some(m)) = (schema.warn_cost_usd, schema.max_cost_usd) {
+        if w > m {
+            return Err("Cost warning cannot exceed max cost cap.".to_string());
+        }
+    }
+    if let Some(0) = schema.warn_tokens {
+        return Err("Token warning must be greater than 0.".to_string());
+    }
+    if let Some(0) = schema.max_tokens {
+        return Err("Max token cap must be greater than 0.".to_string());
+    }
+    if let (Some(w), Some(m)) = (schema.warn_tokens, schema.max_tokens) {
+        if w > m {
+            return Err("Token warning cannot exceed max token cap.".to_string());
+        }
+    }
+    if schema.workers.is_empty() {
+        return Err("Schema must define at least one worker slot.".to_string());
+    }
+
+    let mut seen_ids = HashSet::new();
+    for (idx, w) in schema.workers.iter().enumerate() {
+        let id = w.id.trim();
+        if id.is_empty() {
+            return Err(format!("Worker slot #{} ID cannot be empty.", idx + 1));
+        }
+        if id.contains(char::is_whitespace) {
+            return Err(format!(
+                "Worker slot ID '{id}' cannot contain whitespace."
+            ));
+        }
+        if !seen_ids.insert(id.to_string()) {
+            return Err(format!("Duplicate worker slot ID '{id}'."));
+        }
+        if let Some(lim) = w.session_limit {
+            if lim == 0 || lim > 100 {
+                return Err(format!(
+                    "Worker slot '{id}' session limit must be between 1 and 100."
+                ));
+            }
+        }
+        if let Some(cap) = w.concurrent_limit {
+            if cap == 0 || cap > 100 {
+                return Err(format!(
+                    "Worker slot '{id}' concurrent cap must be between 1 and 100."
+                ));
+            }
+        }
+        if !w.inherit_parent && w.backend.trim().is_empty() {
+            return Err(format!(
+                "Worker slot '{id}' must select a backend or enable 'Inherit parent'."
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolves the target scope and slug when persisting edits (either via Save to User/Project
+/// or automatically when clicking Use Schema with dirty/unsaved edits).
+pub fn resolve_save_plan(
+    entry: &SchemaEntry,
+    explicit_scope: Option<SchemaScope>,
+    cwd: &str,
+) -> Result<SavePlan, String> {
+    let scope = match explicit_scope {
+        Some(SchemaScope::Builtin) => {
+            return Err("Cannot save directly to Built-in scope.".to_string());
+        }
+        Some(SchemaScope::Plugin) => {
+            return Err("Cannot save directly to Plugin scope.".to_string());
+        }
+        Some(SchemaScope::Project) => {
+            if cwd.trim().is_empty() {
+                return Err("Project working directory is empty.".to_string());
+            }
+            SchemaScope::Project
+        }
+        Some(SchemaScope::User) => SchemaScope::User,
+        None => match entry.scope {
+            SchemaScope::Project if !cwd.trim().is_empty() => SchemaScope::Project,
+            SchemaScope::Project | SchemaScope::User | SchemaScope::Builtin | SchemaScope::Plugin => {
+                SchemaScope::User
+            }
+        },
+    };
+
+    let slug_override = if matches!(entry.scope, SchemaScope::Builtin | SchemaScope::Plugin) {
+        // Customizing Built-in or Plugin saves as a User/Project override under the existing slug
+        // if kept with the same name/slug, or under a newly derived slug if renamed.
+        let derived = slugify(&entry.schema.name);
+        let unchanged_name = entry
+            .disk_snapshot
+            .as_ref()
+            .is_some_and(|d| d.name == entry.schema.name);
+        if derived == entry.slug || unchanged_name {
+            Some(entry.slug.clone())
+        } else {
+            None
+        }
+    } else if entry.persisted {
+        Some(entry.slug.clone())
+    } else {
+        None
+    };
+
+    Ok(SavePlan {
+        scope,
+        slug_override,
+    })
+}
+
+pub fn available_models_for_backend(cfg: &Value, backend: &str) -> Vec<String> {
+    let cached = connections::cached_models(cfg, backend);
+    let defaults: Vec<String> = match backend {
+        "codex" => crate::backends::codex::models(),
+        "gemini" => crate::backends::gemini::models(),
+        "claude" => ["opus", "sonnet", "haiku", "fable"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for m in cached.into_iter().chain(defaults) {
+        if !m.trim().is_empty() && seen.insert(m.clone()) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+pub fn available_efforts_for_backend(
+    backend: &str,
+    model: &str,
+    current: &str,
+) -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), "Default".to_string())];
+    let mut seen = HashSet::new();
+    seen.insert(String::new());
+
+    let levels: Vec<String> = if backend == "codex" && !model.trim().is_empty() {
+        crate::backends::codex::model_efforts()
+            .remove(model.trim())
+            .unwrap_or_else(|| STANDARD_EFFORTS.iter().map(|s| (*s).to_string()).collect())
+    } else {
+        STANDARD_EFFORTS.iter().map(|s| (*s).to_string()).collect()
+    };
+
+    for lvl in levels {
+        if seen.insert(lvl.clone()) {
+            out.push((lvl.clone(), lvl));
+        }
+    }
+    let cur = current.trim();
+    if !cur.is_empty() && seen.insert(cur.to_string()) {
+        out.push((cur.to_string(), cur.to_string()));
+    }
+    out
+}
+
+pub fn permission_mode_choices(policy: &PermissionModePolicy) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = PERMISSION_MODES
+        .iter()
+        .map(|&m| (m.to_string(), m.to_string()))
+        .collect();
+    if let Some(custom) = policy.as_opt_str() {
+        if !PERMISSION_MODES.contains(&custom) {
+            out.push((custom.to_string(), custom.to_string()));
+        }
+    }
+    out
+}
+
+pub fn agent_def_choices(agents: &[AgentDef], current: Option<&str>) -> Vec<(Option<String>, String)> {
+    let mut out = vec![(None, "None".to_string())];
+    let mut seen = HashSet::new();
+    for a in agents {
+        let key = if a.qualified_name.trim().is_empty() {
+            a.name.trim().to_string()
+        } else {
+            a.qualified_name.trim().to_string()
+        };
+        if !key.is_empty() && seen.insert(key.clone()) {
+            out.push((Some(key.clone()), key));
+        }
+    }
+    if let Some(cur) = current.map(str::trim).filter(|s| !s.is_empty()) {
+        if !seen.contains(cur) {
+            out.push((Some(cur.to_string()), format!("{cur} (missing)")));
+        }
+    }
+    out
+}
+
+pub fn format_schema_row(entry: &SchemaEntry) -> String {
+    let name = if entry.schema.name.trim().is_empty() {
+        entry.slug.as_str()
+    } else {
+        entry.schema.name.trim()
+    };
+    let dirty = if entry.is_dirty() { " *" } else { "" };
+    esc(&format!("{name}{dirty}  [{}]", scope_tag(entry.scope)))
+}
+
+pub fn format_slot_row(slot: &WorkerSlot, idx: usize) -> String {
+    let id = if slot.id.trim().is_empty() {
+        format!("slot-{}", idx + 1)
+    } else {
+        slot.id.trim().to_string()
+    };
+    let label = if slot.label.trim().is_empty() {
+        id.clone()
+    } else {
+        slot.label.trim().to_string()
+    };
+    let target = if slot.inherit_parent {
+        "inherit parent".to_string()
+    } else {
+        let b = if slot.backend.trim().is_empty() {
+            "?"
+        } else {
+            slot.backend.trim()
+        };
+        if slot.model.trim().is_empty() {
+            b.to_string()
+        } else {
+            format!("{b} · {}", slot.model.trim())
+        }
+    };
+    esc(&format!("{id} — {label} ({target})"))
+}
+
+// ---------------------------------------------------------------------------
+// FLTK Widgets & Helpers
+// ---------------------------------------------------------------------------
+
+fn make_label(x: i32, y: i32, w: i32, h: i32, text: &str, theme: &Theme) -> Frame {
+    let mut f = Frame::new(x, y, w, h, None);
+    f.set_label(&esc(text));
+    f.set_align(Align::Left | Align::Inside | Align::Clip);
+    f.set_label_size((theme.size - 1).max(12));
+    f.set_label_color(theme.color("text"));
+    f
+}
+
+fn make_heading(x: i32, y: i32, w: i32, h: i32, text: &str, theme: &Theme) -> Frame {
+    let mut f = Frame::new(x, y, w, h, None);
+    f.set_label(&esc(text));
+    f.set_align(Align::Left | Align::Inside | Align::Clip);
+    f.set_label_font(Font::HelveticaBold);
+    f.set_label_size(theme.size.max(13));
+    f.set_label_color(theme.color("heading"));
+    f
+}
+
+fn make_input(x: i32, y: i32, w: i32, h: i32, theme: &Theme) -> Input {
+    let mut inp = Input::new(x, y, w, h, None);
+    inp.set_frame(FrameType::ThinDownBox);
+    inp.set_color(theme.color("field"));
+    inp.set_text_color(theme.color("field_fg"));
+    inp.set_cursor_color(theme.color("cursor"));
+    inp.set_text_size((theme.size - 1).max(12));
+    inp
+}
+
+fn make_spinner(x: i32, y: i32, w: i32, h: i32, min: f64, max: f64, theme: &Theme) -> Spinner {
+    let mut sp = Spinner::new(x, y, w, h, None);
+    sp.set_range(min, max);
+    sp.set_step(1.0);
+    sp.set_text_size((theme.size - 1).max(12));
+    sp.set_color(theme.color("field"));
+    sp.set_text_color(theme.color("field_fg"));
+    sp
+}
+
+fn make_choice(x: i32, y: i32, w: i32, h: i32, theme: &Theme) -> Choice {
+    let mut c = Choice::new(x, y, w, h, None);
+    c.set_frame(FrameType::ThinUpBox);
+    c.set_color(theme.color("button"));
+    c.set_text_color(theme.color("text"));
+    c.set_text_size((theme.size - 1).max(12));
+    c
+}
+
+fn make_check(x: i32, y: i32, w: i32, h: i32, label: &str, theme: &Theme) -> CheckButton {
+    let mut cb = CheckButton::new(x, y, w, h, None);
+    cb.set_label(&esc(label));
+    cb.set_label_size((theme.size - 1).max(12));
+    cb.set_label_color(theme.color("text"));
+    cb.set_color(theme.color("panel"));
+    cb.set_selection_color(theme.color("accent"));
+    cb
+}
+
+struct DialogWidgets {
+    schema_list: HoldBrowser,
+    del_btn: Button,
+
+    // Schema settings
+    name_inp: Input,
+    desc_inp: Input,
+    max_depth_spin: Spinner,
+    session_limit_spin: Spinner,
+    conc_cap_cb: CheckButton,
+    conc_cap_spin: Spinner,
+    schema_perm_choice: Choice,
+    schema_perm_values: Vec<String>,
+    warn_cost_inp: Input,
+    max_cost_inp: Input,
+    warn_tokens_inp: Input,
+    max_tokens_inp: Input,
+    instr_buf: TextBuffer,
+
+    // Worker slots
+    slot_list: HoldBrowser,
+    rem_slot_btn: Button,
+    slot_id_inp: Input,
+    slot_label_inp: Input,
+    slot_purpose_inp: Input,
+    inherit_cb: CheckButton,
+    backend_choice: Choice,
+    effort_choice: Choice,
+    effort_values: Vec<String>,
+    model_choice: InputChoice,
+    slot_limit_cb: CheckButton,
+    slot_limit_spin: Spinner,
+    slot_cap_cb: CheckButton,
+    slot_cap_spin: Spinner,
+    slot_perm_choice: Choice,
+    slot_perm_values: Vec<String>,
+    worktree_cb: CheckButton,
+    agent_choice: Choice,
+    agent_values: Vec<Option<String>>,
+
+    status_frame: Frame,
+}
+
+fn populate_choice(choice: &mut Choice, options: &[(String, String)], selected: &str) -> Vec<String> {
+    choice.clear();
+    let mut values = Vec::with_capacity(options.len());
+    for (val, label) in options {
+        choice.add_choice(&escape_choice_label(label));
+        values.push(val.clone());
+    }
+    let idx = values.iter().position(|v| v == selected).unwrap_or(0);
+    choice.set_value(idx as i32);
+    values
+}
+
+fn populate_models_widget(
+    widget: &mut InputChoice,
+    cfg: &Value,
+    backend: &str,
+    current_model: &str,
+) {
+    widget.clear();
+    widget.add("Default");
+    for m in available_models_for_backend(cfg, backend) {
+        widget.add(&escape_choice_label(&m));
+    }
+    let trimmed = current_model.trim();
+    widget.set_value(if trimmed.is_empty() {
+        "Default"
+    } else {
+        trimmed
+    });
+}
+
+fn populate_efforts_widget(
+    choice: &mut Choice,
+    backend: &str,
+    model: &str,
+    current_effort: &str,
+) -> Vec<String> {
+    let options = available_efforts_for_backend(backend, model, current_effort);
+    populate_choice(choice, &options, current_effort.trim())
+}
+
+fn populate_agents_widget(
+    choice: &mut Choice,
+    agents: &[AgentDef],
+    current_agent: Option<&str>,
+) -> Vec<Option<String>> {
+    let options = agent_def_choices(agents, current_agent);
+    choice.clear();
+    let mut values = Vec::with_capacity(options.len());
+    for (val, label) in options {
+        choice.add_choice(&escape_choice_label(&label));
+        values.push(val);
+    }
+    let target = current_agent.map(str::trim).filter(|s| !s.is_empty());
+    let idx = values
+        .iter()
+        .position(|v| v.as_deref() == target)
+        .unwrap_or(0);
+    choice.set_value(idx as i32);
+    values
+}
+
+fn repopulate_schema_list(list: &mut HoldBrowser, state: &EditorState) {
+    list.clear();
+    for entry in &state.entries {
+        list.add(&format_schema_row(entry));
+    }
+    if !state.entries.is_empty() {
+        let pos = state.selected_schema.min(state.entries.len() - 1);
+        list.select((pos + 1) as i32);
+    }
+}
+
+fn repopulate_slot_list(list: &mut HoldBrowser, entry: &SchemaEntry, selected_slot: usize) {
+    list.clear();
+    for (idx, slot) in entry.schema.workers.iter().enumerate() {
+        list.add(&format_slot_row(slot, idx));
+    }
+    if !entry.schema.workers.is_empty() {
+        let pos = selected_slot.min(entry.schema.workers.len() - 1);
+        list.select((pos + 1) as i32);
+    }
+}
+
+fn sync_enablement(w: &mut DialogWidgets, state: &EditorState) {
+    if state.can_delete_current() {
+        w.del_btn.activate();
+    } else {
+        w.del_btn.deactivate();
+    }
+    w.del_btn.redraw();
+
+    if w.conc_cap_cb.value() {
+        w.conc_cap_spin.activate();
+    } else {
+        w.conc_cap_spin.deactivate();
+    }
+    w.conc_cap_spin.redraw();
+
+    let can_remove_slot = state
+        .current_entry()
+        .is_some_and(|e| e.schema.workers.len() > 1);
+    if can_remove_slot {
+        w.rem_slot_btn.activate();
+    } else {
+        w.rem_slot_btn.deactivate();
+    }
+    w.rem_slot_btn.redraw();
+
+    let inherit = w.inherit_cb.value();
+    if inherit {
+        w.backend_choice.deactivate();
+        w.model_choice.deactivate();
+        w.effort_choice.deactivate();
+    } else {
+        w.backend_choice.activate();
+        w.model_choice.activate();
+        w.effort_choice.activate();
+    }
+    w.backend_choice.redraw();
+    w.model_choice.redraw();
+    w.effort_choice.redraw();
+
+    if w.slot_limit_cb.value() {
+        w.slot_limit_spin.activate();
+    } else {
+        w.slot_limit_spin.deactivate();
+    }
+    w.slot_limit_spin.redraw();
+
+    if w.slot_cap_cb.value() {
+        w.slot_cap_spin.activate();
+    } else {
+        w.slot_cap_spin.deactivate();
+    }
+    w.slot_cap_spin.redraw();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotFormSnapshot {
+    pub id: String,
+    pub label: String,
+    pub purpose: String,
+    pub inherit_parent: bool,
+    pub backend: String,
+    pub model: String,
+    pub effort: String,
+    pub override_session_limit: bool,
+    pub session_limit: usize,
+    pub override_concurrent_limit: bool,
+    pub concurrent_limit: usize,
+    pub permission_mode: String,
+    pub worktree_isolation: bool,
+    pub agent_def: Option<String>,
+}
+
+pub fn slot_to_form_snapshot(
+    slot: &WorkerSlot,
+    schema_session_limit: usize,
+    default_backend: &str,
+) -> SlotFormSnapshot {
+    let backend = if slot.backend.trim().is_empty() {
+        default_backend.trim().to_string()
+    } else {
+        slot.backend.trim().to_string()
+    };
+    let model = if slot.model.trim().is_empty() {
+        "Default".to_string()
+    } else {
+        slot.model.trim().to_string()
+    };
+    let (override_session_limit, session_limit) = match slot.session_limit {
+        Some(lim) => (true, lim.clamp(1, 100)),
+        None => (false, schema_session_limit.clamp(1, 100)),
+    };
+    let (override_concurrent_limit, concurrent_limit) = match slot.concurrent_limit {
+        Some(cap) => (true, cap.clamp(1, 100)),
+        None => (false, 1),
+    };
+    SlotFormSnapshot {
+        id: slot.id.clone(),
+        label: slot.label.clone(),
+        purpose: slot.purpose.clone(),
+        inherit_parent: slot.inherit_parent,
+        backend,
+        model,
+        effort: slot.effort.trim().to_string(),
+        override_session_limit,
+        session_limit,
+        override_concurrent_limit,
+        concurrent_limit,
+        permission_mode: slot
+            .permission_mode
+            .as_opt_str()
+            .unwrap_or("inherit")
+            .to_string(),
+        worktree_isolation: slot.worktree_isolation,
+        agent_def: slot.agent_def.clone(),
+    }
+}
+
+pub fn apply_slot_form_snapshot(slot: &mut WorkerSlot, snap: &SlotFormSnapshot) {
+    slot.id = snap.id.trim().to_string();
+    slot.label = snap.label.trim().to_string();
+    slot.purpose = snap.purpose.trim().to_string();
+    slot.inherit_parent = snap.inherit_parent;
+
+    // Only apply backend/model/effort when inherit_parent is unchecked; otherwise keep
+    // existing slot values intact so disabled fallback widgets never cause false-dirty edits.
+    if !snap.inherit_parent {
+        slot.backend = snap.backend.trim().to_string();
+        let trimmed_model = snap.model.trim();
+        slot.model = if trimmed_model.eq_ignore_ascii_case("default") {
+            String::new()
+        } else {
+            trimmed_model.to_string()
+        };
+        slot.effort = snap.effort.trim().to_string();
+    }
+
+    slot.session_limit = if snap.override_session_limit {
+        Some(snap.session_limit.clamp(1, 100))
+    } else {
+        None
+    };
+
+    slot.concurrent_limit = if snap.override_concurrent_limit {
+        Some(snap.concurrent_limit.clamp(1, 100))
+    } else {
+        None
+    };
+
+    slot.permission_mode = PermissionModePolicy::from_raw(&snap.permission_mode);
+    slot.worktree_isolation = snap.worktree_isolation;
+    slot.agent_def = snap.agent_def.clone();
+}
+
+fn load_slot_to_ui(
+    w: &mut DialogWidgets,
+    state: &EditorState,
+    cfg: &Value,
+    discovered_agents: &[AgentDef],
+) {
+    let Some(entry) = state.current_entry() else {
+        return;
+    };
+    let schema_limit = entry.schema.session_limit.clamp(1, 100);
+    let default_backend = cfg["backend"].as_str().unwrap_or("claude");
+    if let Some(slot) = entry.schema.workers.get(state.selected_slot) {
+        let snap = slot_to_form_snapshot(slot, schema_limit, default_backend);
+        w.slot_id_inp.set_value(&snap.id);
+        w.slot_label_inp.set_value(&snap.label);
+        w.slot_purpose_inp.set_value(&snap.purpose);
+        w.inherit_cb.set_value(snap.inherit_parent);
+
+        let b_idx = BACKENDS
+            .iter()
+            .position(|(id, _)| *id == snap.backend)
+            .unwrap_or(0);
+        w.backend_choice.set_value(b_idx as i32);
+
+        populate_models_widget(&mut w.model_choice, cfg, &snap.backend, &slot.model);
+        w.effort_values =
+            populate_efforts_widget(&mut w.effort_choice, &snap.backend, &slot.model, &snap.effort);
+
+        w.slot_limit_cb.set_value(snap.override_session_limit);
+        w.slot_limit_spin.set_value(snap.session_limit as f64);
+
+        w.slot_cap_cb.set_value(snap.override_concurrent_limit);
+        w.slot_cap_spin.set_value(snap.concurrent_limit as f64);
+
+        let slot_perm_opts = permission_mode_choices(&slot.permission_mode);
+        w.slot_perm_values =
+            populate_choice(&mut w.slot_perm_choice, &slot_perm_opts, &snap.permission_mode);
+
+        w.worktree_cb.set_value(snap.worktree_isolation);
+        w.agent_values = populate_agents_widget(
+            &mut w.agent_choice,
+            discovered_agents,
+            snap.agent_def.as_deref(),
+        );
+    }
+    sync_enablement(w, state);
+}
+
+fn format_opt_cost(v: Option<f64>) -> String {
+    match v {
+        Some(n) if n.is_finite() => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn format_opt_tokens(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_default()
+}
+
+fn parse_opt_cost_input(raw: &str, label: &str) -> Result<Option<f64>, String> {
+    let trimmed = raw.trim().trim_start_matches('$').trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("{label} must be a valid number (e.g. 2.50)."))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("{label} must be greater than 0."));
+    }
+    Ok(Some(val))
+}
+
+fn parse_opt_tokens_input(raw: &str, label: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim().replace(['_', ','], "");
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: u64 = trimmed
+        .parse()
+        .map_err(|_| format!("{label} must be a positive whole number."))?;
+    if val == 0 {
+        return Err(format!("{label} must be greater than 0."));
+    }
+    Ok(Some(val))
+}
+
+fn validate_guardrail_inputs(w: &DialogWidgets) -> Result<(), String> {
+    let wc = parse_opt_cost_input(&w.warn_cost_inp.value(), "Warn cost ($)")?;
+    let mc = parse_opt_cost_input(&w.max_cost_inp.value(), "Max cost ($)")?;
+    if let (Some(wv), Some(mv)) = (wc, mc) {
+        if wv > mv {
+            return Err("Cost warning cannot exceed max cost cap.".to_string());
+        }
+    }
+    let wt = parse_opt_tokens_input(&w.warn_tokens_inp.value(), "Warn tokens")?;
+    let mt = parse_opt_tokens_input(&w.max_tokens_inp.value(), "Max tokens")?;
+    if let (Some(wv), Some(mv)) = (wt, mt) {
+        if wv > mv {
+            return Err("Token warning cannot exceed max token cap.".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn load_state_to_ui(
+    w: &mut DialogWidgets,
+    state: &EditorState,
+    cfg: &Value,
+    discovered_agents: &[AgentDef],
+) {
+    repopulate_schema_list(&mut w.schema_list, state);
+    if let Some(entry) = state.current_entry() {
+        let s = &entry.schema;
+        w.name_inp.set_value(&s.name);
+        w.desc_inp.set_value(&s.description);
+        w.max_depth_spin.set_value(s.max_depth.clamp(1, 8) as f64);
+        w.session_limit_spin
+            .set_value(s.session_limit.clamp(1, 100) as f64);
+        w.conc_cap_cb.set_value(s.concurrent_cap_enabled);
+        w.conc_cap_spin
+            .set_value(s.concurrent_cap.clamp(1, 100) as f64);
+
+        let perm_opts = permission_mode_choices(&s.permission_mode);
+        let perm_cur = s.permission_mode.as_opt_str().unwrap_or("inherit");
+        w.schema_perm_values =
+            populate_choice(&mut w.schema_perm_choice, &perm_opts, perm_cur);
+
+        w.warn_cost_inp.set_value(&format_opt_cost(s.warn_cost_usd));
+        w.max_cost_inp.set_value(&format_opt_cost(s.max_cost_usd));
+        w.warn_tokens_inp.set_value(&format_opt_tokens(s.warn_tokens));
+        w.max_tokens_inp.set_value(&format_opt_tokens(s.max_tokens));
+
+        w.instr_buf.set_text(&s.orchestrator_instructions);
+        repopulate_slot_list(&mut w.slot_list, entry, state.selected_slot);
+        load_slot_to_ui(w, state, cfg, discovered_agents);
+
+        let status = match entry.scope {
+            SchemaScope::Builtin => {
+                "Built-in schema (edits save as User/Project override)"
+            }
+            SchemaScope::Plugin => {
+                "Plugin schema (edits save as User/Project override)"
+            }
+            SchemaScope::User if !entry.persisted => "Unsaved draft (will save to User)",
+            SchemaScope::Project if !entry.persisted => "Unsaved draft (will save to Project)",
+            SchemaScope::User => "User schema",
+            SchemaScope::Project => "Project schema",
+        };
+        w.status_frame.set_label(&esc(status));
+    }
+    sync_enablement(w, state);
+}
+
+fn flush_slot_from_ui(w: &DialogWidgets, state: &mut EditorState) {
+    let Some(slot) = state.current_slot_mut() else {
+        return;
+    };
+    let backend = BACKENDS
+        .get(w.backend_choice.value() as usize)
+        .map(|(id, _)| (*id).to_string())
+        .unwrap_or_default();
+    let effort = w
+        .effort_values
+        .get(w.effort_choice.value() as usize)
+        .cloned()
+        .unwrap_or_default();
+    let permission_mode = w
+        .slot_perm_values
+        .get(w.slot_perm_choice.value() as usize)
+        .cloned()
+        .unwrap_or_else(|| "inherit".to_string());
+    let agent_def = w
+        .agent_values
+        .get(w.agent_choice.value() as usize)
+        .cloned()
+        .flatten();
+    let snap = SlotFormSnapshot {
+        id: w.slot_id_inp.value(),
+        label: w.slot_label_inp.value(),
+        purpose: w.slot_purpose_inp.value(),
+        inherit_parent: w.inherit_cb.value(),
+        backend,
+        model: w.model_choice.value().unwrap_or_default(),
+        effort,
+        override_session_limit: w.slot_limit_cb.value(),
+        session_limit: w.slot_limit_spin.value().round() as usize,
+        override_concurrent_limit: w.slot_cap_cb.value(),
+        concurrent_limit: w.slot_cap_spin.value().round() as usize,
+        permission_mode,
+        worktree_isolation: w.worktree_cb.value(),
+        agent_def,
+    };
+    apply_slot_form_snapshot(slot, &snap);
+}
+
+fn flush_ui_to_state(w: &DialogWidgets, state: &mut EditorState) {
+    flush_slot_from_ui(w, state);
+    let Some(entry) = state.current_entry_mut() else {
+        return;
+    };
+    entry.schema.name = w.name_inp.value().trim().to_string();
+    entry.schema.description = w.desc_inp.value().trim().to_string();
+    entry.schema.max_depth = (w.max_depth_spin.value().round() as usize).clamp(1, 8);
+    entry.schema.concurrent_cap_enabled = w.conc_cap_cb.value();
+    entry.schema.concurrent_cap = (w.conc_cap_spin.value().round() as usize).clamp(1, 100);
+    entry.schema.session_limit = (w.session_limit_spin.value().round() as usize).clamp(1, 100);
+    let perm_raw = w
+        .schema_perm_values
+        .get(w.schema_perm_choice.value() as usize)
+        .map(String::as_str)
+        .unwrap_or("inherit");
+    entry.schema.permission_mode = PermissionModePolicy::from_raw(perm_raw);
+    if let Ok(v) = parse_opt_cost_input(&w.warn_cost_inp.value(), "Warn cost ($)") {
+        entry.schema.warn_cost_usd = v;
+    }
+    if let Ok(v) = parse_opt_cost_input(&w.max_cost_inp.value(), "Max cost ($)") {
+        entry.schema.max_cost_usd = v;
+    }
+    if let Ok(v) = parse_opt_tokens_input(&w.warn_tokens_inp.value(), "Warn tokens") {
+        entry.schema.warn_tokens = v;
+    }
+    if let Ok(v) = parse_opt_tokens_input(&w.max_tokens_inp.value(), "Max tokens") {
+        entry.schema.max_tokens = v;
+    }
+    entry.schema.orchestrator_instructions = w.instr_buf.text().trim_end().to_string();
+}
+
+#[allow(dead_code)]
+fn persist_current_entry(
+    state: &mut EditorState,
+    explicit_scope: Option<SchemaScope>,
+    cwd: &str,
+    config_dir: &Path,
+) -> Result<LoadedSchema, String> {
+    persist_current_entry_with_cfg(state, explicit_scope, cwd, config_dir, &Value::Null)
+}
+
+fn persist_current_entry_with_cfg(
+    state: &mut EditorState,
+    explicit_scope: Option<SchemaScope>,
+    cwd: &str,
+    config_dir: &Path,
+    cfg: &Value,
+) -> Result<LoadedSchema, String> {
+    let idx = state.selected_schema;
+    let entry = state
+        .entries
+        .get(idx)
+        .ok_or_else(|| "No schema selected.".to_string())?
+        .clone();
+
+    let normalized = normalize_schema_for_save(&entry.schema);
+    validate_schema(&normalized)?;
+
+    let normalized_entry = SchemaEntry {
+        schema: normalized.clone(),
+        ..entry
+    };
+    let plan = resolve_save_plan(&normalized_entry, explicit_scope, cwd)?;
+    let saved = save_schema(
+        &normalized,
+        plan.slug_override.as_deref(),
+        plan.scope,
+        cwd,
+        config_dir,
+    )?;
+
+    state.apply_saved(idx, saved.clone());
+    let fresh = discover_schemas_with_cfg(cwd, config_dir, cfg);
+    state.reload_preserving_unsaved(fresh, &saved.slug);
+    Ok(saved)
+}
+
+/// Modal FLTK Schema Manager & Editor dialog (alias preserving explicit `_with_cfg` naming).
+#[allow(dead_code)]
+pub fn dialog_with_cfg(
+    cfg: &Value,
+    cwd: &str,
+    active_slug: &str,
+    config_dir: &Path,
+) -> Option<String> {
+    dialog(cfg, cwd, active_slug, config_dir)
+}
+
+/// Modal FLTK Schema Manager & Editor dialog.
+/// Returns `Some(selected_slug)` when the user clicks **Use Schema** (saving dirty/unsaved edits
+/// to disk first so the session loads the edited configuration), or `None` on Cancel/Close.
+pub fn dialog(
+    cfg: &Value,
+    cwd: &str,
+    active_slug: &str,
+    config_dir: &Path,
+) -> Option<String> {
+    let theme = Theme::from_config(cfg);
+    let discovered_agents = PluginRegistry::discover(cwd, cfg).all_agents(cwd);
+
+    let mut win = Window::new(0, 0, 880, 620, "Multi-Agent Schemas").center_screen();
+    win.make_modal(true);
+    win.make_resizable(true);
+    win.size_range(820, 560, 0, 0);
+    win.set_color(theme.color("bg"));
+
+    let user_dir_disp = shorten_home(&orchestrator_schema::user_schemas_dir(config_dir));
+    let proj_dir_disp = if cwd.trim().is_empty() {
+        "(no project folder)".to_string()
+    } else {
+        shorten_home(&orchestrator_schema::project_schemas_dir(cwd))
+    };
+    let mut hint = Frame::new(14, 10, 852, 22, None);
+    hint.set_label(&esc(&format!(
+        "User: {user_dir_disp}   ·   Project: {proj_dir_disp}"
+    )));
+    hint.set_align(Align::Left | Align::Inside | Align::Clip);
+    hint.set_label_size(12);
+    hint.set_label_color(theme.color("dim"));
+
+    #[derive(Clone, Copy)]
+    enum Msg {
+        SelectSchema,
+        NewSchema,
+        DuplicateSchema,
+        DeleteSchema,
+        ToggleConcurrentCap,
+        SelectSlot,
+        AddSlot,
+        RemoveSlot,
+        ToggleInherit,
+        BackendChanged,
+        ToggleSlotLimits,
+        SaveUser,
+        SaveProject,
+        Cancel,
+        UseSchema,
+    }
+    let (tx, rx) = app::channel::<Msg>();
+
+    let body_group = Group::new(14, 38, 852, 524, None);
+
+    // Left Pane: Schema browser + New / Duplicate / Delete
+    let left_group = Group::new(14, 38, 240, 524, None);
+    let mut schema_list = HoldBrowser::new(14, 38, 240, 488, None);
+    schema_list.set_color(theme.color("panel"));
+    schema_list.set_label_color(theme.color("text"));
+    schema_list.set_selection_color(theme.color("sel_bg"));
+    schema_list.set_text_size((theme.size - 1).max(12));
+    schema_list.set_frame(FrameType::ThinDownBox);
+    schema_list.emit(tx, Msg::SelectSchema);
+
+    let mut new_btn = Button::new(14, 534, 74, 28, "New");
+    let mut dup_btn = Button::new(94, 534, 82, 28, "Duplicate");
+    let mut del_btn = Button::new(182, 534, 72, 28, "Delete");
+    paint::button(&mut new_btn, &theme, false);
+    paint::button(&mut dup_btn, &theme, false);
+    paint::button(&mut del_btn, &theme, false);
+    new_btn.emit(tx, Msg::NewSchema);
+    dup_btn.emit(tx, Msg::DuplicateSchema);
+    del_btn.emit(tx, Msg::DeleteSchema);
+    left_group.end();
+    left_group.resizable(&schema_list);
+
+    // Right Pane: Scrollable Schema Settings + Worker Slots Editor
+    let mut right_scroll = Scroll::new(266, 38, 600, 524, None);
+    right_scroll.set_type(ScrollType::Vertical);
+    right_scroll.set_frame(FrameType::ThinDownBox);
+    right_scroll.set_color(theme.color("panel"));
+
+    let mut y = 48;
+    let _hdr_schema = make_heading(280, y, 524, 22, "Schema Settings", &theme);
+    y += 28;
+
+    let _lbl_name = make_label(280, y, 152, 26, "Name", &theme);
+    let name_inp = make_input(436, y, 368, 26, &theme);
+    y += 32;
+
+    let _lbl_desc = make_label(280, y, 152, 26, "Description", &theme);
+    let desc_inp = make_input(436, y, 368, 26, &theme);
+    y += 32;
+
+    let _lbl_depth = make_label(280, y, 152, 26, "Max depth", &theme);
+    let max_depth_spin = make_spinner(436, y, 88, 26, 1.0, 8.0, &theme);
+    let _lbl_sess = make_label(542, y, 126, 26, "Per-session limit", &theme);
+    let session_limit_spin = make_spinner(672, y, 92, 26, 1.0, 100.0, &theme);
+    y += 32;
+
+    let mut conc_cap_cb = make_check(280, y, 224, 26, "Enable concurrent max cap", &theme);
+    conc_cap_cb.emit(tx, Msg::ToggleConcurrentCap);
+    let conc_cap_spin = make_spinner(508, y, 92, 26, 1.0, 100.0, &theme);
+    y += 32;
+
+    let _lbl_sperm = make_label(280, y, 152, 26, "Permission mode", &theme);
+    let schema_perm_choice = make_choice(436, y, 228, 26, &theme);
+    y += 32;
+
+    let _lbl_wcost = make_label(280, y, 152, 26, "Warn cost ($)", &theme);
+    let warn_cost_inp = make_input(436, y, 118, 26, &theme);
+    let _lbl_mcost = make_label(566, y, 112, 26, "Max cost ($)", &theme);
+    let max_cost_inp = make_input(682, y, 122, 26, &theme);
+    y += 32;
+
+    let _lbl_wtok = make_label(280, y, 152, 26, "Warn tokens", &theme);
+    let warn_tokens_inp = make_input(436, y, 118, 26, &theme);
+    let _lbl_mtok = make_label(566, y, 112, 26, "Max tokens", &theme);
+    let max_tokens_inp = make_input(682, y, 122, 26, &theme);
+    y += 32;
+
+    let _lbl_instr = make_label(280, y, 524, 20, "Orchestrator instructions", &theme);
+    y += 22;
+
+    let instr_buf = TextBuffer::default();
+    let mut instr_editor = TextEditor::new(280, y, 524, 86, None);
+    instr_editor.set_buffer(instr_buf.clone());
+    instr_editor.wrap_mode(WrapMode::AtBounds, 0);
+    instr_editor.set_frame(FrameType::ThinDownBox);
+    instr_editor.set_color(theme.color("field"));
+    instr_editor.set_text_color(theme.color("field_fg"));
+    instr_editor.set_cursor_color(theme.color("cursor"));
+    instr_editor.set_text_font(Font::Helvetica);
+    instr_editor.set_text_size((theme.size - 1).max(12));
+    instr_editor.set_scrollbar_size(12);
+    y += 98;
+
+    let _hdr_slots = make_heading(280, y, 340, 24, "Worker Slots", &theme);
+    let mut add_slot_btn = Button::new(648, y - 1, 74, 26, "+ Slot");
+    let mut rem_slot_btn = Button::new(730, y - 1, 74, 26, "- Slot");
+    paint::button(&mut add_slot_btn, &theme, false);
+    paint::button(&mut rem_slot_btn, &theme, false);
+    add_slot_btn.emit(tx, Msg::AddSlot);
+    rem_slot_btn.emit(tx, Msg::RemoveSlot);
+    y += 30;
+
+    let mut slot_list = HoldBrowser::new(280, y, 524, 88, None);
+    slot_list.set_color(theme.color("field"));
+    slot_list.set_label_color(theme.color("field_fg"));
+    slot_list.set_selection_color(theme.color("sel_bg"));
+    slot_list.set_text_size((theme.size - 1).max(12));
+    slot_list.set_frame(FrameType::ThinDownBox);
+    slot_list.emit(tx, Msg::SelectSlot);
+    y += 96;
+
+    let _lbl_sid = make_label(280, y, 152, 26, "Slot ID", &theme);
+    let slot_id_inp = make_input(436, y, 158, 26, &theme);
+    let _lbl_slbl = make_label(604, y, 48, 26, "Label", &theme);
+    let slot_label_inp = make_input(656, y, 148, 26, &theme);
+    y += 32;
+
+    let _lbl_spurp = make_label(280, y, 152, 26, "Purpose", &theme);
+    let slot_purpose_inp = make_input(436, y, 368, 26, &theme);
+    y += 32;
+
+    let mut inherit_cb = make_check(
+        280,
+        y,
+        460,
+        26,
+        "Inherit parent session backend, model & effort",
+        &theme,
+    );
+    inherit_cb.emit(tx, Msg::ToggleInherit);
+    y += 32;
+
+    let _lbl_backend = make_label(280, y, 152, 26, "Backend", &theme);
+    let mut backend_choice = make_choice(436, y, 174, 26, &theme);
+    for (_, label) in BACKENDS {
+        backend_choice.add_choice(label);
+    }
+    backend_choice.emit(tx, Msg::BackendChanged);
+
+    let _lbl_effort = make_label(620, y, 46, 26, "Effort", &theme);
+    let effort_choice = make_choice(670, y, 134, 26, &theme);
+    y += 32;
+
+    let _lbl_model = make_label(280, y, 152, 26, "Model", &theme);
+    let mut model_choice = InputChoice::new(436, y, 368, 26, None);
+    model_choice.set_frame(FrameType::ThinDownBox);
+    model_choice.set_color(theme.color("button"));
+    model_choice.input().set_text_size((theme.size - 1).max(12));
+    model_choice.input().set_color(theme.color("field"));
+    model_choice.input().set_text_color(theme.color("field_fg"));
+    model_choice.input().set_cursor_color(theme.color("cursor"));
+    model_choice
+        .menu_button()
+        .set_text_size((theme.size - 1).max(12));
+    y += 32;
+
+    let mut slot_limit_cb = make_check(280, y, 174, 26, "Override session limit", &theme);
+    slot_limit_cb.emit(tx, Msg::ToggleSlotLimits);
+    let slot_limit_spin = make_spinner(458, y, 78, 26, 1.0, 100.0, &theme);
+
+    let mut slot_cap_cb = make_check(548, y, 174, 26, "Per-slot concurrent cap", &theme);
+    slot_cap_cb.emit(tx, Msg::ToggleSlotLimits);
+    let slot_cap_spin = make_spinner(726, y, 78, 26, 1.0, 100.0, &theme);
+    y += 32;
+
+    let _lbl_slot_perm = make_label(280, y, 152, 26, "Slot permission mode", &theme);
+    let slot_perm_choice = make_choice(436, y, 192, 26, &theme);
+    let worktree_cb = make_check(640, y, 170, 26, "Isolate in git worktree", &theme);
+    y += 32;
+
+    let _lbl_agent = make_label(280, y, 152, 26, "Agent definition", &theme);
+    let agent_choice = make_choice(436, y, 368, 26, &theme);
+    y += 36;
+
+    let _pad = Frame::new(280, y, 10, 12, None);
+
+    right_scroll.end();
+    body_group.end();
+    body_group.resizable(&right_scroll);
+
+    // Footer bar
+    let footer_group = Group::new(14, 574, 852, 32, None);
+    let mut status_frame = Frame::new(14, 574, 368, 30, None);
+    status_frame.set_align(Align::Left | Align::Inside | Align::Clip);
+    status_frame.set_label_size(12);
+    status_frame.set_label_color(theme.color("dim"));
+
+    let mut save_user_btn = Button::new(390, 574, 114, 30, "Save to User");
+    let mut save_proj_btn = Button::new(512, 574, 124, 30, "Save to Project");
+    let mut cancel_btn = Button::new(644, 574, 96, 30, "Cancel");
+    let mut use_btn = Button::new(748, 574, 118, 30, "Use Schema");
+
+    paint::button(&mut save_user_btn, &theme, false);
+    paint::button(&mut save_proj_btn, &theme, false);
+    paint::button(&mut cancel_btn, &theme, false);
+    paint::button(&mut use_btn, &theme, true);
+
+    if cwd.trim().is_empty() {
+        save_proj_btn.deactivate();
+    }
+
+    save_user_btn.emit(tx, Msg::SaveUser);
+    save_proj_btn.emit(tx, Msg::SaveProject);
+    cancel_btn.emit(tx, Msg::Cancel);
+    use_btn.emit(tx, Msg::UseSchema);
+    footer_group.end();
+    footer_group.resizable(&status_frame);
+
+    win.end();
+    win.resizable(&body_group);
+
+    win.set_callback(|w| w.hide());
+    win.handle(|w, ev| {
+        if ev == Event::KeyDown && app::event_key() == Key::Escape {
+            w.hide();
+            return true;
+        }
+        false
+    });
+
+    let mut state = EditorState::from_discovered(
+        discover_schemas_with_cfg(cwd, config_dir, cfg),
+        active_slug,
+    );
+    let mut widgets = DialogWidgets {
+        schema_list,
+        del_btn,
+        name_inp,
+        desc_inp,
+        max_depth_spin,
+        session_limit_spin,
+        conc_cap_cb,
+        conc_cap_spin,
+        schema_perm_choice,
+        schema_perm_values: Vec::new(),
+        warn_cost_inp,
+        max_cost_inp,
+        warn_tokens_inp,
+        max_tokens_inp,
+        instr_buf,
+        slot_list,
+        rem_slot_btn,
+        slot_id_inp,
+        slot_label_inp,
+        slot_purpose_inp,
+        inherit_cb,
+        backend_choice,
+        effort_choice,
+        effort_values: Vec::new(),
+        model_choice,
+        slot_limit_cb,
+        slot_limit_spin,
+        slot_cap_cb,
+        slot_cap_spin,
+        slot_perm_choice,
+        slot_perm_values: Vec::new(),
+        worktree_cb,
+        agent_choice,
+        agent_values: Vec::new(),
+        status_frame,
+    };
+
+    load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+
+    let mut chosen_slug: Option<String> = None;
+    win.show();
+    while win.shown() {
+        app::wait();
+        while let Some(msg) = rx.recv() {
+            match msg {
+                Msg::SelectSchema => {
+                    let line = widgets.schema_list.value();
+                    if line > 0 {
+                        let next_idx = (line - 1) as usize;
+                        if next_idx < state.entries.len() && next_idx != state.selected_schema {
+                            flush_ui_to_state(&widgets, &mut state);
+                            state.selected_schema = next_idx;
+                            state.selected_slot = 0;
+                            load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                            win.redraw();
+                        }
+                    }
+                }
+                Msg::NewSchema => {
+                    flush_ui_to_state(&widgets, &mut state);
+                    state.add_new_schema();
+                    load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                    let _ = widgets.name_inp.take_focus();
+                    win.redraw();
+                }
+                Msg::DuplicateSchema => {
+                    flush_ui_to_state(&widgets, &mut state);
+                    if state.duplicate_current_schema().is_some() {
+                        load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                        let _ = widgets.name_inp.take_focus();
+                        win.redraw();
+                    }
+                }
+                Msg::DeleteSchema => {
+                    let Some(entry) = state.current_entry().cloned() else {
+                        continue;
+                    };
+                    if matches!(entry.scope, SchemaScope::Builtin | SchemaScope::Plugin) {
+                        continue;
+                    }
+                    if !entry.persisted {
+                        state.entries.remove(state.selected_schema);
+                        if state.selected_schema >= state.entries.len() {
+                            state.selected_schema = state.entries.len().saturating_sub(1);
+                        }
+                        state.selected_slot = 0;
+                        load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                        win.redraw();
+                        continue;
+                    }
+                    let prompt = theme::safe_dialog_text(&format!(
+                        "Delete {} schema '{}' ({})?",
+                        scope_tag(entry.scope).to_lowercase(),
+                        entry.schema.name,
+                        entry.slug
+                    ));
+                    if dialog::choice2_default(&prompt, "Cancel", "Delete", "") == Some(1) {
+                        match delete_schema(&entry.slug, entry.scope, cwd, config_dir) {
+                            Ok(()) => {
+                                let fresh = discover_schemas_with_cfg(cwd, config_dir, cfg);
+                                state.reload_preserving_unsaved(fresh, DEFAULT_SCHEMA_SLUG);
+                                load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                                widgets.status_frame.set_label("Deleted schema");
+                                win.redraw();
+                            }
+                            Err(e) => {
+                                dialog::alert_default(&theme::safe_dialog_text(&e));
+                            }
+                        }
+                    }
+                }
+                Msg::ToggleConcurrentCap => {
+                    sync_enablement(&mut widgets, &state);
+                }
+                Msg::SelectSlot => {
+                    let line = widgets.slot_list.value();
+                    if line > 0 {
+                        let next_slot = (line - 1) as usize;
+                        let len = state
+                            .current_entry()
+                            .map(|e| e.schema.workers.len())
+                            .unwrap_or(0);
+                        if next_slot < len && next_slot != state.selected_slot {
+                            flush_slot_from_ui(&widgets, &mut state);
+                            state.selected_slot = next_slot;
+                            if let Some(entry) = state.current_entry() {
+                                repopulate_slot_list(
+                                    &mut widgets.slot_list,
+                                    entry,
+                                    state.selected_slot,
+                                );
+                            }
+                            load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                            win.redraw();
+                        }
+                    }
+                }
+                Msg::AddSlot => {
+                    flush_ui_to_state(&widgets, &mut state);
+                    if state.add_slot().is_some() {
+                        if let Some(entry) = state.current_entry() {
+                            repopulate_slot_list(
+                                &mut widgets.slot_list,
+                                entry,
+                                state.selected_slot,
+                            );
+                        }
+                        load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                        let _ = widgets.slot_id_inp.take_focus();
+                        win.redraw();
+                    }
+                }
+                Msg::RemoveSlot => {
+                    flush_ui_to_state(&widgets, &mut state);
+                    match state.remove_current_slot() {
+                        Ok(_) => {
+                            if let Some(entry) = state.current_entry() {
+                                repopulate_slot_list(
+                                    &mut widgets.slot_list,
+                                    entry,
+                                    state.selected_slot,
+                                );
+                            }
+                            load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                            win.redraw();
+                        }
+                        Err(msg) => {
+                            dialog::alert_default(&theme::safe_dialog_text(&msg));
+                        }
+                    }
+                }
+                Msg::ToggleInherit => {
+                    sync_enablement(&mut widgets, &state);
+                }
+                Msg::BackendChanged => {
+                    let backend = BACKENDS
+                        .get(widgets.backend_choice.value() as usize)
+                        .map(|(id, _)| *id)
+                        .unwrap_or("claude");
+                    let cur_model = widgets.model_choice.value().unwrap_or_default();
+                    let cur_effort = widgets
+                        .effort_values
+                        .get(widgets.effort_choice.value() as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    populate_models_widget(&mut widgets.model_choice, cfg, backend, &cur_model);
+                    widgets.effort_values = populate_efforts_widget(
+                        &mut widgets.effort_choice,
+                        backend,
+                        &cur_model,
+                        &cur_effort,
+                    );
+                    win.redraw();
+                }
+                Msg::ToggleSlotLimits => {
+                    sync_enablement(&mut widgets, &state);
+                }
+                Msg::SaveUser => {
+                    if let Err(e) = validate_guardrail_inputs(&widgets) {
+                        dialog::alert_default(&theme::safe_dialog_text(&e));
+                        continue;
+                    }
+                    flush_ui_to_state(&widgets, &mut state);
+                    match persist_current_entry_with_cfg(
+                        &mut state,
+                        Some(SchemaScope::User),
+                        cwd,
+                        config_dir,
+                        cfg,
+                    ) {
+                        Ok(saved) => {
+                            load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                            widgets
+                                .status_frame
+                                .set_label(&esc(&format!("Saved '{}' to User", saved.slug)));
+                            win.redraw();
+                        }
+                        Err(e) => {
+                            dialog::alert_default(&theme::safe_dialog_text(&e));
+                        }
+                    }
+                }
+                Msg::SaveProject => {
+                    if let Err(e) = validate_guardrail_inputs(&widgets) {
+                        dialog::alert_default(&theme::safe_dialog_text(&e));
+                        continue;
+                    }
+                    flush_ui_to_state(&widgets, &mut state);
+                    match persist_current_entry_with_cfg(
+                        &mut state,
+                        Some(SchemaScope::Project),
+                        cwd,
+                        config_dir,
+                        cfg,
+                    ) {
+                        Ok(saved) => {
+                            load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                            widgets
+                                .status_frame
+                                .set_label(&esc(&format!("Saved '{}' to Project", saved.slug)));
+                            win.redraw();
+                        }
+                        Err(e) => {
+                            dialog::alert_default(&theme::safe_dialog_text(&e));
+                        }
+                    }
+                }
+                Msg::Cancel => {
+                    chosen_slug = None;
+                    win.hide();
+                }
+                Msg::UseSchema => {
+                    if let Err(e) = validate_guardrail_inputs(&widgets) {
+                        dialog::alert_default(&theme::safe_dialog_text(&e));
+                        continue;
+                    }
+                    flush_ui_to_state(&widgets, &mut state);
+                    let Some(entry) = state.current_entry().cloned() else {
+                        win.hide();
+                        continue;
+                    };
+                    if entry.is_dirty() {
+                        match persist_current_entry_with_cfg(&mut state, None, cwd, config_dir, cfg) {
+                            Ok(saved) => {
+                                chosen_slug = Some(saved.slug);
+                                win.hide();
+                            }
+                            Err(e) => {
+                                dialog::alert_default(&theme::safe_dialog_text(&e));
+                            }
+                        }
+                    } else {
+                        chosen_slug = Some(entry.slug);
+                        win.hide();
+                    }
+                }
+            }
+        }
+    }
+
+    app::delete_widget(win);
+    chosen_slug
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestrator_schema::{discover_schemas, load_schema, load_schema_with_cfg};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "feather-orch-ui-test-{prefix}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn schema_validation_rejects_invalid_and_accepts_valid() {
+        let mut s = default_same_model();
+        assert!(validate_schema(&s).is_ok());
+
+        // Empty name
+        s.name = "   ".into();
+        assert!(validate_schema(&s).is_err());
+        s.name = "Team".into();
+
+        // Depth bounds
+        s.max_depth = 0;
+        assert!(validate_schema(&s).is_err());
+        s.max_depth = 9;
+        assert!(validate_schema(&s).is_err());
+        s.max_depth = 3;
+
+        // Session limit bounds
+        s.session_limit = 0;
+        assert!(validate_schema(&s).is_err());
+        s.session_limit = 101;
+        assert!(validate_schema(&s).is_err());
+        s.session_limit = 10;
+
+        // Concurrent cap bounds only checked when enabled
+        s.concurrent_cap_enabled = true;
+        s.concurrent_cap = 0;
+        assert!(validate_schema(&s).is_err());
+        s.concurrent_cap_enabled = false;
+        assert!(validate_schema(&s).is_ok());
+        s.concurrent_cap = 10;
+
+        // Worker validation: empty workers
+        let orig_workers = s.workers.clone();
+        s.workers.clear();
+        assert!(validate_schema(&s).is_err());
+        s.workers = orig_workers;
+
+        // Worker empty ID & whitespace ID
+        s.workers[0].id = "".into();
+        assert!(validate_schema(&s).is_err());
+        s.workers[0].id = "my worker".into();
+        assert!(validate_schema(&s).is_err());
+        s.workers[0].id = "worker".into();
+
+        // Non-inherit worker must specify backend
+        s.workers[0].inherit_parent = false;
+        s.workers[0].backend = String::new();
+        assert!(validate_schema(&s).is_err());
+        s.workers[0].backend = "codex".into();
+        assert!(validate_schema(&s).is_ok());
+
+        // Duplicate worker slot IDs
+        let dup = s.workers[0].clone();
+        s.workers.push(dup);
+        assert!(validate_schema(&s).is_err());
+        s.workers[1].id = "reviewer".into();
+        assert!(validate_schema(&s).is_ok());
+    }
+
+    #[test]
+    fn normalize_schema_cleans_sentinel_values_and_clamps() {
+        let mut s = default_same_model();
+        s.name = "  My Team  ".into();
+        s.max_depth = 99;
+        s.session_limit = 0;
+        s.concurrent_cap = 250;
+        s.workers[0].model = "Default".into();
+        s.workers[0].agent_def = Some("None".into());
+        s.workers[0].session_limit = Some(0);
+        s.workers[0].concurrent_limit = Some(500);
+
+        let n = normalize_schema_for_save(&s);
+        assert_eq!(n.name, "My Team");
+        assert_eq!(n.max_depth, 8);
+        assert_eq!(n.session_limit, 1);
+        assert_eq!(n.concurrent_cap, 100);
+        assert_eq!(n.workers[0].model, "");
+        assert_eq!(n.workers[0].agent_def, None);
+        assert_eq!(n.workers[0].session_limit, Some(1));
+        assert_eq!(n.workers[0].concurrent_limit, Some(100));
+    }
+
+    #[test]
+    fn editor_state_new_duplicate_slot_add_remove_and_dirty_tracking() {
+        let root = temp_test_dir("state");
+        let cfg_dir = root.join("cfg");
+        let proj_dir = root.join("proj");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let cwd = proj_dir.to_str().unwrap();
+
+        let loaded = discover_schemas(cwd, &cfg_dir);
+        let mut state = EditorState::from_discovered(loaded, "nonexistent");
+        assert_eq!(state.selected_schema, 0);
+        assert!(!state.can_delete_current());
+        assert!(!state.current_entry().unwrap().is_dirty());
+
+        // Builtin cannot remove its sole slot
+        assert!(state.remove_current_slot().is_err());
+
+        // Duplicate builtin creates User draft
+        let dup_idx = state.duplicate_current_schema().unwrap();
+        assert_eq!(dup_idx, 1);
+        assert!(state.can_delete_current());
+        assert!(state.current_entry().unwrap().is_dirty());
+        assert_eq!(state.current_entry().unwrap().scope, SchemaScope::User);
+        assert_ne!(state.current_entry().unwrap().slug, DEFAULT_SCHEMA_SLUG);
+
+        // Add & remove worker slots
+        let slot_idx = state.add_slot().unwrap();
+        assert_eq!(slot_idx, 1);
+        assert_eq!(state.current_entry().unwrap().schema.workers.len(), 2);
+        assert_ne!(
+            state.current_entry().unwrap().schema.workers[0].id,
+            state.current_entry().unwrap().schema.workers[1].id
+        );
+        state.remove_current_slot().unwrap();
+        assert_eq!(state.current_entry().unwrap().schema.workers.len(), 1);
+        assert!(state.remove_current_slot().is_err());
+
+        // New schema produces distinct slug
+        let new_idx = state.add_new_schema();
+        assert_eq!(new_idx, 2);
+        assert!(state.current_entry().unwrap().is_dirty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dirty_edit_persistence_on_use_schema_covers_builtin_user_and_project() {
+        let root = temp_test_dir("use-save");
+        let cfg_dir = root.join("cfg");
+        let proj_dir = root.join("proj");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let cwd = proj_dir.to_str().unwrap();
+
+        // 1. Editing Built-in directly and clicking Use Schema saves to User scope
+        let mut state = EditorState::from_discovered(discover_schemas(cwd, &cfg_dir), DEFAULT_SCHEMA_SLUG);
+        state.current_entry_mut().unwrap().schema.concurrent_cap_enabled = false;
+        state.current_entry_mut().unwrap().schema.session_limit = 16;
+        assert!(state.current_entry().unwrap().is_dirty());
+
+        let saved_builtin = persist_current_entry(&mut state, None, cwd, &cfg_dir).unwrap();
+        assert_eq!(saved_builtin.slug, DEFAULT_SCHEMA_SLUG);
+        assert_eq!(saved_builtin.scope, SchemaScope::User);
+
+        let reloaded = load_schema(DEFAULT_SCHEMA_SLUG, cwd, &cfg_dir).unwrap();
+        assert_eq!(reloaded.scope, SchemaScope::User);
+        assert!(!reloaded.schema.concurrent_cap_enabled);
+        assert_eq!(reloaded.schema.session_limit, 16);
+
+        // 2. Creating a new unsaved schema and clicking Use Schema persists it to User scope
+        state.add_new_schema();
+        state.current_entry_mut().unwrap().schema.name = "Review Squad".into();
+        state.current_entry_mut().unwrap().schema.workers[0].worktree_isolation = true;
+        let saved_new = persist_current_entry(&mut state, None, cwd, &cfg_dir).unwrap();
+        assert_eq!(saved_new.slug, "review-squad");
+        assert_eq!(saved_new.scope, SchemaScope::User);
+        assert!(load_schema("review-squad", cwd, &cfg_dir).unwrap().schema.workers[0].worktree_isolation);
+
+        // 3. Saving to Project and later editing in-place keeps Project scope
+        let saved_proj = persist_current_entry(&mut state, Some(SchemaScope::Project), cwd, &cfg_dir).unwrap();
+        assert_eq!(saved_proj.scope, SchemaScope::Project);
+        state.current_entry_mut().unwrap().schema.max_depth = 4;
+        assert!(state.current_entry().unwrap().is_dirty());
+        let saved_proj_again = persist_current_entry(&mut state, None, cwd, &cfg_dir).unwrap();
+        assert_eq!(saved_proj_again.scope, SchemaScope::Project);
+        assert_eq!(load_schema("review-squad", cwd, &cfg_dir).unwrap().schema.max_depth, 4);
+
+        // 4. Empty cwd rejects Project save cleanly
+        assert!(resolve_save_plan(state.current_entry().unwrap(), Some(SchemaScope::Project), "").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_effort_permission_and_agent_choices_preserve_values() {
+        let cfg = json!({
+            "cached_models": {
+                "claude": ["claude-sonnet-4-5", "opus"]
+            }
+        });
+        let models = available_models_for_backend(&cfg, "claude");
+        assert_eq!(models[0], "claude-sonnet-4-5");
+        assert!(models.contains(&"opus".to_string()));
+        assert!(models.contains(&"haiku".to_string()));
+
+        let efforts = available_efforts_for_backend("claude", "opus", "custom-effort");
+        assert_eq!(efforts[0], (String::new(), "Default".to_string()));
+        assert!(efforts.iter().any(|(v, _)| v == "high"));
+        assert!(efforts.iter().any(|(v, _)| v == "max"));
+        assert!(efforts.iter().any(|(v, _)| v == "custom-effort"));
+
+        let perms = permission_mode_choices(&PermissionModePolicy::Override("customMode".into()));
+        assert_eq!(perms[0].0, "inherit");
+        assert!(perms.iter().any(|(v, _)| v == "acceptEdits"));
+        assert!(perms.iter().any(|(v, _)| v == "customMode"));
+
+        let agents = vec![AgentDef {
+            name: "reviewer".into(),
+            qualified_name: "qa:reviewer".into(),
+            ..AgentDef::default()
+        }];
+        let choices = agent_def_choices(&agents, Some("missing:agent"));
+        assert_eq!(choices[0], (None, "None".to_string()));
+        assert_eq!(choices[1], (Some("qa:reviewer".into()), "qa:reviewer".into()));
+        assert_eq!(
+            choices[2],
+            (Some("missing:agent".into()), "missing:agent (missing)".into())
+        );
+    }
+
+    #[test]
+    fn default_same_model_roundtrip_does_not_mutate_or_mark_dirty() {
+        let root = temp_test_dir("no-false-dirty");
+        let cfg_dir = root.join("cfg");
+        let proj_dir = root.join("proj");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let cwd = proj_dir.to_str().unwrap();
+
+        let mut state = EditorState::from_discovered(
+            discover_schemas(cwd, &cfg_dir),
+            DEFAULT_SCHEMA_SLUG,
+        );
+        assert!(!state.current_entry().unwrap().is_dirty());
+        assert_eq!(state.current_entry().unwrap().schema.workers[0].backend, "");
+
+        // Simulate load_slot_to_ui filling disabled backend_choice with cfg["backend"] ("claude")
+        let schema_limit = state.current_entry().unwrap().schema.session_limit;
+        let snap = slot_to_form_snapshot(
+            &state.current_entry().unwrap().schema.workers[0],
+            schema_limit,
+            "claude",
+        );
+        assert_eq!(snap.backend, "claude");
+        assert_eq!(snap.model, "Default");
+        assert!(snap.inherit_parent);
+
+        // Simulate flush_slot_from_ui when switching schemas or clicking Use Schema with zero edits
+        apply_slot_form_snapshot(state.current_slot_mut().unwrap(), &snap);
+        assert_eq!(state.current_entry().unwrap().schema.workers[0].backend, "");
+        assert_eq!(state.current_entry().unwrap().schema.workers[0].model, "");
+        assert_eq!(state.current_entry().unwrap().schema.workers[0].effort, "");
+        assert!(!state.current_entry().unwrap().is_dirty());
+
+        // Also ensure unchecking inherit_parent applies explicit backend/model/effort cleanly
+        let mut custom_snap = snap;
+        custom_snap.inherit_parent = false;
+        custom_snap.backend = "codex".into();
+        custom_snap.model = "gpt-5.4".into();
+        custom_snap.effort = "high".into();
+        apply_slot_form_snapshot(state.current_slot_mut().unwrap(), &custom_snap);
+        assert_eq!(state.current_entry().unwrap().schema.workers[0].backend, "codex");
+        assert_eq!(state.current_entry().unwrap().schema.workers[0].model, "gpt-5.4");
+        assert_eq!(state.current_entry().unwrap().schema.workers[0].effort, "high");
+        assert!(state.current_entry().unwrap().is_dirty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugin_schema_read_only_behavior_and_override_saving() {
+        assert_eq!(scope_tag(SchemaScope::Plugin), "Plugin");
+
+        let root = temp_test_dir("plugin-ui");
+        let cfg_dir = root.join("cfg");
+        let proj_dir = root.join("proj");
+        let plugin_dir = proj_dir.join(".feather-code/plugins/team");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(plugin_dir.join(".feather-code")).unwrap();
+        std::fs::create_dir_all(plugin_dir.join("schemas")).unwrap();
+        std::fs::write(
+            plugin_dir.join(".feather-code/plugin.json"),
+            r#"{"name":"team","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("schemas/squad.json"),
+            r#"{
+                "name": "Squad",
+                "session_limit": 12,
+                "workers": [{"id": "w1", "inherit_parent": true}]
+            }"#,
+        )
+        .unwrap();
+
+        let cwd = proj_dir.to_str().unwrap();
+        let cfg = json!({});
+        let loaded = discover_schemas_with_cfg(cwd, &cfg_dir, &cfg);
+        let mut state = EditorState::from_discovered(loaded, "squad");
+        let cur = state.current_entry().unwrap();
+        assert_eq!(cur.scope, SchemaScope::Plugin);
+        assert!(!cur.is_dirty());
+        assert!(!state.can_delete_current());
+        assert!(format_schema_row(cur).contains("[Plugin]"));
+
+        // Direct save to Plugin scope is rejected
+        assert!(resolve_save_plan(cur, Some(SchemaScope::Plugin), cwd).is_err());
+
+        // Duplicating Plugin schema creates a User draft
+        let dup_idx = state.duplicate_current_schema().unwrap();
+        assert_eq!(state.entries[dup_idx].scope, SchemaScope::User);
+        assert!(state.can_delete_current());
+
+        // Editing Plugin schema directly saves as User override preserving slug
+        state.selected_schema = state.entries.iter().position(|e| e.slug == "squad").unwrap();
+        state.current_entry_mut().unwrap().schema.session_limit = 20;
+        assert!(state.current_entry().unwrap().is_dirty());
+        let saved = persist_current_entry_with_cfg(&mut state, None, cwd, &cfg_dir, &cfg).unwrap();
+        assert_eq!(saved.slug, "squad");
+        assert_eq!(saved.scope, SchemaScope::User);
+        assert_eq!(
+            load_schema_with_cfg("squad", cwd, &cfg_dir, &cfg)
+                .unwrap()
+                .schema
+                .session_limit,
+            20
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guardrail_validation_and_parsing_rules() {
+        let mut s = default_same_model();
+        s.warn_cost_usd = Some(1.25);
+        s.max_cost_usd = Some(5.0);
+        s.warn_tokens = Some(10_000);
+        s.max_tokens = Some(50_000);
+        assert!(validate_schema(&s).is_ok());
+
+        // Warn > Max rejected
+        s.warn_cost_usd = Some(6.0);
+        assert!(validate_schema(&s).is_err());
+        s.warn_cost_usd = Some(0.0);
+        assert!(validate_schema(&s).is_err());
+        s.warn_cost_usd = Some(f64::NAN);
+        assert!(validate_schema(&s).is_err());
+        s.warn_cost_usd = Some(1.25);
+
+        s.warn_tokens = Some(60_000);
+        assert!(validate_schema(&s).is_err());
+        s.warn_tokens = Some(0);
+        assert!(validate_schema(&s).is_err());
+        s.warn_tokens = Some(10_000);
+        assert!(validate_schema(&s).is_ok());
+
+        // Input parsing helpers
+        assert_eq!(parse_opt_cost_input("", "Warn").unwrap(), None);
+        assert_eq!(parse_opt_cost_input("$2.50", "Warn").unwrap(), Some(2.5));
+        assert!(parse_opt_cost_input("-1", "Warn").is_err());
+        assert!(parse_opt_cost_input("abc", "Warn").is_err());
+
+        assert_eq!(parse_opt_tokens_input("", "Warn").unwrap(), None);
+        assert_eq!(
+            parse_opt_tokens_input("25_000", "Warn").unwrap(),
+            Some(25_000)
+        );
+        assert_eq!(
+            parse_opt_tokens_input("25,000", "Warn").unwrap(),
+            Some(25_000)
+        );
+        assert!(parse_opt_tokens_input("0", "Warn").is_err());
+    }
+}

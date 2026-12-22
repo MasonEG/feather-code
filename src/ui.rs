@@ -1,11 +1,16 @@
 use crate::{
-    app, backends, navigation::Navigation, paint, thumbs::ThumbStrip, Action, Key, Sender, Tab,
-    Theme,
+    app, backends,
+    inspector::{Inspector, DEFAULT_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH},
+    navigation::Navigation,
+    orchestrator_schema::DEFAULT_SCHEMA_SLUG,
+    paint,
+    thumbs::ThumbStrip,
+    Action, Key, Sender, Tab, Theme,
 };
 use fltk::{
     button::Button,
     draw,
-    enums::{Align, CallbackTrigger, Event, FrameType, Shortcut},
+    enums::{Align, CallbackTrigger, Color, Cursor, Event, Font, FrameType, Shortcut},
     frame::Frame,
     image::PngImage,
     input::{Input, MultilineInput},
@@ -14,6 +19,240 @@ use fltk::{
     prelude::*,
     window::Window,
 };
+use std::{cell::Cell, rc::Rc};
+
+const MAX_AUTO_COMPOSE_ROWS: usize = 5;
+const COMPOSE_DRAG_H: i32 = 7;
+
+fn expand_btn_size(t: &Theme) -> i32 {
+    (t.size + 9).max(20)
+}
+
+fn expand_right_inset(t: &Theme) -> i32 {
+    expand_btn_size(t) + 6
+}
+
+fn compose_line_height(t: &Theme) -> i32 {
+    draw::set_font(Font::Helvetica, t.size);
+    let h = draw::height();
+    if h >= t.size {
+        h
+    } else {
+        t.size + 4
+    }
+}
+
+/// Counts visual rows after both hard newlines and word-wrapping against `max_width`.
+fn count_wrapped_lines(text: &str, max_width: f64, measure: impl Fn(&str) -> f64) -> usize {
+    if text.is_empty() {
+        return 1;
+    }
+    if max_width <= 1.0 {
+        return text.split('\n').count().max(1);
+    }
+    let mut total = 0usize;
+    for line in text.split('\n') {
+        if line.is_empty() || measure(line) <= max_width {
+            total += 1;
+            continue;
+        }
+        let mut rows = 1usize;
+        let mut cur_w = 0.0f64;
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < line.len() {
+            let is_ws = bytes[i].is_ascii_whitespace();
+            let start = i;
+            while i < line.len() && bytes[i].is_ascii_whitespace() == is_ws {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            let tok_w = measure(tok);
+            if cur_w > 0.0 && cur_w + tok_w > max_width {
+                rows += 1;
+                cur_w = 0.0;
+                if is_ws {
+                    continue;
+                }
+            }
+            if tok_w > max_width {
+                for ch in tok.chars() {
+                    let mut buf = [0u8; 4];
+                    let cw = measure(ch.encode_utf8(&mut buf));
+                    if cur_w > 0.0 && cur_w + cw > max_width {
+                        rows += 1;
+                        cur_w = cw;
+                    } else {
+                        cur_w += cw;
+                    }
+                }
+            } else {
+                cur_w += tok_w;
+            }
+        }
+        total += rows;
+    }
+    total.max(1)
+}
+
+const ALL_BACKENDS: [(&str, &str); 5] = [
+    ("claude", "Claude"),
+    ("codex", "Codex"),
+    ("antigravity", "Antigravity"),
+    ("gemini", "Gemini"),
+    ("acp", "ACP"),
+];
+
+fn escape_menu_label(label: &str) -> String {
+    label
+        .replace(['|', '\t'], " ")
+        .replace('\\', "\\\\")
+        .replace('/', "\\/")
+        .replace('&', "&&")
+}
+
+pub fn backend_choices_for(current: &str, cfg: &serde_json::Value) -> Vec<(String, String)> {
+    ALL_BACKENDS
+        .iter()
+        .filter(|(id, _)| *id == current || crate::connections::quick_warning(id, cfg).is_none())
+        .map(|(id, label)| ((*id).to_string(), (*label).to_string()))
+        .collect()
+}
+
+pub fn model_list_for(tab: &Tab, cfg: &serde_json::Value) -> Vec<String> {
+    let s = &tab.session;
+    let cached = crate::connections::cached_models(cfg, &s.backend);
+    if !tab.models.is_empty() {
+        tab.models.clone()
+    } else if !cached.is_empty() {
+        cached
+    } else {
+        match s.backend.as_str() {
+            "codex" => backends::codex::models(),
+            "gemini" => backends::gemini::models(),
+            "claude" => vec![
+                "opus".into(),
+                "sonnet".into(),
+                "haiku".into(),
+                "fable".into(),
+            ],
+            _ => vec![],
+        }
+    }
+}
+
+pub fn effort_choices_for(s: &crate::session::Session, model: &str) -> Vec<(String, String)> {
+    if s.backend == "gemini" {
+        Vec::new()
+    } else if matches!(s.backend.as_str(), "acp" | "antigravity") {
+        let live_choices: Vec<(String, String)> = s.acp_effort["choices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| {
+                let val = o["value"].as_str()?;
+                let name = o["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(val);
+                Some((val.into(), name.into()))
+            })
+            .collect();
+        if !live_choices.is_empty() {
+            live_choices
+        } else if s.backend == "antigravity" {
+            vec![
+                (String::new(), "Default".into()),
+                ("low".into(), "Low".into()),
+                ("medium".into(), "Medium".into()),
+                ("high".into(), "High".into()),
+                ("xhigh".into(), "Extra".into()),
+            ]
+        } else {
+            Vec::new()
+        }
+    } else {
+        let model = if model.is_empty() { "default" } else { model };
+        let levels = if s.backend == "codex" {
+            backends::codex::model_efforts()
+                .remove(model)
+                .unwrap_or_else(|| ["low", "medium", "high"].map(String::from).to_vec())
+        } else {
+            s.claude_efforts[model]
+                .as_array()
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(|level| level.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    ["low", "medium", "high", "xhigh", "max"]
+                        .map(String::from)
+                        .to_vec()
+                })
+        };
+        if levels.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once((String::new(), "Default".into()))
+                .chain(levels.into_iter().map(|level| {
+                    let label = level.clone();
+                    (level, label)
+                }))
+                .collect()
+        }
+    }
+}
+
+pub fn mode_choices_for(s: &crate::session::Session) -> Vec<(String, String)> {
+    match s.backend.as_str() {
+        "codex" => vec![
+            ("read-only".into(), "Read only".into()),
+            ("workspace-write".into(), "Workspace write".into()),
+            ("danger-full-access".into(), "Full access".into()),
+        ],
+        "gemini" => vec![
+            ("auto_edit".into(), "Auto edit".into()),
+            ("default".into(), "Ask first".into()),
+            ("yolo".into(), "YOLO".into()),
+            ("plan".into(), "Plan".into()),
+        ],
+        "claude" => vec![
+            ("default".into(), "Ask first".into()),
+            ("acceptEdits".into(), "Accept edits".into()),
+            ("auto".into(), "Auto".into()),
+            ("plan".into(), "Plan".into()),
+            ("bypassPermissions".into(), "Bypass".into()),
+        ],
+        _ => {
+            let live_choices: Vec<(String, String)> = s.acp_modes["choices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| {
+                    let val = o["value"].as_str()?;
+                    let name = o["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(val);
+                    let label = if val == "default" && name == "Default" {
+                        "Ask first"
+                    } else {
+                        name
+                    };
+                    Some((val.into(), label.into()))
+                })
+                .collect();
+            if !live_choices.is_empty() {
+                live_choices
+            } else if s.backend == "antigravity" {
+                vec![
+                    ("default".into(), "Ask first".into()),
+                    ("accept-edits".into(), "Accept edits".into()),
+                    ("auto".into(), "Auto".into()),
+                    ("plan".into(), "Plan".into()),
+                ]
+            } else {
+                vec![("default".into(), "Default".into())]
+            }
+        }
+    }
+}
 
 pub struct Ui {
     pub window: Window,
@@ -22,6 +261,7 @@ pub struct Ui {
     pub agent: InputChoice,
     pub model: InputChoice,
     pub backend: Choice,
+    backend_values: Vec<String>,
     pub mode: Choice,
     mode_values: Vec<String>,
     effort: Choice,
@@ -29,15 +269,32 @@ pub struct Ui {
     pub filter: Input,
     pub nav: Navigation,
     pub thumbs: ThumbStrip,
+    pub inspector: Inspector,
+    pub inspector_open: bool,
+    pub inspector_width: i32,
+    pub toggle_inspector: Button,
+    pub last_schema_slug: String,
     pub sidebar_width: Option<i32>,
     pub right: Option<usize>,
+    pub window_focused: bool,
+    pub attention_perms: usize,
+    pub attention_unread: usize,
+    tx: Sender,
     memory: Frame,
     menu: MenuBar,
     filter_label: Frame,
     pane_titles: [Frame; 2],
     toggle: Button,
-
-    attach: Button,
+    compose_drag: Frame,
+    compose_box: Frame,
+    expand: Button,
+    edit_mode: Rc<Cell<bool>>,
+    drag_state: Rc<Cell<(bool, bool)>>,
+    compose_manual_h: Option<i32>,
+    compose_last_h: i32,
+    compose_bounds: (i32, i32, i32),
+    chat_menu: Button,
+    compare_toggle: Button,
     send: Button,
     stop: Button,
     folder: Button,
@@ -88,8 +345,46 @@ impl Ui {
             }
         });
         let mut window_drop = file_drop(tx);
-        window.handle(move |_, e| window_drop(e));
+        window.handle(move |_, e| {
+            match e {
+                Event::Focus | Event::Activate => {
+                    tx.send(Action::WindowFocus(true));
+                }
+                Event::Unfocus | Event::Deactivate => {
+                    tx.send(Action::WindowFocus(false));
+                }
+                _ => {}
+            }
+            if window_drop(e) {
+                return true;
+            }
+            if e == Event::Shortcut || e == Event::KeyDown {
+                if app::is_event_ctrl() && !app::is_event_alt() {
+                    let key = app::event_key();
+                    let text = app::event_text();
+                    if key == Key::from_char('=') || key == Key::from_char('+') || text == "+" || text == "=" {
+                        tx.send(Action::ZoomIn);
+                        return true;
+                    }
+                    if key == Key::from_char('-') || text == "-" {
+                        tx.send(Action::ZoomOut);
+                        return true;
+                    }
+                    if key == Key::from_char('0') && !app::is_event_shift() {
+                        tx.send(Action::ZoomReset);
+                        return true;
+                    }
+                }
+            }
+            false
+        });
         let toggle = button("◧", "Toggle sidebar (Ctrl+B)", tx, Action::Sidebar);
+        let toggle_inspector = button(
+            "◨",
+            "Toggle right inspector (Ctrl+Shift+B)",
+            tx,
+            Action::ToggleInspector,
+        );
         let mut menu = MenuBar::default();
         let ctrl = Shortcut::Ctrl;
         let shift = ctrl | Shortcut::Shift;
@@ -120,6 +415,9 @@ impl Ui {
                 Action::TabMenu,
             ),
             ("View/Toggle sidebar", ctrl | 'b', Action::Sidebar),
+            ("View/Toggle inspector", shift | 'b', Action::ToggleInspector),
+            ("View/Jump to attention", ctrl | 'j', Action::JumpAttention),
+            ("View/Compare in parallel…", Shortcut::None, Action::Compare),
             ("View/Filter sessions", ctrl | 'f', Action::FocusFilter),
             ("View/Find in transcript", shift | 'f', Action::Find),
             (
@@ -127,19 +425,24 @@ impl Ui {
                 shift | 'l',
                 Action::ToggleTheme,
             ),
+            ("View/Choose theme…", shift | 'k', Action::PickTheme),
+            ("View/Zoom in", ctrl | '=', Action::ZoomIn),
+            ("View/Zoom out", ctrl | '-', Action::ZoomOut),
+            ("View/Reset zoom", ctrl | '0', Action::ZoomReset),
             ("Agent/Interrupt", Shortcut::None, Action::Stop),
             ("Agent/Send work to background", Shortcut::None, Action::BackgroundWork),
             ("Agent/Restart", Shortcut::None, Action::Restart),
+            ("Agent/Multi-agent schemas…", Shortcut::None, Action::OpenSchemas),
             ("Agent/Connections…", Shortcut::None, Action::Connections),
             ("Agent/Test current connection", Shortcut::None, Action::TestConnection),
+            ("Agent/Plugins…", Shortcut::None, Action::Plugins),
             ("Agent/MCP servers…", Shortcut::None, Action::McpSettings),
             ("Agent/Settings and themes", ctrl | ',', Action::Settings),
         ] {
             menu.add_emit(label, key, MenuFlag::Normal, tx, action);
         }
-        let filter_label = Frame::default().with_label("Filter");
         let mut filter = Input::default();
-        filter.set_tooltip("Filter saved Claude sessions (Ctrl+F)");
+        filter.set_tooltip("Filter saved sessions (Ctrl+F)");
         filter.set_trigger(CallbackTrigger::Changed);
         filter.emit(tx, Action::Filter);
         filter.handle(move |_, e| {
@@ -155,6 +458,8 @@ impl Ui {
             }
             false
         });
+        let mut filter_label = Frame::default().with_label("Filter");
+        filter_label.set_align(Align::Left | Align::Inside | Align::Clip);
         let nav = Navigation::new(tx);
         let thumbs = ThumbStrip::new(tx);
         let pane_titles = std::array::from_fn(|_| {
@@ -166,19 +471,143 @@ impl Ui {
         });
         let mut memory = Frame::default();
         memory.set_align(Align::Right | Align::Inside | Align::Clip);
+        let edit_mode = Rc::new(Cell::new(false));
+        let drag_state = Rc::new(Cell::new((false, false)));
+
+        let mut compose_drag = Frame::default();
+        compose_drag.set_tooltip("Drag to resize composer (double-click to reset)");
+        let drag_ev = drag_state.clone();
+        compose_drag.handle(move |f, ev| {
+            let (mut hovered, mut dragging) = drag_ev.get();
+            let handled = match ev {
+                Event::Enter | Event::Move => {
+                    hovered = true;
+                    if let Some(mut w) = f.window() {
+                        w.set_cursor(Cursor::NS);
+                    }
+                    true
+                }
+                Event::Leave => {
+                    hovered = false;
+                    if !dragging {
+                        if let Some(mut w) = f.window() {
+                            w.set_cursor(Cursor::Default);
+                        }
+                    }
+                    true
+                }
+                Event::Push if app::event_button() == 1 => {
+                    if app::event_clicks() {
+                        dragging = false;
+                        if let Some(mut w) = f.window() {
+                            w.set_cursor(Cursor::Default);
+                        }
+                        tx.send(Action::ComposeReset);
+                    } else {
+                        dragging = true;
+                        if let Some(mut w) = f.window() {
+                            w.set_cursor(Cursor::NS);
+                        }
+                    }
+                    true
+                }
+                Event::Drag if dragging => {
+                    let (_, my) = app::event_coords();
+                    tx.send(Action::ComposeResize(my, false));
+                    true
+                }
+                Event::Released if dragging => {
+                    dragging = false;
+                    if !hovered {
+                        if let Some(mut w) = f.window() {
+                            w.set_cursor(Cursor::Default);
+                        }
+                    }
+                    let (_, my) = app::event_coords();
+                    tx.send(Action::ComposeResize(my, true));
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                drag_ev.set((hovered, dragging));
+                f.redraw();
+            }
+            handled
+        });
+
+        let mut compose_box = Frame::default();
         let mut message = MultilineInput::default();
         message.set_wrap(true);
         message.set_tooltip("Enter sends, Shift+Enter adds a line");
+        message.set_trigger(CallbackTrigger::Changed);
+        message.emit(tx, Action::ComposeChanged);
+
+        let mut expand = button("", "Text edit mode", tx, Action::ToggleEditMode);
+        expand.clear_visible_focus();
+
+        let mut box_drop = file_drop(tx);
+        let mut box_msg = message.clone();
+        compose_box.handle(move |_, ev| {
+            if box_drop(ev) {
+                return true;
+            }
+            if ev == Event::Push && app::event_button() == 1 {
+                box_msg.take_focus().ok();
+                return true;
+            }
+            false
+        });
+
         let mut message_drop = file_drop(tx);
+        let edit_mode_key = edit_mode.clone();
+        let mut box_focus = compose_box.clone();
+        let mut expand_focus = expand.clone();
         message.handle(move |inp, ev| {
             if message_drop(ev) {
                 return true;
             }
+            if matches!(ev, Event::Focus | Event::Unfocus) {
+                box_focus.redraw();
+                inp.redraw();
+                expand_focus.redraw();
+            }
             if ev == Event::KeyDown {
                 let key = app::event_key();
-                if matches!(key, Key::Enter | Key::KPEnter) && !app::is_event_shift() {
-                    tx.send(Action::Send);
-                    return true;
+                if matches!(key, Key::Enter | Key::KPEnter) {
+                    let ctrl = app::is_event_ctrl();
+                    let shift = app::is_event_shift();
+                    if ctrl && shift {
+                        tx.send(Action::SendBroadcastSplit);
+                        return true;
+                    }
+                    if ctrl || (!edit_mode_key.get() && !shift) {
+                        tx.send(Action::Send);
+                        return true;
+                    }
+                }
+                if app::event_text() == "@" {
+                    let val = inp.value();
+                    let pos = (inp.position().max(0) as usize).min(val.len());
+                    let at_boundary = pos == 0
+                        || val
+                            .get(..pos)
+                            .and_then(|s| s.chars().next_back())
+                            .is_some_and(char::is_whitespace);
+                    if at_boundary {
+                        tx.send(Action::AtFileComplete);
+                    }
+                }
+                if app::is_event_ctrl()
+                    && !app::is_event_alt()
+                    && (key == Key::from_char(' ') || app::event_text() == " ")
+                {
+                    let val = inp.value();
+                    let pos = (inp.position().max(0) as usize).min(val.len());
+                    if crate::files::extract_at_token(&val, pos).is_some() {
+                        tx.send(Action::AtFileComplete);
+                        return true;
+                    }
                 }
                 if app::event_text() == "/" && inp.value().is_empty() {
                     tx.send(Action::Palette);
@@ -194,7 +623,6 @@ impl Ui {
             false
         });
         let mut backend = Choice::default();
-        backend.add_choice("Claude|Codex|Antigravity|Gemini|ACP");
         backend.emit(tx, Action::Backend);
         let mut cwd = Input::default();
         cwd.set_tooltip("Working folder");
@@ -213,12 +641,26 @@ impl Ui {
         let mut mode = Choice::default();
         mode.set_tooltip("Permission / approval mode");
         mode.emit(tx, Action::Mode);
+        let chat_menu = button("≡", "Chat menu (attach files & chat tools)", tx, Action::ChatMenu);
+        let compare_toggle = button(
+            "⇄ All",
+            "Toggle broadcast to compare group",
+            tx,
+            Action::ToggleBroadcast,
+        );
         let send = button("Send", "Send or queue (Enter)", tx, Action::Send);
         let stop = button("Stop", "Interrupt (Esc)", tx, Action::Stop);
-        let attach = button("Attach", "Attach files", tx, Action::Attach);
         let folder = button("…", "Choose folder", tx, Action::ChooseFolder);
         let mut status = Frame::default();
         status.set_align(Align::Left | Align::Inside | Align::Clip);
+        status.handle(move |_, ev| {
+            if ev == Event::Push && app::event_button() == 1 {
+                tx.send(Action::JumpAttention);
+                return true;
+            }
+            false
+        });
+        let inspector = Inspector::new(move |cmd| tx.send(Action::InspectorCmd(cmd)));
         window.end();
         Self {
             window,
@@ -227,6 +669,7 @@ impl Ui {
             agent,
             model,
             backend,
+            backend_values: Vec::new(),
             mode,
             mode_values: Vec::new(),
             effort,
@@ -234,15 +677,32 @@ impl Ui {
             filter,
             nav,
             thumbs,
+            inspector,
+            inspector_open: true,
+            inspector_width: DEFAULT_INSPECTOR_WIDTH,
+            toggle_inspector,
+            last_schema_slug: DEFAULT_SCHEMA_SLUG.to_string(),
             sidebar_width: None,
             right: None,
+            window_focused: true,
+            attention_perms: 0,
+            attention_unread: 0,
+            tx,
             memory,
             menu,
             filter_label,
             pane_titles,
             toggle,
-
-            attach,
+            compose_drag,
+            compose_box,
+            expand,
+            edit_mode,
+            drag_state,
+            compose_manual_h: None,
+            compose_last_h: 0,
+            compose_bounds: (0, 0, 0),
+            chat_menu,
+            compare_toggle,
             send,
             stop,
             folder,
@@ -261,15 +721,59 @@ impl Ui {
         }
         self.nav.style(t);
         self.thumbs.style(t);
+        self.inspector.apply_theme(t);
         for b in [
             &mut self.stop,
-            &mut self.attach,
+            &mut self.chat_menu,
+            &mut self.compare_toggle,
             &mut self.folder,
             &mut self.toggle,
+            &mut self.toggle_inspector,
         ] {
             paint::button(b, t, false);
         }
         paint::button(&mut self.send, t, true);
+        paint::expand_button(&mut self.expand, t, self.edit_mode.clone());
+        {
+            let theme = t.clone();
+            let drag = self.drag_state.clone();
+            self.compose_drag.set_frame(FrameType::NoBox);
+            self.compose_drag.draw(move |f| {
+                let (x, y, w, h) = (f.x(), f.y(), f.w(), f.h());
+                let bg = theme.color("bg");
+                let (hovered, dragging) = drag.get();
+                draw::draw_rect_fill(x, y, w, h, bg);
+                if dragging {
+                    draw::set_draw_color(Color::color_average(bg, theme.color("accent"), 0.55));
+                    draw::draw_line(x + 4, y + h / 2, x + w - 4, y + h / 2);
+                }
+                let (pill_w, pill_col) = if dragging {
+                    (64, theme.color("accent"))
+                } else if hovered {
+                    (48, theme.color("dim"))
+                } else {
+                    (32, Color::color_average(bg, theme.color("outline"), 0.55))
+                };
+                let pw = pill_w.min((w - 16).max(8));
+                draw::draw_rect_fill(x + (w - pw) / 2, y + h / 2 - 1, pw, 2, pill_col);
+            });
+        }
+        {
+            let theme = t.clone();
+            let msg = self.message.clone();
+            let edit = self.edit_mode.clone();
+            self.compose_box.set_frame(FrameType::NoBox);
+            self.compose_box.draw(move |f| {
+                let (x, y, w, h) = (f.x(), f.y(), f.w(), f.h());
+                let focused = msg.has_focus() || edit.get();
+                let line = if focused {
+                    theme.color("ring")
+                } else {
+                    theme.color("outline")
+                };
+                paint::surface(x, y, w, h, theme.color("field"), line, theme.radius);
+            });
+        }
         for mut field in [self.cwd.clone(), self.filter.clone()] {
             field.set_text_size(t.size - 1);
             field.set_text_color(t.color("field_fg"));
@@ -286,15 +790,19 @@ impl Ui {
             pick.menu_button().set_label_color(t.color("dim"));
             pick.menu_button().set_text_size(t.size - 1);
         }
-        self.message.set_frame(FrameType::ThinDownBox);
+        self.message.set_frame(FrameType::FlatBox);
         self.message.set_text_size(t.size);
         self.message.set_color(t.color("field"));
         self.message.set_cursor_color(t.color("cursor"));
         self.message.set_text_color(t.color("field_fg"));
-        for frame in [&mut self.status, &mut self.memory, &mut self.filter_label] {
+        for frame in [&mut self.status, &mut self.memory] {
             frame.set_label_color(t.color("dim"));
             frame.set_label_size(t.size - 2);
         }
+        self.filter_label.set_frame(FrameType::NoBox);
+        self.filter_label.set_align(Align::Left | Align::Inside | Align::Clip);
+        self.filter_label.set_label_color(t.color("dim"));
+        self.filter_label.set_label_size(t.size - 1);
         self.filter_label.set_label("Filter");
         self.menu.set_text_size(t.size - 1);
         self.menu.set_text_color(t.color("text"));
@@ -347,111 +855,97 @@ impl Ui {
         }
     }
 
+    pub fn update_backends(&mut self, current: &str, cfg: &serde_json::Value) {
+        self.backend.clear();
+        self.backend_values.clear();
+        for (id, label) in backend_choices_for(current, cfg) {
+            self.backend.add_choice(&label);
+            self.backend_values.push(id);
+        }
+        self.set_backend_value(current);
+    }
+
+    pub fn set_backend_value(&mut self, val: &str) {
+        let idx = self
+            .backend_values
+            .iter()
+            .position(|v| v == val)
+            .unwrap_or(0);
+        self.backend.set_value(idx as i32);
+    }
+
+    pub fn backend_value(&self) -> Option<&str> {
+        self.backend_values
+            .get(self.backend.value() as usize)
+            .map(String::as_str)
+    }
+
+    pub fn update_filter_placeholder(&mut self) {
+        if self.filter.visible() && self.filter.value().is_empty() {
+            self.filter_label.show();
+        } else {
+            self.filter_label.hide();
+        }
+    }
+
     pub fn update_models(&mut self, tab: &Tab, cfg: &serde_json::Value) {
         let s = &tab.session;
         let selected = self.model.value().unwrap_or_default();
         self.model.clear();
-        self.model.add("Default");
-        let cached = crate::connections::cached_models(cfg, &s.backend);
-        let names = if !tab.models.is_empty() {
-            tab.models.clone()
-        } else if !cached.is_empty() {
-            cached
-        } else {
-            match s.backend.as_str() {
-                "codex" => backends::codex::models(),
-                "gemini" => backends::gemini::models(),
-                "claude" => vec![
-                    "opus".into(),
-                    "sonnet".into(),
-                    "haiku".into(),
-                    "fable".into(),
-                ],
-                _ => vec![],
+        let names = model_list_for(tab, cfg);
+        let tx = self.tx;
+        let mut menu = self.model.menu_button();
+        let mut add_model = |model_id: String, model_label: &str| {
+            let mut efforts = effort_choices_for(s, &model_id);
+            if efforts.is_empty() {
+                let path = escape_menu_label(model_label);
+                menu.add_emit(
+                    &path,
+                    Shortcut::None,
+                    MenuFlag::Normal,
+                    tx,
+                    Action::ModelEffort(model_id, String::new()),
+                );
+            } else {
+                if !efforts.iter().any(|(v, _)| v.is_empty()) {
+                    efforts.insert(0, (String::new(), "Default".into()));
+                }
+                let escaped_model = escape_menu_label(model_label);
+                for (val, label) in efforts {
+                    let path = format!("{}/{}", escaped_model, escape_menu_label(&label));
+                    menu.add_emit(
+                        &path,
+                        Shortcut::None,
+                        MenuFlag::Normal,
+                        tx,
+                        Action::ModelEffort(model_id.clone(), val),
+                    );
+                }
             }
         };
+        add_model(String::new(), "Default");
         for name in names {
-            self.model.add(&name);
+            add_model(name.clone(), &name);
         }
         self.model.set_value(&selected);
     }
 
     pub fn update_efforts(&mut self, s: &crate::session::Session) {
-        let choices: Vec<(String, String)> = if s.backend == "gemini" {
-            Vec::new()
-        } else if matches!(s.backend.as_str(), "acp" | "antigravity") {
-            let live_choices: Vec<(String, String)> = s.acp_effort["choices"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|o| {
-                    let val = o["value"].as_str()?;
-                    let name = o["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(val);
-                    Some((val.into(), format!("Effort: {name}")))
-                })
-                .collect();
-            if !live_choices.is_empty() {
-                live_choices
-            } else if s.backend == "antigravity" {
-                vec![
-                    (String::new(), "Effort: default".into()),
-                    ("low".into(), "Effort: Low".into()),
-                    ("medium".into(), "Effort: Medium".into()),
-                    ("high".into(), "Effort: High".into()),
-                    ("xhigh".into(), "Effort: Extra".into()),
-                ]
-            } else {
-                Vec::new()
-            }
-        } else {
-            let levels = if s.backend == "codex" {
-                let model = if s.model.is_empty() {
-                    "default"
+        let choices: Vec<(String, String)> = effort_choices_for(s, &s.model)
+            .into_iter()
+            .map(|(val, name)| {
+                let label = if val.is_empty() {
+                    "Effort: default".into()
                 } else {
-                    &s.model
+                    format!("Effort: {name}")
                 };
-                backends::codex::model_efforts()
-                    .remove(model)
-                    .unwrap_or_else(|| ["low", "medium", "high"].map(String::from).to_vec())
-            } else {
-                let model = if s.model.is_empty() {
-                    "default"
-                } else {
-                    &s.model
-                };
-                s.claude_efforts[model]
-                    .as_array()
-                    .map(|levels| {
-                        levels
-                            .iter()
-                            .filter_map(|level| level.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        ["low", "medium", "high", "xhigh", "max"]
-                            .map(String::from)
-                            .to_vec()
-                    })
-            };
-            if levels.is_empty() {
-                Vec::new()
-            } else {
-                std::iter::once((String::new(), "Effort: default".into()))
-                    .chain(levels.into_iter().map(|level| {
-                        let label = format!("Effort: {level}");
-                        (level, label)
-                    }))
-                    .collect()
-            }
-        };
+                (val, label)
+            })
+            .collect();
         self.effort.clear();
         self.effort_values.clear();
         for (value, label) in choices {
-            let label = label
-                .replace(['|', '\t'], " ")
-                .replace('\\', "\\\\")
-                .replace('/', "\\/")
-                .replace('&', "&&");
+            let label = escape_menu_label(&label);
             self.effort.add_choice(&label);
             self.effort_values.push(value);
         }
@@ -471,6 +965,15 @@ impl Ui {
         );
     }
 
+    pub fn set_effort_value(&mut self, val: &str) {
+        let idx = self
+            .effort_values
+            .iter()
+            .position(|v| v == val)
+            .unwrap_or(0);
+        self.effort.set_value(idx as i32);
+    }
+
     pub fn effort_value(&self) -> Option<&str> {
         self.effort_values
             .get(self.effort.value() as usize)
@@ -478,55 +981,7 @@ impl Ui {
     }
 
     pub fn update_modes(&mut self, s: &crate::session::Session) {
-        let choices: Vec<(String, String)> = match s.backend.as_str() {
-            "codex" => vec![
-                ("read-only".into(), "Read only".into()),
-                ("workspace-write".into(), "Workspace write".into()),
-                ("danger-full-access".into(), "Full access".into()),
-            ],
-            "gemini" => vec![
-                ("auto_edit".into(), "Auto edit".into()),
-                ("default".into(), "Ask first".into()),
-                ("yolo".into(), "YOLO".into()),
-                ("plan".into(), "Plan".into()),
-            ],
-            "claude" => vec![
-                ("default".into(), "Ask first".into()),
-                ("acceptEdits".into(), "Accept edits".into()),
-                ("auto".into(), "Auto".into()),
-                ("plan".into(), "Plan".into()),
-                ("bypassPermissions".into(), "Bypass".into()),
-            ],
-            _ => {
-                let live_choices: Vec<(String, String)> = s.acp_modes["choices"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|o| {
-                        let val = o["value"].as_str()?;
-                        let name = o["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(val);
-                        let label = if val == "default" && name == "Default" {
-                            "Ask first"
-                        } else {
-                            name
-                        };
-                        Some((val.into(), label.into()))
-                    })
-                    .collect();
-                if !live_choices.is_empty() {
-                    live_choices
-                } else if s.backend == "antigravity" {
-                    vec![
-                        ("default".into(), "Ask first".into()),
-                        ("accept-edits".into(), "Accept edits".into()),
-                        ("auto".into(), "Auto".into()),
-                        ("plan".into(), "Plan".into()),
-                    ]
-                } else {
-                    vec![("default".into(), "Default".into())]
-                }
-            }
-        };
+        let choices = mode_choices_for(s);
         self.mode.clear();
         self.mode_values.clear();
         for (value, label) in choices {
@@ -554,6 +1009,15 @@ impl Ui {
         );
     }
 
+    pub fn set_mode_value(&mut self, val: &str) {
+        let idx = self
+            .mode_values
+            .iter()
+            .position(|v| v == val)
+            .unwrap_or(0);
+        self.mode.set_value(idx as i32);
+    }
+
     pub fn mode_value(&self) -> Option<&str> {
         self.mode_values
             .get(self.mode.value() as usize)
@@ -562,13 +1026,8 @@ impl Ui {
 
     pub fn load(&mut self, tab: &Tab, cfg: &serde_json::Value) {
         let s = &tab.session;
-        self.backend.set_value(match s.backend.as_str() {
-            "claude" => 0,
-            "codex" => 1,
-            "antigravity" => 2,
-            "gemini" => 3,
-            _ => 4,
-        });
+        self.last_schema_slug = s.schema.clone();
+        self.update_backends(&s.backend, cfg);
         self.cwd.set_value(&s.cwd);
         self.update_models(tab, cfg);
         self.model.set_value(if s.model.is_empty() {
@@ -579,12 +1038,9 @@ impl Ui {
         self.update_efforts(s);
         self.agent.clear();
         self.agent.add("Default agent");
-        if s.backend == "claude" {
-            for a in crate::agents::scan(&s.cwd) {
-                if let Some(name) = a["name"].as_str() {
-                    self.agent.add(name);
-                }
-            }
+        let reg = crate::plugins::PluginRegistry::discover(&s.cwd, cfg);
+        for a in reg.all_agents(&s.cwd) {
+            self.agent.add(&a.qualified_name);
         }
         self.agent.set_value(if s.agent.is_empty() {
             "Default agent"
@@ -609,6 +1065,129 @@ impl Ui {
                 w.activate()
             }
         }
+        let backend = self.backend_value().unwrap_or("").to_string();
+        let model_raw = self.model.value().unwrap_or_default();
+        let model = if model_raw == "Default" {
+            String::new()
+        } else {
+            model_raw.trim().to_string()
+        };
+        let effort = self.effort_value().unwrap_or("").to_string();
+        let mode = self.mode_value().unwrap_or("").to_string();
+        let agent_raw = self.agent.value().unwrap_or_default();
+        let agent = if agent_raw == "Default agent" {
+            String::new()
+        } else {
+            agent_raw
+        };
+        let schema_slug = self.last_schema_slug.clone();
+        self.inspector.sync_controls_only(
+            &backend,
+            &model,
+            &effort,
+            &mode,
+            &agent,
+            &schema_slug,
+            locked,
+        );
+    }
+
+    pub fn in_edit_mode(&self) -> bool {
+        self.edit_mode.get()
+    }
+
+    pub fn set_edit_mode(&mut self, on: bool) {
+        let was_on = self.edit_mode.replace(on);
+        if was_on && !on {
+            self.compose_manual_h = None;
+        }
+        if on {
+            self.expand.set_tooltip("Exit text edit mode");
+            self.message
+                .set_tooltip("Text edit mode — Enter adds a line, Ctrl+Enter sends");
+            self.send.set_tooltip("Send or queue (Ctrl+Enter)");
+        } else {
+            self.expand.set_tooltip("Text edit mode");
+            self.message
+                .set_tooltip("Enter sends, Shift+Enter adds a line");
+            self.send.set_tooltip("Send or queue (Enter)");
+        }
+        self.compose_box.redraw();
+        self.message.redraw();
+        self.expand.redraw();
+    }
+
+    pub fn toggle_edit_mode(&mut self) {
+        let next = !self.edit_mode.get();
+        self.compose_manual_h = None;
+        self.set_edit_mode(next);
+        self.message.take_focus().ok();
+    }
+
+    pub fn reset_compose_height(&mut self) {
+        self.compose_manual_h = None;
+        if self.edit_mode.get() {
+            self.set_edit_mode(false);
+        }
+    }
+
+    fn auto_compose_height(&self, text_w: i32, t: &Theme) -> i32 {
+        let row = t.size + 12;
+        let line_h = compose_line_height(t);
+        let draft = self.message.value();
+        let inner_w = (text_w - 8).max(40) as f64;
+        draw::set_font(Font::Helvetica, t.size);
+        let lines = count_wrapped_lines(&draft, inner_w, |s| draw::width(s))
+            .clamp(1, MAX_AUTO_COMPOSE_ROWS) as i32;
+        (line_h * lines + 12)
+            .max(row + 4)
+            .max(expand_btn_size(t) + 6)
+    }
+
+    fn target_compose_height(&self, compose_bottom: i32, log_top: i32, text_w: i32, t: &Theme) -> i32 {
+        let row = t.size + 12;
+        let line_h = compose_line_height(t);
+        let min_h = (line_h + 12).max(row + 4).max(expand_btn_size(t) + 6);
+        let max_auto_h = (line_h * MAX_AUTO_COMPOSE_ROWS as i32 + 12).max(min_h);
+        let avail = (compose_bottom - log_top).max(min_h + 40);
+        let max_h = (avail - 90).max(max_auto_h.min(avail - 40)).max(min_h);
+        if let Some(mh) = self.compose_manual_h {
+            return mh.clamp(min_h, max_h);
+        }
+        if self.edit_mode.get() {
+            let preferred = (avail * 55 / 100).max(max_auto_h + line_h * 3);
+            return preferred.clamp(min_h, max_h);
+        }
+        self.auto_compose_height(text_w, t).clamp(min_h, max_h)
+    }
+
+    pub fn resize_compose(&mut self, mouse_y: i32, done: bool, t: &Theme) -> bool {
+        let (compose_bottom, log_top, text_w) = self.compose_bounds;
+        if compose_bottom <= 0 {
+            return false;
+        }
+        let row = t.size + 12;
+        let line_h = compose_line_height(t);
+        let min_h = (line_h + 12).max(row + 4).max(expand_btn_size(t) + 6);
+        let avail = (compose_bottom - log_top).max(min_h + 40);
+        let max_h = (avail - 90).max(min_h);
+        let desired = (compose_bottom - mouse_y - COMPOSE_DRAG_H / 2).clamp(min_h, max_h);
+        let auto_h = self.auto_compose_height(text_w, t);
+        if done && !self.edit_mode.get() && desired <= auto_h + 6 {
+            self.compose_manual_h = None;
+        } else {
+            self.compose_manual_h = Some(desired);
+        }
+        let next_h = self.target_compose_height(compose_bottom, log_top, text_w, t);
+        next_h != self.compose_last_h
+    }
+
+    pub fn compose_height_changed(&self, t: &Theme) -> bool {
+        let (compose_bottom, log_top, text_w) = self.compose_bounds;
+        if compose_bottom <= 0 {
+            return true;
+        }
+        self.target_compose_height(compose_bottom, log_top, text_w, t) != self.compose_last_h
     }
 
     pub fn status(&mut self, tab: &Tab, mem: &str, cfg: &serde_json::Value) {
@@ -648,23 +1227,56 @@ impl Ui {
             .map(|a| a.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        let attn_text = if self.attention_perms > 0 {
+            format!("   ⚑ {} perm (Ctrl+J)", self.attention_perms)
+        } else if self.attention_unread > 0 {
+            format!("   ● {} unread (Ctrl+J)", self.attention_unread)
+        } else {
+            String::new()
+        };
+        if self.attention_perms > 0 || self.attention_unread > 0 {
+            self.status
+                .set_tooltip("Click or press Ctrl+J to jump to tab needing attention");
+        } else {
+            self.status.set_tooltip("");
+        }
         self.memory.set_label(&format!("{mem}   "));
         self.status.set_label(&format!(
-            "   {}   ·   {state}{queue}{bg_text}{warn_text}   {}",
+            "   {}   ·   {state}{queue}{bg_text}{attn_text}{warn_text}   {}",
             s.backend,
             files.replace('@', "@@")
         ));
-        self.attach.set_label(&if files.is_empty() {
-            "Attach".into()
+        if s.attachments.is_empty() {
+            self.chat_menu.set_label("≡");
+            self.chat_menu
+                .set_tooltip("Chat menu (attach files & chat tools)");
         } else {
-            format!("Files {}", s.attachments.len())
-        });
+            self.chat_menu.set_label("≡•");
+            let n = s.attachments.len();
+            self.chat_menu.set_tooltip(&format!(
+                "Chat menu ({n} {} attached)",
+                if n == 1 { "file" } else { "files" }
+            ));
+        }
         self.send
             .set_label(if s.running { "Queue" } else { "Send" });
         if s.running {
             self.stop.activate()
         } else {
             self.stop.deactivate()
+        }
+        let has_pending_perms = !s.pending_main_perms.is_empty()
+            || s.orchestrator
+                .as_ref()
+                .is_some_and(|o| !o.pending_permissions().is_empty());
+        if has_pending_perms && !self.inspector_open {
+            self.toggle_inspector.set_label("◨•");
+            self.toggle_inspector
+                .set_tooltip("Toggle right inspector (Ctrl+Shift+B) — pending permission request");
+        } else {
+            self.toggle_inspector.set_label("◨");
+            self.toggle_inspector
+                .set_tooltip("Toggle right inspector (Ctrl+Shift+B)");
         }
     }
 
@@ -689,39 +1301,45 @@ impl Ui {
             0
         };
         let top = bar + 5;
+        let icon_w = (t.size + 19).max(28);
         let menu_w = 13 * t.size + 12;
-        self.toggle.resize(5, 4, 32, row);
-        self.menu.resize(41, 4, menu_w, row);
-        self.folder.resize(45 + menu_w, 4, 32, row);
-        self.cwd.resize(81 + menu_w, 4, w - 87 - menu_w, row);
+        self.toggle.resize(5, 4, icon_w, row);
+        self.menu.resize(9 + icon_w, 4, menu_w, row);
+        self.folder.resize(13 + icon_w + menu_w, 4, icon_w, row);
+        let cwd_x = 17 + 2 * icon_w + menu_w;
+        self.cwd.resize(cwd_x, 4, (w - cwd_x - icon_w - 10).max(80), row);
+        self.toggle_inspector.resize(w - icon_w - 5, 4, icon_w, row);
         let status_h = t.size + 7;
+        let show_insp = self.inspector_open && (w - x) >= 640;
+        let iw = if show_insp {
+            self.inspector_width
+                .clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH)
+                .min(w - x - 420)
+                .max(MIN_INSPECTOR_WIDTH)
+        } else {
+            0
+        };
+        let main_right = w - iw;
         self.nav
-            .layout(tabs, active, peer, (x, top, w, h - top - status_h), t);
+            .layout(tabs, active, peer, (x, top, main_right, h - top - status_h), t);
+        if iw > 0 {
+            self.inspector
+                .layout(main_right, top, iw, h - top - status_h);
+        } else {
+            self.inspector.layout(0, 0, 0, 0);
+        }
         if side {
-            let lw = t.size * 3 + 3;
-            self.filter_label.resize(0, top, lw, bar);
-            self.filter_label.show();
-            self.filter.resize(lw, top + 2, x - lw - 5, bar - 4);
+            self.filter.resize(5, top + 2, x - 10, bar - 4);
             self.filter.show();
+            self.filter_label.resize(12, top + 2, x - 24, bar - 4);
+            self.update_filter_placeholder();
         } else {
             self.filter_label.hide();
             self.filter.hide();
         }
         let left = x + 9;
-        let space = w - left - 9;
+        let space = (main_right - left - 9).max(80);
         let options = h - status_h - row - 6;
-        let compose = options - 2 * row - 3;
-        let has_atts = !tabs[active].session.attachments.is_empty();
-        let thumb_h = if has_atts { 52 } else { 0 };
-        let log_bottom = compose - thumb_h - 6;
-        if has_atts {
-            self.thumbs.update(&tabs[active].session.attachments);
-            self.thumbs.frame.resize(left, compose - thumb_h - 2, space, thumb_h);
-            self.thumbs.frame.show();
-        } else {
-            self.thumbs.update(&[]);
-            self.thumbs.frame.hide();
-        }
         let mut y = top + bar + 7;
         let title_h = t.size + 5;
         if peer.is_some() {
@@ -731,6 +1349,28 @@ impl Ui {
                 title.hide();
             }
         }
+        let has_atts = !tabs[active].session.attachments.is_empty();
+        let thumb_h = if has_atts { 52 } else { 0 };
+        let expand_sz = expand_btn_size(t);
+        let compose_bottom = options - 4;
+        let text_w = (space - 6 - expand_right_inset(t)).max(60);
+        let log_top_for_bounds = y + thumb_h + COMPOSE_DRAG_H;
+        self.compose_bounds = (compose_bottom, log_top_for_bounds, text_w);
+        let compose_h = self.target_compose_height(compose_bottom, log_top_for_bounds, text_w, t);
+        self.compose_last_h = compose_h;
+        let compose = compose_bottom - compose_h;
+        let drag_y = compose - COMPOSE_DRAG_H;
+        let log_bottom = if has_atts {
+            self.thumbs.update(&tabs[active].session.attachments);
+            let ty = drag_y - thumb_h;
+            self.thumbs.frame.resize(left, ty, space, thumb_h);
+            self.thumbs.frame.show();
+            ty - 2
+        } else {
+            self.thumbs.update(&[]);
+            self.thumbs.frame.hide();
+            drag_y
+        };
         let active_id = tabs[active].id;
         let right_active = peer.is_some() && self.right == Some(active_id);
         for tab in tabs.iter_mut() {
@@ -768,21 +1408,46 @@ impl Ui {
                 ));
                 title.show();
             }
-            let follow = log.display.w() != width && log.following();
-            log.display.resize(pos, y, width, log_bottom - y);
+            let new_h = (log_bottom - y).max(40);
+            let follow = (log.display.w() != width || log.display.h() != new_h) && log.following();
+            log.display.resize(pos, y, width, new_h);
             if follow {
                 log.scroll_to_end();
             }
             log.display.show();
         }
-        self.message.resize(left, compose, space, 2 * row - 2);
+        self.compose_drag.resize(left, drag_y, space, COMPOSE_DRAG_H);
+        self.compose_box.resize(left, compose, space, compose_h);
+        self.message
+            .resize(left + 6, compose + 4, text_w, (compose_h - 8).max(16));
+        self.expand.resize(
+            left + space - expand_sz - 4,
+            compose + 3,
+            expand_sz,
+            expand_sz,
+        );
         let tab = &tabs[active];
         let gap = 4;
         let bw = (t.size * 5).min(83);
         let send_width = bw + 4;
         self.send
-            .resize(w - 9 - send_width, options, send_width, row);
-        let mut end = w - 9 - send_width - gap;
+            .resize(main_right - 9 - send_width, options, send_width, row);
+        let mut end = main_right - 9 - send_width - gap;
+        if tab.session.compare_group.is_some() {
+            let cmp_w = (t.size * 5 + 4).max(56);
+            end -= cmp_w;
+            self.compare_toggle.resize(end, options, cmp_w, row);
+            self.compare_toggle
+                .set_label(if tab.session.broadcast {
+                    "⇄ All"
+                } else {
+                    "⇄ This"
+                });
+            self.compare_toggle.show();
+            end -= gap;
+        } else {
+            self.compare_toggle.hide();
+        }
         if tab.session.running {
             end -= bw;
             self.stop.resize(end, options, bw, row);
@@ -791,14 +1456,18 @@ impl Ui {
         } else {
             self.stop.hide();
         }
-        let show_agent = tab.session.backend == "claude" && end - left > t.size * 44;
+        let menu_btn_w = icon_w;
+        self.chat_menu.resize(left, options, menu_btn_w, row);
+        let mut pos = left + menu_btn_w + gap;
+        let show_agent = tab.session.backend == "claude" && end - pos > t.size * 44;
         let show_effort = !self.effort_values.is_empty();
         let slots = 2 + i32::from(show_agent) + i32::from(show_effort);
-        let bw = bw.min((end - left - 210) / 2);
-        self.attach.resize(left, options, bw, row);
-        self.backend.resize(left + bw + gap, options, bw + 14, row);
-        let mut pos = left + 2 * bw + 14 + 2 * gap;
-        let field = ((end - pos) / slots - gap).min(t.size * 11);
+        let backend_w = (bw + 14).min(((end - pos - 160) / 2).max(74));
+        self.backend.resize(pos, options, backend_w, row);
+        pos += backend_w + gap;
+        let field = ((end - pos - gap * (slots - 1)) / slots)
+            .min(t.size * 11)
+            .max(48);
         self.model.resize(pos, options, field, row);
         self.model.show();
         pos += field + gap;
@@ -822,5 +1491,26 @@ impl Ui {
         self.memory
             .resize(w - mem_width, h - status_h, mem_width, status_h);
         self.window.redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mono(s: &str) -> f64 {
+        s.chars().count() as f64 * 10.0
+    }
+
+    #[test]
+    fn wrapped_lines_count_hard_and_soft_breaks() {
+        assert_eq!(count_wrapped_lines("", 100.0, mono), 1);
+        assert_eq!(count_wrapped_lines("hello", 100.0, mono), 1);
+        assert_eq!(count_wrapped_lines("hello\n", 100.0, mono), 2);
+        assert_eq!(count_wrapped_lines("a\nb\nc\nd\ne\nf", 100.0, mono), 6);
+        // "hello world again" -> "hello" (50) + " " (10) + "world" (50) = 110 > 100 -> wraps!
+        assert_eq!(count_wrapped_lines("hello world again", 100.0, mono), 3);
+        // Single long word breaks across lines
+        assert_eq!(count_wrapped_lines("abcdefghijklmnopqrstuvwxy", 100.0, mono), 3);
     }
 }

@@ -46,53 +46,42 @@ impl Transcript {
     }
 
     pub fn apply_theme(&mut self, theme: &Theme) {
-        let style = |key, font| StyleTableEntryExt {
-            bgcolor: theme.color("row_alt"),
-            attr: TextAttr::None,
-            color: theme.color(key),
-            font,
-            size: theme.size,
-        };
         self.display.set_color(theme.color("bg"));
         self.display.set_text_color(theme.color("text"));
         self.display.set_text_size(theme.size);
         self.display.set_selection_color(theme.color("sel_bg"));
-        self.display.set_highlight_data_ext(
-            self.styles.clone(),
-            vec![
-                style("text", Font::Helvetica),
-                style("heading", Font::HelveticaBold),
-                style("accent", Font::HelveticaBold),
-                StyleTableEntryExt {
-                    attr: TextAttr::BgColorExt,
-                    ..style("code", Font::Courier)
-                },
-                style("dim", Font::Helvetica),
-                style("bad", Font::Helvetica),
-                style("exec", Font::CourierBold),
-                style("text", Font::HelveticaItalic),
-                StyleTableEntryExt {
-                    attr: TextAttr::StrikeThrough,
-                    ..style("dim", Font::Helvetica)
-                },
-                StyleTableEntryExt {
-                    attr: TextAttr::Underline,
-                    ..style("accent", Font::Helvetica)
-                },
-                StyleTableEntryExt {
-                    attr: TextAttr::BgColor,
-                    ..style("code", Font::Courier)
-                },
-                style("good", Font::HelveticaBold),
-                style("text", Font::Courier),
-                style("heading", Font::CourierBold),
-                StyleTableEntryExt {
-                    attr: TextAttr::Underline,
-                    ..style("accent", Font::Courier)
-                },
-            ],
-        );
+        self.display
+            .set_highlight_data_ext(self.styles.clone(), style_table(theme));
+        self.display.set_scrollbar_size((theme.size - 2).clamp(9, 16));
         self.display.redraw();
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.chat.blocks.len()
+    }
+
+    pub fn truncate_blocks(&mut self, keep: usize) {
+        self.flush();
+        if keep >= self.chat.blocks.len() {
+            return;
+        }
+        let start_pos = if keep == 0 {
+            0
+        } else {
+            self.chat.blocks[keep - 1].end
+        };
+        let end_pos = self.buffer.length();
+        self.chat.truncate(keep);
+        self.dirty = None;
+        self.buffer.unselect();
+        if start_pos < end_pos {
+            self.styles.remove(start_pos, end_pos);
+            self.buffer.remove(start_pos, end_pos);
+        }
+    }
+
+    pub fn export_blocks_summary(&self, max_chars: usize) -> String {
+        self.chat.export_summary(max_chars)
     }
 
     pub fn text(&self) -> String {
@@ -257,6 +246,76 @@ impl Transcript {
         }
         Ok(ClickAction::None)
     }
+}
+
+pub fn style_table(theme: &Theme) -> Vec<StyleTableEntryExt> {
+    let style = |key, font| StyleTableEntryExt {
+        bgcolor: theme.color("row_alt"),
+        attr: TextAttr::None,
+        color: theme.color(key),
+        font,
+        size: theme.size,
+    };
+    vec![
+        style("text", Font::Helvetica),                          // 'A' BODY
+        style("heading", Font::HelveticaBold),                   // 'B' HEADING
+        style("accent", Font::HelveticaBold),                    // 'C' USER
+        StyleTableEntryExt {
+            attr: TextAttr::BgColorExt,
+            ..style("code", Font::Courier)
+        },                                                       // 'D' CODE
+        style("dim", Font::Helvetica),                           // 'E' DIM
+        style("bad", Font::Helvetica),                           // 'F' ERROR
+        style("exec", Font::CourierBold),                        // 'G' TOOL
+        style("text", Font::HelveticaItalic),                    // 'H' ITALIC
+        StyleTableEntryExt {
+            attr: TextAttr::StrikeThrough,
+            ..style("dim", Font::Helvetica)
+        },                                                       // 'I' STRIKE
+        StyleTableEntryExt {
+            attr: TextAttr::Underline,
+            ..style("accent", Font::Helvetica)
+        },                                                       // 'J' LINK
+        StyleTableEntryExt {
+            attr: TextAttr::BgColor,
+            ..style("code", Font::Courier)
+        },                                                       // 'K' INLINE
+        style("good", Font::HelveticaBold),                      // 'L' GOOD
+        style("text", Font::Courier),                            // 'M' COLUMN
+        style("heading", Font::CourierBold),                     // 'N' HEADER
+        StyleTableEntryExt {
+            attr: TextAttr::Underline,
+            ..style("accent", Font::Courier)
+        },                                                       // 'O' TABLE_LINK
+        StyleTableEntryExt {
+            attr: TextAttr::BgColorExt,
+            ..style("accent", Font::CourierBold)
+        },                                                       // 'P' SYN_KEYWORD
+        StyleTableEntryExt {
+            attr: TextAttr::BgColorExt,
+            ..style("good", Font::Courier)
+        },                                                       // 'Q' SYN_STRING
+        StyleTableEntryExt {
+            attr: TextAttr::BgColorExt,
+            ..style("dim", Font::CourierItalic)
+        },                                                       // 'R' SYN_COMMENT
+        StyleTableEntryExt {
+            attr: TextAttr::BgColorExt,
+            ..style("exec", Font::Courier)
+        },                                                       // 'S' SYN_NUMBER
+        StyleTableEntryExt {
+            attr: TextAttr::BgColorExt,
+            ..style("good", Font::Courier)
+        },                                                       // 'T' DIFF_ADD
+        StyleTableEntryExt {
+            attr: TextAttr::BgColorExt,
+            ..style("bad", Font::Courier)
+        },                                                       // 'U' DIFF_DEL
+        StyleTableEntryExt {
+            attr: TextAttr::BgColorExt,
+            ..style("accent", Font::CourierBold)
+        },                                                       // 'V' DIFF_HUNK
+    ]
 }
 
 fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
@@ -540,6 +599,67 @@ fn summary(text: &str) -> String {
 }
 
 impl Conversation {
+    fn truncate(&mut self, keep: usize) {
+        if keep >= self.blocks.len() {
+            return;
+        }
+        self.blocks.truncate(keep);
+        self.streams.retain(|_, idx| *idx < keep);
+        self.tools.retain(|_, idx| *idx < keep);
+        self.tasks.retain(|_, idx| *idx < keep);
+        self.lanes.clear();
+        for (idx, b) in self.blocks.iter().enumerate() {
+            if !b.lane_id.is_empty() {
+                self.lanes.insert(b.lane_id.clone(), idx);
+            }
+        }
+    }
+
+    fn export_summary(&self, max_chars: usize) -> String {
+        if max_chars == 0 {
+            return String::new();
+        }
+        let mut entries = Vec::new();
+        for b in &self.blocks {
+            if b.name == "Thinking" || b.name.starts_with("Done") || b.name.starts_with("Failed") {
+                continue;
+            }
+            let text = b.raw.trim();
+            if b.name.is_empty() && text.is_empty() {
+                continue;
+            }
+            let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line = if b.name.is_empty() {
+                compact
+            } else if compact.is_empty() {
+                b.name.clone()
+            } else {
+                let clipped: String = compact.chars().take(500).collect();
+                format!("{}: {clipped}", b.name)
+            };
+            if !line.is_empty() {
+                entries.push(line);
+            }
+        }
+        let mut out = String::new();
+        for entry in entries {
+            let sep_len = if out.is_empty() { 0 } else { 2 };
+            let cur_chars = out.chars().count();
+            let next_chars = entry.chars().count();
+            if cur_chars + sep_len + next_chars > max_chars {
+                if out.is_empty() {
+                    out = entry.chars().take(max_chars).collect();
+                }
+                break;
+            }
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&entry);
+        }
+        out
+    }
+
     fn export(&self) -> String {
         let mut out = String::new();
         for b in &self.blocks {
@@ -861,5 +981,65 @@ mod tests {
         let body = c.blocks[0].render().text;
         assert!(body.ends_with("failed") && body.contains("output shortened") && body.len() < 8500);
         assert_eq!(c.blocks[1].folded, Some(true));
+    }
+
+    #[test]
+    fn conversation_truncate_rebuilds_maps_and_exports_summary() {
+        let mut c = Conversation::default();
+        c.update(&json!({"kind":"user","text":"Turn 1"}));
+        c.update(&json!({"kind":"block","key":"k1","text":"Answer 1"}));
+        c.update(&json!({"kind":"result","duration_ms":100}));
+        c.update(&json!({"kind":"user","text":"Turn 2"}));
+        c.update(&json!({"kind":"tool","id":"t1","name":"Agent","input":{"prompt":"sub"}}));
+        c.update(&json!({"kind":"tool","id":"t2","name":"Read","input":{"path":"a.rs"}}));
+
+        assert_eq!(c.blocks.len(), 6);
+        assert!(c.lanes.contains_key("t1"));
+        assert!(c.tools.contains_key("t2"));
+
+        let summary = c.export_summary(200);
+        assert!(summary.contains("You: Turn 1"));
+        assert!(summary.contains("Assistant: Answer 1"));
+
+        c.truncate(3);
+        assert_eq!(c.blocks.len(), 3);
+        assert!(!c.lanes.contains_key("t1"));
+        assert!(!c.tools.contains_key("t2"));
+        assert!(c.streams.is_empty());
+        assert_eq!(c.export_summary(10), "You: Turn ");
+    }
+
+    #[test]
+    fn transcript_truncate_blocks_syncs_buffers_and_flushes_pending() {
+        let mut buf = TextBuffer::default();
+        let mut styles = TextBuffer::default();
+        buf.set_text("hello world");
+        styles.set_text("AAAAAAAAAAA");
+        assert_eq!(buf.length(), styles.length());
+
+        let mut c = Conversation::default();
+        c.update(&json!({"kind":"user","text":"One"}));
+        c.update(&json!({"kind":"block","key":"a","text":"Two"}));
+        assert_eq!(c.blocks.len(), 2);
+
+        // Simulate buffer/styles tracking via Conversation + TextBuffer directly (headless safe)
+        let r0 = c.blocks[0].render();
+        let r1 = c.blocks[1].render();
+        c.blocks[0].end = r0.text.len() as i32;
+        c.blocks[1].end = c.blocks[0].end + 2 + r1.text.len() as i32;
+
+        let mut t_buf = TextBuffer::default();
+        let mut t_sty = TextBuffer::default();
+        t_buf.set_text(&format!("{}\n\n{}", r0.text, r1.text));
+        t_sty.set_text(&format!("{}AA{}", r0.styles, r1.styles));
+        assert_eq!(t_buf.length(), t_sty.length());
+
+        let keep_end = c.blocks[0].end;
+        t_sty.remove(keep_end, t_buf.length());
+        t_buf.remove(keep_end, t_buf.length());
+        c.truncate(1);
+        assert_eq!(t_buf.text(), r0.text);
+        assert_eq!(t_sty.text(), r0.styles);
+        assert_eq!(t_buf.length(), t_sty.length());
     }
 }

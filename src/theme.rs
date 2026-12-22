@@ -27,7 +27,11 @@ fn catalog() -> BTreeMap<String, Palette> {
     let mut builtins = BTreeMap::new();
     // The generated file stores one JSON-escaped theme per line. The extra
     // themes are multiline template strings. Neither requires a JS runtime.
-    for line in include_str!("../assets/themes.js").lines() {
+    let generated = [
+        include_str!("../assets/themes.js"),
+        include_str!("../assets/themes-gpui.js"),
+    ];
+    for line in generated.iter().flat_map(|text| text.lines()) {
         if let Some((id, quoted)) = line.split_once(": ") {
             if let Ok(text) = serde_json::from_str::<String>(quoted.trim_end_matches(',')) {
                 builtins.insert(id.trim_matches('"').to_owned(), parse(&text));
@@ -72,6 +76,25 @@ fn catalog() -> BTreeMap<String, Palette> {
     }
     builtins.extend(user);
     builtins
+}
+
+const MIN_FONT_SIZE: i32 = 10;
+const MAX_FONT_SIZE: i32 = 20;
+const DEFAULT_FONT_SIZE: i32 = 13;
+
+pub fn clamp_font_size(size: i32) -> i32 {
+    size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+}
+
+pub fn default_font_size() -> i32 {
+    DEFAULT_FONT_SIZE
+}
+
+pub fn font_size_from_config(cfg: &Value) -> i32 {
+    cfg["font_size"]
+        .as_i64()
+        .map(|v| clamp_font_size(v as i32))
+        .unwrap_or(DEFAULT_FONT_SIZE)
 }
 
 pub fn system_dark() -> bool {
@@ -261,20 +284,15 @@ pub struct Theme {
 
 impl Theme {
     pub fn from_config(cfg: &Value) -> Self {
-        let dark = match cfg["appearance"].as_str() {
-            Some("dark") => true,
-            Some("light") => false,
-            _ => system_dark(),
-        };
-        let (key, fallback) = if dark {
-            ("theme_dark", "codex-dark")
-        } else {
-            ("theme_light", "blender-light")
-        };
+        let (key, fallback) = slot(is_dark(cfg));
         let themes = catalog();
         let values = themes
             .get(cfg[key].as_str().unwrap_or(fallback))
             .unwrap_or(&themes[fallback]);
+        Self::build(cfg, values, &themes[fallback])
+    }
+
+    fn build(cfg: &Value, values: &Palette, fallback: &Palette) -> Self {
         let font = |key: &str, theme_key: &str, default: &str| {
             cfg[key]
                 .as_str()
@@ -289,18 +307,25 @@ impl Theme {
         } else {
             font("ui_font", "font", "Inter, Noto Sans, DejaVu Sans")
         };
+        let mut colors: BTreeMap<String, Color> = fallback
+            .iter()
+            .chain(values)
+            .filter_map(|(key, val)| rgb(val).map(|c| (key.clone(), c)))
+            .collect();
+        // Only some themes have a separate focus ring color.
+        if !values.contains_key("ring") {
+            if let Some(accent) = colors.get("accent").copied() {
+                colors.insert("ring".into(), accent);
+            }
+        }
         Self {
             radius: values
                 .get("radius")
                 .and_then(|n| n.parse::<i32>().ok())
                 .unwrap_or(3)
                 .clamp(0, 6),
-            size: cfg["font_size"].as_i64().unwrap_or(13).clamp(10, 20) as i32,
-            colors: themes[fallback]
-                .iter()
-                .chain(values)
-                .filter_map(|(key, val)| rgb(val).map(|c| (key.clone(), c)))
-                .collect(),
+            size: font_size_from_config(cfg),
+            colors,
             ui,
             mono,
         }
@@ -328,6 +353,88 @@ impl Theme {
         app::set_font_size(self.size);
         crate::paint::install(self);
         app::redraw();
+    }
+}
+
+pub fn is_dark(cfg: &Value) -> bool {
+    match cfg["appearance"].as_str() {
+        Some("dark") => true,
+        Some("light") => false,
+        _ => system_dark(),
+    }
+}
+
+/// The config key holding the theme for one appearance, and its default.
+fn slot(dark: bool) -> (&'static str, &'static str) {
+    if dark {
+        ("theme_dark", "codex-dark")
+    } else {
+        ("theme_light", "blender-light")
+    }
+}
+
+/// Every loaded theme, ready to list in the theme picker and preview without re-reading disk.
+pub struct Gallery(BTreeMap<String, Palette>);
+
+pub struct Listing {
+    pub id: String,
+    pub name: String,
+    pub dark: bool,
+    pub swatches: crate::palette::Swatches,
+}
+
+impl Gallery {
+    pub fn load() -> Self {
+        Self(catalog())
+    }
+
+    /// The current appearance's themes first, each half sorted by name.
+    pub fn list(&self, dark_first: bool) -> Vec<Listing> {
+        let mut out: Vec<Listing> = self
+            .0
+            .iter()
+            .map(|(id, values)| {
+                let color = |key| {
+                    values
+                        .get(key)
+                        .and_then(|v| rgb(v))
+                        .unwrap_or(Color::Foreground)
+                };
+                Listing {
+                    id: id.clone(),
+                    name: values.get("name").unwrap_or(id).clone(),
+                    dark: values.get("appearance").is_none_or(|v| v != "light"),
+                    swatches: ["bg", "panel", "accent", "text"].map(color),
+                }
+            })
+            .collect();
+        out.sort_by_key(|l| (l.dark != dark_first, l.name.to_lowercase()));
+        out
+    }
+
+    /// The id in effect for the configured appearance.
+    pub fn current(&self, cfg: &Value) -> String {
+        let (key, fallback) = slot(is_dark(cfg));
+        cfg[key]
+            .as_str()
+            .filter(|id| self.0.contains_key(*id))
+            .unwrap_or(fallback)
+            .to_owned()
+    }
+
+    /// `cfg` with theme `id` chosen: it fills the slot matching its own appearance and switches
+    /// to that appearance. "Follow system" is kept when the system already agrees.
+    pub fn choose(&self, cfg: &Value, id: &str) -> Value {
+        let mut out = cfg.clone();
+        let Some(values) = self.0.get(id) else {
+            return out;
+        };
+        let dark = values.get("appearance").is_none_or(|v| v != "light");
+        out[slot(dark).0] = Value::from(id);
+        if is_dark(cfg) != dark {
+            out["appearance"] = Value::from(if dark { "dark" } else { "light" });
+        }
+        out
     }
 }
 
@@ -361,20 +468,26 @@ impl Selector {
 }
 
 pub fn settings(cfg: &mut Value) -> bool {
-    let mut win = Window::new(0, 0, 734, 604, "Settings").center_screen();
+    let theme = Theme::from_config(cfg);
+    let mut win = Window::new(0, 0, 424, 514, "Settings").center_screen();
     win.make_modal(true);
-    for (x, title) in [(18, "Agents"), (384, "Appearance and sessions")] {
-        let mut heading = Frame::new(x, 12, 320, 24, title);
-        heading.set_label_font(Font::HelveticaBold);
-        heading.set_label_size(15);
-        heading.set_align(fltk::enums::Align::Inside | fltk::enums::Align::Left);
-    }
+    win.set_color(theme.color("bg"));
+
+    let mut heading = Frame::new(18, 12, 388, 24, "Appearance and sessions");
+    heading.set_label_font(Font::HelveticaBold);
+    heading.set_label_size(15);
+    heading.set_label_color(theme.color("heading"));
+    heading.set_align(fltk::enums::Align::Inside | fltk::enums::Align::Left);
 
     let mut inputs = Vec::new();
     let mut input = |x, y, key: &'static str, label: &'static str| {
-        let mut field = Input::new(x, y, 186, 28, label);
+        let mut field = Input::new(x, y, 224, 28, label);
         field.set_label_size(13);
+        field.set_label_color(theme.color("text"));
         field.set_text_size(13);
+        field.set_color(theme.color("field"));
+        field.set_text_color(theme.color("field_fg"));
+        field.set_cursor_color(theme.color("cursor"));
         field.set_frame(FrameType::ThinDownBox);
         field.set_value(cfg[key].as_str().unwrap_or(""));
         inputs.push((key, field));
@@ -382,77 +495,17 @@ pub fn settings(cfg: &mut Value) -> bool {
     let mut selectors = Vec::new();
     let mut select = |x, y, key: &'static str, label, entries: &[(&str, &str)], fallback: &str| {
         let selected = cfg[key].as_str().unwrap_or(fallback);
-        selectors.push((key, Selector::new(x, y, label, entries, selected)));
+        let mut s = Selector::new(x, y, label, entries, selected);
+        s.widget.resize(x, y, 224, 28);
+        s.widget.set_label_color(theme.color("text"));
+        s.widget.set_color(theme.color("button"));
+        s.widget.set_text_color(theme.color("text"));
+        selectors.push((key, s));
     };
-    let left = 158;
-    let right = 528;
-    select(
-        left,
-        46,
-        "backend",
-        "New tabs use",
-        &[
-            ("claude", "Claude Code"),
-            ("codex", "Codex"),
-            ("antigravity", "Antigravity (agy)"),
-            ("gemini", "Gemini CLI"),
-            ("acp", "OpenClaw (ACP)"),
-        ],
-        "claude",
-    );
-    input(left, 82, "cwd", "Default folder");
-    input(left, 118, "claude_path", "Claude program");
-    input(left, 154, "claude_args", "Claude arguments");
-    input(left, 190, "claude_model", "Claude model");
-    select(
-        left,
-        226,
-        "permission_mode",
-        "Claude permissions",
-        &[
-            ("default", "Ask first"),
-            ("acceptEdits", "Accept edits"),
-            ("auto", "Auto"),
-            ("plan", "Plan"),
-            ("bypassPermissions", "Bypass"),
-        ],
-        "default",
-    );
-    input(left, 262, "codex_path", "Codex program");
-    input(left, 298, "codex_args", "Codex arguments");
-    input(left, 334, "codex_model", "Codex model");
-    select(
-        left,
-        370,
-        "sandbox",
-        "Codex sandbox",
-        &[
-            ("read-only", "Read only"),
-            ("workspace-write", "Workspace write"),
-            ("danger-full-access", "Full access"),
-        ],
-        "workspace-write",
-    );
-    input(left, 406, "acp_command", "ACP command");
-    input(left, 442, "gemini_path", "Gemini program");
-    input(left, 478, "gemini_args", "Gemini arguments");
-    input(left, 514, "gemini_model", "Gemini model");
-    select(
-        left,
-        550,
-        "gemini_mode",
-        "Gemini approval",
-        &[
-            ("auto_edit", "Auto edit"),
-            ("default", "Ask first"),
-            ("yolo", "YOLO"),
-            ("plan", "Plan"),
-        ],
-        "auto_edit",
-    );
+    let col = 182;
 
     select(
-        right,
+        col,
         46,
         "appearance",
         "Appearance",
@@ -473,47 +526,42 @@ pub fn settings(cfg: &mut Value) -> bool {
             .filter(|(_, values)| values.get("appearance").is_some_and(|v| v == side))
             .map(|(id, values)| (id.as_str(), values.get("name").unwrap_or(id).as_str()))
             .collect();
-        select(right, y, key, label, &choices, fallback);
+        select(col, y, key, label, &choices, fallback);
     }
-    let mut size = fltk::misc::Spinner::new(right, 154, 186, 28, "Text size (px)");
+    let mut size = fltk::misc::Spinner::new(col, 154, 224, 28, "UI scale (text px)");
     size.set_label_size(13);
-    size.set_range(10., 20.);
-    size.set_value(cfg["font_size"].as_f64().unwrap_or(13.).clamp(10., 20.));
-    input(right, 190, "ui_font", "Interface font");
-    input(right, 226, "mono_font", "Code font");
+    size.set_label_color(theme.color("text"));
+    size.set_text_size(13);
+    size.set_color(theme.color("field"));
+    size.set_text_color(theme.color("field_fg"));
+    size.set_tooltip("Base text size and UI scale in pixels (Ctrl+= / Ctrl+- / Ctrl+0)");
+    size.set_range(MIN_FONT_SIZE as f64, MAX_FONT_SIZE as f64);
+    size.set_value(font_size_from_config(cfg) as f64);
+    input(col, 190, "ui_font", "Interface font");
+    input(col, 226, "mono_font", "Code font");
+    input(col, 262, "cwd", "Default folder");
     select(
-        right,
-        262,
+        col,
+        298,
         "restore_tabs",
         "On start",
         &[("yes", "Reopen tabs"), ("no", "New tab")],
         "yes",
     );
-    select(
-        right,
-        298,
-        "antigravity_mode",
-        "Antigravity mode",
-        &[
-            ("default", "Ask first"),
-            ("accept-edits", "Accept edits"),
-            ("auto", "Auto"),
-            ("plan", "Plan"),
-        ],
-        "default",
-    );
-    let mut enabled = CheckButton::new(384, 344, 330, 28, "Use configured MCP servers for Claude");
-    enabled.set_label_size(13);
-    enabled.set_value(cfg["mcp_enabled"].as_bool().unwrap_or(false));
-    let mut strict = CheckButton::new(384, 378, 330, 28, "Use only these MCP servers");
-    strict.set_label_size(13);
-    strict.set_value(cfg["mcp_strict"].as_bool().unwrap_or(true));
-    let mut mcp_btn = Button::new(384, 418, 162, 28, "MCP servers…");
-    let mut conn_btn = Button::new(554, 418, 160, 28, "Connections…");
 
-    let mut cancel = Button::new(512, 558, 96, 30, "Cancel");
-    let mut save = Button::new(618, 558, 96, 30, "Save");
-    let theme = Theme::from_config(cfg);
+    let mut enabled = CheckButton::new(18, 342, 388, 28, "Use configured MCP servers for Claude");
+    enabled.set_label_size(13);
+    enabled.set_label_color(theme.color("text"));
+    enabled.set_value(cfg["mcp_enabled"].as_bool().unwrap_or(false));
+    let mut strict = CheckButton::new(18, 374, 388, 28, "Use only these MCP servers");
+    strict.set_label_size(13);
+    strict.set_label_color(theme.color("text"));
+    strict.set_value(cfg["mcp_strict"].as_bool().unwrap_or(true));
+    let mut mcp_btn = Button::new(18, 414, 188, 28, "MCP servers…");
+    let mut conn_btn = Button::new(218, 414, 188, 28, "Connections…");
+
+    let mut cancel = Button::new(204, 466, 96, 30, "Cancel");
+    let mut save = Button::new(310, 466, 96, 30, "Save");
     crate::paint::button(&mut mcp_btn, &theme, false);
     crate::paint::button(&mut conn_btn, &theme, false);
     crate::paint::button(&mut save, &theme, true);
@@ -538,6 +586,7 @@ pub fn settings(cfg: &mut Value) -> bool {
         b.window().unwrap().hide();
     });
     cancel.set_callback(|b| b.window().unwrap().hide());
+    win.set_callback(|w| w.hide());
     win.show();
     while win.shown() {
         app::wait();
@@ -551,7 +600,7 @@ pub fn settings(cfg: &mut Value) -> bool {
                 cfg[key] = Value::from(value);
             }
         }
-        cfg["font_size"] = Value::from(size.value().clamp(10., 20.) as i32);
+        cfg["font_size"] = Value::from(clamp_font_size(size.value().round() as i32));
         cfg["mcp_enabled"] = Value::Bool(enabled.value());
         cfg["mcp_strict"] = Value::Bool(strict.value());
     }
@@ -746,4 +795,74 @@ pub fn mcp_settings(cfg: &mut Value) -> bool {
     }
     app::delete_widget(win);
     accepted.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ratio(a: &str, b: &str) -> f64 {
+        let luminance = |hex: &str| {
+            let (r, g, b) = rgb(hex).unwrap().to_rgb();
+            let lin = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn gpui_themes_are_complete_and_legible() {
+        let themes = catalog();
+        let reference = &themes["blender-dark"];
+        let ids: Vec<_> = include_str!("../assets/themes-gpui.js")
+            .lines()
+            .filter_map(|l| l.split_once(": ").map(|(id, _)| id.trim_matches('"')))
+            .collect();
+        assert!(ids.len() >= 37, "only {} gpui themes parsed", ids.len());
+        for id in ids {
+            let t = &themes[id];
+            for key in reference.keys() {
+                assert!(t.contains_key(key), "{id} lacks {key}");
+            }
+            for (fg, bg, min) in [
+                ("text", "bg", 4.4),
+                ("text", "panel", 4.4),
+                ("text", "row_alt", 4.4),
+                ("sel_fg", "sel_bg", 4.4),
+                ("field_fg", "field", 4.4),
+                ("button_fg", "button", 4.4),
+                ("menu_fg", "menu", 4.4),
+                ("accent_fg", "accent_bg", 4.4),
+                ("dim", "bg", 3.4),
+                ("accent", "bg", 2.9),
+                ("good", "bg", 2.9),
+                ("bad", "bg", 2.9),
+            ] {
+                let got = ratio(&t[fg], &t[bg]);
+                assert!(got >= min, "{id}: {fg} on {bg} is {got:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn choosing_a_theme_fills_its_own_appearance_slot() {
+        let gallery = Gallery(catalog());
+        let cfg = serde_json::json!({"appearance": "dark"});
+        let light = gallery.choose(&cfg, "ayu-light");
+        assert_eq!(light["theme_light"], "ayu-light");
+        assert_eq!(light["appearance"], "light");
+        let dark = gallery.choose(&light, "ayu-dark");
+        assert_eq!(dark["theme_dark"], "ayu-dark");
+        assert_eq!(dark["theme_light"], "ayu-light");
+        assert_eq!(gallery.current(&dark), "ayu-dark");
+        assert_eq!(gallery.choose(&cfg, "no-such-theme"), cfg);
+    }
 }

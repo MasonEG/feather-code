@@ -653,9 +653,14 @@ const CARDS: &[CardSpec] = &[
         path_label: "Program (auto: agy)",
         args_key: Some("antigravity_args"),
         model_key: "antigravity_model",
-        mode_key: None,
-        modes: &[],
-        default_mode: "",
+        mode_key: Some("antigravity_mode"),
+        modes: &[
+            ("default", "Ask first"),
+            ("accept-edits", "Accept edits"),
+            ("auto", "Auto"),
+            ("plan", "Plan"),
+        ],
+        default_mode: "default",
     },
     CardSpec {
         id: "claude",
@@ -756,6 +761,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
         Test(usize),
         TestAll,
         Browse(usize),
+        ImportPlugins(usize),
         Done(usize, ProbeResult),
     }
     let (tx, rx) = app::channel::<Msg>();
@@ -768,14 +774,16 @@ pub fn dialog(cfg: &mut Value) -> bool {
         bg.set_frame(FrameType::ThinUpBox);
         bg.set_color(theme.color("panel"));
 
-        let mut title = Frame::new(32, y + 6, 220, 22, spec.title);
+        let mut title = Frame::new(32, y + 6, 216, 22, spec.title);
         title.set_align(Align::Left | Align::Inside);
         title.set_label_font(fltk::enums::Font::HelveticaBold);
         title.set_label_size(14);
         title.set_label_color(theme.color("heading"));
 
+        let can_import = spec.id != "acp";
+        let status_w = if can_import { 248 } else { 380 };
         let initial_warn = quick_warning(spec.id, cfg);
-        let mut status = Frame::new(254, y + 6, 376, 22, None);
+        let mut status = Frame::new(250, y + 6, status_w, 22, None);
         status.set_align(Align::Left | Align::Inside | Align::Clip);
         status.set_label_size(12);
         if initial_warn.is_some() {
@@ -789,6 +797,12 @@ pub fn dialog(cfg: &mut Value) -> bool {
                 status.set_label(&format!("○ {} cached models", cached.len()));
             }
             status.set_label_color(theme.color("dim"));
+        }
+
+        if can_import {
+            let mut import_btn = Button::new(504, y + 5, 126, 24, "Import plugins…");
+            paint::button(&mut import_btn, &theme, false);
+            import_btn.emit(tx, Msg::ImportPlugins(idx));
         }
 
         let mut test_btn = Button::new(636, y + 5, 94, 24, "Test");
@@ -932,6 +946,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
         c
     };
 
+    let mut imported = false;
     win.show();
     while win.shown() {
         app::wait_for(0.05).ok();
@@ -945,6 +960,16 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     let p = chooser.filename();
                     if !p.as_os_str().is_empty() {
                         cards[idx].path.set_value(&p.to_string_lossy());
+                    }
+                }
+                Msg::ImportPlugins(idx) => {
+                    if let Some(card) = cards.get_mut(idx) {
+                        if crate::plugins_ui::import_dialog(cfg, Some(card.spec.id)) {
+                            imported = true;
+                            card.status.set_label("● Plugins imported");
+                            card.status.set_label_color(theme.color("good"));
+                            win.redraw();
+                        }
                     }
                 }
                 Msg::Test(idx) => {
@@ -1031,7 +1056,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
         }
     }
     app::delete_widget(win);
-    accepted.get()
+    accepted.get() || imported
 }
 
 #[cfg(test)]

@@ -184,6 +184,9 @@ impl Backend for Gemini {
             cmd.args(["--resume", &sid]);
         }
         cmd.args(&o.extra_args);
+        for (k, v) in &o.env {
+            cmd.env(k, v);
+        }
         // Short prompts go via -p; very large prompts go on stdin to stay well below ARG_MAX.
         let use_stdin = prompt.len() > 65_536;
         if use_stdin {

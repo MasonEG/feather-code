@@ -2,13 +2,26 @@
 mod actions;
 mod agents;
 mod backends;
+mod checkpoint;
 mod connections;
+mod files;
+mod git_ops;
 mod history;
+mod hooks;
+mod inspector;
+mod interview_ui;
 mod markdown;
 mod mcp;
 mod navigation;
+mod orch_mcp;
+mod orchestrator;
+mod orchestrator_schema;
+mod orchestrator_ui;
 mod paint;
 mod palette;
+mod plugin_bridge;
+mod plugins;
+mod plugins_ui;
 mod preview;
 mod session;
 mod sys;
@@ -19,13 +32,24 @@ mod ui;
 
 use backends::{Attachment, Emit};
 use fltk::{app, dialog, enums::Key, prelude::*};
+use inspector::{
+    ChangesSnapshot, CheckpointListItem, InspectorCommand, InspectorStatusData, InspectorTab,
+    PendingPermissionItem, SubagentListItem, SubagentsViewData,
+};
 use navigation::{Gesture, Target};
+use orchestrator::{
+    InterviewRequest, InterviewResponse, Orchestrator, OrchestratorOptions, ParentContext,
+};
 use serde_json::{json, Value};
 use session::Session;
 use std::{
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Condvar, Mutex, OnceLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use theme::Theme;
 use transcript::Transcript;
@@ -56,6 +80,7 @@ enum Action {
     Connections,
     TestConnection,
     ProbeDone(bool, connections::ProbeResult),
+    Plugins,
     McpSettings,
     Palette,
     BackgroundWork,
@@ -63,6 +88,11 @@ enum Action {
     RemoveAttachment(usize),
     PreviewAttachment(usize),
     Sidebar,
+    ToggleInspector,
+    OpenSchemas,
+    SelectSchema(String),
+    InspectorCmd(InspectorCommand),
+    ChangesLoaded(usize, u64, ChangesSnapshot),
     Refresh,
     Filter,
     FilterKey(Key),
@@ -77,10 +107,16 @@ enum Action {
     Send,
     Stop,
     Attach,
+    ChatMenu,
+    ToggleEditMode,
+    ComposeChanged,
+    ComposeResize(i32, bool),
+    ComposeReset,
     Clear,
     ChooseFolder,
     Backend,
     Model,
+    ModelEffort(String, String),
     Effort,
     Mode,
     Find,
@@ -90,6 +126,166 @@ enum Action {
     Resize,
     FocusFilter,
     ToggleTheme,
+    PickTheme,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    InterviewRequest {
+        tab_id: usize,
+        caller_label: String,
+        request: InterviewRequest,
+        reply_slot: Arc<(Mutex<Option<InterviewResponse>>, Condvar)>,
+        shutdown_flag: Arc<AtomicBool>,
+        deadline: Option<Instant>,
+    },
+    RewindToTurn(usize),
+    AtFileComplete,
+    WindowFocus(bool),
+    JumpAttention,
+    Compare,
+    ToggleBroadcast,
+    SendBroadcastSplit,
+    OpenBudget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttentionCandidate {
+    pub tab_id: usize,
+    pub pending_orch_perms: usize,
+    pub pending_main_perms: usize,
+    pub unread: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AttentionTarget {
+    pub tab_index: usize,
+    pub tab_id: usize,
+    pub has_pending_perm: bool,
+}
+
+/// Round-robin attention selector starting at `active + 1`:
+/// Priority 1: tabs with pending permissions (`pending_orch_perms > 0 || pending_main_perms > 0`).
+/// Priority 2: tabs with `unread == true`.
+pub fn next_attention_target(
+    tabs: &[AttentionCandidate],
+    active: usize,
+) -> Option<AttentionTarget> {
+    if tabs.is_empty() {
+        return None;
+    }
+    let n = tabs.len();
+    let start = (active + 1) % n;
+    for offset in 0..n {
+        let idx = (start + offset) % n;
+        let c = &tabs[idx];
+        if c.pending_orch_perms > 0 || c.pending_main_perms > 0 {
+            return Some(AttentionTarget {
+                tab_index: idx,
+                tab_id: c.tab_id,
+                has_pending_perm: true,
+            });
+        }
+    }
+    for offset in 0..n {
+        let idx = (start + offset) % n;
+        let c = &tabs[idx];
+        if c.unread {
+            return Some(AttentionTarget {
+                tab_index: idx,
+                tab_id: c.tab_id,
+                has_pending_perm: false,
+            });
+        }
+    }
+    None
+}
+
+pub fn notifications_enabled(cfg: &Value) -> bool {
+    cfg["notifications_enabled"].as_bool() != Some(false)
+}
+
+pub fn notify_min_secs(cfg: &Value) -> u64 {
+    cfg["notify_min_secs"].as_u64().unwrap_or(10)
+}
+
+pub fn should_notify_attention_event(cfg: &Value, is_foreground_active: bool) -> bool {
+    notifications_enabled(cfg) && !is_foreground_active
+}
+
+pub fn should_notify_turn_finished(
+    cfg: &Value,
+    is_foreground_active: bool,
+    turn_duration: Option<Duration>,
+    result_duration_ms: u64,
+    had_subagents: bool,
+) -> bool {
+    if !notifications_enabled(cfg) || is_foreground_active {
+        return false;
+    }
+    if had_subagents {
+        return true;
+    }
+    let min_ms = notify_min_secs(cfg).saturating_mul(1000);
+    let dur_ms = turn_duration
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(result_duration_ms);
+    dur_ms >= min_ms
+}
+
+pub fn format_compare_summary(summaries: &[&session::TurnSummary]) -> String {
+    let parts: Vec<String> = summaries
+        .iter()
+        .map(|sum| {
+            let secs = sum.duration_ms as f64 / 1000.0;
+            let name = if sum.model.trim().is_empty() {
+                sum.backend.clone()
+            } else {
+                format!("{}:{}", sum.backend, sum.model.trim())
+            };
+            let cost = if sum.cost_usd > 0.0 {
+                format!(" (${:.4})", sum.cost_usd)
+            } else {
+                String::new()
+            };
+            let err = if sum.is_error { " [error]" } else { "" };
+            format!("{name} {secs:.1}s{cost}{err}")
+        })
+        .collect();
+    format!("Compare: {}", parts.join(" · "))
+}
+
+pub fn max_compare_group_seq<'a>(groups: impl Iterator<Item = &'a str>) -> u64 {
+    groups
+        .filter_map(|g| g.strip_prefix("cmp-")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+fn format_checkpoint_age(ts_secs: u64) -> String {
+    if ts_secs == 0 {
+        return String::new();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let diff = now.saturating_sub(ts_secs);
+    if diff < 60 {
+        format!("{diff}s ago")
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else {
+        format!("{}h ago", diff / 3600)
+    }
+}
+
+struct PendingInterview {
+    tab_id: usize,
+    caller_label: String,
+    request: InterviewRequest,
+    reply_slot: Arc<(Mutex<Option<InterviewResponse>>, Condvar)>,
+    shutdown_flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
 }
 
 type Sender = app::Sender<Action>;
@@ -106,6 +302,13 @@ struct Tab {
     replay: Option<mpsc::Receiver<Value>>,
     models: Vec<String>,
     commands: Vec<(String, String)>,
+    changes_due: Option<Instant>,
+    changes_gen: u64,
+    changes_snapshot: Option<ChangesSnapshot>,
+    rss_kb: Option<u64>,
+    notified_subagents: HashSet<String>,
+    last_notified_turn_seq: u64,
+    compare_reported_seq: Option<u64>,
 }
 
 impl Tab {
@@ -143,6 +346,11 @@ struct Desktop {
     side: bool,
     memory: String,
     query: String,
+    declined_hook_projects: std::collections::HashSet<String>,
+    global_active: Arc<AtomicUsize>,
+    interview_queue: VecDeque<PendingInterview>,
+    interview_active: bool,
+    compare_seq: u64,
 }
 
 fn scan(tx: Sender) {
@@ -163,15 +371,666 @@ fn scan(tx: Sender) {
 impl Desktop {
     fn open(&mut self, session: Session) {
         self.next += 1;
+        let id = self.next;
         self.tabs.push(Tab {
-            id: self.next,
+            id,
             session,
             log: None,
             unread: false,
             replay: None,
             models: vec![],
             commands: vec![],
+            changes_due: None,
+            changes_gen: 0,
+            changes_snapshot: None,
+            rss_kb: None,
+            notified_subagents: HashSet::new(),
+            last_notified_turn_seq: 0,
+            compare_reported_seq: None,
         });
+        let idx = self.tabs.len() - 1;
+        self.ensure_orchestrator(idx);
+    }
+
+    pub(crate) fn cancel_interviews_for_tab(&mut self, tab_id: usize) {
+        let mut i = 0;
+        while i < self.interview_queue.len() {
+            if self.interview_queue[i].tab_id == tab_id {
+                if let Some(item) = self.interview_queue.remove(i) {
+                    let (lock, cvar) = &*item.reply_slot;
+                    if let Ok(mut guard) = lock.lock() {
+                        *guard = Some(InterviewResponse {
+                            cancelled: true,
+                            ..Default::default()
+                        });
+                    }
+                    cvar.notify_all();
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn drain_interviews(&mut self) {
+        if self.interview_active {
+            return;
+        }
+        self.interview_active = true;
+        while let Some(item) = self.interview_queue.pop_front() {
+            if item.shutdown_flag.load(Ordering::Acquire) {
+                let (lock, cvar) = &*item.reply_slot;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some(InterviewResponse {
+                        cancelled: true,
+                        ..Default::default()
+                    });
+                }
+                cvar.notify_all();
+                continue;
+            }
+            if item.deadline.is_some_and(|d| Instant::now() >= d) {
+                let (lock, cvar) = &*item.reply_slot;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some(InterviewResponse {
+                        timed_out: true,
+                        ..Default::default()
+                    });
+                }
+                cvar.notify_all();
+                continue;
+            }
+            let Some(tab_idx) = self.tabs.iter().position(|t| t.id == item.tab_id) else {
+                let (lock, cvar) = &*item.reply_slot;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some(InterviewResponse {
+                        cancelled: true,
+                        ..Default::default()
+                    });
+                }
+                cvar.notify_all();
+                continue;
+            };
+
+            let tab_title = self.tabs[tab_idx].title();
+            let fg_active = self.ui.window_focused && tab_idx == self.active;
+            if should_notify_attention_event(&self.cfg, fg_active) {
+                let _ = sys::desktop_notify(
+                    &format!("Interview requested: {tab_title}"),
+                    &format!("{} is waiting for your input", item.caller_label),
+                );
+            }
+            if tab_idx != self.active {
+                self.select(tab_idx);
+            }
+            let resp = interview_ui::show_with_deadline(
+                &tab_title,
+                &item.caller_label,
+                &item.request,
+                &self.theme,
+                Some(&item.shutdown_flag),
+                item.deadline,
+            );
+            {
+                let (lock, cvar) = &*item.reply_slot;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some(resp);
+                }
+                cvar.notify_all();
+            }
+        }
+        self.interview_active = false;
+    }
+
+    fn parent_ctx_for(&self, s: &Session) -> ParentContext {
+        ParentContext {
+            backend: s.backend.clone(),
+            model: s.model.clone(),
+            effort: s.effort.clone(),
+            mode: s.mode.clone(),
+            cwd: s.cwd.clone(),
+            trusted_project: plugins::is_project_trusted(&self.cfg, &s.cwd),
+            cfg: self.cfg.clone(),
+            config_dir: config_dir(),
+        }
+    }
+
+    fn ensure_orchestrator(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let parent_ctx = self.parent_ctx_for(&tab.session);
+        let cfg_dir = config_dir();
+        let (schema_slug, loaded_schema) = match orchestrator_schema::load_schema_with_cfg(
+            &tab.session.schema,
+            &tab.session.cwd,
+            &cfg_dir,
+            &self.cfg,
+        ) {
+            Some(loaded) => (loaded.slug, loaded.schema),
+            None => (
+                orchestrator_schema::DEFAULT_SCHEMA_SLUG.to_string(),
+                orchestrator_schema::default_same_model(),
+            ),
+        };
+        let tab = &mut self.tabs[tab_idx];
+        tab.session.schema = schema_slug.clone();
+        if let Some(orch) = &tab.session.orchestrator {
+            orch.update_parent_context(parent_ctx);
+            orch.update_schema(schema_slug, loaded_schema);
+            orch.set_budget_exceeded(tab.session.is_budget_exceeded());
+        } else {
+            let tab_id = tab.id;
+            let tx = self.tx;
+            let shutdown_slot: Arc<OnceLock<(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicBool>)>> =
+                Arc::new(OnceLock::new());
+            let shutdown_slot_cb = Arc::clone(&shutdown_slot);
+            let interview_handler: orchestrator::InterviewHandler =
+                Arc::new(move |caller_label, req| {
+                    let is_shutting_down = || -> bool {
+                        shutdown_slot_cb.get().is_some_and(|(sig, flag)| {
+                            flag.load(Ordering::Acquire)
+                                || sig.0.lock().map(|g| *g).unwrap_or(false)
+                        })
+                    };
+                    if is_shutting_down() {
+                        return Ok(InterviewResponse {
+                            cancelled: true,
+                            ..Default::default()
+                        });
+                    }
+                    let timeout_ms = req
+                        .timeout_ms
+                        .unwrap_or(orchestrator::DEFAULT_INTERVIEW_TIMEOUT_MS);
+                    let deadline = if timeout_ms == 0 {
+                        None
+                    } else {
+                        Some(Instant::now() + Duration::from_millis(timeout_ms))
+                    };
+                    let shutdown_flag = shutdown_slot_cb
+                        .get()
+                        .map(|(_, f)| Arc::clone(f))
+                        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                    let reply_slot: Arc<(Mutex<Option<InterviewResponse>>, Condvar)> =
+                        Arc::new((Mutex::new(None), Condvar::new()));
+                    tx.send(Action::InterviewRequest {
+                        tab_id,
+                        caller_label: caller_label.to_string(),
+                        request: req.clone(),
+                        reply_slot: Arc::clone(&reply_slot),
+                        shutdown_flag: Arc::clone(&shutdown_flag),
+                        deadline,
+                    });
+                    app::awake();
+
+                    let (lock, cvar) = &*reply_slot;
+                    let mut guard = lock.lock().unwrap();
+                    loop {
+                        if let Some(resp) = guard.take() {
+                            return Ok(resp);
+                        }
+                        if is_shutting_down() || shutdown_flag.load(Ordering::Acquire) {
+                            return Ok(InterviewResponse {
+                                cancelled: true,
+                                ..Default::default()
+                            });
+                        }
+                        let wait_dur = match deadline {
+                            Some(dl) => {
+                                let now = Instant::now();
+                                if now >= dl {
+                                    return Ok(InterviewResponse {
+                                        timed_out: true,
+                                        ..Default::default()
+                                    });
+                                }
+                                (dl - now).min(Duration::from_millis(50))
+                            }
+                            None => Duration::from_millis(50),
+                        };
+                        let (next_guard, _) = cvar.wait_timeout(guard, wait_dur).unwrap();
+                        guard = next_guard;
+                    }
+                });
+
+            match Orchestrator::start_with_options(OrchestratorOptions {
+                tab_id: tab.id,
+                schema_slug,
+                schema: loaded_schema,
+                parent_ctx,
+                parent_emit: emitter(self.tx, tab.id),
+                global_active: Some(Arc::clone(&self.global_active)),
+                spawner: None,
+                sock_path_override: None,
+                worktree_base_override: None,
+                interview_handler: Some(interview_handler),
+            }) {
+                Ok(orch) => {
+                    let _ = shutdown_slot.set((orch.shutdown_signal(), orch.shutdown_flag()));
+                    orch.set_budget_exceeded(tab.session.is_budget_exceeded());
+                    tab.session.orchestrator = Some(Arc::new(orch));
+                }
+                Err(err) => {
+                    eprintln!("warning: failed to start orchestrator for tab {}: {err}", tab.id);
+                }
+            }
+        }
+    }
+
+    fn select_schema(&mut self, slug: &str) {
+        let cfg_dir = config_dir();
+        let tab_cwd = self.tabs[self.active].session.cwd.clone();
+        let (resolved_slug, loaded_schema) = match orchestrator_schema::load_schema_with_cfg(
+            slug,
+            &tab_cwd,
+            &cfg_dir,
+            &self.cfg,
+        ) {
+            Some(loaded) => (loaded.slug, loaded.schema),
+            None => (
+                orchestrator_schema::DEFAULT_SCHEMA_SLUG.to_string(),
+                orchestrator_schema::default_same_model(),
+            ),
+        };
+        let tab = &mut self.tabs[self.active];
+        tab.session.schema = resolved_slug.clone();
+        self.ui.last_schema_slug = resolved_slug.clone();
+        if let Some(orch) = &tab.session.orchestrator {
+            orch.update_schema(resolved_slug, loaded_schema);
+            let tab_id = tab.id;
+            let _ = tab.session.evaluate_budget(&self.cfg, &emitter(self.tx, tab_id));
+        } else {
+            self.ensure_orchestrator(self.active);
+        }
+        self.sync_inspector();
+    }
+
+    fn open_schemas_dialog(&mut self) {
+        let tab = &self.tabs[self.active];
+        let cwd = tab.session.cwd.clone();
+        let active_slug = tab.session.schema.clone();
+        if let Some(chosen) =
+            orchestrator_ui::dialog_with_cfg(&self.cfg, &cwd, &active_slug, &config_dir())
+        {
+            self.select_schema(&chosen);
+        } else {
+            self.select_schema(&active_slug);
+        }
+        self.refresh();
+    }
+
+    fn schedule_changes_refresh(&mut self, tab_idx: usize, immediate: bool) {
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            let target = if immediate {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_millis(250)
+            };
+            tab.changes_due = Some(target);
+        }
+    }
+
+    fn drain_changes_due(&mut self) {
+        let now = Instant::now();
+        for tab in &mut self.tabs {
+            let Some(due) = tab.changes_due else {
+                continue;
+            };
+            if now < due {
+                continue;
+            }
+            tab.changes_due = None;
+            tab.changes_gen = tab.changes_gen.wrapping_add(1);
+            let tab_id = tab.id;
+            let gen = tab.changes_gen;
+            let cwd = tab.session.cwd.clone();
+            let attribution = tab.session.attribution.clone();
+            let worktrees: Vec<(String, String, PathBuf, Option<String>)> = tab
+                .session
+                .orchestrator
+                .as_ref()
+                .map(|o| {
+                    o.worktree_records()
+                        .into_iter()
+                        .map(|r| {
+                            let label = if r.label.trim().is_empty() {
+                                r.subagent_id.clone()
+                            } else {
+                                r.label
+                            };
+                            (
+                                r.subagent_id,
+                                label,
+                                PathBuf::from(r.worktree_path),
+                                r.base_oid,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tx = self.tx;
+            std::thread::spawn(move || {
+                let snap =
+                    inspector::collect_changes_snapshot_with_base(&cwd, &worktrees, &attribution);
+                tx.send(Action::ChangesLoaded(tab_id, gen, snap));
+            });
+        }
+    }
+
+    fn sync_inspector(&mut self) {
+        self.sync_inspector_status();
+        self.sync_inspector_subagents();
+        if let Some(snap) = &self.tabs[self.active].changes_snapshot {
+            self.ui.inspector.set_changes(snap);
+        } else {
+            self.ui.inspector.set_changes(&ChangesSnapshot {
+                cwd: self.tabs[self.active].session.cwd.clone(),
+                refreshed_label: "Pending…".to_string(),
+                ..Default::default()
+            });
+        }
+    }
+
+    fn sync_inspector_status(&mut self) {
+        let tab = &self.tabs[self.active];
+        let s = &tab.session;
+        let cfg_dir = config_dir();
+        let reg = plugins::PluginRegistry::discover(&s.cwd, &self.cfg);
+        let enabled_plugins: Vec<String> = reg
+            .plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.clone())
+            .collect();
+        let plugins_summary = if enabled_plugins.is_empty() {
+            "None".to_string()
+        } else {
+            format!("{} ({})", enabled_plugins.len(), enabled_plugins.join(", "))
+        };
+
+        let merged_mcp = mcp::merged_servers_for_session(&reg, &self.cfg);
+        let mut mcp_names: Vec<String> = merged_mcp
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, v)| v["enabled"].as_bool() == Some(true))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if s.orchestrator.is_some() && !mcp_names.iter().any(|n| n == "feather-orchestrator") {
+            mcp_names.push("feather-orchestrator".to_string());
+        }
+        let mcp_summary = if mcp_names.is_empty() {
+            "None".to_string()
+        } else {
+            format!("{} ({})", mcp_names.len(), mcp_names.join(", "))
+        };
+
+        let effort = if matches!(s.backend.as_str(), "acp" | "antigravity") {
+            s.acp_effort["current"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&s.effort)
+                .to_string()
+        } else {
+            s.effort.clone()
+        };
+        let mode = if matches!(s.backend.as_str(), "acp" | "antigravity") {
+            s.acp_modes["current"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&s.mode)
+                .to_string()
+        } else {
+            s.mode.clone()
+        };
+
+        let state_label = if tab.replay.is_some() {
+            "Loading history"
+        } else if s.running {
+            "Running"
+        } else if s.exited && s.live.is_none() {
+            "Exited"
+        } else if s.live.is_none() && connections::quick_warning(&s.backend, &self.cfg).is_some() {
+            "Not connected"
+        } else {
+            "Ready"
+        }
+        .to_string();
+
+        let pid = s.live.as_ref().and_then(|b| b.pids().into_iter().next());
+        let schema_choices: Vec<(String, String)> =
+            orchestrator_schema::discover_schemas_with_cfg(&s.cwd, &cfg_dir, &self.cfg)
+                .into_iter()
+                .map(|ls| (ls.slug, ls.schema.name))
+                .collect();
+
+        let mut pending_permissions: Vec<PendingPermissionItem> = s
+            .pending_main_perms
+            .iter()
+            .map(|p| {
+                let summary = if !p.reason.trim().is_empty() {
+                    p.reason.clone()
+                } else if !p.input.is_null() {
+                    p.input.to_string()
+                } else {
+                    p.tool.clone()
+                };
+                PendingPermissionItem {
+                    request_id: p.request_id.clone(),
+                    subagent_id: None,
+                    source_label: "Main".to_string(),
+                    tool_name: p.tool.clone(),
+                    summary,
+                }
+            })
+            .collect();
+        if let Some(o) = &s.orchestrator {
+            pending_permissions.extend(o.pending_permissions().into_iter().map(|p| {
+                let summary = if !p.reason.trim().is_empty() {
+                    p.reason
+                } else if !p.input.is_null() {
+                    p.input.to_string()
+                } else {
+                    p.tool.clone()
+                };
+                PendingPermissionItem {
+                    request_id: p.request_id,
+                    subagent_id: Some(p.subagent_id),
+                    source_label: p.subagent_label,
+                    tool_name: p.tool,
+                    summary,
+                }
+            }));
+        }
+
+        let eff_budget = s.effective_budget(&self.cfg);
+        let checkpoints: Vec<CheckpointListItem> = s
+            .checkpoints
+            .iter()
+            .map(|cp| CheckpointListItem {
+                turn_index: cp.turn_index,
+                label: cp.label.clone(),
+                timestamp_label: format_checkpoint_age(cp.timestamp_secs),
+                has_storage: !matches!(cp.storage, checkpoint::CheckpointStorage::None),
+            })
+            .collect();
+        let context_entries = git_ops::discover_active_context(&s.cwd, &s.backend, &reg);
+
+        let data = InspectorStatusData {
+            backend: s.backend.clone(),
+            model: s.model.clone(),
+            effort,
+            mode,
+            plugin_agent: s.agent.clone(),
+            schema_slug: s.schema.clone(),
+            live_locked: s.live.is_some(),
+            backend_choices: ui::backend_choices_for(&s.backend, &self.cfg),
+            model_choices: ui::model_list_for(tab, &self.cfg),
+            effort_choices: ui::effort_choices_for(s, &s.model),
+            mode_choices: ui::mode_choices_for(s),
+            agent_choices: reg
+                .all_agents(&s.cwd)
+                .into_iter()
+                .map(|a| a.qualified_name)
+                .collect(),
+            schema_choices,
+            state_label,
+            native_session_id: s.resume.clone(),
+            pid,
+            rss_kb: if pid.is_some() { tab.rss_kb } else { None },
+            input_tokens: s.input_tokens.saturating_add(s.subagent_input_tokens),
+            output_tokens: s.output_tokens.saturating_add(s.subagent_output_tokens),
+            billed_tokens: s.total_billed_tokens(),
+            cache_read_tokens: s.cache_read_tokens,
+            cache_write_tokens: s.cache_write_tokens,
+            total_cost_usd: s.total_cost_usd(),
+            last_duration_ms: s.last_duration_ms,
+            rate_limits_summary: s.rate_limits_summary.clone(),
+            budget_warn_cost: eff_budget.warn_cost_usd,
+            budget_max_cost: eff_budget.max_cost_usd,
+            budget_warn_tokens: eff_budget.warn_tokens,
+            budget_max_tokens: eff_budget.max_tokens,
+            budget_warned: s.budget.warned,
+            budget_exceeded: s.is_budget_exceeded(),
+            plugins_summary,
+            mcp_summary,
+            pending_permissions,
+            checkpoints,
+            context_entries,
+        };
+        self.ui.last_schema_slug = s.schema.clone();
+        self.ui.inspector.set_status(&data);
+    }
+
+    fn sync_inspector_subagents(&mut self) {
+        let s = &self.tabs[self.active].session;
+        let mut items: Vec<SubagentListItem> = Vec::new();
+        let (usage_summary, slot_usage) = if let Some(orch) = &s.orchestrator {
+            let (_slug, schema) = orch.schema_snapshot();
+            let global = orch.global_active_count();
+            let session_active = orch.session_active_count();
+            let cap_str = if schema.concurrent_cap_enabled {
+                format!("{global}/{}", schema.concurrent_cap)
+            } else {
+                format!("{global} (cap disabled)")
+            };
+            let usage = format!(
+                "Cap: {cap_str} · Session: {session_active}/{}",
+                schema.session_limit.max(1)
+            );
+            let slots: Vec<(String, usize, usize)> = orch
+                .active_slot_counts()
+                .into_iter()
+                .map(|su| (su.slot_id, su.active, su.limit))
+                .collect();
+            for snap in orch.subagent_snapshots() {
+                let transcript = if snap.live_lines.is_empty() {
+                    snap.output.clone()
+                } else {
+                    snap.live_lines.join("\n")
+                };
+                items.push(SubagentListItem {
+                    id: snap.id,
+                    slot_id: snap.slot_id,
+                    label: snap.label,
+                    status: snap.status,
+                    backend: snap.backend,
+                    model: snap.model,
+                    tool_count: snap.tool_count,
+                    is_native: false,
+                    cwd: snap.cwd,
+                    worktree_path: snap.worktree_path,
+                    transcript,
+                    output: snap.output,
+                    error: snap.error,
+                    duration_ms: snap.duration_ms,
+                    files_touched: snap.files_touched,
+                });
+            }
+            (usage, slots)
+        } else {
+            ("Cap: — · Session: —".to_string(), Vec::new())
+        };
+
+        for trace in s.native_subagent_list() {
+            items.push(SubagentListItem {
+                id: trace.tool_use_id.clone(),
+                slot_id: trace.subagent_type.clone(),
+                label: trace.label.clone(),
+                status: trace.status.clone(),
+                backend: s.backend.clone(),
+                model: if trace.model.is_empty() {
+                    s.model.clone()
+                } else {
+                    trace.model.clone()
+                },
+                tool_count: trace.tool_count,
+                is_native: true,
+                cwd: s.cwd.clone(),
+                worktree_path: None,
+                transcript: trace.transcript.clone(),
+                output: trace.output.clone(),
+                error: trace.error.clone(),
+                duration_ms: trace.duration_ms,
+                files_touched: trace.files_touched.clone(),
+            });
+        }
+
+        let data = SubagentsViewData {
+            usage_summary,
+            slot_usage,
+            items,
+        };
+        self.ui.inspector.set_subagents(&data);
+    }
+
+    fn ensure_tab_log(&mut self, i: usize) {
+        let Some(tab) = self.tabs.get_mut(i) else {
+            return;
+        };
+        if tab.log.is_some() {
+            return;
+        }
+        self.ui.window.begin();
+        let mut log = Transcript::new(0, 0, 400, 300);
+        self.ui.window.end();
+        log.apply_theme(&self.theme);
+        if i != self.active && self.peer != Some(tab.id) {
+            log.display.hide();
+        }
+        let id = tab.id;
+        let tx = self.tx;
+        let mut files = ui::file_drop(tx);
+        log.display.handle(move |view, e| {
+            if files(e) {
+                return true;
+            }
+            if e == fltk::enums::Event::Released
+                && app::event_button() == 1
+                && app::event_is_click()
+            {
+                let (x, y) = app::event_coords();
+                let pos = view.xy_to_position(x, y, fltk::text::PositionType::Character);
+                tx.send(Action::TranscriptClick(id, pos));
+            }
+            if e == fltk::enums::Event::Push {
+                tx.send(Action::Tab(id));
+            }
+            false
+        });
+        tab.log = Some(log);
+    }
+
+    fn push_tab_error(&mut self, idx: usize, err: &str) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.ensure_tab_log(idx);
+        if let Some(log) = &mut self.tabs[idx].log {
+            log.push(&json!({"kind":"error","text":err}));
+        }
     }
 
     fn select(&mut self, i: usize) {
@@ -186,35 +1045,14 @@ impl Desktop {
             self.ui.right = Some(next);
         }
         self.active = i;
-        let tab = &mut self.tabs[i];
-        tab.unread = false;
-        if tab.log.is_none() {
-            self.ui.window.begin();
-            let mut log = Transcript::new(0, 0, 400, 300);
-            self.ui.window.end();
-            log.apply_theme(&self.theme);
-            let id = tab.id;
-            let tx = self.tx;
-            let mut files = ui::file_drop(tx);
-            log.display.handle(move |view, e| {
-                if files(e) {
-                    return true;
-                }
-                if e == fltk::enums::Event::Released
-                    && app::event_button() == 1
-                    && app::event_is_click()
-                {
-                    let (x, y) = app::event_coords();
-                    let pos = view.xy_to_position(x, y, fltk::text::PositionType::Character);
-                    tx.send(Action::TranscriptClick(id, pos));
-                }
-                if e == fltk::enums::Event::Push {
-                    tx.send(Action::Tab(id));
-                }
-                false
-            });
+        self.tabs[i].unread = false;
+        let need_replay = self.tabs[i].log.is_none();
+        self.ensure_tab_log(i);
+        if need_replay {
+            let tab = &mut self.tabs[i];
             let s = &tab.session;
-            if !s.history_path.is_empty() || (s.backend == "claude" && !s.resume.is_empty()) {
+            if !s.history_path.is_empty() || !s.resume.is_empty() {
+                let backend = s.backend.clone();
                 let path = s.history_path.clone();
                 let resume = s.resume.clone();
                 // Backpressure prevents a large replay from filling the global UI queue.
@@ -222,13 +1060,21 @@ impl Desktop {
                 tab.replay = Some(receiver);
                 std::thread::spawn(move || {
                     let path = if path.is_empty() {
-                        history::find(&resume)
+                        history::find_for_backend(&backend, &resume)
                             .map(|p| p.to_string_lossy().into_owned())
                             .unwrap_or_default()
                     } else {
                         path
                     };
-                    let result = history::replay(&path, &|ev| {
+                    if path.is_empty() {
+                        let _ = sender.send(json!({
+                            "kind": "note",
+                            "text": format!("Next message resumes {backend} thread {resume}")
+                        }));
+                        app::awake();
+                        return;
+                    }
+                    let result = history::replay_for_backend(&backend, &path, &|ev| {
                         if sender.send(ev).is_ok() {
                             app::awake();
                         }
@@ -238,14 +1084,13 @@ impl Desktop {
                     }
                     app::awake();
                 });
-            } else if !s.resume.is_empty() {
-                log.push(&json!({"kind":"note","text":format!("Next message resumes {} thread {}",s.backend,s.resume)}));
             }
-            tab.log = Some(log);
         }
-        tab.log.as_mut().unwrap().display.show();
-        self.ui.load(tab, &self.cfg);
+        self.tabs[i].log.as_mut().unwrap().display.show();
+        self.ui.set_edit_mode(false);
+        self.ui.load(&self.tabs[i], &self.cfg);
         self.ui.message.take_focus().ok();
+        self.schedule_changes_refresh(i, false);
         self.refresh();
     }
 
@@ -261,7 +1106,10 @@ impl Desktop {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         tab.replay = None;
                         log.scroll_to_end();
-                        if tab.session.backend != "claude" && tab.session.resume.is_empty() {
+                        if tab.session.backend != "claude"
+                            && tab.session.resume.is_empty()
+                            && session::is_claude_transcript_path(&tab.session.history_path)
+                        {
                             log.push(&json!({"kind":"note","text":"This Claude transcript is for reference. Your next message starts a new conversation."}));
                         }
                         if idx == self.active {
@@ -277,7 +1125,26 @@ impl Desktop {
         }
     }
 
+    fn update_attention_counts(&mut self) {
+        let mut perms = 0usize;
+        let mut unread = 0usize;
+        for (idx, t) in self.tabs.iter().enumerate() {
+            let tab_perms = t.session.pending_main_perms.len()
+                + t.session
+                    .orchestrator
+                    .as_ref()
+                    .map_or(0, |o| o.pending_permissions().len());
+            perms += tab_perms;
+            if t.unread && idx != self.active {
+                unread += 1;
+            }
+        }
+        self.ui.attention_perms = perms;
+        self.ui.attention_unread = unread;
+    }
+
     fn refresh(&mut self) {
+        self.update_attention_counts();
         self.ui.layout(
             &mut self.tabs,
             self.active,
@@ -287,6 +1154,7 @@ impl Desktop {
         );
         self.filter(false);
         self.ui.status(&self.tabs[self.active], &self.memory, &self.cfg);
+        self.sync_inspector();
     }
 
     fn save_state(&mut self) {
@@ -295,7 +1163,7 @@ impl Desktop {
         let peer = self
             .peer
             .and_then(|id| self.tabs.iter().position(|t| t.id == id));
-        let state = json!({"v":1,"peer":peer,"rightActive":self.ui.right==Some(self.tabs[self.active].id),"panes":[{"active":self.active,"tabs":tabs}],"closed":self.closed,"sidebar":self.side});
+        let state = json!({"v":1,"peer":peer,"rightActive":self.ui.right==Some(self.tabs[self.active].id),"panes":[{"active":self.active,"tabs":tabs}],"closed":self.closed,"sidebar":self.side,"inspector":self.ui.inspector_open});
         if let Err(e) = sys::write_atomic(
             &config_dir().join("native-state.json"),
             state.to_string().as_bytes(),
@@ -321,6 +1189,7 @@ impl Desktop {
         let model = if model == "Default" { "" } else { model.trim() };
         if s.model != model {
             s.set_model(model)?;
+            s.set_effort("")?;
             self.ui.update_efforts(s);
         }
         if let Some(mode) = self.ui.mode_value().map(str::to_owned) {
@@ -331,19 +1200,343 @@ impl Desktop {
         Ok(())
     }
 
+    fn maybe_emit_compare_summary(&mut self, tab_idx: usize) {
+        let Some(group) = self
+            .tabs
+            .get(tab_idx)
+            .and_then(|t| t.session.compare_group.clone())
+        else {
+            return;
+        };
+        let members: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.session.compare_group.as_deref() == Some(group.as_str()))
+            .map(|(idx, _)| idx)
+            .collect();
+        if members.len() < 2 {
+            return;
+        }
+        if !members.iter().all(|&m| {
+            !self.tabs[m].session.running && self.tabs[m].session.last_turn_summary.is_some()
+        }) {
+            return;
+        }
+        let round_seq = members
+            .iter()
+            .filter_map(|&m| {
+                self.tabs[m]
+                    .session
+                    .last_turn_summary
+                    .as_ref()
+                    .map(|s| s.completed_seq)
+            })
+            .max()
+            .unwrap_or(0);
+        if round_seq == 0
+            || members
+                .iter()
+                .all(|&m| self.tabs[m].compare_reported_seq == Some(round_seq))
+        {
+            return;
+        }
+        let summaries: Vec<&session::TurnSummary> = members
+            .iter()
+            .filter_map(|&m| self.tabs[m].session.last_turn_summary.as_ref())
+            .collect();
+        let note_text = format_compare_summary(&summaries);
+        for &m in &members {
+            self.tabs[m].compare_reported_seq = Some(round_seq);
+            self.ensure_tab_log(m);
+            if let Some(log) = &mut self.tabs[m].log {
+                log.push(&json!({"kind": "note", "text": &note_text}));
+            }
+        }
+    }
+
+    fn rewind_tab_to_turn(
+        &mut self,
+        tab_idx: usize,
+        turn_index: usize,
+        confirm: bool,
+    ) -> Result<(), String> {
+        let Some(cp) = self
+            .tabs
+            .get(tab_idx)
+            .and_then(|t| t.session.find_checkpoint(turn_index).cloned())
+        else {
+            return Err(format!("Checkpoint for Turn {turn_index} not found."));
+        };
+        if confirm {
+            let prompt = format!(
+                "Rewind workspace files and transcript to before Turn {}?\n\n{}",
+                cp.turn_index, cp.label
+            );
+            if dialog::choice2_default(&theme::safe_dialog_text(&prompt), "Cancel", "Rewind", "")
+                != Some(1)
+            {
+                return Ok(());
+            }
+        }
+        self.tabs[tab_idx].session.stop();
+        if let Some(orch) = &self.tabs[tab_idx].session.orchestrator {
+            orch.stop_all();
+        }
+        checkpoint::restore_checkpoint(&cp)?;
+        self.ensure_tab_log(tab_idx);
+        let summary = if let Some(log) = &mut self.tabs[tab_idx].log {
+            log.truncate_blocks(cp.transcript_blocks);
+            if cp.turn_index > 1 {
+                log.export_blocks_summary(4000)
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        self.tabs[tab_idx]
+            .session
+            .rewind_to_checkpoint(cp.turn_index, summary);
+        if tab_idx == self.active {
+            self.ui.message.set_value(&self.tabs[tab_idx].session.draft);
+            self.ui.message.take_focus().ok();
+        }
+        if let Some(log) = &mut self.tabs[tab_idx].log {
+            log.push(&json!({
+                "kind": "note",
+                "text": format!("Rewound to before Turn {}", cp.turn_index),
+            }));
+        }
+        self.schedule_changes_refresh(tab_idx, true);
+        self.drain_changes_due();
+        self.refresh();
+        Ok(())
+    }
+
+    fn dispatch_prompt_to_targets(&mut self, target_indices: &[usize]) -> Result<(), String> {
+        if target_indices.is_empty() {
+            return Ok(());
+        }
+        let active_idx = self.active;
+        let draft = self.tabs[active_idx].session.draft.clone();
+        let attachments = self.tabs[active_idx].session.attachments.clone();
+        if draft.trim().is_empty() && attachments.is_empty() {
+            return Ok(());
+        }
+
+        if target_indices.len() == 1 && target_indices[0] == active_idx {
+            if self.tabs[active_idx].replay.is_some() {
+                return Err("Transcript is still loading".into());
+            }
+            let cwd = self.tabs[active_idx].session.cwd.clone();
+            if !self.declined_hook_projects.contains(&cwd)
+                && !plugins::is_project_trusted(&self.cfg, &cwd)
+            {
+                let reg = plugins::PluginRegistry::discover(&cwd, &self.cfg);
+                if reg.has_enabled_project_hooks() {
+                    if plugins_ui::prompt_trust_project(&cwd, &mut self.cfg) {
+                        let _ = self.persist();
+                    } else {
+                        self.declined_hook_projects.insert(cwd);
+                    }
+                }
+            }
+            self.ensure_orchestrator(active_idx);
+            self.ensure_tab_log(active_idx);
+            let tab = &mut self.tabs[active_idx];
+            let s = &mut tab.session;
+            let result = s.send(&self.cfg, emitter(self.tx, tab.id));
+            self.ui.set_edit_mode(false);
+            self.ui.message.set_value(&s.draft);
+            self.ui.message.take_focus().ok();
+            self.ui.lock_options(s.live.is_some());
+            if let Err(e) = result {
+                self.push_tab_error(active_idx, &e);
+            }
+            return Ok(());
+        }
+
+        // Clear stale summaries on all targets (and any compare_group members) before broadcasting.
+        for &idx in target_indices {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.session.last_turn_summary = None;
+                tab.compare_reported_seq = None;
+            }
+        }
+        let mut checked_cwds = HashSet::new();
+        for &idx in target_indices {
+            if idx >= self.tabs.len() {
+                continue;
+            }
+            if self.tabs[idx].replay.is_some() {
+                self.push_tab_error(idx, "Transcript is still loading");
+                continue;
+            }
+            let cwd = self.tabs[idx].session.cwd.clone();
+            if checked_cwds.insert(cwd.clone())
+                && !self.declined_hook_projects.contains(&cwd)
+                && !plugins::is_project_trusted(&self.cfg, &cwd)
+            {
+                let reg = plugins::PluginRegistry::discover(&cwd, &self.cfg);
+                if reg.has_enabled_project_hooks() {
+                    if plugins_ui::prompt_trust_project(&cwd, &mut self.cfg) {
+                        let _ = self.persist();
+                    } else {
+                        self.declined_hook_projects.insert(cwd);
+                    }
+                }
+            }
+            self.ensure_orchestrator(idx);
+            self.ensure_tab_log(idx);
+            self.tabs[idx].session.draft = draft.clone();
+            self.tabs[idx].session.attachments = attachments.clone();
+            let tab_id = self.tabs[idx].id;
+            let res = self.tabs[idx]
+                .session
+                .send(&self.cfg, emitter(self.tx, tab_id));
+            if let Err(e) = res {
+                self.tabs[idx].session.draft.clear();
+                self.tabs[idx].session.attachments.clear();
+                self.push_tab_error(idx, &e);
+            }
+        }
+        self.tabs[active_idx].session.draft.clear();
+        self.tabs[active_idx].session.attachments.clear();
+        self.ui.set_edit_mode(false);
+        self.ui.message.set_value("");
+        self.ui.message.take_focus().ok();
+        self.ui.lock_options(self.tabs[active_idx].session.live.is_some());
+        Ok(())
+    }
+
+    fn open_compare_dialog(&mut self) {
+        let mut entries = vec![
+            palette::Entry {
+                title: "Claude + Codex".into(),
+                group: "compare".into(),
+                shortcut: "Side-by-side".into(),
+                tag: "cmp:claude+codex".into(),
+            },
+            palette::Entry {
+                title: "Claude Opus + Claude Sonnet".into(),
+                group: "compare".into(),
+                shortcut: "Side-by-side".into(),
+                tag: "cmp:opus+sonnet".into(),
+            },
+            palette::Entry {
+                title: "Claude + Gemini".into(),
+                group: "compare".into(),
+                shortcut: "Side-by-side".into(),
+                tag: "cmp:claude+gemini".into(),
+            },
+            palette::Entry {
+                title: "Claude + Antigravity".into(),
+                group: "compare".into(),
+                shortcut: "Side-by-side".into(),
+                tag: "cmp:claude+antigravity".into(),
+            },
+            palette::Entry {
+                title: "Codex + Gemini".into(),
+                group: "compare".into(),
+                shortcut: "Side-by-side".into(),
+                tag: "cmp:codex+gemini".into(),
+            },
+        ];
+        if self.peer.is_some() {
+            entries.push(palette::Entry {
+                title: "Link current split panes".into(),
+                group: "compare".into(),
+                shortcut: "Use open split".into(),
+                tag: "cmp:link-split".into(),
+            });
+        }
+        let Some(tag) = palette::pick("Compare in parallel", &entries, &self.theme) else {
+            return;
+        };
+        self.compare_seq += 1;
+        let group_id = format!("cmp-{}", self.compare_seq);
+        if tag == "cmp:link-split" {
+            if let Some(peer_id) = self.peer {
+                if let Some(peer_idx) = self.tabs.iter().position(|t| t.id == peer_id) {
+                    let active_idx = self.active;
+                    self.tabs[active_idx].session.compare_group = Some(group_id.clone());
+                    self.tabs[active_idx].session.broadcast = true;
+                    self.tabs[peer_idx].session.compare_group = Some(group_id);
+                    self.tabs[peer_idx].session.broadcast = true;
+                    self.ensure_tab_log(active_idx);
+                    self.ensure_tab_log(peer_idx);
+                    self.refresh();
+                }
+            }
+            return;
+        }
+        let (b1, m1, b2, m2) = match tag.as_str() {
+            "cmp:claude+codex" => ("claude", "", "codex", ""),
+            "cmp:opus+sonnet" => ("claude", "opus", "claude", "sonnet"),
+            "cmp:claude+gemini" => ("claude", "", "gemini", ""),
+            "cmp:claude+antigravity" => ("claude", "", "antigravity", ""),
+            "cmp:codex+gemini" => ("codex", "", "gemini", ""),
+            _ => return,
+        };
+        let cwd = self.tabs[self.active].session.cwd.clone();
+        let make_session = |backend: &str, model: &str| {
+            let mut s = Session::new(&self.cfg);
+            s.switch_backend(backend, &self.cfg);
+            s.cwd = cwd.clone();
+            if !model.is_empty() {
+                s.model = model.to_string();
+            }
+            s.compare_group = Some(group_id.clone());
+            s.broadcast = true;
+            s.title = if model.is_empty() {
+                format!("Compare · {backend}")
+            } else {
+                format!("Compare · {backend}:{model}")
+            };
+            s
+        };
+        let s1 = make_session(b1, m1);
+        let s2 = make_session(b2, m2);
+        self.open(s1);
+        let idx1 = self.tabs.len() - 1;
+        self.open(s2);
+        let idx2 = self.tabs.len() - 1;
+        self.ensure_tab_log(idx1);
+        self.ensure_tab_log(idx2);
+        let id2 = self.tabs[idx2].id;
+        self.select(idx1);
+        self.peer = Some(id2);
+        self.ui.right = Some(id2);
+        self.refresh();
+    }
+
     fn event(&mut self, id: usize, ev: Value) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        let tab = &mut self.tabs[i];
-        let s = &mut tab.session;
-        if !s.accepts(&ev) {
+        let kind = ev["kind"].as_str().unwrap_or("");
+        if !self.tabs[i].session.accepts(&ev) {
             return;
         }
-        let kind = ev["kind"].as_str().unwrap_or("");
-        if let Some(log) = &mut tab.log {
-            log.push(&ev);
+        if !matches!(
+            kind,
+            "orch_subagent" | "orch_event" | "orch_permission" | "orch_permission_resolved"
+        ) {
+            if kind == "user" {
+                if let Some(turn_idx) = ev.get("turn_index").and_then(Value::as_u64) {
+                    let blocks = self.tabs[i].log.as_ref().map_or(0, |l| l.block_count());
+                    self.tabs[i]
+                        .session
+                        .finalize_checkpoint_blocks(turn_idx as usize, blocks);
+                }
+            }
+            if let Some(log) = &mut self.tabs[i].log {
+                log.push(&ev);
+            }
         }
+        let tab = &mut self.tabs[i];
+        let s = &mut tab.session;
         // Only terminal events can restore queued turns. Include any typing since the last send.
         let terminal = matches!(kind, "state" | "result");
         if terminal && i == self.active {
@@ -377,37 +1570,193 @@ impl Desktop {
             if i == self.active {
                 self.ui.update_models(tab, &self.cfg);
                 self.ui.update_efforts(&tab.session);
+                self.sync_inspector_status();
             }
             if should_persist {
                 let _ = self.persist();
             }
             return;
         }
+        if kind == "limits" {
+            if i == self.active {
+                self.sync_inspector_status();
+            }
+            return;
+        }
+        if kind == "orch_subagent" {
+            let sub_id = ev["subagent"]["id"].as_str().unwrap_or("").to_string();
+            let sub_label = ev["subagent"]["label"].as_str().unwrap_or(&sub_id).to_string();
+            let sub_status = ev["subagent"]["status"].as_str().unwrap_or("");
+            if matches!(sub_status, "completed" | "failed" | "stopped" | "exited") {
+                self.schedule_changes_refresh(i, false);
+            }
+            if matches!(sub_status, "completed" | "failed")
+                && !sub_id.is_empty()
+                && self.tabs[i].notified_subagents.insert(sub_id)
+            {
+                let fg_active = self.ui.window_focused && i == self.active;
+                if should_notify_attention_event(&self.cfg, fg_active) {
+                    let title = self.tabs[i].title();
+                    let _ = sys::desktop_notify(
+                        &format!("Subagent {sub_status}: {title}"),
+                        &sub_label,
+                    );
+                }
+            }
+            if i == self.active {
+                self.sync_inspector_subagents();
+                self.sync_inspector_status();
+            }
+            return;
+        }
+        if kind == "orch_event" {
+            let sub_kind = ev["event"]["kind"].as_str().unwrap_or("");
+            if sub_kind == "tool_result" {
+                self.schedule_changes_refresh(i, false);
+            }
+            if i == self.active {
+                let is_sub_tab = self.ui.inspector_open
+                    && self.ui.inspector.active_tab() == InspectorTab::Subagents;
+                if is_sub_tab || sub_kind != "delta" {
+                    self.sync_inspector_subagents();
+                }
+                if sub_kind == "result" {
+                    self.sync_inspector_status();
+                }
+            }
+            return;
+        }
+        if matches!(kind, "orch_permission" | "orch_permission_resolved") {
+            if kind == "orch_permission" {
+                let fg_active = self.ui.window_focused && i == self.active;
+                if should_notify_attention_event(&self.cfg, fg_active) {
+                    let title = self.tabs[i].title();
+                    let tool = ev["permission"]["tool"].as_str().unwrap_or("tool");
+                    let who = ev["permission"]["subagent_label"]
+                        .as_str()
+                        .unwrap_or("Subagent");
+                    let _ = sys::desktop_notify(
+                        &format!("Subagent permission: {title}"),
+                        &format!("{who} wants to run {tool}"),
+                    );
+                }
+            }
+            self.refresh();
+            return;
+        }
+        if matches!(kind, "tool_result" | "result") {
+            self.schedule_changes_refresh(i, false);
+        }
+        if kind == "tool_result"
+            && i == self.active
+            && (ev
+                .get("parent")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.is_empty())
+                || !self.tabs[i].session.native_subagents.is_empty())
+        {
+            self.sync_inspector_subagents();
+        }
+        if matches!(kind, "delta" | "block" | "tool") {
+            let has_parent = ev
+                .get("parent")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.is_empty());
+            let is_agent_tool =
+                kind == "tool" && matches!(ev["name"].as_str(), Some("Agent" | "Task"));
+            if i == self.active && (has_parent || is_agent_tool) {
+                let is_sub_tab = self.ui.inspector_open
+                    && self.ui.inspector.active_tab() == InspectorTab::Subagents;
+                if is_sub_tab || kind != "delta" {
+                    self.sync_inspector_subagents();
+                }
+            }
+        }
+        if kind == "task" && ev["op"].as_str() == Some("end") {
+            self.schedule_changes_refresh(i, false);
+        }
+        let title = self.tabs[i].title();
         if kind == "permission" {
+            let tool = ev["tool"].as_str().unwrap_or("tool");
+            let reason = ev["reason"].as_str().unwrap_or("");
+            if i != self.active {
+                self.tabs[i].session.queue_main_permission(&ev);
+                self.tabs[i].unread = true;
+                if should_notify_attention_event(&self.cfg, false) {
+                    let body = if reason.trim().is_empty() {
+                        format!("{tool} requires approval")
+                    } else {
+                        format!("{tool}: {reason}")
+                    };
+                    let _ = sys::desktop_notify(&format!("Permission needed: {title}"), &body);
+                }
+                self.refresh();
+                return;
+            }
+            if !self.ui.window_focused && notifications_enabled(&self.cfg) {
+                let body = if reason.trim().is_empty() {
+                    format!("{tool} requires approval")
+                } else {
+                    format!("{tool}: {reason}")
+                };
+                let _ = sys::desktop_notify(&format!("Permission needed: {title}"), &body);
+            }
             let decision = theme::permission_dialog(
-                &tab.title(),
-                ev["tool"].as_str().unwrap_or("tool"),
-                ev["reason"].as_str().unwrap_or(""),
+                &title,
+                tool,
+                reason,
                 &ev["input"],
                 &self.theme,
             );
-            if let Some(b) = &tab.session.live {
+            if let Some(b) = &self.tabs[i].session.live {
                 if let Err(e) = b.respond(ev["request_id"].as_str().unwrap_or(""), decision) {
                     dialog::alert_default(&theme::safe_dialog_text(&e))
                 }
             }
         }
         if i == self.active
-            && matches!(tab.session.backend.as_str(), "acp" | "antigravity")
+            && matches!(self.tabs[i].session.backend.as_str(), "acp" | "antigravity")
             && matches!(kind, "effort" | "state")
         {
-            self.ui.update_efforts(&tab.session);
+            self.ui.update_efforts(&self.tabs[i].session);
         }
         if i == self.active
-            && matches!(tab.session.backend.as_str(), "acp" | "antigravity")
+            && matches!(self.tabs[i].session.backend.as_str(), "acp" | "antigravity")
             && matches!(kind, "modes" | "mode_changed" | "init" | "state")
         {
-            self.ui.update_modes(&tab.session);
+            self.ui.update_modes(&self.tabs[i].session);
+        }
+        if kind == "result"
+            || (kind == "state"
+                && ev["state"].as_str() == Some("idle")
+                && ev.get("program").is_none())
+        {
+            if let Some(summary) = self.tabs[i].session.last_turn_summary.clone() {
+                if summary.completed_seq != self.tabs[i].last_notified_turn_seq {
+                    self.tabs[i].last_notified_turn_seq = summary.completed_seq;
+                    let had_subagents = !self.tabs[i].session.native_subagents.is_empty()
+                        || self.tabs[i]
+                            .session
+                            .orchestrator
+                            .as_ref()
+                            .is_some_and(|o| !o.subagent_snapshots().is_empty());
+                    let fg_active = self.ui.window_focused && i == self.active;
+                    if should_notify_turn_finished(
+                        &self.cfg,
+                        fg_active,
+                        self.tabs[i].session.last_turn_duration,
+                        summary.duration_ms,
+                        had_subagents,
+                    ) {
+                        let secs = summary.duration_ms as f64 / 1000.0;
+                        let _ = sys::desktop_notify(
+                            &format!("Finished: {title}"),
+                            &format!("{} completed in {secs:.1}s", summary.backend),
+                        );
+                    }
+                }
+            }
+            self.maybe_emit_compare_summary(i);
         }
         if matches!(
             kind,
@@ -422,14 +1771,17 @@ impl Desktop {
                 | "task"
                 | "tasks"
         ) {
+            if kind == "state" && ev["state"] == "exited" {
+                self.tabs[i].rss_kb = None;
+            }
             if i != self.active && matches!(kind, "result" | "error") {
-                tab.unread = true;
+                self.tabs[i].unread = true;
             }
             if i == self.active {
-                if terminal && queued > tab.session.queue.len() {
-                    self.ui.message.set_value(&tab.session.draft);
+                if terminal && queued > self.tabs[i].session.queue.len() {
+                    self.ui.message.set_value(&self.tabs[i].session.draft);
                 }
-                self.ui.lock_options(tab.session.live.is_some());
+                self.ui.lock_options(self.tabs[i].session.live.is_some());
             }
             self.refresh();
         }
@@ -446,9 +1798,8 @@ impl Desktop {
                         {
                             let path = if !tab.session.history_path.is_empty() {
                                 tab.session.history_path.clone()
-                            } else if tab.session.backend == "claude" && !tab.session.resume.is_empty()
-                            {
-                                history::find(&tab.session.resume)
+                            } else if !tab.session.resume.is_empty() {
+                                history::find_for_backend(&tab.session.backend, &tab.session.resume)
                                     .map(|p| p.to_string_lossy().into_owned())
                                     .unwrap_or_default()
                             } else {
@@ -471,6 +1822,85 @@ impl Desktop {
                 }
                 return Ok(());
             }
+            Action::InterviewRequest {
+                tab_id,
+                caller_label,
+                request,
+                reply_slot,
+                shutdown_flag,
+                deadline,
+            } => {
+                self.interview_queue.push_back(PendingInterview {
+                    tab_id,
+                    caller_label,
+                    request,
+                    reply_slot,
+                    shutdown_flag,
+                    deadline,
+                });
+                self.drain_interviews();
+                return Ok(());
+            }
+            Action::WindowFocus(focused) => {
+                self.ui.window_focused = focused;
+                return Ok(());
+            }
+            Action::AtFileComplete => {
+                let text = self.ui.message.value();
+                let pos = (self.ui.message.position().max(0) as usize).min(text.len());
+                let cwd = self.tabs[self.active].session.cwd.clone();
+                let token = files::extract_at_token(&text, pos);
+                let initial_query = token.as_ref().map(|(_, _, q)| q.as_str()).unwrap_or("");
+                if let Some(chosen) = files::pick_file(&cwd, initial_query, &self.theme) {
+                    let mention = format!("{} ", files::format_at_mention(&chosen));
+                    let (replace_start, replace_end) =
+                        token.map(|(s, e, _)| (s, e)).unwrap_or((pos, pos));
+                    let mut new_text = String::with_capacity(text.len() + mention.len());
+                    new_text.push_str(&text[..replace_start]);
+                    new_text.push_str(&mention);
+                    new_text.push_str(&text[replace_end..]);
+                    let new_cursor = (replace_start + mention.len()) as i32;
+                    self.ui.message.set_value(&new_text);
+                    let _ = self.ui.message.set_position(new_cursor);
+                    self.tabs[self.active].session.draft = new_text;
+                    if self.ui.compose_height_changed(&self.theme) {
+                        self.ui.layout(
+                            &mut self.tabs,
+                            self.active,
+                            self.peer,
+                            self.side,
+                            &self.theme,
+                        );
+                    }
+                }
+                self.ui.message.take_focus().ok();
+                return Ok(());
+            }
+            Action::JumpAttention => {
+                let candidates: Vec<AttentionCandidate> = self
+                    .tabs
+                    .iter()
+                    .map(|t| AttentionCandidate {
+                        tab_id: t.id,
+                        pending_orch_perms: t
+                            .session
+                            .orchestrator
+                            .as_ref()
+                            .map_or(0, |o| o.pending_permissions().len()),
+                        pending_main_perms: t.session.pending_main_perms.len(),
+                        unread: t.unread,
+                    })
+                    .collect();
+                if let Some(target) = next_attention_target(&candidates, self.active) {
+                    self.select(target.tab_index);
+                    if target.has_pending_perm {
+                        self.ui.inspector_open = true;
+                        self.ui.inspector.set_active_tab(InspectorTab::Status);
+                    }
+                    self.refresh();
+                }
+                return Ok(());
+            }
             Action::Event(id, ev) => {
                 self.event(id, ev);
                 return Ok(());
@@ -479,8 +1909,55 @@ impl Desktop {
                 self.refresh();
                 return Ok(());
             }
+            Action::ComposeChanged => {
+                if self.ui.compose_height_changed(&self.theme) {
+                    self.ui.layout(
+                        &mut self.tabs,
+                        self.active,
+                        self.peer,
+                        self.side,
+                        &self.theme,
+                    );
+                }
+                return Ok(());
+            }
+            Action::ComposeResize(my, done) => {
+                if self.ui.resize_compose(my, done, &self.theme) || done {
+                    self.ui.layout(
+                        &mut self.tabs,
+                        self.active,
+                        self.peer,
+                        self.side,
+                        &self.theme,
+                    );
+                }
+                return Ok(());
+            }
+            Action::ComposeReset => {
+                self.ui.reset_compose_height();
+                self.ui.layout(
+                    &mut self.tabs,
+                    self.active,
+                    self.peer,
+                    self.side,
+                    &self.theme,
+                );
+                return Ok(());
+            }
+            Action::ToggleEditMode => {
+                self.ui.toggle_edit_mode();
+                self.ui.layout(
+                    &mut self.tabs,
+                    self.active,
+                    self.peer,
+                    self.side,
+                    &self.theme,
+                );
+                return Ok(());
+            }
             Action::FilterKey(Key::Escape) => {
                 self.ui.filter.set_value("");
+                self.ui.update_filter_placeholder();
                 self.filter(true);
                 self.ui.message.take_focus().ok();
                 return Ok(());
@@ -490,6 +1967,7 @@ impl Desktop {
                 return Ok(());
             }
             Action::Filter => {
+                self.ui.update_filter_placeholder();
                 self.filter(true);
                 return Ok(());
             }
@@ -498,12 +1976,531 @@ impl Desktop {
                 self.filter(true);
                 return Ok(());
             }
+            Action::ChangesLoaded(tab_id, gen, snap) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    if self.tabs[idx].changes_gen == gen {
+                        self.tabs[idx].changes_snapshot = Some(snap.clone());
+                        if idx == self.active {
+                            self.ui.inspector.set_changes(&snap);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Action::ToggleInspector => {
+                self.ui.inspector_open = !self.ui.inspector_open;
+                self.refresh();
+                return Ok(());
+            }
+            Action::OpenSchemas => {
+                self.open_schemas_dialog();
+                return Ok(());
+            }
+            Action::SelectSchema(slug) => {
+                self.select_schema(&slug);
+                self.refresh();
+                return Ok(());
+            }
+            Action::InspectorCmd(cmd) => {
+                match cmd {
+                    InspectorCommand::SetBackend(val) => {
+                        self.ui.set_backend_value(&val);
+                        return self.handle(Action::Backend);
+                    }
+                    InspectorCommand::SetModel(val) => {
+                        self.ui.model.set_value(if val.is_empty() {
+                            "Default"
+                        } else {
+                            &val
+                        });
+                        return self.handle(Action::Model);
+                    }
+                    InspectorCommand::SetEffort(val) => {
+                        self.ui.set_effort_value(&val);
+                        return self.handle(Action::Effort);
+                    }
+                    InspectorCommand::SetMode(val) => {
+                        self.ui.set_mode_value(&val);
+                        return self.handle(Action::Mode);
+                    }
+                    InspectorCommand::SetAgent(val) => {
+                        self.ui.agent.set_value(if val.is_empty() {
+                            "Default agent"
+                        } else {
+                            &val
+                        });
+                        let s = &mut self.tabs[self.active].session;
+                        if s.live.is_none() {
+                            s.agent = val;
+                        }
+                        self.refresh();
+                    }
+                    InspectorCommand::SelectSchema(slug) => {
+                        return self.handle(Action::SelectSchema(slug));
+                    }
+                    InspectorCommand::OpenSchemas => {
+                        self.open_schemas_dialog();
+                    }
+                    InspectorCommand::RespondPermission {
+                        subagent_id,
+                        request_id,
+                        behavior,
+                    } => {
+                        if let Some(sub_id) = subagent_id {
+                            if let Some(orch) =
+                                self.tabs[self.active].session.orchestrator.clone()
+                            {
+                                orch.respond_permission(&sub_id, &request_id, &behavior)?;
+                            }
+                        } else {
+                            self.tabs[self.active]
+                                .session
+                                .resolve_main_permission(&request_id, &behavior)?;
+                        }
+                        self.refresh();
+                    }
+                    InspectorCommand::StopSubagent { id, is_native } => {
+                        if is_native {
+                            let target_id = self.tabs[self.active]
+                                .session
+                                .find_native_subagent(&id)
+                                .map(|t| {
+                                    if t.task_id.is_empty() {
+                                        t.id.clone()
+                                    } else {
+                                        t.task_id.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| id.clone());
+                            self.tabs[self.active]
+                                .session
+                                .task_action("stop", &target_id)?;
+                            if let Some(trace) =
+                                self.tabs[self.active].session.native_subagents.get_mut(&id)
+                            {
+                                trace.status = "stopped".to_string();
+                            }
+                            self.sync_inspector_subagents();
+                        } else if let Some(orch) =
+                            self.tabs[self.active].session.orchestrator.clone()
+                        {
+                            orch.stop_subagent(&id)?;
+                            self.sync_inspector_subagents();
+                            self.schedule_changes_refresh(self.active, true);
+                            self.drain_changes_due();
+                        }
+                    }
+                    InspectorCommand::MessageSubagent {
+                        id,
+                        is_native,
+                        text,
+                    } => {
+                        if !is_native {
+                            if let Some(orch) =
+                                self.tabs[self.active].session.orchestrator.clone()
+                            {
+                                orch.message_subagent(&id, &text)?;
+                                self.sync_inspector_subagents();
+                            }
+                        }
+                    }
+                    InspectorCommand::OpenSubagentTab { id, is_native } => {
+                        let s = &self.tabs[self.active].session;
+                        let info = if is_native {
+                            s.find_native_subagent(&id).map(|t| {
+                                (
+                                    if t.label.trim().is_empty() {
+                                        t.id.clone()
+                                    } else {
+                                        t.label.clone()
+                                    },
+                                    s.cwd.clone(),
+                                    s.backend.clone(),
+                                    if t.model.is_empty() {
+                                        s.model.clone()
+                                    } else {
+                                        t.model.clone()
+                                    },
+                                    s.effort.clone(),
+                                    t.transcript.clone(),
+                                    t.output.clone(),
+                                    t.error.clone(),
+                                )
+                            })
+                        } else {
+                            s.orchestrator.as_ref().and_then(|o| {
+                                o.subagent_snapshots()
+                                    .into_iter()
+                                    .find(|sn| sn.id == id)
+                                    .map(|sn| {
+                                        let label = if sn.label.trim().is_empty() {
+                                            sn.id.clone()
+                                        } else {
+                                            sn.label.clone()
+                                        };
+                                        let cwd = sn.worktree_path.unwrap_or(sn.cwd);
+                                        let transcript = sn.live_lines.join("\n");
+                                        (
+                                            label,
+                                            cwd,
+                                            sn.backend,
+                                            sn.model,
+                                            sn.effort,
+                                            transcript,
+                                            sn.output,
+                                            sn.error,
+                                        )
+                                    })
+                            })
+                        };
+                        if let Some((
+                            label,
+                            target_cwd,
+                            backend,
+                            model,
+                            effort,
+                            transcript_text,
+                            output_text,
+                            error_opt,
+                        )) = info
+                        {
+                            let mut new_sess = Session::new(&self.cfg);
+                            if !backend.is_empty() {
+                                new_sess.switch_backend(&backend, &self.cfg);
+                            }
+                            new_sess.cwd = target_cwd;
+                            if !model.is_empty() {
+                                new_sess.model = model;
+                            }
+                            if !effort.is_empty() {
+                                new_sess.effort = effort;
+                            }
+                            new_sess.schema = s.schema.clone();
+                            new_sess.title = label.clone();
+                            self.open(new_sess);
+                            let new_idx = self.tabs.len() - 1;
+                            self.select(new_idx);
+                            if let Some(log) = self.tabs[new_idx].log.as_mut() {
+                                log.push(&json!({
+                                    "kind": "note",
+                                    "text": format!("Opened from subagent: {label}"),
+                                }));
+                                let body = if !transcript_text.trim().is_empty() {
+                                    transcript_text
+                                } else {
+                                    output_text
+                                };
+                                if !body.trim().is_empty() {
+                                    log.push(&json!({
+                                        "kind": "block",
+                                        "key": format!("subagent:{id}"),
+                                        "block": "text",
+                                        "text": body,
+                                    }));
+                                }
+                                if let Some(err) = error_opt.filter(|e| !e.trim().is_empty()) {
+                                    log.push(&json!({"kind": "error", "text": err}));
+                                }
+                                log.flush();
+                                log.scroll_to_end();
+                            }
+                        }
+                    }
+                    InspectorCommand::RefreshChanges => {
+                        self.schedule_changes_refresh(self.active, true);
+                        self.drain_changes_due();
+                    }
+                    InspectorCommand::OpenChangedFile { abs_path } => {
+                        sys::reveal(&abs_path)?;
+                    }
+                    InspectorCommand::RevertChangedFile {
+                        root,
+                        rel_path,
+                        status_code,
+                        is_untracked,
+                    } => {
+                        inspector::revert_changed_file(
+                            &root,
+                            &rel_path,
+                            &status_code,
+                            is_untracked,
+                        )?;
+                        self.schedule_changes_refresh(self.active, true);
+                        self.drain_changes_due();
+                    }
+                    InspectorCommand::ApplyWorktree(id) => {
+                        let wt = self.tabs[self.active]
+                            .session
+                            .orchestrator
+                            .as_ref()
+                            .and_then(|o| {
+                                o.worktree_records()
+                                    .into_iter()
+                                    .find(|w| w.subagent_id == id)
+                            })
+                            .ok_or_else(|| format!("Worktree '{id}' not found"))?;
+                        let applied = git_ops::apply_worktree_changes(
+                            Path::new(&wt.repo_root),
+                            Path::new(&wt.worktree_path),
+                            wt.base_oid.as_deref(),
+                        )?;
+                        let lbl = if wt.label.trim().is_empty() {
+                            wt.subagent_id.as_str()
+                        } else {
+                            wt.label.as_str()
+                        };
+                        self.ensure_tab_log(self.active);
+                        if let Some(log) = &mut self.tabs[self.active].log {
+                            log.push(&json!({
+                                "kind": "note",
+                                "text": format!("Applied {applied} file(s) from worktree {lbl}"),
+                            }));
+                        }
+                        self.schedule_changes_refresh(self.active, true);
+                        self.drain_changes_due();
+                    }
+                    InspectorCommand::CreateWorktreePatch(id) => {
+                        let wt = self.tabs[self.active]
+                            .session
+                            .orchestrator
+                            .as_ref()
+                            .and_then(|o| {
+                                o.worktree_records()
+                                    .into_iter()
+                                    .find(|w| w.subagent_id == id)
+                            })
+                            .ok_or_else(|| format!("Worktree '{id}' not found"))?;
+                        let patch_res = git_ops::generate_worktree_patch(
+                            Path::new(&wt.worktree_path),
+                            wt.base_oid.as_deref(),
+                        )?;
+                        if patch_res.patch.trim().is_empty() {
+                            return Err("Worktree has no changes to export as a patch.".into());
+                        }
+                        let mut chooser =
+                            dialog::NativeFileChooser::new(dialog::FileDialogType::BrowseSaveFile);
+                        chooser.set_title("Save worktree patch (.patch)");
+                        let _ = chooser.set_directory(&PathBuf::from(&wt.repo_root));
+                        chooser.set_preset_file(&format!("{id}.patch"));
+                        chooser.show();
+                        let save_path = chooser.filename();
+                        if !save_path.as_os_str().is_empty() {
+                            let final_path = if save_path.extension().is_none() {
+                                save_path.with_extension("patch")
+                            } else {
+                                save_path
+                            };
+                            sys::write_atomic(&final_path, patch_res.patch.as_bytes())?;
+                            self.ensure_tab_log(self.active);
+                            if let Some(log) = &mut self.tabs[self.active].log {
+                                log.push(&json!({
+                                    "kind": "note",
+                                    "text": format!("Saved worktree patch to {}", final_path.display()),
+                                }));
+                            }
+                        }
+                    }
+                    InspectorCommand::DiscardWorktree(id) => {
+                        if dialog::choice2_default(
+                            "Discard this worktree and all its uncommitted/detached changes?",
+                            "Cancel",
+                            "Discard",
+                            "",
+                        ) == Some(1)
+                        {
+                            if let Some(orch) = self.tabs[self.active].session.orchestrator.clone()
+                            {
+                                orch.discard_worktree(&id)?;
+                            }
+                            self.sync_inspector_subagents();
+                            self.schedule_changes_refresh(self.active, true);
+                            self.drain_changes_due();
+                        }
+                    }
+                    InspectorCommand::StageFile(rel_path) => {
+                        let root = self.tabs[self.active]
+                            .changes_snapshot
+                            .as_ref()
+                            .and_then(|snap| {
+                                snap.entries
+                                    .iter()
+                                    .find(|e| e.rel_path == rel_path && e.worktree_label.is_none())
+                                    .map(|e| e.root.clone())
+                            })
+                            .unwrap_or_else(|| PathBuf::from(&self.tabs[self.active].session.cwd));
+                        git_ops::stage_file(&root, &rel_path)?;
+                        self.schedule_changes_refresh(self.active, true);
+                        self.drain_changes_due();
+                    }
+                    InspectorCommand::UnstageFile(rel_path) => {
+                        let root = self.tabs[self.active]
+                            .changes_snapshot
+                            .as_ref()
+                            .and_then(|snap| {
+                                snap.entries
+                                    .iter()
+                                    .find(|e| e.rel_path == rel_path && e.worktree_label.is_none())
+                                    .map(|e| e.root.clone())
+                            })
+                            .unwrap_or_else(|| PathBuf::from(&self.tabs[self.active].session.cwd));
+                        git_ops::unstage_file(&root, &rel_path)?;
+                        self.schedule_changes_refresh(self.active, true);
+                        self.drain_changes_due();
+                    }
+                    InspectorCommand::StageAll => {
+                        let cwd = self.tabs[self.active].session.cwd.clone();
+                        git_ops::stage_all(Path::new(&cwd))?;
+                        self.schedule_changes_refresh(self.active, true);
+                        self.drain_changes_due();
+                    }
+                    InspectorCommand::UnstageAll => {
+                        let cwd = self.tabs[self.active].session.cwd.clone();
+                        git_ops::unstage_all(Path::new(&cwd))?;
+                        self.schedule_changes_refresh(self.active, true);
+                        self.drain_changes_due();
+                    }
+                    InspectorCommand::OpenCommits => {
+                        let cwd = self.tabs[self.active].session.cwd.clone();
+                        inspector::show_recent_commits_dialog(Path::new(&cwd), &self.theme);
+                    }
+                    InspectorCommand::DraftCommitMessage => {
+                        if let Some(snap) = &self.tabs[self.active].changes_snapshot {
+                            let repo_entries: Vec<inspector::ChangeEntry> = snap
+                                .entries
+                                .iter()
+                                .filter(|e| e.worktree_label.is_none())
+                                .cloned()
+                                .collect();
+                            let staged: Vec<inspector::ChangeEntry> = repo_entries
+                                .iter()
+                                .filter(|e| inspector::is_entry_staged(&e.status_code))
+                                .cloned()
+                                .collect();
+                            let target_entries = if staged.is_empty() {
+                                repo_entries
+                            } else {
+                                staged
+                            };
+                            let diff_text: String = target_entries
+                                .iter()
+                                .map(|e| e.diff_text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let draft = git_ops::draft_commit_message(&target_entries, &diff_text);
+                            if !draft.is_empty() {
+                                self.ui.inspector.set_commit_message(&draft);
+                            }
+                        }
+                    }
+                    InspectorCommand::CommitChanges(msg) => {
+                        let cwd = self.tabs[self.active].session.cwd.clone();
+                        let summary = git_ops::git_commit(Path::new(&cwd), &msg)?;
+                        self.ui.inspector.set_commit_message("");
+                        self.ensure_tab_log(self.active);
+                        if let Some(log) = &mut self.tabs[self.active].log {
+                            log.push(&json!({
+                                "kind": "note",
+                                "text": format!("Committed: {summary}"),
+                            }));
+                        }
+                        self.schedule_changes_refresh(self.active, true);
+                        self.drain_changes_due();
+                    }
+                    InspectorCommand::RewindCheckpoint(turn_index) => {
+                        self.rewind_tab_to_turn(self.active, turn_index, false)?;
+                    }
+                    InspectorCommand::SetBudget {
+                        warn_cost_usd,
+                        max_cost_usd,
+                        warn_tokens,
+                        max_tokens,
+                    } => {
+                        let tab_id = self.tabs[self.active].id;
+                        self.tabs[self.active].session.set_budget(
+                            warn_cost_usd,
+                            max_cost_usd,
+                            warn_tokens,
+                            max_tokens,
+                        );
+                        let _ = self.tabs[self.active]
+                            .session
+                            .evaluate_budget(&self.cfg, &emitter(self.tx, tab_id));
+                        self.sync_inspector_status();
+                    }
+                    InspectorCommand::ClearBudgetCap => {
+                        self.tabs[self.active].session.clear_budget_cap();
+                        self.sync_inspector_status();
+                    }
+                    InspectorCommand::EditContextFile(path) => {
+                        if inspector::edit_context_file_dialog(&path, &self.theme)? {
+                            self.sync_inspector_status();
+                        }
+                    }
+                    InspectorCommand::RevealContextFile(path) => {
+                        sys::reveal(&path)?;
+                    }
+                    InspectorCommand::WidthPreview(new_w) => {
+                        self.ui.inspector_width = new_w.clamp(
+                            inspector::MIN_INSPECTOR_WIDTH,
+                            inspector::MAX_INSPECTOR_WIDTH,
+                        );
+                        self.ui.layout(
+                            &mut self.tabs,
+                            self.active,
+                            self.peer,
+                            self.side,
+                            &self.theme,
+                        );
+                        self.ui.window.redraw();
+                    }
+                    InspectorCommand::WidthCommitted(new_w) => {
+                        let clamped = new_w.clamp(
+                            inspector::MIN_INSPECTOR_WIDTH,
+                            inspector::MAX_INSPECTOR_WIDTH,
+                        );
+                        self.ui.inspector_width = clamped;
+                        self.cfg["inspector_width"] = json!(clamped);
+                        self.persist()?;
+                        self.refresh();
+                    }
+                    InspectorCommand::TabChanged(tab) => {
+                        if tab == InspectorTab::Changes
+                            && self.tabs[self.active].changes_snapshot.is_none()
+                        {
+                            self.schedule_changes_refresh(self.active, true);
+                            self.drain_changes_due();
+                        } else {
+                            self.sync_inspector();
+                        }
+                    }
+                }
+                return Ok(());
+            }
             _ => {}
         }
         if let Action::Tab(id) = a {
             if self.tabs[self.active].id == id {
                 return Ok(());
             }
+        }
+        if let Action::ModelEffort(model, effort) = a {
+            self.ui.model.set_value(if model.is_empty() {
+                "Default"
+            } else {
+                &model
+            });
+            let s = &mut self.tabs[self.active].session;
+            let model_res = s.set_model(&model);
+            let effort_res = if model_res.is_ok() {
+                s.set_effort(&effort)
+            } else {
+                Ok(())
+            };
+            self.ui.update_efforts(s);
+            model_res?;
+            effort_res?;
+            self.refresh();
+            return Ok(());
         }
         if matches!(a, Action::Effort) {
             if let Some(value) = self.ui.effort_value().map(str::to_owned) {
@@ -571,10 +2568,13 @@ impl Desktop {
             Action::MovePane => self.move_pane(),
             Action::Rename => self.rename(&Target::Tab(self.tabs[i].id))?,
             Action::Backend => {
-                let name = ["claude", "codex", "antigravity", "gemini", "acp"]
-                    [self.ui.backend.value() as usize];
+                let Some(name) = self.ui.backend_value().map(str::to_owned) else {
+                    return Ok(());
+                };
+                let name = name.as_str();
                 s.switch_backend(name, &self.cfg);
                 self.ui.load(tab, &self.cfg);
+                self.ensure_orchestrator(i);
                 if connections::cached_models(&self.cfg, name).is_empty()
                     && connections::quick_warning(name, &self.cfg).is_none()
                 {
@@ -589,37 +2589,107 @@ impl Desktop {
             }
             Action::Effort | Action::Mode => {}
             Action::Send => {
-                if tab.replay.is_some() {
-                    return Err("Transcript is still loading".into());
+                let cmp_group = if s.broadcast {
+                    s.compare_group.clone()
+                } else {
+                    None
+                };
+                let targets = if let Some(group) = cmp_group.as_deref() {
+                    self.tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.session.compare_group.as_deref() == Some(group))
+                        .map(|(idx, _)| idx)
+                        .collect()
+                } else {
+                    vec![i]
+                };
+                self.dispatch_prompt_to_targets(&targets)?;
+            }
+            Action::SendBroadcastSplit => {
+                let cmp_group = s.compare_group.clone();
+                let targets = if let Some(group) = cmp_group.as_deref() {
+                    self.tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.session.compare_group.as_deref() == Some(group))
+                        .map(|(idx, _)| idx)
+                        .collect()
+                } else if let Some(peer_id) = self.peer {
+                    if let Some(peer_idx) = self.tabs.iter().position(|t| t.id == peer_id) {
+                        if peer_idx != i {
+                            vec![i, peer_idx]
+                        } else {
+                            vec![i]
+                        }
+                    } else {
+                        vec![i]
+                    }
+                } else {
+                    vec![i]
+                };
+                self.dispatch_prompt_to_targets(&targets)?;
+            }
+            Action::Compare => {
+                self.open_compare_dialog();
+            }
+            Action::ToggleBroadcast => {
+                if s.compare_group.is_some() {
+                    s.broadcast = !s.broadcast;
                 }
-                if s.draft.trim().is_empty() && s.attachments.is_empty() {
-                    return Ok(());
-                }
-                let result = s.send(&self.cfg, emitter(self.tx, tab.id));
-                self.ui.message.set_value(&s.draft);
-                self.ui.message.take_focus().ok();
-                self.ui.lock_options(s.live.is_some());
-                if let Err(e) = result {
-                    tab.log
-                        .as_mut()
-                        .unwrap()
-                        .push(&json!({"kind":"error","text":e}));
+            }
+            Action::RewindToTurn(turn_index) => {
+                self.rewind_tab_to_turn(i, turn_index, true)?;
+            }
+            Action::OpenBudget => {
+                let eff = s.effective_budget(&self.cfg);
+                let cur = inspector::BudgetInputValues {
+                    warn_cost_usd: eff.warn_cost_usd,
+                    max_cost_usd: eff.max_cost_usd,
+                    warn_tokens: eff.warn_tokens,
+                    max_tokens: eff.max_tokens,
+                };
+                if let Some(vals) = inspector::prompt_budget_dialog(&cur, &self.theme) {
+                    let tab_id = self.tabs[i].id;
+                    self.tabs[i].session.set_budget(
+                        vals.warn_cost_usd,
+                        vals.max_cost_usd,
+                        vals.warn_tokens,
+                        vals.max_tokens,
+                    );
+                    let _ = self.tabs[i]
+                        .session
+                        .evaluate_budget(&self.cfg, &emitter(self.tx, tab_id));
                 }
             }
             Action::Stop if self.ui.nav.cancel_drag() => {}
+            Action::Stop if !s.running && self.ui.in_edit_mode() => {
+                self.ui.set_edit_mode(false);
+            }
             Action::Stop => {
                 s.interrupt()?;
                 self.ui.message.set_value(&s.draft);
             }
+            Action::ChatMenu => {
+                self.chat_menu()?;
+                return Ok(());
+            }
             Action::Restart => {
                 s.stop();
+                if let Some(orch) = &s.orchestrator {
+                    orch.stop_all();
+                }
                 self.ui.load(tab, &self.cfg);
             }
             Action::Refresh => scan(self.tx),
             Action::ChooseFolder => {
                 if let Some(dir) = dialog::dir_chooser("Working folder", &s.cwd, false) {
                     s.cwd = dir;
+                    s.attribution.clear();
                     self.ui.cwd.set_value(&s.cwd);
+                    self.ui.load(&self.tabs[self.active], &self.cfg);
+                    self.ensure_orchestrator(self.active);
+                    self.schedule_changes_refresh(self.active, true);
                 }
             }
             Action::Attach => {
@@ -699,6 +2769,7 @@ impl Desktop {
                 if connections::dialog(&mut self.cfg) {
                     self.persist()?;
                     self.ui.load(&self.tabs[self.active], &self.cfg);
+                    self.ensure_orchestrator(self.active);
                 }
             }
             Action::TestConnection => {
@@ -735,9 +2806,18 @@ impl Desktop {
                     }
                 }
             }
+            Action::Plugins => {
+                let cwd = self.tabs[self.active].session.cwd.clone();
+                if plugins_ui::dialog(&mut self.cfg, &cwd) {
+                    self.persist()?;
+                    self.ui.load(&self.tabs[self.active], &self.cfg);
+                    self.ensure_orchestrator(self.active);
+                }
+            }
             Action::McpSettings => {
                 if theme::mcp_settings(&mut self.cfg) {
                     self.persist()?;
+                    self.ensure_orchestrator(self.active);
                 }
             }
             Action::Palette => {
@@ -763,51 +2843,149 @@ impl Desktop {
                 self.refresh();
                 self.ui.filter.take_focus().ok();
             }
-            Action::Settings | Action::ToggleTheme => {
-                if matches!(a, Action::Settings) {
-                    if !theme::settings(&mut self.cfg) {
-                        return Ok(());
+            Action::Settings | Action::ToggleTheme | Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
+                match a {
+                    Action::Settings => {
+                        if !theme::settings(&mut self.cfg) {
+                            return Ok(());
+                        }
                     }
-                } else {
-                    let dark = match self.cfg["appearance"].as_str() {
-                        Some("dark") => true,
-                        Some("light") => false,
-                        _ => theme::system_dark(),
-                    };
-                    self.cfg["appearance"] = json!(if dark { "light" } else { "dark" });
+                    Action::ToggleTheme => {
+                        let dark = match self.cfg["appearance"].as_str() {
+                            Some("dark") => true,
+                            Some("light") => false,
+                            _ => theme::system_dark(),
+                        };
+                        self.cfg["appearance"] = json!(if dark { "light" } else { "dark" });
+                    }
+                    Action::ZoomIn => {
+                        let cur = theme::font_size_from_config(&self.cfg);
+                        self.cfg["font_size"] = json!(theme::clamp_font_size(cur + 1));
+                    }
+                    Action::ZoomOut => {
+                        let cur = theme::font_size_from_config(&self.cfg);
+                        self.cfg["font_size"] = json!(theme::clamp_font_size(cur - 1));
+                    }
+                    Action::ZoomReset => {
+                        self.cfg["font_size"] = json!(theme::default_font_size());
+                    }
+                    _ => unreachable!(),
                 }
                 self.persist()?;
-                self.theme = Theme::from_config(&self.cfg);
-                self.theme.apply();
-                self.ui.style(&self.theme);
-                for t in &mut self.tabs {
-                    if let Some(log) = &mut t.log {
-                        log.apply_theme(&self.theme);
-                    }
-                }
-                self.ui.window.redraw();
+                self.ensure_orchestrator(self.active);
+                self.restyle(Theme::from_config(&self.cfg));
+                return Ok(());
             }
+            Action::PickTheme => return self.pick_theme(),
             _ => {}
         }
         self.refresh();
         Ok(())
     }
 
+    fn restyle(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.theme.apply();
+        self.ui.style(&self.theme);
+        self.ui
+            .update_backends(&self.tabs[self.active].session.backend, &self.cfg);
+        self.ui.update_models(&self.tabs[self.active], &self.cfg);
+        for t in &mut self.tabs {
+            if let Some(log) = &mut t.log {
+                log.apply_theme(&self.theme);
+            }
+        }
+        self.refresh();
+        self.ui.window.redraw();
+    }
+
+    /// Searchable theme list. Highlighting a row previews it; Esc restores what was there.
+    fn pick_theme(&mut self) -> Result<(), String> {
+        let gallery = theme::Gallery::load();
+        let listing = gallery.list(theme::is_dark(&self.cfg));
+        let entries: Vec<palette::Entry> = listing
+            .iter()
+            .map(|l| palette::Entry {
+                title: l.name.clone(),
+                group: if l.dark { "Dark" } else { "Light" }.into(),
+                shortcut: String::new(),
+                tag: l.id.clone(),
+            })
+            .collect();
+        let current = gallery.current(&self.cfg);
+        let options = palette::Options {
+            current: Some(&current),
+            swatches: listing.iter().map(|l| l.swatches).collect(),
+        };
+        let cfg = self.cfg.clone();
+        // Ask the system once, not on every row the cursor passes.
+        let mut pinned = cfg.clone();
+        pinned["appearance"] = json!(if theme::is_dark(&cfg) { "dark" } else { "light" });
+        let original = self.theme.clone();
+        let picked = palette::pick_with(
+            "Choose theme",
+            &entries,
+            &original,
+            options,
+            &mut |id| {
+                let theme = Theme::from_config(&gallery.choose(&pinned, id));
+                self.restyle(theme.clone());
+                Some(theme)
+            },
+        );
+        match picked {
+            Some(id) => {
+                self.cfg = gallery.choose(&cfg, &id);
+                self.restyle(Theme::from_config(&self.cfg));
+                self.persist()
+            }
+            None => {
+                self.restyle(original);
+                Ok(())
+            }
+        }
+    }
+
     fn open_palette(&mut self) -> Result<(), String> {
         let mut entries = Vec::new();
         let tab = &self.tabs[self.active];
+        let mut seen_slash = std::collections::HashSet::new();
         for (name, desc) in &tab.commands {
             let cmd = if name.starts_with('/') {
                 name.clone()
             } else {
                 format!("/{name}")
             };
+            seen_slash.insert(cmd.clone());
             entries.push(palette::Entry {
                 title: cmd.clone(),
                 group: "slash".into(),
                 shortcut: desc.chars().take(50).collect(),
                 tag: format!("slash:{cmd}"),
             });
+        }
+        let reg = plugins::PluginRegistry::discover(&tab.session.cwd, &self.cfg);
+        for cmd in reg.commands() {
+            let slash = format!("/{}", cmd.qualified_name);
+            if seen_slash.insert(slash.clone()) {
+                entries.push(palette::Entry {
+                    title: slash.clone(),
+                    group: "plugin".into(),
+                    shortcut: cmd.description.chars().take(50).collect(),
+                    tag: format!("slash:{slash}"),
+                });
+            }
+        }
+        for skill in reg.user_invocable_skills() {
+            let slash = format!("/{}", skill.qualified_name);
+            if seen_slash.insert(slash.clone()) {
+                entries.push(palette::Entry {
+                    title: slash.clone(),
+                    group: "skill".into(),
+                    shortcut: skill.description.chars().take(50).collect(),
+                    tag: format!("slash:{slash}"),
+                });
+            }
         }
         for (title, group, shortcut, tag) in [
             ("New tab", "session", "Ctrl+T", "cmd:new"),
@@ -827,17 +3005,27 @@ impl Desktop {
             ("Copy transcript", "session", "", "cmd:copy"),
             ("Save transcript", "session", "Ctrl+S", "cmd:save"),
             ("Find in transcript", "view", "Ctrl+Shift+F", "cmd:find"),
+            ("Jump to tab needing attention", "view", "Ctrl+J", "cmd:jump-attention"),
+            ("Compare in parallel…", "session", "", "cmd:compare"),
             ("Toggle split view", "view", "Ctrl+\\", "cmd:split"),
             ("Move tab to other pane", "view", "Ctrl+Shift+M", "cmd:move-pane"),
             ("Toggle sidebar", "view", "Ctrl+B", "cmd:sidebar"),
+            ("Toggle right inspector", "view", "Ctrl+Shift+B", "cmd:toggle_inspector"),
             ("Filter sessions", "view", "Ctrl+F", "cmd:filter"),
             ("Refresh saved sessions", "view", "", "cmd:refresh"),
             ("Switch light and dark", "view", "Ctrl+Shift+L", "cmd:theme"),
+            ("Choose theme…", "view", "Ctrl+Shift+K", "cmd:pick-theme"),
+            ("Zoom in (larger UI)", "view", "Ctrl+=", "cmd:zoom-in"),
+            ("Zoom out (smaller UI)", "view", "Ctrl+-", "cmd:zoom-out"),
+            ("Reset zoom (default size)", "view", "Ctrl+0", "cmd:zoom-reset"),
             ("Interrupt agent", "agent", "Esc", "cmd:stop"),
             ("Send running work to background", "agent", "", "cmd:bg"),
             ("Restart agent", "agent", "", "cmd:restart"),
+            ("Multi-agent schemas…", "agent", "", "cmd:schemas"),
+            ("Budget & guardrails…", "agent", "", "cmd:budget"),
             ("Connections…", "agent", "", "cmd:connections"),
             ("Test current connection", "agent", "", "cmd:test-conn"),
+            ("Plugins…", "agent", "", "cmd:plugins"),
             ("MCP servers…", "agent", "", "cmd:mcp"),
             ("Settings and themes…", "agent", "Ctrl+,", "cmd:settings"),
         ] {
@@ -846,6 +3034,14 @@ impl Desktop {
                 group: group.into(),
                 shortcut: shortcut.into(),
                 tag: tag.into(),
+            });
+        }
+        for cp in &tab.session.checkpoints {
+            entries.push(palette::Entry {
+                title: format!("Rewind: {}", cp.label),
+                group: "checkpoint".into(),
+                shortcut: format!("Turn {}", cp.turn_index),
+                tag: format!("rewind:{}", cp.turn_index),
             });
         }
         for t in &self.tabs {
@@ -873,6 +3069,11 @@ impl Desktop {
             self.ui.message.set_value(&format!("{cmd} "));
             self.ui.message.take_focus().ok();
             return Ok(());
+        }
+        if let Some(turn_str) = tag.strip_prefix("rewind:") {
+            if let Ok(turn_idx) = turn_str.parse::<usize>() {
+                return self.handle(Action::RewindToTurn(turn_idx));
+            }
         }
         if let Some(id_str) = tag.strip_prefix("tab:") {
             if let Ok(id) = id_str.parse::<usize>() {
@@ -909,17 +3110,27 @@ impl Desktop {
             "cmd:copy" => self.handle(Action::Copy),
             "cmd:save" => self.handle(Action::Save),
             "cmd:find" => self.handle(Action::Find),
+            "cmd:jump-attention" => self.handle(Action::JumpAttention),
+            "cmd:compare" => self.handle(Action::Compare),
             "cmd:split" => self.handle(Action::Split),
             "cmd:move-pane" => self.handle(Action::MovePane),
             "cmd:sidebar" => self.handle(Action::Sidebar),
+            "cmd:toggle_inspector" => self.handle(Action::ToggleInspector),
             "cmd:filter" => self.handle(Action::FocusFilter),
             "cmd:refresh" => self.handle(Action::Refresh),
             "cmd:theme" => self.handle(Action::ToggleTheme),
+            "cmd:pick-theme" => self.handle(Action::PickTheme),
+            "cmd:zoom-in" => self.handle(Action::ZoomIn),
+            "cmd:zoom-out" => self.handle(Action::ZoomOut),
+            "cmd:zoom-reset" => self.handle(Action::ZoomReset),
             "cmd:stop" => self.handle(Action::Stop),
             "cmd:bg" => self.handle(Action::BackgroundWork),
             "cmd:restart" => self.handle(Action::Restart),
+            "cmd:schemas" => self.handle(Action::OpenSchemas),
+            "cmd:budget" => self.handle(Action::OpenBudget),
             "cmd:connections" => self.handle(Action::Connections),
             "cmd:test-conn" => self.handle(Action::TestConnection),
+            "cmd:plugins" => self.handle(Action::Plugins),
             "cmd:mcp" => self.handle(Action::McpSettings),
             "cmd:settings" => self.handle(Action::Settings),
             _ => Ok(()),
@@ -928,19 +3139,65 @@ impl Desktop {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--orch-mcp") {
+        let mut sock_path: Option<PathBuf> = None;
+        let mut i = 2usize;
+        while i < args.len() {
+            if args[i] == "--sock" {
+                if let Some(p) = args.get(i + 1) {
+                    sock_path = Some(PathBuf::from(p));
+                    i += 2;
+                    continue;
+                } else {
+                    eprintln!("Missing value for --sock");
+                    std::process::exit(1);
+                }
+            } else if let Some(p) = args[i].strip_prefix("--sock=") {
+                sock_path = Some(PathBuf::from(p));
+            } else {
+                eprintln!("Unknown argument for --orch-mcp: {}", args[i]);
+                std::process::exit(1);
+            }
+            i += 1;
+        }
+        if let Err(e) = orch_mcp::run_mcp_stdio(sock_path.as_deref()) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    if args.get(1).map(String::as_str) == Some("--orch-ctl") {
+        let code = orch_mcp::run_ctl(&args[1..]);
+        std::process::exit(code);
+    }
+
     let _app = app::App::default().with_scheme(app::Scheme::Base);
+    // Disable FLTK's transient toolkit-level Ctrl+/-/0 window zooming so our
+    // persistent UI scaling (font_size + scaled layout metrics) owns those keys.
+    app::keyboard_screen_scaling(false);
     let (tx, rx) = app::channel::<Action>();
     let cfg = read_json("config.json")
         .filter(Value::is_object)
         .unwrap_or(json!({}));
     let theme = Theme::from_config(&cfg);
     theme.apply();
-    let mut ui = Ui::new(tx);
-    ui.sidebar_width = cfg["side_width"].as_i64().map(|v| v.clamp(150, 520) as i32);
-    ui.style(&theme);
     let state = read_json("native-state.json")
         .or_else(|| read_json("state.json"))
         .unwrap_or_default();
+    let mut ui = Ui::new(tx);
+    ui.sidebar_width = cfg["side_width"].as_i64().map(|v| v.clamp(150, 520) as i32);
+    ui.inspector_width = cfg["inspector_width"]
+        .as_i64()
+        .unwrap_or(inspector::DEFAULT_INSPECTOR_WIDTH as i64)
+        .clamp(
+            inspector::MIN_INSPECTOR_WIDTH as i64,
+            inspector::MAX_INSPECTOR_WIDTH as i64,
+        ) as i32;
+    ui.inspector_open = state["inspector"]
+        .as_bool()
+        .unwrap_or(ui.window.w() >= 1050);
+    ui.style(&theme);
     let mut desktop = Desktop {
         ui,
         tx,
@@ -955,6 +3212,11 @@ fn main() {
         side: state["sidebar"].as_bool().unwrap_or(true),
         memory: String::new(),
         query: String::new(),
+        declined_hook_projects: std::collections::HashSet::new(),
+        global_active: Arc::new(AtomicUsize::new(0)),
+        interview_queue: VecDeque::new(),
+        interview_active: false,
+        compare_seq: 0,
     };
     let mut active = 0;
     let mut peer = state["peer"].as_u64().map(|v| v as usize);
@@ -982,6 +3244,12 @@ fn main() {
     if desktop.tabs.is_empty() {
         desktop.open(Session::new(&desktop.cfg));
     }
+    desktop.compare_seq = max_compare_group_seq(
+        desktop
+            .tabs
+            .iter()
+            .filter_map(|t| t.session.compare_group.as_deref()),
+    );
     desktop.ui.window.show();
     let active = active.min(desktop.tabs.len() - 1);
     if let Some(other) = peer.filter(|i| *i < desktop.tabs.len() && *i != active) {
@@ -998,7 +3266,9 @@ fn main() {
     let mut last = Instant::now() - Duration::from_secs(3);
     let mut dirty = true;
     while desktop.ui.window.shown() {
-        app::wait_for(0.2).ok();
+        let has_pending_changes = desktop.tabs.iter().any(|t| t.changes_due.is_some());
+        app::wait_for(if has_pending_changes { 0.05 } else { 0.2 }).ok();
+        desktop.drain_changes_due();
         desktop.replay_pending();
         // Leave time for painting and input while replaying a long conversation.
         for index in 0..128 {
@@ -1010,7 +3280,23 @@ fn main() {
                 desktop.ui.window.hide();
                 break;
             }
-            if !matches!(a, Action::Event(_, _) | Action::Resize | Action::Filter) {
+            if !matches!(
+                a,
+                Action::Event(_, _)
+                    | Action::Resize
+                    | Action::Filter
+                    | Action::WindowFocus(_)
+                    | Action::ComposeResize(_, _)
+                    | Action::ComposeReset
+                    | Action::ToggleEditMode
+                    | Action::ChatMenu
+                    | Action::ChangesLoaded(_, _, _)
+                    | Action::InspectorCmd(
+                        InspectorCommand::WidthPreview(_)
+                            | InspectorCommand::TabChanged(_)
+                            | InspectorCommand::RefreshChanges
+                    )
+            ) {
                 dirty = true;
             }
             if let Action::Event(_, ref ev) = a {
@@ -1022,6 +3308,7 @@ fn main() {
                 dialog::alert_default(&theme::safe_dialog_text(&e));
             }
         }
+        desktop.drain_changes_due();
         for tab in &mut desktop.tabs {
             if let Some(log) = &mut tab.log {
                 log.flush();
@@ -1035,13 +3322,23 @@ fn main() {
             }
             let table = sys::ProcTable::read();
             let total = table.tree_rss_kb(std::process::id());
-            let agents: u64 = desktop
-                .tabs
-                .iter()
-                .filter_map(|t| t.session.live.as_ref())
-                .flat_map(|b| b.pids())
-                .map(|pid| table.tree_rss_kb(pid))
-                .sum();
+            let mut agents: u64 = 0;
+            for tab in &mut desktop.tabs {
+                let rss: u64 = tab
+                    .session
+                    .live
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|b| b.pids())
+                    .map(|pid| table.tree_rss_kb(pid))
+                    .sum();
+                tab.rss_kb = if tab.session.live.is_some() {
+                    Some(rss)
+                } else {
+                    None
+                };
+                agents += rss;
+            }
             desktop.memory = format!(
                 "App {} MiB   Agents {} MiB",
                 total.saturating_sub(agents) / 1024,
@@ -1050,12 +3347,314 @@ fn main() {
             desktop
                 .ui
                 .status(&desktop.tabs[desktop.active], &desktop.memory, &desktop.cfg);
+            desktop.sync_inspector_status();
             last = Instant::now();
         }
     }
     desktop.capture().ok();
     desktop.save_state();
+    while let Some(item) = desktop.interview_queue.pop_front() {
+        let (lock, cvar) = &*item.reply_slot;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(InterviewResponse {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        cvar.notify_all();
+    }
     for tab in &mut desktop.tabs {
         tab.session.stop();
+        tab.session.shutdown_orchestrator();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_attention_target_prioritizes_perms_over_unread_round_robin() {
+        let tabs = vec![
+            AttentionCandidate {
+                tab_id: 10,
+                pending_orch_perms: 0,
+                pending_main_perms: 0,
+                unread: true,
+            },
+            AttentionCandidate {
+                tab_id: 20,
+                pending_orch_perms: 0,
+                pending_main_perms: 0,
+                unread: true,
+            },
+            AttentionCandidate {
+                tab_id: 30,
+                pending_orch_perms: 1,
+                pending_main_perms: 0,
+                unread: false,
+            },
+            AttentionCandidate {
+                tab_id: 40,
+                pending_orch_perms: 0,
+                pending_main_perms: 1,
+                unread: true,
+            },
+        ];
+
+        // Starting from active=0: should pick index 2 (tab 30) because perms outrank unread at index 1.
+        let t1 = next_attention_target(&tabs, 0).unwrap();
+        assert_eq!(
+            t1,
+            AttentionTarget {
+                tab_index: 2,
+                tab_id: 30,
+                has_pending_perm: true,
+            }
+        );
+
+        // Starting from active=2: round-robin picks index 3 (tab 40, pending_main_perms=1).
+        let t2 = next_attention_target(&tabs, 2).unwrap();
+        assert_eq!(
+            t2,
+            AttentionTarget {
+                tab_index: 3,
+                tab_id: 40,
+                has_pending_perm: true,
+            }
+        );
+
+        // Without any pending perms, round-robin picks unread starting from active+1.
+        let unread_only = vec![
+            AttentionCandidate {
+                tab_id: 10,
+                pending_orch_perms: 0,
+                pending_main_perms: 0,
+                unread: true,
+            },
+            AttentionCandidate {
+                tab_id: 20,
+                pending_orch_perms: 0,
+                pending_main_perms: 0,
+                unread: false,
+            },
+            AttentionCandidate {
+                tab_id: 30,
+                pending_orch_perms: 0,
+                pending_main_perms: 0,
+                unread: true,
+            },
+        ];
+        assert_eq!(
+            next_attention_target(&unread_only, 0),
+            Some(AttentionTarget {
+                tab_index: 2,
+                tab_id: 30,
+                has_pending_perm: false,
+            })
+        );
+        assert_eq!(
+            next_attention_target(&unread_only, 2),
+            Some(AttentionTarget {
+                tab_index: 0,
+                tab_id: 10,
+                has_pending_perm: false,
+            })
+        );
+
+        // Empty or all clear -> None.
+        assert_eq!(next_attention_target(&[], 0), None);
+    }
+
+    #[test]
+    fn notification_gating_respects_config_focus_duration_and_subagents() {
+        let default_cfg = json!({});
+        assert!(!should_notify_attention_event(&default_cfg, true));
+        assert!(should_notify_attention_event(&default_cfg, false));
+
+        // Short foreground or short background turn without subagents -> no notify
+        assert!(!should_notify_turn_finished(
+            &default_cfg,
+            true,
+            Some(Duration::from_secs(30)),
+            30_000,
+            true
+        ));
+        assert!(!should_notify_turn_finished(
+            &default_cfg,
+            false,
+            Some(Duration::from_secs(4)),
+            4_000,
+            false
+        ));
+
+        // Background turn >= default 10s -> notify
+        assert!(should_notify_turn_finished(
+            &default_cfg,
+            false,
+            Some(Duration::from_secs(10)),
+            10_000,
+            false
+        ));
+
+        // Background turn with subagents even if < 10s -> notify
+        assert!(should_notify_turn_finished(
+            &default_cfg,
+            false,
+            Some(Duration::from_secs(2)),
+            2_000,
+            true
+        ));
+
+        // Custom threshold & disabled notifications
+        let custom_cfg = json!({"notify_min_secs": 3});
+        assert!(should_notify_turn_finished(
+            &custom_cfg,
+            false,
+            None,
+            3_500,
+            false
+        ));
+        let disabled_cfg = json!({"notifications_enabled": false});
+        assert!(!should_notify_attention_event(&disabled_cfg, false));
+        assert!(!should_notify_turn_finished(
+            &disabled_cfg,
+            false,
+            Some(Duration::from_secs(60)),
+            60_000,
+            true
+        ));
+    }
+
+    #[test]
+    fn format_compare_summary_includes_timings_costs_and_errors() {
+        let s1 = session::TurnSummary {
+            backend: "claude".into(),
+            model: "sonnet".into(),
+            duration_ms: 12_400,
+            cost_usd: 0.042,
+            is_error: false,
+            completed_seq: 1,
+        };
+        let s2 = session::TurnSummary {
+            backend: "codex".into(),
+            model: "".into(),
+            duration_ms: 9_800,
+            cost_usd: 0.0,
+            is_error: true,
+            completed_seq: 2,
+        };
+        let line = format_compare_summary(&[&s1, &s2]);
+        assert_eq!(
+            line,
+            "Compare: claude:sonnet 12.4s ($0.0420) · codex 9.8s [error]"
+        );
+    }
+
+    #[test]
+    fn plugin_schema_discovery_with_cfg_respects_enablement() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "feather-m7-schema-{}-{nanos}",
+            std::process::id()
+        ));
+        let proj = root.join("proj");
+        let cfg_dir = root.join("cfg");
+        let plug = proj.join(".feather-code/plugins/myplug");
+        std::fs::create_dir_all(plug.join(".feather-code")).unwrap();
+        std::fs::create_dir_all(plug.join("schemas")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            plug.join(".feather-code/plugin.json"),
+            r#"{"name":"myplug","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plug.join("schemas/custom-team.json"),
+            r#"{"name":"Custom Team","workers":[{"id":"w1","label":"W1"}]}"#,
+        )
+        .unwrap();
+
+        let enabled_cfg = json!({});
+        assert!(orchestrator_schema::load_schema_with_cfg(
+            "custom-team",
+            &proj.to_string_lossy(),
+            &cfg_dir,
+            &enabled_cfg
+        )
+        .is_some());
+        assert!(orchestrator_schema::discover_schemas_with_cfg(
+            &proj.to_string_lossy(),
+            &cfg_dir,
+            &enabled_cfg
+        )
+        .iter()
+        .any(|s| s.slug == "custom-team"));
+
+        let mut disabled_cfg = json!({});
+        plugins::set_plugin_enabled(&mut disabled_cfg, "myplug", false);
+        assert!(orchestrator_schema::load_schema_with_cfg(
+            "custom-team",
+            &proj.to_string_lossy(),
+            &cfg_dir,
+            &disabled_cfg
+        )
+        .is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_checkpoint_finalize_and_compare_broadcast_state_flow() {
+        let cfg = json!({
+            "backend": "codex",
+            "codex_path": "/dev/null/missing-codex-binary",
+        });
+        let mut s1 = Session::new(&cfg);
+        s1.compare_group = Some("cmp-1".into());
+        s1.broadcast = true;
+        s1.last_turn_summary = Some(session::TurnSummary {
+            backend: "codex".into(),
+            model: "".into(),
+            duration_ms: 500,
+            cost_usd: 0.01,
+            is_error: false,
+            completed_seq: 1,
+        });
+
+        // Before a broadcast, clearing last_turn_summary prevents stale Compare notes.
+        s1.last_turn_summary = None;
+        s1.draft = "Compare prompt".into();
+        let err = s1.send(&cfg, Arc::new(|_| {})).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(s1.last_turn_summary.is_none());
+
+        // Checkpoint finalization records exact block count before user event push.
+        let mut s2 = Session::new(&json!({}));
+        s2.pending_checkpoints.push(checkpoint::TurnCheckpoint {
+            turn_index: 1,
+            label: "Turn 1: hi".into(),
+            prompt_text: "hi".into(),
+            timestamp_secs: 100,
+            transcript_blocks: 0,
+            backend: "claude".into(),
+            resume_id: String::new(),
+            stats: checkpoint::UsageSnapshot::default(),
+            storage: checkpoint::CheckpointStorage::None,
+        });
+        assert!(s2.finalize_checkpoint_blocks(1, 3));
+        assert_eq!(s2.find_checkpoint(1).unwrap().transcript_blocks, 3);
+    }
+
+    #[test]
+    fn max_compare_group_seq_seeds_from_restored_cmp_groups() {
+        assert_eq!(max_compare_group_seq(std::iter::empty()), 0);
+        assert_eq!(
+            max_compare_group_seq(["cmp-1", "cmp-4", "other", "cmp-bad", "cmp-2"].into_iter()),
+            4
+        );
     }
 }

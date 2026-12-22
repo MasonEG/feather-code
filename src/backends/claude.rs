@@ -372,6 +372,12 @@ impl Claude {
         if !o.agent.is_empty() {
             cmd.args(["--agent", &o.agent]);
         }
+        if !o.agents_json.is_empty() {
+            cmd.args(["--agents", &o.agents_json]);
+        }
+        if !o.system_prompt.is_empty() {
+            cmd.args(["--append-system-prompt", &o.system_prompt]);
+        }
         cmd.args(&o.extra_args);
         if !o.effort.is_empty() {
             cmd.args(["--effort", &o.effort]);
@@ -379,6 +385,9 @@ impl Claude {
         cmd.env("CLAUDE_CODE_ENTRYPOINT", "sdk-feather-code");
         // Report turns the CLI starts by itself (after background work), not only the ones we send.
         cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
+        for (k, v) in &o.env {
+            cmd.env(k, v);
+        }
 
         let mapper = Arc::new(Mutex::new(Mapper::default()));
         let m2 = mapper.clone();

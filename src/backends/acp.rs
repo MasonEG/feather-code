@@ -46,6 +46,8 @@ struct St {
     turn: u64,
     /// Permission requests in flight: our request_id -> (json-rpc id, options).
     perms: HashMap<String, (Value, Vec<Value>)>,
+    /// MCP servers forwarded to `session/new` and `session/load`.
+    mcp_servers: Vec<Value>,
 }
 
 pub struct Acp {
@@ -115,8 +117,14 @@ impl Acp {
         };
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).args(&o.extra_args).current_dir(&o.cwd);
+        for (k, v) in &o.env {
+            cmd.env(k, v);
+        }
 
-        let st = Arc::new(Mutex::new(St::default()));
+        let st = Arc::new(Mutex::new(St {
+            mcp_servers: o.mcp_servers.clone(),
+            ..Default::default()
+        }));
         let slot: Arc<Mutex<Option<Arc<Proc>>>> = Arc::new(Mutex::new(None));
         let (s2, st2, e2, e3) = (slot.clone(), st.clone(), emit.clone(), emit.clone());
         let (cwd, resume, model, effort, perm_mode) = (
@@ -278,7 +286,7 @@ fn on_message(
                 "initialize" => {
                     st.load_session = r["agentCapabilities"]["loadSession"].as_bool().unwrap_or(false);
                     st.prompt_image = r["agentCapabilities"]["promptCapabilities"]["image"].as_bool().unwrap_or(false);
-                    let mut params = json!({"cwd": cwd, "mcpServers": []});
+                    let mut params = json!({"cwd": cwd, "mcpServers": st.mcp_servers});
                     if !resume.is_empty() && st.load_session {
                         params["sessionId"] = json!(resume);
                         let _ = call(p, st, "session/load", params);

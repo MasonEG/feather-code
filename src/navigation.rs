@@ -47,6 +47,8 @@ pub struct Row {
     pub folded: bool,
     pub active: bool,
     pub running: bool,
+    pub waiting: bool,
+    pub unread: bool,
 }
 impl Row {
     pub fn new(target: Target, title: String) -> Self {
@@ -57,10 +59,26 @@ impl Row {
             folded: false,
             active: false,
             running: false,
+            waiting: false,
+            unread: false,
         }
     }
     pub fn header(&self) -> bool {
         matches!(self.target, Folder(_) | Open | Pinned)
+    }
+}
+
+/// Returns the theme color key for a row/tab status dot, prioritizing
+/// waiting (pending permission) > running > unread.
+pub fn row_dot_color_key(row: &Row) -> Option<&'static str> {
+    if row.waiting {
+        Some("bad")
+    } else if row.running {
+        Some("good")
+    } else if row.unread {
+        Some("accent")
+    } else {
+        None
     }
 }
 
@@ -347,19 +365,23 @@ impl State {
                     );
                 } else {
                     if selected || hovered {
-                        draw_rect_fill(
-                            x,
-                            top,
-                            w,
-                            height,
-                            t.color(if selected { "sel_bg" } else { "section" }),
-                        );
+                        let fill = t.color(if selected { "sel_bg" } else { "section" });
+                        if t.radius > 0 {
+                            let line = if selected {
+                                fltk::enums::Color::color_average(fill, t.color("accent"), 0.6)
+                            } else {
+                                fill
+                            };
+                            crate::paint::surface(x + 3, top + 1, w - 7, height - 1, fill, line, t.radius);
+                        } else {
+                            draw_rect_fill(x, top, w, height, fill);
+                            if selected {
+                                draw_rect_fill(x, top, 2, height, t.color("accent"));
+                            }
+                        }
                     }
-                    if selected {
-                        draw_rect_fill(x, top, 2, height, t.color("accent"));
-                    }
-                    if r.running {
-                        draw_circle_fill(x + 10, top + height / 2 - 3, 6, t.color("good"));
+                    if let Some(col_key) = row_dot_color_key(r) {
+                        draw_circle_fill(x + 10, top + height / 2 - 3, 6, t.color(col_key));
                     }
                     set_font(Font::Helvetica, t.size - 1);
                     label(
@@ -405,9 +427,10 @@ impl State {
                         t.color(if active { "accent" } else { "faint" }),
                     );
                 }
-                let start = if r.running { 22 } else { 11 };
-                if r.running {
-                    draw_circle_fill(left + 9, y + h / 2 - 3, 6, t.color("good"));
+                let dot_col = row_dot_color_key(r);
+                let start = if dot_col.is_some() { 22 } else { 11 };
+                if let Some(col_key) = dot_col {
+                    draw_circle_fill(left + 9, y + h / 2 - 3, 6, t.color(col_key));
                 }
                 set_font(Font::Helvetica, t.size - 1);
                 label(
@@ -638,7 +661,15 @@ impl Navigation {
             .iter()
             .map(|tab| {
                 let mut r = Row::new(Tab(tab.id), tab.title());
-                r.running = tab.session.running || tab.unread;
+                let has_waiting = tab
+                    .session
+                    .orchestrator
+                    .as_ref()
+                    .is_some_and(|o| !o.pending_permissions().is_empty())
+                    || !tab.session.pending_main_perms.is_empty();
+                r.waiting = has_waiting;
+                r.running = tab.session.running || tab.session.running_bg() > 0;
+                r.unread = tab.unread;
                 r
             })
             .collect();
@@ -714,5 +745,20 @@ mod tests {
         ];
         assert!(s.drop_at(30, 60).is_some());
         assert!(s.drop_at(30, 110).is_none());
+    }
+
+    #[test]
+    fn row_dot_distinguishes_waiting_running_and_unread() {
+        let mut r = Row::new(Tab(1), "T1".into());
+        assert_eq!(row_dot_color_key(&r), None);
+
+        r.unread = true;
+        assert_eq!(row_dot_color_key(&r), Some("accent"));
+
+        r.running = true;
+        assert_eq!(row_dot_color_key(&r), Some("good"));
+
+        r.waiting = true;
+        assert_eq!(row_dot_color_key(&r), Some("bad"));
     }
 }

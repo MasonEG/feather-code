@@ -164,6 +164,12 @@ impl Backend for Codex {
         if !o.effort.is_empty() && model_efforts().get(&o.model).is_none_or(|levels| levels.contains(&o.effort)) {
             cmd.args(["-c", &format!("model_reasoning_effort={}", o.effort)]);
         }
+        for c_arg in mcp_config_overrides(&o.mcp_servers) {
+            cmd.args(["-c", &c_arg]);
+        }
+        for (k, v) in &o.env {
+            cmd.env(k, v);
+        }
         let thread = self.thread.lock().unwrap().clone();
         if !thread.is_empty() {
             cmd.args(["resume", &thread]);
@@ -233,5 +239,122 @@ impl Backend for Codex {
 
     fn pids(&self) -> Vec<u32> {
         self.cur.lock().unwrap().as_ref().map(|p| vec![p.pid]).unwrap_or_default()
+    }
+}
+
+fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for srv in servers {
+        let Some(name) = srv.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(command) = srv.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let qname = toml_string(name);
+        out.push(format!("mcp_servers.{qname}.command={}", toml_string(command)));
+
+        let args: Vec<String> = srv
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| match a {
+                Value::String(s) => Some(toml_string(s)),
+                Value::Number(_) | Value::Bool(_) => Some(toml_string(&a.to_string())),
+                _ => None,
+            })
+            .collect();
+        out.push(format!("mcp_servers.{qname}.args=[{}]", args.join(", ")));
+
+        let mut env_pairs: Vec<String> = Vec::new();
+        match srv.get("env") {
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(k) = item.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        let v = item
+                            .get("value")
+                            .map(|val| val.as_str().map(String::from).unwrap_or_else(|| val.to_string()))
+                            .unwrap_or_default();
+                        env_pairs.push(format!("{} = {}", toml_string(k), toml_string(&v)));
+                    }
+                }
+            }
+            Some(Value::Object(map)) => {
+                for (k, val) in map {
+                    if k.is_empty() {
+                        continue;
+                    }
+                    let v = val.as_str().map(String::from).unwrap_or_else(|| val.to_string());
+                    env_pairs.push(format!("{} = {}", toml_string(k), toml_string(&v)));
+                }
+            }
+            _ => {}
+        }
+        if !env_pairs.is_empty() {
+            out.push(format!("mcp_servers.{qname}.env={{{}}}", env_pairs.join(", ")));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_config_overrides_escapes_keys_strings_and_env() {
+        let servers = vec![
+            json!({
+                "name": "feather-orchestrator",
+                "command": "/opt/feather \"dev\"\\bin",
+                "args": ["--orch-mcp", "--sock", "/tmp/a\nb"],
+                "env": [
+                    {"name": "FEATHER_ORCH_SOCK", "value": "/run/user/1000/orch.sock"},
+                    {"name": "FEATHER_ORCH_DEPTH", "value": "0"}
+                ]
+            }),
+            json!({
+                "name": "remote.http",
+                "type": "http",
+                "url": "https://example.com/mcp"
+            }),
+        ];
+        let overrides = mcp_config_overrides(&servers);
+        assert_eq!(overrides.len(), 3);
+        assert_eq!(
+            overrides[0],
+            r#"mcp_servers."feather-orchestrator".command="/opt/feather \"dev\"\\bin""#
+        );
+        assert_eq!(
+            overrides[1],
+            r#"mcp_servers."feather-orchestrator".args=["--orch-mcp", "--sock", "/tmp/a\nb"]"#
+        );
+        assert_eq!(
+            overrides[2],
+            r#"mcp_servers."feather-orchestrator".env={"FEATHER_ORCH_SOCK" = "/run/user/1000/orch.sock", "FEATHER_ORCH_DEPTH" = "0"}"#
+        );
     }
 }

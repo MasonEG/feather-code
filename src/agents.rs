@@ -1,17 +1,70 @@
-//! Claude Code agent definitions on disk (`~/.claude/agents` and `.claude/agents` in the folder and its parents),
-//! for the new-tab agent picker. Only `name`, `model` and the first line of `description` are read from the
-//! frontmatter; plugin and built-in agents come from the CLI's initialize reply instead.
+//! Agent definitions on disk (`~/.config/feather-code/agents`, `~/.claude/agents`,
+//! `<dir>/.feather-code/agents`, `<dir>/.claude/agents`, and plugin `agents/*.md`).
 
 use crate::backends::home;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Agents for a session started in `cwd`, sorted by name; a project agent hides a user agent of the same name.
+/// A parsed agent definition from standalone or plugin Markdown files.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AgentDef {
+    pub name: String,
+    pub qualified_name: String,
+    pub description: String,
+    pub model: String,
+    pub effort: String,
+    pub tools: Vec<String>,
+    pub disallowed_tools: Vec<String>,
+    pub permission_mode: String,
+    pub max_turns: Option<u32>,
+    pub skills: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    pub isolation: String,
+    pub background: bool,
+    pub system_prompt: String,
+    pub source: String,
+    pub path: PathBuf,
+}
+
+/// Backward-compatible scan for a session started in `cwd`, sorted by name;
+/// a project agent hides a user agent of the same name.
 pub fn scan(cwd: &str) -> Vec<Value> {
+    scan_standalone_defs(cwd)
+        .into_iter()
+        .map(|a| {
+            json!({
+                "name": a.name,
+                "description": clip(&a.description),
+                "model": a.model,
+                "source": a.source,
+                "path": a.path,
+            })
+        })
+        .collect()
+}
+
+/// Scan standalone user and project agent definitions.
+///
+/// Precedence (later overrides earlier by `name`):
+/// 1. `~/.claude/agents` (`source: "user"`)
+/// 2. `~/.config/feather-code/agents` (`source: "user"`)
+/// 3. Ancestor directories from farthest to nearest (`cwd`), excluding `$HOME`:
+///    - `<dir>/.claude/agents` (`source: "project"`)
+///    - `<dir>/.feather-code/agents` (`source: "project"`)
+pub fn scan_standalone_defs(cwd: &str) -> Vec<AgentDef> {
     let h = home();
-    let mut found: BTreeMap<String, Value> = BTreeMap::new();
-    read_dir_agents(&h.join(".claude/agents"), "user", &mut found);
+    let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| h.join(".config"))
+        .join("feather-code");
+
+    let mut found: BTreeMap<String, AgentDef> = BTreeMap::new();
+    read_dir_agent_defs(&h.join(".claude/agents"), "user", &mut found);
+    read_dir_agent_defs(&cfg_dir.join("agents"), "user", &mut found);
+
     // Nearest folder last, so it wins.
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut d = Some(Path::new(cwd));
@@ -19,24 +72,388 @@ pub fn scan(cwd: &str) -> Vec<Value> {
         if p == h || p.as_os_str().is_empty() {
             break;
         }
-        dirs.push(p.join(".claude/agents"));
+        dirs.push(p.to_path_buf());
         d = p.parent();
     }
     for p in dirs.iter().rev() {
-        read_dir_agents(p, "project", &mut found);
+        read_dir_agent_defs(&p.join(".claude/agents"), "project", &mut found);
+        read_dir_agent_defs(&p.join(".feather-code/agents"), "project", &mut found);
     }
     found.into_values().collect()
 }
 
+/// Parse a single Markdown agent file with optional YAML frontmatter.
+pub fn parse_agent_file(path: &Path, source: &str, plugin_id: Option<&str>) -> Option<AgentDef> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (fm, body) = parse_frontmatter(&text);
+    if fm.is_empty() && body.trim().is_empty() {
+        return None;
+    }
+
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = fm
+        .get("name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stem);
+    if name.is_empty() {
+        return None;
+    }
+
+    let qualified_name = match plugin_id {
+        Some(pid) if !pid.is_empty() => format!("{pid}:{name}"),
+        _ => name.clone(),
+    };
+
+    let get_any = |keys: &[&str]| -> String {
+        for k in keys {
+            if let Some(v) = fm.get(*k) {
+                if !v.is_empty() {
+                    return v.clone();
+                }
+            }
+        }
+        String::new()
+    };
+
+    let tools = parse_list(&get_any(&["tools"]));
+    let disallowed_tools = parse_list(&get_any(&[
+        "disallowedTools",
+        "disallowed_tools",
+        "disallowed-tools",
+    ]));
+    let permission_mode = get_any(&["permissionMode", "permission_mode", "permission-mode"]);
+    let max_turns = get_any(&["maxTurns", "max_turns", "max-turns"])
+        .trim()
+        .parse::<u32>()
+        .ok();
+    let skills = parse_list(&get_any(&["skills"]));
+    let mcp_servers = parse_list(&get_any(&["mcpServers", "mcp_servers", "mcp-servers"]));
+    let isolation = get_any(&["isolation"]);
+    let background = parse_bool(&get_any(&["background"]), false);
+
+    Some(AgentDef {
+        name,
+        qualified_name,
+        description: fm.get("description").cloned().unwrap_or_default(),
+        model: fm.get("model").cloned().unwrap_or_default(),
+        effort: fm.get("effort").cloned().unwrap_or_default(),
+        tools,
+        disallowed_tools,
+        permission_mode,
+        max_turns,
+        skills,
+        mcp_servers,
+        isolation,
+        background,
+        system_prompt: body,
+        source: source.to_string(),
+        path: path.to_path_buf(),
+    })
+}
+
+/// Split YAML frontmatter (`--- ... ---`) from the Markdown body.
+///
+/// Supports quoted values (`"..."`, `'...'`), block scalars (`>`, `>-`, `|`, `|-`),
+/// inline lists (`[a, b]`), and YAML bullet lists (`- item`).
+pub fn parse_frontmatter(text: &str) -> (BTreeMap<String, String>, String) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = BTreeMap::new();
+
+    // Check first line is `---`
+    let first_nl = match text.find('\n') {
+        Some(i) => i,
+        None => return (out, text.to_string()),
+    };
+    if text[..first_nl].trim() != "---" {
+        return (out, text.to_string());
+    }
+
+    // Find closing `---` (or `...`) line.
+    let rest = &text[first_nl + 1..];
+    let mut fm_end: Option<usize> = None;
+    let mut body_start: usize = rest.len();
+    let mut offset = 0;
+    for segment in rest.split_inclusive('\n') {
+        let trimmed = segment.trim();
+        if trimmed == "---" || trimmed == "..." {
+            fm_end = Some(offset);
+            body_start = offset + segment.len();
+            break;
+        }
+        offset += segment.len();
+    }
+    // Handle closing `---` at EOF without trailing newline
+    if fm_end.is_none() && rest[offset..].trim() == "---" {
+        fm_end = Some(offset);
+        body_start = rest.len();
+    }
+
+    let Some(fm_end) = fm_end else {
+        return (out, text.to_string());
+    };
+
+    let fm_text = &rest[..fm_end];
+    let body = rest[body_start..]
+        .trim_start_matches(['\r', '\n'])
+        .to_string();
+
+    let lines: Vec<&str> = fm_text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            i += 1;
+            continue;
+        }
+        let Some((raw_k, raw_v)) = line.split_once(':') else {
+            i += 1;
+            continue;
+        };
+        let key = raw_k.trim().to_string();
+        if key.is_empty() {
+            i += 1;
+            continue;
+        }
+        let val_trimmed = raw_v.trim();
+
+        // Block scalar (`|`, `|-`, `|+`, `>`, `>-`, `>+`, with optional indent digits)
+        if is_block_scalar_header(val_trimmed) {
+            let folded = val_trimmed.starts_with('>');
+            i += 1;
+            let mut block_lines: Vec<&str> = Vec::new();
+            while i < lines.len() {
+                let l = lines[i];
+                if l.trim().is_empty() {
+                    block_lines.push("");
+                    i += 1;
+                } else if l.starts_with(' ') || l.starts_with('\t') {
+                    block_lines.push(l);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            // Trim trailing blank lines
+            while block_lines.last().is_some_and(|l| l.is_empty()) {
+                block_lines.pop();
+            }
+            let indent = block_lines
+                .iter()
+                .filter(|l| !l.is_empty())
+                .map(|l| l.len() - l.trim_start_matches([' ', '\t']).len())
+                .min()
+                .unwrap_or(0);
+            let stripped: Vec<&str> = block_lines
+                .iter()
+                .map(|l| {
+                    if l.len() >= indent {
+                        &l[indent..]
+                    } else {
+                        l.trim()
+                    }
+                })
+                .collect();
+            let joined = if folded {
+                fold_block_lines(&stripped)
+            } else {
+                stripped.join("\n")
+            };
+            out.insert(key, joined);
+            continue;
+        }
+
+        // Empty value may precede a YAML bullet list (`  - item`)
+        if val_trimmed.is_empty() {
+            let mut items: Vec<String> = Vec::new();
+            let mut j = i + 1;
+            while j < lines.len() {
+                let l = lines[j];
+                let lt = l.trim();
+                if lt.is_empty() || lt.starts_with('#') {
+                    j += 1;
+                    continue;
+                }
+                if (l.starts_with(' ') || l.starts_with('\t')) && lt.starts_with('-') {
+                    let after = lt[1..].trim();
+                    if !after.is_empty() {
+                        items.push(unquote_yaml_scalar(after));
+                    }
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if !items.is_empty() {
+                out.insert(key, items.join(", "));
+                i = j;
+                continue;
+            }
+            out.insert(key, String::new());
+            i += 1;
+            continue;
+        }
+
+        out.insert(key, unquote_yaml_scalar(val_trimmed));
+        i += 1;
+    }
+
+    (out, body)
+}
+
+/// Serialize custom/plugin agents into Claude Code's `--agents <json>` map shape:
+/// `{ "<qualified_name>": { "description": ..., "prompt": ..., "tools"?: [...], "model"?: ... } }`
+///
+/// Returns `None` if `agents` is empty.
+pub fn to_claude_agents_json(agents: &[AgentDef]) -> Option<String> {
+    if agents.is_empty() {
+        return None;
+    }
+    let mut map = Map::new();
+    for a in agents {
+        let key = if a.qualified_name.is_empty() {
+            a.name.clone()
+        } else {
+            a.qualified_name.clone()
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let mut entry = Map::new();
+        entry.insert("description".into(), json!(a.description));
+        entry.insert("prompt".into(), json!(a.system_prompt));
+        if !a.tools.is_empty() {
+            entry.insert("tools".into(), json!(a.tools));
+        }
+        if !a.model.is_empty() {
+            entry.insert("model".into(), json!(a.model));
+        }
+        map.insert(key, Value::Object(entry));
+    }
+    if map.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&Value::Object(map)).ok()
+}
+
+/// Parse an inline YAML list (`[a, b]`) or comma-separated string (`a, b`) into items.
+pub(crate) fn parse_list(val: &str) -> Vec<String> {
+    let s = val.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let inner = s
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(s);
+    inner
+        .split(',')
+        .map(|part| unquote_yaml_scalar(part.trim()))
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+pub(crate) fn parse_bool(val: &str, default: bool) -> bool {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" | "on" => true,
+        "false" | "no" | "0" | "off" => false,
+        _ => default,
+    }
+}
+
+fn is_block_scalar_header(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first != '>' && first != '|' {
+        return false;
+    }
+    // Allow optional chomping indicator (`-`, `+`), indent digit (`1`..`9`), and trailing comment.
+    for c in chars {
+        if c == '#' {
+            break;
+        }
+        if !matches!(c, '-' | '+' | '1'..='9' | ' ' | '\t') {
+            return false;
+        }
+    }
+    true
+}
+
+fn fold_block_lines(lines: &[&str]) -> String {
+    let mut out = String::new();
+    let mut prev_blank = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            out.push('\n');
+            prev_blank = true;
+        } else {
+            if idx > 0 && !prev_blank {
+                out.push(' ');
+            }
+            out.push_str(line);
+            prev_blank = false;
+        }
+    }
+    out
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].replace("''", "'");
+    }
+    s.to_string()
+}
+
 /// `*.md` in `dir` and one folder level below it.
-fn read_dir_agents(dir: &Path, source: &str, out: &mut BTreeMap<String, Value>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+fn read_dir_agent_defs(dir: &Path, source: &str, out: &mut BTreeMap<String, AgentDef>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut files = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
             if let Ok(sub) = std::fs::read_dir(&p) {
-                files.extend(sub.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")));
+                files.extend(
+                    sub.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().is_some_and(|x| x == "md")),
+                );
             }
         } else if p.extension().is_some_and(|x| x == "md") {
             files.push(p);
@@ -44,68 +461,131 @@ fn read_dir_agents(dir: &Path, source: &str, out: &mut BTreeMap<String, Value>) 
     }
     files.sort();
     for p in files {
-        let Some(f) = read_front(&p) else { continue };
-        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let name = f.get("name").cloned().filter(|s| !s.is_empty()).unwrap_or(stem);
-        let v = json!({
-            "name": name, "description": f.get("description").cloned().unwrap_or_default(),
-            "model": f.get("model").cloned().unwrap_or_default(), "source": source, "path": p,
-        });
-        out.insert(name, v);
+        if let Some(def) = parse_agent_file(&p, source, None) {
+            out.insert(def.name.clone(), def);
+        }
     }
-}
-
-/// The frontmatter keys we use, from the first 16 KB of the file.
-fn read_front(p: &Path) -> Option<BTreeMap<String, String>> {
-    use std::io::Read;
-    let mut buf = Vec::new();
-    std::fs::File::open(p).ok()?.take(16 * 1024).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
-    }
-    let mut out = BTreeMap::new();
-    let mut want_next: Option<String> = None;
-    for l in lines {
-        if l.trim() == "---" {
-            break;
-        }
-        // A block scalar (`description: >`): its first indented line stands for the whole value.
-        if let Some(k) = want_next.take() {
-            if l.starts_with(char::is_whitespace) && !l.trim().is_empty() {
-                out.insert(k, clip(l.trim()));
-                continue;
-            }
-        }
-        if l.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let Some((k, v)) = l.split_once(':') else { continue };
-        let k = k.trim();
-        if !matches!(k, "name" | "description" | "model") || out.contains_key(k) {
-            continue;
-        }
-        let v = v.trim();
-        if v.starts_with('>') || v.starts_with('|') {
-            want_next = Some(k.to_string());
-            continue;
-        }
-        let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-            .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            .unwrap_or(v);
-        out.insert(k.to_string(), clip(v));
-    }
-    Some(out)
 }
 
 fn clip(s: &str) -> String {
-    let s = s.replace("\\n", " ");
+    let s = s.replace("\\n", " ").replace('\n', " ");
     if s.chars().count() > 200 {
         let mut t: String = s.chars().take(199).collect();
         t.push('…');
         t
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontmatter_quotes_block_scalars_lists_and_body() {
+        let doc = "\
+---
+name: \"code-reviewer\"
+description: >
+  Reviews pull requests
+  for bugs and style issues.
+
+  Be concise.
+model: 'sonnet'
+effort: high
+tools: [Read, Grep, \"Glob\"]
+disallowedTools: Write, Edit
+skills:
+  - rust-best-practices
+  - security-audit
+maxTurns: 12
+background: true
+---
+
+You are a meticulous code reviewer.
+
+Focus on correctness first.
+";
+        let (fm, body) = parse_frontmatter(doc);
+        assert_eq!(fm.get("name").map(String::as_str), Some("code-reviewer"));
+        assert_eq!(
+            fm.get("description").map(String::as_str),
+            Some("Reviews pull requests for bugs and style issues.\nBe concise.")
+        );
+        assert_eq!(fm.get("model").map(String::as_str), Some("sonnet"));
+        assert_eq!(fm.get("effort").map(String::as_str), Some("high"));
+        assert_eq!(
+            parse_list(fm.get("tools").unwrap()),
+            vec!["Read", "Grep", "Glob"]
+        );
+        assert_eq!(
+            parse_list(fm.get("disallowedTools").unwrap()),
+            vec!["Write", "Edit"]
+        );
+        assert_eq!(
+            parse_list(fm.get("skills").unwrap()),
+            vec!["rust-best-practices", "security-audit"]
+        );
+        assert_eq!(fm.get("maxTurns").map(String::as_str), Some("12"));
+        assert_eq!(fm.get("background").map(String::as_str), Some("true"));
+        assert_eq!(
+            body,
+            "You are a meticulous code reviewer.\n\nFocus on correctness first.\n"
+        );
+    }
+
+    #[test]
+    fn frontmatter_literal_block_scalar() {
+        let doc = "---\ndescription: |-\n  line one\n  line two\n---\nBody text";
+        let (fm, body) = parse_frontmatter(doc);
+        assert_eq!(
+            fm.get("description").map(String::as_str),
+            Some("line one\nline two")
+        );
+        assert_eq!(body, "Body text");
+    }
+
+    #[test]
+    fn frontmatter_missing_returns_full_body() {
+        let doc = "Just a plain markdown prompt.\nSecond line.";
+        let (fm, body) = parse_frontmatter(doc);
+        assert!(fm.is_empty());
+        assert_eq!(body, doc);
+    }
+
+    #[test]
+    fn parse_agent_file_and_claude_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "feather-agents-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("reviewer.md");
+        std::fs::write(
+            &file,
+            "---\nname: reviewer\ndescription: Reviews code\nmodel: opus\ntools: [Read, Grep]\nmaxTurns: 5\nbackground: true\n---\nReview carefully.",
+        )
+        .unwrap();
+
+        let def = parse_agent_file(&file, "plugin:qa", Some("qa")).unwrap();
+        assert_eq!(def.name, "reviewer");
+        assert_eq!(def.qualified_name, "qa:reviewer");
+        assert_eq!(def.model, "opus");
+        assert_eq!(def.tools, vec!["Read", "Grep"]);
+        assert_eq!(def.max_turns, Some(5));
+        assert!(def.background);
+        assert_eq!(def.system_prompt, "Review carefully.");
+        assert_eq!(def.source, "plugin:qa");
+
+        assert!(to_claude_agents_json(&[]).is_none());
+        let json_str = to_claude_agents_json(&[def]).unwrap();
+        let v: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(v["qa:reviewer"]["description"], "Reviews code");
+        assert_eq!(v["qa:reviewer"]["prompt"], "Review carefully.");
+        assert_eq!(v["qa:reviewer"]["model"], "opus");
+        assert_eq!(v["qa:reviewer"]["tools"], json!(["Read", "Grep"]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

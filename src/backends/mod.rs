@@ -108,6 +108,18 @@ pub struct StartOpts {
     /// Claude only: --agent (an agent definition to run the session as).
     #[serde(default)]
     pub agent: String,
+    /// ACP only: MCP server definitions passed to `session/new` and `session/load`.
+    #[serde(default)]
+    pub mcp_servers: Vec<Value>,
+    /// Claude only: serialized JSON map passed to `--agents <json>`.
+    #[serde(default)]
+    pub agents_json: String,
+    /// Extra environment variables applied to the backend child process.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// Extra system prompt appended when starting a session (e.g. Claude `--append-system-prompt`).
+    #[serde(default)]
+    pub system_prompt: String,
 }
 
 /// A child process with piped stdio, a reader thread per output stream and a lock-guarded stdin.

@@ -12,6 +12,77 @@ use fltk::{
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+pub fn backend_tag(backend: &str) -> &str {
+    match backend {
+        "antigravity" => "agy",
+        "" => "claude",
+        other => other,
+    }
+}
+
+pub fn encode_saved_key(backend: &str, native_id: &str) -> String {
+    let b = if backend.trim().is_empty() {
+        "claude"
+    } else {
+        backend.trim()
+    };
+    format!("{b}:{native_id}")
+}
+
+pub fn parse_saved_key(key: &str) -> (Option<&str>, &str) {
+    if let Some((prefix, rest)) = key.split_once(':') {
+        if matches!(
+            prefix,
+            "claude" | "codex" | "gemini" | "antigravity" | "acp"
+        ) && !rest.is_empty()
+        {
+            return (Some(prefix), rest);
+        }
+    }
+    (None, key)
+}
+
+pub fn saved_matches_filter(
+    title: &str,
+    raw_title: &str,
+    cwd: &str,
+    backend: &str,
+    query: &str,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let q = query.to_lowercase();
+    title.to_lowercase().contains(&q)
+        || raw_title.to_lowercase().contains(&q)
+        || cwd.to_lowercase().contains(&q)
+        || backend.to_lowercase().contains(&q)
+        || backend_tag(backend).to_lowercase().contains(&q)
+}
+
+pub fn prepare_saved_session(
+    item: &Value,
+    title: String,
+    fork: bool,
+    cfg: &Value,
+    summarize_fork: &dyn Fn(&str, &str) -> String,
+) -> Session {
+    let item_backend = item["backend"].as_str().unwrap_or("claude");
+    let mut session = Session::restore(item, cfg);
+    session.title = title;
+    if fork {
+        session.fork = true;
+        session.reset_archive_key_for_fork();
+        session.title = format!("Fork · {}", session.title);
+        if item_backend != "claude" {
+            session.resume.clear();
+            let path = item["path"].as_str().unwrap_or("");
+            session.fork_context = summarize_fork(item_backend, path);
+        }
+    }
+    session
+}
+
 fn strings(value: &Value) -> Vec<String> {
     value
         .as_array()
@@ -74,15 +145,35 @@ impl Desktop {
         dirs
     }
 
-    fn saved_item(&self, id: &str) -> Option<&Value> {
-        self.history.iter().find(|v| v["native_id"] == id)
+    fn saved_item(&self, key: &str) -> Option<&Value> {
+        let (opt_backend, native_id) = parse_saved_key(key);
+        if let Some(backend) = opt_backend {
+            self.history
+                .iter()
+                .find(|v| {
+                    v["backend"].as_str().unwrap_or("claude") == backend
+                        && v["native_id"] == native_id
+                })
+                .or_else(|| self.history.iter().find(|v| v["native_id"] == key))
+        } else {
+            self.history
+                .iter()
+                .find(|v| {
+                    v["backend"].as_str().unwrap_or("claude") == "claude"
+                        && v["native_id"] == native_id
+                })
+                .or_else(|| self.history.iter().find(|v| v["native_id"] == native_id))
+        }
     }
 
     fn saved_title(&self, v: &Value) -> String {
+        let backend = v["backend"].as_str().unwrap_or("claude");
         let id = v["native_id"].as_str().unwrap_or("");
-        self.cfg["side_titles"][id]
+        let full_key = encode_saved_key(backend, id);
+        self.cfg["side_titles"][&full_key]
             .as_str()
-            .or(v["title"].as_str())
+            .or_else(|| self.cfg["side_titles"][id].as_str())
+            .or_else(|| v["title"].as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("Untitled")
             .into()
@@ -110,10 +201,19 @@ impl Desktop {
             if q.is_empty()
                 || t.title().to_lowercase().contains(&q)
                 || t.session.cwd.to_lowercase().contains(&q)
+                || t.session.backend.to_lowercase().contains(&q)
+                || backend_tag(&t.session.backend).to_lowercase().contains(&q)
             {
                 let mut r = Row::new(Tab(t.id), t.title());
                 r.active = t.id == active.id;
-                r.running = t.session.running || t.unread || t.session.running_bg() > 0;
+                r.waiting = t
+                    .session
+                    .orchestrator
+                    .as_ref()
+                    .is_some_and(|o| !o.pending_permissions().is_empty())
+                    || !t.session.pending_main_perms.is_empty();
+                r.running = t.session.running || t.session.running_bg() > 0;
+                r.unread = t.unread;
                 open.push(r);
                 for bg in &t.session.bg_tasks {
                     if bg.status == "running" {
@@ -129,28 +229,32 @@ impl Desktop {
         }
         group(Open, "Open".into(), "open", open);
         let saved = |v: &Value| {
+            let backend = v["backend"].as_str().unwrap_or("claude");
             let title = self.saved_title(v);
+            let raw_title = v["title"].as_str().unwrap_or("");
             let dir = v["cwd"].as_str().unwrap_or("");
-            if !q.is_empty()
-                && !title.to_lowercase().contains(&q)
-                && !dir.to_lowercase().contains(&q)
-                && !v["title"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&q)
-            {
+            if !saved_matches_filter(&title, raw_title, dir, backend, &q) {
                 return None;
             }
             let id = v["native_id"].as_str()?;
-            let mut r = Row::new(Saved(id.into()), title);
-            r.active = active.session.resume == id;
+            let key = encode_saved_key(backend, id);
+            let label = format!("[{}] {}", backend_tag(backend), title);
+            let mut r = Row::new(Saved(key), label);
+            r.active = active.session.backend == backend
+                && active.session.resume == id
+                && !active.session.fork;
             Some(r)
         };
         let pins = strings(&self.cfg["side_pins"]);
+        let mut seen_pins = std::collections::HashSet::new();
         let pinned = pins
             .iter()
-            .filter_map(|id| self.saved_item(id))
+            .filter_map(|key| self.saved_item(key))
+            .filter(|v| {
+                let b = v["backend"].as_str().unwrap_or("claude");
+                let id = v["native_id"].as_str().unwrap_or("");
+                seen_pins.insert(encode_saved_key(b, id))
+            })
             .filter_map(saved)
             .collect();
         group(Pinned, "Pinned".into(), "pinned", pinned);
@@ -201,7 +305,9 @@ impl Desktop {
                 continue;
             }
             let mut removed = self.tabs.remove(i);
+            self.cancel_interviews_for_tab(removed.id);
             removed.session.stop();
+            removed.session.shutdown_orchestrator();
             self.closed.push(removed.session.snapshot());
             if self.closed.len() > 20 {
                 self.closed.remove(0);
@@ -261,30 +367,47 @@ impl Desktop {
         match target {
             Tab(id) | BgTask(id, _) if !fork => self.tabs.iter().position(|t| t.id == *id),
             Tab(id) => {
-                let s = &self.tabs.iter().find(|t| t.id == *id)?.session;
+                let tab = self.tabs.iter().find(|t| t.id == *id)?;
+                let s = &tab.session;
                 let mut v = s.snapshot();
                 v["draft"] = json!("");
                 v["attachments"] = json!([]);
                 v["title"] = json!(format!("Fork · {}", s.title));
                 v["fork"] = json!(true);
-                self.open(Session::restore(&v, &self.cfg));
+                if s.backend != "claude" {
+                    v["resume"] = json!("");
+                    let ctx = if !s.history_path.is_empty() {
+                        history::summarize_for_fork(&s.backend, &s.history_path, 4000)
+                    } else {
+                        tab.log
+                            .as_ref()
+                            .map(|l| l.export_blocks_summary(4000))
+                            .unwrap_or_default()
+                    };
+                    v["fork_context"] = json!(ctx);
+                }
+                let mut forked_tab = Session::restore(&v, &self.cfg);
+                forked_tab.reset_archive_key_for_fork();
+                self.open(forked_tab);
                 Some(self.tabs.len() - 1)
             }
-            Saved(id) => {
+            Saved(key) => {
+                let item = self.saved_item(key)?.clone();
+                let item_backend = item["backend"].as_str().unwrap_or("claude");
+                let native_id = item["native_id"].as_str().unwrap_or("");
                 if !fork {
                     if let Some(i) = self.tabs.iter().position(|t| {
-                        t.session.backend == "claude" && t.session.resume == *id && !t.session.fork
+                        t.session.backend == item_backend
+                            && t.session.resume == native_id
+                            && !t.session.fork
                     }) {
                         return Some(i);
                     }
                 }
-                let item = self.saved_item(id)?;
-                let mut session = Session::restore(item, &self.cfg);
-                session.title = self.saved_title(item);
-                if fork {
-                    session.fork = true;
-                    session.title = format!("Fork · {}", session.title);
-                }
+                let title = self.saved_title(&item);
+                let session = prepare_saved_session(&item, title, fork, &self.cfg, &|b, p| {
+                    history::summarize_for_fork(b, p, 4000)
+                });
                 self.open(session);
                 Some(self.tabs.len() - 1)
             }
@@ -351,17 +474,28 @@ impl Desktop {
             }
             (Saved(_) | Tab(_), Pinned | Saved(_)) => {
                 let id = match &from {
-                    Saved(id) => id.clone(),
-                    Tab(id) => self
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == *id)
-                        .map(|t| t.session.resume.clone())
-                        .unwrap_or_default(),
+                    Saved(key) => {
+                        let Some(item) = self.saved_item(key) else {
+                            return Err("This chat has no saved transcript yet.".into());
+                        };
+                        let b = item["backend"].as_str().unwrap_or("claude");
+                        let nid = item["native_id"].as_str().unwrap_or("");
+                        encode_saved_key(b, nid)
+                    }
+                    Tab(id) => {
+                        let Some(t) = self.tabs.iter().find(|t| t.id == *id) else {
+                            return Err("This chat has no saved transcript yet.".into());
+                        };
+                        if t.session.resume.is_empty() {
+                            String::new()
+                        } else {
+                            encode_saved_key(&t.session.backend, &t.session.resume)
+                        }
+                    }
                     _ => unreachable!(),
                 };
-                if self.saved_item(&id).is_none() {
-                    return Err("This chat has no saved Claude transcript yet.".into());
+                if id.is_empty() || self.saved_item(&id).is_none() {
+                    return Err("This chat has no saved transcript yet.".into());
                 }
                 let mut pins = strings(&self.cfg["side_pins"]);
                 let anchor = if let Saved(key) = &to {
@@ -369,13 +503,19 @@ impl Desktop {
                 } else {
                     ""
                 };
-                if !anchor.is_empty() && !pins.iter().any(|v| v == anchor) {
+                if !anchor.is_empty()
+                    && !pins
+                        .iter()
+                        .any(|v| v == anchor || parse_saved_key(anchor).1 == v)
+                {
                     return Ok(());
                 }
+                let (_, raw_id) = parse_saved_key(&id);
                 if anchor.is_empty() {
-                    pins.retain(|v| *v != id);
+                    pins.retain(|v| *v != id && *v != raw_id);
                     pins.insert(0, id);
                 } else {
+                    pins.retain(|v| *v != raw_id || *v == id);
                     place(&mut pins, id, anchor, after);
                 }
                 self.cfg["side_pins"] = json!(pins);
@@ -469,13 +609,14 @@ impl Desktop {
     }
 
     pub fn rename(&mut self, target: &Target) -> Result<(), String> {
-        let (id, title) = match target {
+        let (backend, id, title) = match target {
             Tab(key) => {
                 let Some(tab) = self.tabs.iter().find(|t| t.id == *key) else {
                     return Ok(());
                 };
                 let s = &tab.session;
                 (
+                    s.backend.clone(),
                     if s.fork {
                         String::new()
                     } else {
@@ -484,20 +625,27 @@ impl Desktop {
                     s.title.clone(),
                 )
             }
-            Saved(id) => {
-                let Some(item) = self.saved_item(id) else {
+            Saved(key) => {
+                let Some(item) = self.saved_item(key) else {
                     return Ok(());
                 };
-                (id.clone(), self.saved_title(item))
+                let b = item["backend"].as_str().unwrap_or("claude").to_string();
+                let nid = item["native_id"].as_str().unwrap_or("").to_string();
+                (b, nid, self.saved_title(item))
             }
             _ => return Ok(()),
+        };
+        let full_key = if id.is_empty() {
+            String::new()
+        } else {
+            encode_saved_key(&backend, &id)
         };
         let Some(value) = dialog::input_default("Chat title (clear to restore)", &title) else {
             return Ok(());
         };
         let value = value.trim();
         let title = if value.is_empty() {
-            self.saved_item(&id)
+            self.saved_item(&full_key)
                 .and_then(|item| item["title"].as_str())
                 .unwrap_or("")
                 .to_owned()
@@ -506,7 +654,10 @@ impl Desktop {
         };
         for tab in &mut self.tabs {
             if target == &Tab(tab.id)
-                || (!id.is_empty() && tab.session.resume == id && !tab.session.fork)
+                || (!id.is_empty()
+                    && tab.session.backend == backend
+                    && tab.session.resume == id
+                    && !tab.session.fork)
             {
                 tab.session.title = title.clone();
             }
@@ -514,10 +665,11 @@ impl Desktop {
         if !id.is_empty() {
             if value.is_empty() {
                 if let Some(titles) = self.cfg["side_titles"].as_object_mut() {
+                    titles.remove(&full_key);
                     titles.remove(&id);
                 }
             } else {
-                self.cfg["side_titles"][&id] = json!(value);
+                self.cfg["side_titles"][&full_key] = json!(value);
             }
             self.persist()?;
         }
@@ -571,14 +723,14 @@ impl Desktop {
                 }
                 options.extend(["Open", "Stop background task"]);
             }
-            Saved(id) => {
-                let Some(v) = self.saved_item(id) else {
+            Saved(key) => {
+                let Some(v) = self.saved_item(key) else {
                     return Ok(());
                 };
                 cwd = v["cwd"].as_str().unwrap_or("").into();
-                session_id = id.clone();
+                session_id = v["native_id"].as_str().unwrap_or("").into();
                 transcript = v["path"].as_str().unwrap_or("").into();
-                backend = "claude".into();
+                backend = v["backend"].as_str().unwrap_or("claude").into();
                 options.extend(["Open", "Open in split", "Rename…"]);
             }
             Folder(dir) => {
@@ -615,16 +767,20 @@ impl Desktop {
                 ]);
             }
         }
+        let pin_key = if session_id.is_empty() {
+            String::new()
+        } else {
+            encode_saved_key(&backend, &session_id)
+        };
         if !session_id.is_empty() {
-            if backend == "claude" {
-                options.push("Fork conversation");
-                if self.saved_item(&session_id).is_some() {
-                    options.push(if pins.contains(&session_id) {
-                        "Unpin"
-                    } else {
-                        "Pin to top"
-                    });
-                }
+            options.push("Fork conversation");
+            if self.saved_item(&pin_key).is_some() {
+                let is_pinned = pins.iter().any(|p| p == &pin_key || p == &session_id);
+                options.push(if is_pinned {
+                    "Unpin"
+                } else {
+                    "Pin to top"
+                });
             }
             options.push("Copy session ID");
             if backend != "acp" {
@@ -634,7 +790,7 @@ impl Desktop {
         if !cwd.is_empty() {
             options.extend(["Copy folder path", "Reveal folder"]);
         }
-        if !transcript.is_empty() || (backend == "claude" && !session_id.is_empty()) {
+        if !transcript.is_empty() || !session_id.is_empty() {
             options.push("Reveal transcript");
         }
         if matches!(target, Tab(_) | Close(_)) {
@@ -704,17 +860,22 @@ impl Desktop {
                 s.effort = original.effort.clone();
                 s.mode = original.mode.clone();
                 s.agent = original.agent.clone();
+                s.schema = original.schema.clone();
                 self.open(s);
                 self.reorder(self.tabs.len() - 1, Some(self.tabs[idx].id), true);
             }
             "Open latest session" => {
-                if let Some(id) = self
+                if let Some(key) = self
                     .history
                     .iter()
                     .find(|v| v["cwd"] == cwd)
-                    .and_then(|v| v["native_id"].as_str())
+                    .and_then(|v| {
+                        let id = v["native_id"].as_str()?;
+                        let b = v["backend"].as_str().unwrap_or("claude");
+                        Some(encode_saved_key(b, id))
+                    })
                 {
-                    self.activate(&Saved(id.into()), false, false);
+                    self.activate(&Saved(key), false, false);
                 }
             }
             "Fork conversation" => self.activate(&target, false, true),
@@ -739,9 +900,9 @@ impl Desktop {
             "Rename…" => self.rename(&target)?,
             "Pin to top" | "Unpin" | "Unpin all" => {
                 let mut list = pins;
-                list.retain(|id| id != &session_id);
-                if name == "Pin to top" {
-                    list.insert(0, session_id);
+                list.retain(|id| id != &pin_key && id != &session_id);
+                if name == "Pin to top" && !pin_key.is_empty() {
+                    list.insert(0, pin_key.clone());
                     self.cfg["side_folds"]["pinned"] = json!(false);
                 }
                 if name == "Unpin all" {
@@ -790,30 +951,23 @@ impl Desktop {
             "Reveal folder" => sys::reveal(Path::new(&cwd))?,
             "Reveal transcript" => {
                 let p = if transcript.is_empty() {
-                    history::find(&session_id).ok_or("No saved transcript found")?
+                    history::find_for_backend(&backend, &session_id)
+                        .ok_or("No saved transcript found")?
                 } else {
                     PathBuf::from(transcript)
                 };
                 sys::reveal(&p)?;
             }
             "Move to Trash…" => {
-                if self
-                    .tabs
-                    .iter()
-                    .any(|t| t.session.resume == session_id || t.session.history_path == transcript)
-                {
+                if self.tabs.iter().any(|t| {
+                    (t.session.backend == backend && t.session.resume == session_id)
+                        || (!transcript.is_empty() && t.session.history_path == transcript)
+                }) {
                     return Err("Close the open chat before moving it to Trash.".into());
                 }
                 let path = PathBuf::from(&transcript);
-                if path.is_symlink()
-                    || !path.is_file()
-                    || path.extension().is_none_or(|v| v != "jsonl")
-                    || !path
-                        .canonicalize()
-                        .map_err(|e| e.to_string())?
-                        .starts_with(crate::backends::home().join(".claude/projects"))
-                {
-                    return Err("Expected a saved Claude transcript".into());
+                if !history::is_allowed_session_path(&path) {
+                    return Err("Expected a saved session transcript inside a known session root".into());
                 }
                 if dialog::choice2_default(
                     &crate::theme::safe_dialog_text(&format!("Move this chat to Trash?\n{transcript}")),
@@ -825,13 +979,21 @@ impl Desktop {
                     return Ok(());
                 }
                 sys::trash(&[path])?;
-                self.history.retain(|v| v["native_id"] != session_id);
-                self.closed.retain(|v| v["resume"] != session_id);
+                self.history.retain(|v| {
+                    !(v["backend"].as_str().unwrap_or("claude") == backend
+                        && v["native_id"] == session_id)
+                        && v["path"] != transcript
+                });
+                self.closed.retain(|v| {
+                    !(v["backend"].as_str().unwrap_or("claude") == backend
+                        && v["resume"] == session_id)
+                });
                 self.cfg["side_pins"] = json!(pins
                     .into_iter()
-                    .filter(|v| *v != session_id)
+                    .filter(|v| *v != pin_key && *v != session_id)
                     .collect::<Vec<_>>());
                 if let Some(obj) = self.cfg["side_titles"].as_object_mut() {
+                    obj.remove(&pin_key);
                     obj.remove(&session_id);
                 }
                 self.persist()?;
@@ -851,6 +1013,136 @@ impl Desktop {
                     .collect();
                 self.close_tabs(&ids);
             }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn chat_menu(&mut self) -> Result<(), String> {
+        let idx = self.active;
+        let s = &self.tabs[idx].session;
+        let att_count = s.attachments.len();
+        let is_claude = s.backend == "claude";
+        let is_running = s.running;
+        let is_live = s.live.is_some();
+        let can_fork = !s.resume.is_empty()
+            || !s.history_path.is_empty()
+            || self.tabs[idx]
+                .log
+                .as_ref()
+                .is_some_and(|l| l.block_count() > 0);
+        let in_compare = s.compare_group.is_some();
+        let broadcast_on = s.broadcast;
+        let reg = crate::plugins::PluginRegistry::discover(&s.cwd, &self.cfg);
+        let has_commands = !self.tabs[idx].commands.is_empty()
+            || !reg.commands().is_empty()
+            || !reg.user_invocable_skills().is_empty();
+        let in_edit_mode = self.ui.in_edit_mode();
+
+        let mut options: Vec<(&'static str, String, bool)> = Vec::new();
+        options.push(("attach", "Attach files…".into(), false));
+        options.push((
+            "paste-img",
+            "Paste image from clipboard".into(),
+            att_count == 0,
+        ));
+        if att_count > 0 {
+            options.push((
+                "clear-atts",
+                format!("Clear attachments ({att_count})"),
+                true,
+            ));
+        }
+
+        // Chat tools & extensions (subagent management and plugin tools slot in here)
+        if has_commands {
+            options.push(("slash", "Slash commands…".into(), false));
+        }
+        options.push(("plugins", "Plugins…".into(), false));
+        options.push(("mcp", "MCP servers…".into(), false));
+        options.push(("compare", "Compare in parallel…".into(), false));
+        if in_compare {
+            options.push((
+                "toggle-broadcast",
+                if broadcast_on {
+                    "Broadcast: All in group (switch to This)".into()
+                } else {
+                    "Broadcast: This tab only (switch to All)".into()
+                },
+                false,
+            ));
+        }
+        options.push((
+            "edit-mode",
+            if in_edit_mode {
+                "Exit text edit mode".into()
+            } else {
+                "Text edit mode".into()
+            },
+            true,
+        ));
+
+        let mut has_session_ctrl = false;
+        if is_claude && is_running {
+            options.push(("bg", "Send work to background".into(), false));
+            has_session_ctrl = true;
+        }
+        if can_fork {
+            options.push(("fork", "Fork conversation".into(), false));
+            has_session_ctrl = true;
+        }
+        if is_live {
+            options.push(("restart", "Restart agent".into(), false));
+            has_session_ctrl = true;
+        }
+        if has_session_ctrl {
+            if let Some(last) = options.last_mut() {
+                last.2 = true;
+            }
+        }
+
+        options.push(("find", "Find in transcript…".into(), false));
+        options.push(("copy", "Copy transcript".into(), false));
+        options.push(("save", "Save transcript…".into(), false));
+
+        let mut popup = MenuButton::default();
+        popup.set_type(MenuButtonType::Popup3);
+        popup.set_text_size(self.theme.size - 1);
+        popup.set_color(self.theme.color("menu"));
+        popup.set_text_color(self.theme.color("menu_fg"));
+        for (_, label, divider) in &options {
+            let i = popup.add_choice(label);
+            if *divider {
+                popup.set_mode(i, fltk::menu::MenuFlag::MenuDivider);
+            }
+        }
+        let picked = popup.popup().and_then(|v| v.label());
+        app::delete_widget(popup);
+        let Some(picked_label) = picked else {
+            return Ok(());
+        };
+        let Some((tag, _, _)) = options.iter().find(|(_, label, _)| label == &picked_label) else {
+            return Ok(());
+        };
+        match *tag {
+            "attach" => self.handle(Action::Attach)?,
+            "paste-img" => self.handle(Action::PasteImage)?,
+            "clear-atts" => self.handle(Action::Clear)?,
+            "slash" => self.handle(Action::Palette)?,
+            "plugins" => self.handle(Action::Plugins)?,
+            "mcp" => self.handle(Action::McpSettings)?,
+            "compare" => self.handle(Action::Compare)?,
+            "toggle-broadcast" => self.handle(Action::ToggleBroadcast)?,
+            "edit-mode" => self.handle(Action::ToggleEditMode)?,
+            "bg" => self.handle(Action::BackgroundWork)?,
+            "fork" => {
+                let id = self.tabs[idx].id;
+                self.activate(&Tab(id), false, true);
+            }
+            "restart" => self.handle(Action::Restart)?,
+            "find" => self.handle(Action::Find)?,
+            "copy" => self.handle(Action::Copy)?,
+            "save" => self.handle(Action::Save)?,
             _ => {}
         }
         Ok(())
@@ -921,5 +1213,137 @@ mod tests {
         ] {
             assert_eq!(path_from_drop(value), None);
         }
+    }
+
+    #[test]
+    fn saved_key_encoding_parsing_and_filter_work_across_backends() {
+        assert_eq!(backend_tag("claude"), "claude");
+        assert_eq!(backend_tag("codex"), "codex");
+        assert_eq!(backend_tag("gemini"), "gemini");
+        assert_eq!(backend_tag("antigravity"), "agy");
+        assert_eq!(backend_tag("acp"), "acp");
+
+        let k_codex = encode_saved_key("codex", "cx-42");
+        assert_eq!(k_codex, "codex:cx-42");
+        assert_eq!(parse_saved_key(&k_codex), (Some("codex"), "cx-42"));
+        assert_eq!(parse_saved_key("plain-uuid-123"), (None, "plain-uuid-123"));
+        assert_eq!(parse_saved_key("antigravity:agy-9"), (Some("antigravity"), "agy-9"));
+
+        assert!(saved_matches_filter("Fix bug", "Fix bug", "/work/app", "codex", "codex"));
+        assert!(saved_matches_filter("Design UI", "Design UI", "/work/app", "antigravity", "agy"));
+        assert!(saved_matches_filter("Design UI", "Design UI", "/work/app", "gemini", "app"));
+        assert!(!saved_matches_filter("Design UI", "Design UI", "/work/app", "gemini", "codex"));
+    }
+
+    #[test]
+    fn prepare_saved_session_forks_claude_with_resume_and_non_claude_with_context() {
+        let cfg = json!({});
+        let claude_item = json!({
+            "backend": "claude",
+            "native_id": "cl-1",
+            "cwd": "/tmp",
+            "path": "/tmp/.claude/projects/p/cl-1.jsonl",
+            "title": "Claude chat"
+        });
+        let cl_fork = prepare_saved_session(
+            &claude_item,
+            "Claude chat".into(),
+            true,
+            &cfg,
+            &|_, _| panic!("claude fork should use native --fork-session"),
+        );
+        assert!(cl_fork.fork);
+        assert_eq!(cl_fork.resume, "cl-1");
+        assert!(cl_fork.fork_context.is_empty());
+        assert_eq!(cl_fork.title, "Fork · Claude chat");
+
+        let codex_item = json!({
+            "backend": "codex",
+            "native_id": "cx-1",
+            "cwd": "/tmp",
+            "path": "/tmp/codex/rollout-1.jsonl",
+            "title": "Codex chat"
+        });
+        let cx_fork = prepare_saved_session(
+            &codex_item,
+            "Codex chat".into(),
+            true,
+            &cfg,
+            &|b, p| format!("Summary from {b}:{p}"),
+        );
+        assert!(cx_fork.fork);
+        assert!(cx_fork.resume.is_empty());
+        assert_eq!(cx_fork.fork_context, "Summary from codex:/tmp/codex/rollout-1.jsonl");
+        assert_eq!(cx_fork.title, "Fork · Codex chat");
+    }
+
+    #[test]
+    fn forked_saved_session_writes_to_isolated_local_archive() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let archive_dir = std::env::temp_dir().join(format!(
+            "feather-actions-fork-archive-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        let cfg = json!({});
+        let emit: crate::Emit = std::sync::Arc::new(|_| {});
+
+        // Simulate original Claude and Codex sessions and their local archive files.
+        for (backend, orig_id) in [("claude", "orig-cl-1"), ("codex", "orig-cx-1")] {
+            let item = json!({
+                "backend": backend,
+                "native_id": orig_id,
+                "cwd": "/tmp",
+                "path": format!("/tmp/{orig_id}.jsonl"),
+                "title": "Original chat"
+            });
+
+            let mut orig = prepare_saved_session(&item, "Original chat".into(), false, &cfg, &|_, _| String::new());
+            orig.set_local_archive_dir(Some(archive_dir.clone()));
+            orig.event(
+                &json!({"kind": "block", "key": "k1", "block": "text", "text": "original turn"}),
+                &cfg,
+                emit.clone(),
+            );
+            let orig_path = orig.archive_path().expect("original archive path");
+            assert_eq!(
+                orig_path,
+                archive_dir.join(backend).join(format!("{orig_id}.jsonl"))
+            );
+            let orig_before = std::fs::read_to_string(&orig_path).unwrap();
+
+            let mut forked = prepare_saved_session(
+                &item,
+                "Original chat".into(),
+                true,
+                &cfg,
+                &|b, p| format!("Context {b}:{p}"),
+            );
+            forked.set_local_archive_dir(Some(archive_dir.clone()));
+            // Before any event, archive_path() must NOT point to orig_path.
+            assert_ne!(forked.archive_path().as_ref(), Some(&orig_path));
+
+            forked.event(
+                &json!({"kind": "block", "key": "k2", "block": "text", "text": "forked turn"}),
+                &cfg,
+                emit.clone(),
+            );
+            let fork_path = forked.archive_path().expect("fork archive path");
+            assert_ne!(fork_path, orig_path);
+            assert!(fork_path.is_file());
+            let fork_content = std::fs::read_to_string(&fork_path).unwrap();
+            assert!(fork_content.contains("forked turn"));
+
+            // Original archive file must remain completely untouched.
+            let orig_after = std::fs::read_to_string(&orig_path).unwrap();
+            assert_eq!(orig_before, orig_after);
+            assert!(!orig_after.contains("forked turn"));
+        }
+
+        let _ = std::fs::remove_dir_all(&archive_dir);
     }
 }

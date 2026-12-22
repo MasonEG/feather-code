@@ -3532,6 +3532,10 @@ fn main() {
         desktop.replay_pending();
         // Leave time for painting and input while replaying a long conversation.
         for index in 0..128 {
+            // Closed by a signal: a queued event must not open a dialog now.
+            if !desktop.ui.window.shown() {
+                break;
+            }
             let Some(a) = rx.recv() else { break };
             if index == 127 {
                 app::awake();

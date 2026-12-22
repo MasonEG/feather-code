@@ -438,7 +438,7 @@ mod tests {
         let found: Vec<String> = list(&base).into_iter().map(|r| r.path).collect();
         assert_eq!(found.len(), 2);
         assert!(found.contains(&kept.path) && found.contains(&crashed.path));
-        assert!(summary(&[kept.clone()]).contains(&kept.path));
+        assert!(summary(std::slice::from_ref(&kept)).contains(&kept.path));
 
         // The name of a kept worktree is never handed out again.
         assert_ne!(claim_dir(&base, "live").unwrap(), PathBuf::from(&kept.path));

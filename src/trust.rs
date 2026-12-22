@@ -112,9 +112,11 @@ pub fn read_inside(root: &Path, path: &Path) -> Result<String, String> {
 
 type Stat = (u64, u64, u64, i64, i64, i64, i64);
 
+type HashCache = Mutex<Option<HashMap<PathBuf, (Stat, [u8; 32])>>>;
+
 /// SHA-256 of a file, remembered while its inode, size and times stay the same.
 fn file_hash(path: &Path) -> Result<[u8; 32], String> {
-    static CACHE: Mutex<Option<HashMap<PathBuf, (Stat, [u8; 32])>>> = Mutex::new(None);
+    static CACHE: HashCache = Mutex::new(None);
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut f = std::fs::File::open(path).map_err(err)?;
     let m = f.metadata().map_err(err)?;
@@ -668,7 +670,7 @@ impl Sha256 {
 
     fn block(&mut self, b: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, c) in b.chunks_exact(4).enumerate() {
+        for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
         }
         for i in 16..64 {
@@ -698,7 +700,7 @@ impl Sha256 {
         }
         self.update(&bits.to_be_bytes());
         let mut out = [0u8; 32];
-        for (o, v) in out.chunks_exact_mut(4).zip(self.h) {
+        for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
             o.copy_from_slice(&v.to_be_bytes());
         }
         out

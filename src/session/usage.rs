@@ -133,7 +133,7 @@ pub struct UsageTotals {
 pub(super) fn format_rate_limits(windows: &Value) -> String {
     fn format_pct(v: &Value) -> Option<String> {
         let num = v.as_f64()?;
-        let pct = if num <= 1.0 && num >= 0.0 {
+        let pct = if (0.0..=1.0).contains(&num) {
             num * 100.0
         } else {
             num
@@ -366,11 +366,13 @@ mod tests {
         let sock = tmp.join("orch.sock");
 
         // 1. Precedence: session > schema > cfg
-        let mut schema = MultiAgentSchema::default();
-        schema.warn_cost_usd = Some(2.0);
-        schema.max_cost_usd = Some(5.0);
-        schema.warn_tokens = Some(500);
-        schema.max_tokens = Some(1000);
+        let schema = MultiAgentSchema {
+            warn_cost_usd: Some(2.0),
+            max_cost_usd: Some(5.0),
+            warn_tokens: Some(500),
+            max_tokens: Some(1000),
+            ..Default::default()
+        };
         let cfg = json!({
             "warn_cost_usd": 10.0,
             "max_cost_usd": 20.0,
@@ -482,8 +484,10 @@ mod tests {
         let tmp = temp_session_dir("schema-switch-budget");
         let sock = tmp.join("orch.sock");
 
-        let mut capped_schema = MultiAgentSchema::default();
-        capped_schema.max_cost_usd = Some(1.0);
+        let capped_schema = MultiAgentSchema {
+            max_cost_usd: Some(1.0),
+            ..Default::default()
+        };
         let orch = Arc::new(
             Orchestrator::start_with_options(crate::orchestrator::OrchestratorOptions {
                 tab_id: 101,
@@ -519,9 +523,11 @@ mod tests {
         assert!(orch.is_budget_exceeded());
 
         // 1. Switch to a schema with a higher cap that puts us in Warn ($1.25 >= $1.10 warn, < $5.00 max)
-        let mut higher_schema = MultiAgentSchema::default();
-        higher_schema.warn_cost_usd = Some(1.10);
-        higher_schema.max_cost_usd = Some(5.00);
+        let higher_schema = MultiAgentSchema {
+            warn_cost_usd: Some(1.10),
+            max_cost_usd: Some(5.00),
+            ..Default::default()
+        };
         orch.update_schema("higher".into(), higher_schema);
         let status = tab.evaluate_budget(&cfg, &emit);
         assert!(matches!(status, BudgetStatus::Warn(_)));

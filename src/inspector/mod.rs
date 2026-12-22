@@ -152,6 +152,9 @@ impl Default for SharedState {
     }
 }
 
+/// The callback every inspector control reports to.
+type CommandSink = Rc<RefCell<Box<dyn FnMut(InspectorCommand)>>>;
+
 pub struct Inspector {
     pub root: Group,
     pub resize_handle: Frame,
@@ -260,7 +263,7 @@ pub struct Inspector {
     btn_chg_commit: Button,
 
     state: Rc<RefCell<SharedState>>,
-    on_cmd: Rc<RefCell<Box<dyn FnMut(InspectorCommand)>>>,
+    on_cmd: CommandSink,
 }
 
 impl Inspector {

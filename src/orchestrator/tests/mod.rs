@@ -125,13 +125,10 @@ impl Backend for MockBackend {
     }
 }
 
-fn make_mock_spawner(
-    behavior: MockBehavior,
-) -> (
-    BackendSpawner,
-    Arc<Mutex<Vec<StartOpts>>>,
-    Arc<Mutex<Vec<String>>>,
-) {
+/// The spawner, the options of each start, and every message sent.
+type MockSpawner = (BackendSpawner, Arc<Mutex<Vec<StartOpts>>>, Arc<Mutex<Vec<String>>>);
+
+fn make_mock_spawner(behavior: MockBehavior) -> MockSpawner {
     let starts = Arc::new(Mutex::new(Vec::new()));
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let s2 = Arc::clone(&starts);

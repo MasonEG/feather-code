@@ -12,7 +12,7 @@ impl Inspector {
     where
         F: FnMut(InspectorCommand) + 'static,
     {
-        let on_cmd: Rc<RefCell<Box<dyn FnMut(InspectorCommand)>>> =
+        let on_cmd: super::CommandSink =
             Rc::new(RefCell::new(Box::new(on_command)));
         let state = Rc::new(RefCell::new(SharedState::default()));
 

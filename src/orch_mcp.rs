@@ -2021,7 +2021,7 @@ mod tests {
                 serve_stdio(reader, server, orch.sock_path(), &token).unwrap();
             });
             let mut reader = BufReader::new(&client);
-            let mut ask = |msg: Value| writeln!(&client, "{msg}").unwrap();
+            let ask = |msg: Value| writeln!(&client, "{msg}").unwrap();
             let mut answer = || {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();

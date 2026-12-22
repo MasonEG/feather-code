@@ -383,7 +383,7 @@ fn collect_claude(dirs: &HistoryDirs, out: &mut Vec<DiscoveredEntry>) {
             }
         }
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     for (mtime, size, path) in files {
         let (cwd, title, sidechain) = peek(&path);
         if sidechain || !cwd_valid_if_present(&cwd) {
@@ -1635,7 +1635,7 @@ pub fn replay_subagents(path: &str, tool_use_id: Option<&str>, emit: &dyn Fn(Val
         for line in lines_lossy(BufReader::new(file)) {
             let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
             // Lines of the subagent itself have no parent; nested agents' lines already name theirs.
-            if v.get("parent_tool_use_id").map_or(true, Value::is_null) {
+            if v.get("parent_tool_use_id").is_none_or(Value::is_null) {
                 v["parent_tool_use_id"] = json!(tu);
             }
             n += 1;
@@ -1756,18 +1756,16 @@ pub fn summarize_for_fork(backend: &str, path: &str, max_chars: usize) -> String
                     }
                 }
             }
-            "delta" => {
-                if ev["block"].as_str().unwrap_or("text") == "text" {
-                    let key = ev["key"].as_str().unwrap_or("").to_string();
-                    let text = ev["text"].as_str().unwrap_or("");
-                    if !key.is_empty() && !text.is_empty() {
-                        blocks
-                            .borrow_mut()
-                            .entry(key)
-                            .or_insert_with(|| ("Assistant".into(), String::new()))
-                            .1
-                            .push_str(text);
-                    }
+            "delta" if ev["block"].as_str().unwrap_or("text") == "text" => {
+                let key = ev["key"].as_str().unwrap_or("").to_string();
+                let text = ev["text"].as_str().unwrap_or("");
+                if !key.is_empty() && !text.is_empty() {
+                    blocks
+                        .borrow_mut()
+                        .entry(key)
+                        .or_insert_with(|| ("Assistant".into(), String::new()))
+                        .1
+                        .push_str(text);
                 }
             }
             _ => {}

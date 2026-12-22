@@ -545,7 +545,7 @@ mod tests {
         git(&repo, &["config", "user.email", "test@example.com"]);
         git(&repo, &["config", "user.name", "Test User"]);
         std::fs::write(repo.join("lib.rs"), "pub fn v1() {}\n").unwrap();
-        std::fs::write(repo.join("blob.bin"), &[1u8, 2, 3, 4]).unwrap();
+        std::fs::write(repo.join("blob.bin"), [1u8, 2, 3, 4]).unwrap();
         git(&repo, &["add", "lib.rs", "blob.bin"]);
         git(&repo, &["commit", "-m", "base"]);
         let base_oid = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
@@ -561,7 +561,7 @@ mod tests {
         git(&wt, &["commit", "-m", "subagent committed change"]);
 
         // Uncommitted binary edit + untracked UTF-8 file
-        std::fs::write(wt.join("blob.bin"), &[0u8, 255, 254, 9]).unwrap();
+        std::fs::write(wt.join("blob.bin"), [0u8, 255, 254, 9]).unwrap();
         std::fs::write(wt.join("notes — α.txt"), "new note\n").unwrap();
 
         let attr = AgentAttribution::new();

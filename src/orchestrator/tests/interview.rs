@@ -2,6 +2,8 @@
 
 use super::*;
 
+type Signal = Arc<(Mutex<bool>, Condvar)>;
+
 #[test]
 fn interview_request_validation_and_normalization() {
     // Invalid payloads
@@ -219,8 +221,7 @@ fn ask_user_interview_rpc_caller_attribution_and_shutdown_unblock() {
 
     // 3. Shutdown unblocks waiting interview handler via shutdown_signal()
     {
-        let sig_holder: Arc<Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>> =
-            Arc::new(Mutex::new(None));
+        let sig_holder: Arc<Mutex<Option<Signal>>> = Arc::new(Mutex::new(None));
         let sig_ref = Arc::clone(&sig_holder);
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let entered_ref = Arc::clone(&entered);

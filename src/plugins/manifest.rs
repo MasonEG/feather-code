@@ -294,10 +294,8 @@ pub(super) fn sanitize_id(raw: &str) -> String {
     for c in raw.trim().chars() {
         if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
             out.push(c.to_ascii_lowercase());
-        } else if c.is_whitespace() || c == '/' || c == ':' {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
+        } else if (c.is_whitespace() || c == '/' || c == ':') && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
         }
     }
     out.trim_matches(['-', '.']).to_string()

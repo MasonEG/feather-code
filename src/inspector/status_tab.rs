@@ -326,9 +326,8 @@ impl Inspector {
         let ctrl_w = (sw - lbl_w - 4).max(54);
         let mut sy = body_y;
 
-        for (lbl, ch) in [
-            (&mut self.lbl_backend, &mut self.choice_backend),
-        ] {
+        {
+            let (lbl, ch) = (&mut self.lbl_backend, &mut self.choice_backend);
             lbl.resize(cx, sy, lbl_w, row_h);
             ch.resize(ctrl_x, sy, ctrl_w, row_h);
             sy += row_h + 4;
@@ -537,6 +536,8 @@ impl Inspector {
     }
 
     /// Synchronize only the dropdown selections and lock states (e.g. when composer options change).
+    // One argument per control; they are only ever passed straight through.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_controls_only(
         &mut self,
         backend: &str,

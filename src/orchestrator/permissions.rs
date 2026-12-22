@@ -35,7 +35,6 @@ pub(super) fn cap_permission_mode(backend: &str, mode: String, caller_backend: &
         .to_string()
 }
 
-#[allow(dead_code)]
 impl Orchestrator {
     pub fn pending_permissions(&self) -> Vec<PendingPermission> {
         let (lock, _) = &*self.inner.state;

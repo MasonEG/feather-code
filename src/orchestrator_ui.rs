@@ -1335,7 +1335,6 @@ fn persist_current_entry_with_cfg(
 }
 
 /// Modal FLTK Schema Manager & Editor dialog (alias preserving explicit `_with_cfg` naming).
-#[allow(dead_code)]
 pub fn dialog_with_cfg(
     cfg: &Value,
     cwd: &str,

@@ -142,11 +142,6 @@ impl Transcript {
         self.display.show_insert_position();
     }
 
-    /// Same as `find_next`.
-    pub fn find(&mut self, query: &str) {
-        self.find_next(query);
-    }
-
     /// Selects the next match after the selection, wrapping around.
     pub fn find_next(&mut self, query: &str) {
         self.select_match(query, false);

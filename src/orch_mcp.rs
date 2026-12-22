@@ -176,7 +176,6 @@ fn env_token() -> String {
 }
 
 /// Run the MCP stdio server over `stdin`/`stdout` against `sock_path` (or `FEATHER_ORCH_SOCK`).
-#[allow(dead_code)]
 pub fn run_mcp_stdio(sock_path: Option<&Path>) -> Result<(), String> {
     let resolved = resolve_sock_path(sock_path)?;
     let stdin = std::io::stdin();
@@ -1249,7 +1248,6 @@ pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool
 }
 
 /// CLI entrypoint for `--orch-ctl`. Prints JSON to stdout and returns process exit code (`0` or `1`).
-#[allow(dead_code)]
 pub fn run_ctl(args: &[String]) -> i32 {
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();

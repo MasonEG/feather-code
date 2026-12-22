@@ -353,12 +353,6 @@ impl Session {
         self.sync_orchestrator_budget();
     }
 
-    #[allow(dead_code)]
-    pub fn grant_budget_override(&mut self) {
-        self.budget.exceeded = false;
-        self.budget.override_granted = true;
-        self.sync_orchestrator_budget();
-    }
 }
 
 #[cfg(test)]

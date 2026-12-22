@@ -88,8 +88,8 @@ pub(super) fn create_git_worktree(
     Ok((repo_root, wt_str, base_oid))
 }
 
-#[allow(dead_code)]
 impl Orchestrator {
+    #[cfg(test)]
     /// Returns `(subagent_id, repo_root, worktree_path)` for all active/retained worktrees.
     pub fn worktree_paths(&self) -> Vec<(String, String, String)> {
         let (lock, _) = &*self.inner.state;

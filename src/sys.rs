@@ -29,22 +29,6 @@ impl ProcTable {
         ProcTable { children, rss_kb }
     }
 
-    /// Processes whose command line contains both words, children of matching processes excluded.
-    pub fn matching(&self, a: &str, b: &str) -> Vec<u32> {
-        let mut v = Vec::new();
-        for pid in self.rss_kb.keys() {
-            if let Ok(c) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-                let c = String::from_utf8_lossy(&c);
-                if c.contains(a) && c.contains(b) {
-                    v.push(*pid);
-                }
-            }
-        }
-        let set: std::collections::HashSet<u32> = v.iter().copied().collect();
-        v.retain(|p| !self.children.iter().any(|(pp, c)| set.contains(pp) && c.contains(p)));
-        v
-    }
-
     pub fn tree_rss_kb(&self, root: u32) -> u64 {
         let mut total = 0;
         let mut stack = vec![root];
@@ -308,33 +292,6 @@ pub fn prune_old(dir: &std::path::Path, days: u64, in_use: &str) {
             let _ = std::fs::remove_file(e.path());
         }
     }
-}
-
-/// The desktop's file chooser: zenity, else kdialog. Paths chosen, or none when cancelled or neither is installed.
-pub fn pick_files(cwd: &str) -> Vec<String> {
-    let start = if cwd.ends_with('/') { cwd.to_string() } else { format!("{cwd}/") };
-    let mut tries: Vec<std::process::Command> = Vec::new();
-    if let Some(z) = crate::backends::find_program("", "zenity", &[]) {
-        let mut c = std::process::Command::new(z);
-        c.args(["--file-selection", "--multiple", "--separator=\n", "--title=Attach files", "--filename"]).arg(&start);
-        tries.push(c);
-    }
-    if let Some(k) = crate::backends::find_program("", "kdialog", &[]) {
-        let mut c = std::process::Command::new(k);
-        c.args(["--getopenfilename", &start, "--multiple", "--separate-output", "--title", "Attach files"]);
-        tries.push(c);
-    }
-    for mut c in tries {
-        c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let Ok(out) = c.output() else { continue };
-        // Exit 1 is a cancel: an answer, so do not ask the next chooser.
-        return if out.status.success() {
-            String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| l.starts_with('/')).map(String::from).collect()
-        } else {
-            Vec::new()
-        };
-    }
-    Vec::new()
 }
 
 /// Folder: opened in the file manager. File: selected in it through FileManager1.ShowItems, falling back to

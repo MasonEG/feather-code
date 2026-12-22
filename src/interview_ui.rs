@@ -1,9 +1,8 @@
 //! Native FLTK interactive interview modal and pure unit-testable state machine.
-#![allow(dead_code)]
 
 use crate::orchestrator::{
     build_interview_summary, InterviewAnswer, InterviewOption, InterviewQuestion, InterviewRequest,
-    InterviewResponse, QuestionKind, DEFAULT_INTERVIEW_TIMEOUT_MS,
+    InterviewResponse, QuestionKind,
 };
 use crate::modal::{self, EmitTo};
 use crate::theme::Theme;
@@ -193,10 +192,7 @@ impl InterviewModalState {
         self.current + 1 >= self.len()
     }
 
-    pub fn current_question(&self) -> Option<&InterviewQuestion> {
-        self.request.questions.get(self.current)
-    }
-
+    #[cfg(test)]
     pub fn current_answer(&self) -> Option<&QuestionAnswerState> {
         self.answers.get(self.current)
     }
@@ -254,6 +250,7 @@ impl InterviewModalState {
         }
     }
 
+    #[cfg(test)]
     pub fn toggle_multi(&mut self, opt_idx: usize) {
         let Some(q) = self.request.questions.get(self.current) else {
             return;
@@ -287,18 +284,6 @@ impl InterviewModalState {
             } else {
                 ans.selected_indices.retain(|&i| i != opt_idx);
             }
-        }
-    }
-
-    pub fn toggle_other_multi(&mut self) {
-        let Some(q) = self.request.questions.get(self.current) else {
-            return;
-        };
-        if q.kind != QuestionKind::MultiChoice || !q.allow_other {
-            return;
-        }
-        if let Some(ans) = self.answers.get_mut(self.current) {
-            ans.other_selected = !ans.other_selected;
         }
     }
 
@@ -567,24 +552,6 @@ fn submit_key(ev: Event, tx: &modal::Sender<ModalMsg>) -> bool {
         tx.send(ModalMsg::SubmitKey);
     }
     hit
-}
-
-/// Show a native FLTK modal interview window for `req`, automatically closing with
-/// `timed_out: true` when `req.timeout_ms` expires or `cancelled: true` if `shutdown_flag` trips.
-pub fn show(
-    tab_title: &str,
-    caller_label: &str,
-    req: &InterviewRequest,
-    theme: &Theme,
-    shutdown_flag: Option<&AtomicBool>,
-) -> InterviewResponse {
-    let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_INTERVIEW_TIMEOUT_MS);
-    let deadline = if timeout_ms == 0 {
-        None
-    } else {
-        Some(Instant::now() + Duration::from_millis(timeout_ms))
-    };
-    show_with_deadline(tab_title, caller_label, req, theme, shutdown_flag, deadline)
 }
 
 /// Show a native FLTK modal interview window with an explicit optional `deadline`.

@@ -1589,14 +1589,6 @@ fn replay_claude(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
     Ok(n)
 }
 
-/// Sends a transcript to the UI as the same events a live session produces. Returns the number of lines read.
-pub fn replay(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
-    if is_local_archive_file(Path::new(path)) {
-        return replay_local(path, emit);
-    }
-    replay_claude(path, emit)
-}
-
 /// Backend-aware replay routing for Claude, Codex, Gemini, OpenClaw/ACP, Antigravity, and local archive files.
 pub fn replay_for_backend(backend: &str, path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
     if path.trim().is_empty() {
@@ -1655,11 +1647,6 @@ pub fn replay_subagents(path: &str, tool_use_id: Option<&str>, emit: &dyn Fn(Val
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..") && !id.contains('\0')
-}
-
-/// The transcript of a Claude Code session, by its id, in whichever project folder holds it.
-pub fn find(id: &str) -> Option<PathBuf> {
-    find_for_backend("claude", id)
 }
 
 /// Finds a session transcript by backend and native id, checking native roots first and then local archive.

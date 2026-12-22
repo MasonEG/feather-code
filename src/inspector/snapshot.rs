@@ -153,6 +153,7 @@ fn collect_root_changes(
     Ok(omitted)
 }
 
+#[cfg(test)]
 /// Collect git status + per-file/full diffs for `cwd` and any isolated worktrees.
 pub fn collect_changes_snapshot(
     cwd: &str,

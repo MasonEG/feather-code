@@ -31,15 +31,6 @@ impl Session {
         });
     }
 
-    #[allow(dead_code)]
-    pub fn take_main_permission(&mut self, request_id: &str) -> Option<PendingMainPermission> {
-        let pos = self
-            .pending_main_perms
-            .iter()
-            .position(|p| p.request_id == request_id)?;
-        Some(self.pending_main_perms.remove(pos))
-    }
-
     pub fn resolve_main_permission(
         &mut self,
         request_id: &str,

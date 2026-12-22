@@ -260,7 +260,6 @@ pub struct Inspector {
     btn_chg_commit: Button,
 
     state: Rc<RefCell<SharedState>>,
-    #[allow(dead_code)]
     on_cmd: Rc<RefCell<Box<dyn FnMut(InspectorCommand)>>>,
 }
 

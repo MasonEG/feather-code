@@ -32,8 +32,6 @@ use std::{
 pub struct ProbeResult {
     pub backend: String,
     pub ok: bool,
-    pub program: String,
-    pub version: String,
     pub status: String,
     pub warning: Option<String>,
     pub models: Vec<String>,
@@ -135,7 +133,6 @@ fn run_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<(bool, St
 /// Performs a live ACP `initialize` + `session/new` handshake with timeout to test connectivity
 /// and auto-discover available models.
 fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
-    let prog_display = argv.join(" ");
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(if Path::new(cwd).is_dir() { cwd } else { "." })
@@ -148,8 +145,6 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
             return ProbeResult {
                 backend: backend.into(),
                 ok: false,
-                program: prog_display,
-                version: String::new(),
                 status: format!("Failed to start: {e}"),
                 warning: Some(format!("Could not launch '{}': {e}", argv[0])),
                 models: vec![],
@@ -203,8 +198,6 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
         return ProbeResult {
             backend: backend.into(),
             ok: false,
-            program: prog_display,
-            version: String::new(),
             status: format!("Write failed: {e}"),
             warning: Some(e),
             models: vec![],
@@ -326,8 +319,6 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
         ProbeResult {
             backend: backend.into(),
             ok: true,
-            program: prog_display,
-            version,
             status,
             warning: None,
             models,
@@ -336,8 +327,6 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
         ProbeResult {
             backend: backend.into(),
             ok: false,
-            program: prog_display,
-            version,
             status: "Not signed in".into(),
             warning: Some(if backend == "antigravity" {
                 "Run 'agy login' in a terminal to sign into Antigravity.".into()
@@ -360,8 +349,6 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
         ProbeResult {
             backend: backend.into(),
             ok: false,
-            program: prog_display,
-            version,
             status: "Connection failed".into(),
             warning: Some(detail),
             models: vec![],
@@ -379,8 +366,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 return ProbeResult {
                     backend: "claude".into(),
                     ok: false,
-                    program: explicit,
-                    version: String::new(),
                     status: "Not found".into(),
                     warning: Some("Install Claude Code or set its binary path.".into()),
                     models: vec![],
@@ -395,8 +380,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     ProbeResult {
                         backend: "claude".into(),
                         ok: true,
-                        program: prog,
-                        version: ver.clone(),
                         status: format!("Connected · {ver}"),
                         warning: None,
                         models,
@@ -405,8 +388,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 Ok((false, _, err)) => ProbeResult {
                     backend: "claude".into(),
                     ok: false,
-                    program: prog,
-                    version: String::new(),
                     status: "Failed".into(),
                     warning: Some(err.lines().next().unwrap_or("Non-zero exit").into()),
                     models: vec![],
@@ -414,8 +395,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 Err(e) => ProbeResult {
                     backend: "claude".into(),
                     ok: false,
-                    program: prog,
-                    version: String::new(),
                     status: "Failed".into(),
                     warning: Some(e),
                     models: vec![],
@@ -428,8 +407,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 return ProbeResult {
                     backend: "codex".into(),
                     ok: false,
-                    program: explicit,
-                    version: String::new(),
                     status: "Not found".into(),
                     warning: Some("Install Codex CLI (npm i -g @openai/codex) or set its path.".into()),
                     models: vec![],
@@ -447,8 +424,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     ProbeResult {
                         backend: "codex".into(),
                         ok: true,
-                        program: prog,
-                        version: ver.clone(),
                         status: format!("Connected · {ver}{note}"),
                         warning: None,
                         models,
@@ -457,8 +432,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 Ok((false, _, err)) => ProbeResult {
                     backend: "codex".into(),
                     ok: false,
-                    program: prog,
-                    version: String::new(),
                     status: "Failed".into(),
                     warning: Some(err.lines().next().unwrap_or("Non-zero exit").into()),
                     models: vec![],
@@ -466,8 +439,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 Err(e) => ProbeResult {
                     backend: "codex".into(),
                     ok: false,
-                    program: prog,
-                    version: String::new(),
                     status: "Failed".into(),
                     warning: Some(e),
                     models: vec![],
@@ -481,8 +452,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     return ProbeResult {
                         backend: "antigravity".into(),
                         ok: false,
-                        program: explicit,
-                        version: String::new(),
                         status: "Not found".into(),
                         warning: Some("Antigravity CLI (agy) not found in PATH or ~/.local/bin/agy.".into()),
                         models: vec![],
@@ -504,8 +473,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 return ProbeResult {
                     backend: "gemini".into(),
                     ok: false,
-                    program: explicit,
-                    version: String::new(),
                     status: "Wrong CLI (this is agy)".into(),
                     warning: Some(
                         "This path is Antigravity (agy), which uses ACP — configure it under Antigravity instead."
@@ -518,8 +485,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 return ProbeResult {
                     backend: "gemini".into(),
                     ok: false,
-                    program: explicit,
-                    version: String::new(),
                     status: "Not found".into(),
                     warning: Some(
                         "Gemini CLI not found. Install @google/gemini-cli, or use the Antigravity connection for agy."
@@ -535,8 +500,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                         return ProbeResult {
                             backend: "gemini".into(),
                             ok: false,
-                            program: prog,
-                            version: String::new(),
                             status: "Wrong CLI (this is agy)".into(),
                             warning: Some(
                                 "This binary is Antigravity (agy) — use the Antigravity connection instead.".into(),
@@ -549,8 +512,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     ProbeResult {
                         backend: "gemini".into(),
                         ok: true,
-                        program: prog,
-                        version: ver.clone(),
                         status: format!("Connected · {ver} · {} models", models.len()),
                         warning: None,
                         models,
@@ -559,8 +520,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 Ok((false, _, err)) => ProbeResult {
                     backend: "gemini".into(),
                     ok: false,
-                    program: prog,
-                    version: String::new(),
                     status: "Failed".into(),
                     warning: Some(err.lines().next().unwrap_or("Non-zero exit").into()),
                     models: vec![],
@@ -568,8 +527,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 Err(e) => ProbeResult {
                     backend: "gemini".into(),
                     ok: false,
-                    program: prog,
-                    version: String::new(),
                     status: "Failed".into(),
                     warning: Some(e),
                     models: vec![],
@@ -583,8 +540,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     return ProbeResult {
                         backend: "acp".into(),
                         ok: false,
-                        program: String::new(),
-                        version: String::new(),
                         status: "Not configured".into(),
                         warning: Some("Set an ACP command (e.g. 'openclaw acp') or install OpenClaw.".into()),
                         models: vec![],
@@ -599,8 +554,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
         other => ProbeResult {
             backend: other.into(),
             ok: false,
-            program: String::new(),
-            version: String::new(),
             status: format!("Unknown backend: {other}"),
             warning: None,
             models: vec![],

@@ -96,7 +96,6 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
 }
 
 /// `write_atomic` for secrets: the file is readable by its owner only (0600), from the first byte on.
-#[allow(dead_code)]
 pub fn write_atomic_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
     write_atomic_mode(path, data, true)
 }

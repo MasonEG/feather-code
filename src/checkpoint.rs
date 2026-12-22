@@ -214,6 +214,10 @@ impl From<String> for RestoreError {
 
 /// Base directory for saved checkpoints: `<XDG_DATA_HOME | ~/.local/share>/feather-code/checkpoints`.
 pub fn checkpoints_base_dir() -> PathBuf {
+    if cfg!(test) {
+        // Tests that send turns without naming a folder must not fill, or prune, the person's own.
+        return std::env::temp_dir().join(format!("feather-ckpt-default-{}", std::process::id()));
+    }
     std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

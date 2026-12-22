@@ -1499,9 +1499,7 @@ impl Desktop {
             self.ui.message.set_value(&self.tabs[tab_idx].session.draft);
         }
         self.ensure_tab_log(tab_idx);
-        if let Some(log) = &mut self.tabs[tab_idx].log {
-            log.push(&json!({"kind": "note", "text": format!("Undid the last rewind of files. {files_note}")}));
-        }
+        self.tabs[tab_idx].show(&json!({"kind": "note", "text": format!("Undid the last rewind of files. {files_note}")}));
         self.schedule_changes_refresh(tab_idx, true);
         self.drain_changes_due();
         self.refresh();
@@ -1546,12 +1544,10 @@ impl Desktop {
             self.ui.message.set_value(&self.tabs[tab_idx].session.draft);
             self.ui.message.take_focus().ok();
         }
-        if let Some(log) = &mut self.tabs[tab_idx].log {
-            log.push(&json!({
-                "kind": "note",
-                "text": format!("Rewound to before Turn {}. {files_note}", cp.turn_index),
-            }));
-        }
+        self.tabs[tab_idx].show(&json!({
+            "kind": "note",
+            "text": format!("Rewound to before Turn {}. {files_note}", cp.turn_index),
+        }));
         self.schedule_changes_refresh(tab_idx, true);
         self.drain_changes_due();
         self.refresh();
@@ -3601,11 +3597,15 @@ fn main() {
     }
     scan(tx);
     std::thread::spawn(|| {
-        // Saved drafts may still have old pastes attached. If they cannot be read, delete nothing this time.
-        let saved = config_dir().join("native-state.json");
-        if let Ok(in_use) = std::fs::read_to_string(&saved).or_else(|e| if saved.exists() { Err(e) } else { Ok(String::new()) }) {
-            sys::prune_old(&backends::img_cache_dir(), 14, &in_use);
+        // Saved drafts may still have old pastes attached, also in a state file that was set aside as damaged. If one
+        // cannot be read, delete nothing this time.
+        let Ok(files) = std::fs::read_dir(config_dir()) else { return };
+        let mut in_use = String::new();
+        for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("native-state.json")) {
+            let Ok(text) = std::fs::read(f.path()) else { return };
+            in_use.push_str(&String::from_utf8_lossy(&text));
         }
+        sys::prune_old(&backends::img_cache_dir(), 14, &in_use);
     });
     let mut last = Instant::now() - Duration::from_secs(3);
     let mut dirty = true;

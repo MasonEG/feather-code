@@ -1167,7 +1167,7 @@ impl Session {
             self.draft.push_str("\n\n");
             self.draft.push_str(&mine);
         }
-        self.rewound_draft = self.draft.clone();
+        self.rewound_draft = cp.prompt_text.clone();
         self.fork = false;
         self.fork_context = if cp.turn_index > 1 {
             summary_context
@@ -2798,6 +2798,14 @@ mod tests {
         assert!(!tab.busy());
         tab.rewind_to_checkpoint(1, String::new()).unwrap();
         assert_eq!(tab.draft, "first prompt\n\nqueued\n\ntyped");
+
+        // Again, with that text still unsent.
+        tab.live = Some(MockBackend::new(false));
+        let unsent = std::mem::replace(&mut tab.draft, "second prompt".into());
+        tab.send(&cfg, Arc::new(|_| {})).unwrap();
+        tab.draft = unsent.clone();
+        tab.rewind_to_checkpoint(1, String::new()).unwrap();
+        assert_eq!(tab.draft, format!("second prompt\n\n{unsent}"));
         let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::remove_dir_all(&base);
     }

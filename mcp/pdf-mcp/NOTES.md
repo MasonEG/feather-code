@@ -15,7 +15,7 @@ Build: `cargo build --release`. Binary: `target/release/pdf-mcp` (5.2 MB, of whi
 - JSON-RPC over stdio. This includes protocol-version negotiation, the error codes and
   messages of the SDK (including zod-style validation text for `initialize`,
   `resources/read` and `tools/call`), cancellation (`notifications/cancelled`), string
-  ids, ignoring invalid lines, and the SDK's 60 s timeout on server-to-client requests.
+  ids, ignoring lines that are JSON but not requests, and the SDK's 60 s timeout on server-to-client requests.
 - CLI: `--stdio`, `--debug`, `--split-app-tools`, `--writeable-uploads-root`,
   `--enable-interact` / `--use-client-roots` (both implied by stdio), and positional
   files, directories and URLs (arXiv URLs are normalised). The stderr log lines are
@@ -56,17 +56,46 @@ mutex and condvar, and serde_json with a JS-compatible serializer (JS number
 formatting, integer-like keys ordered first). The HTML is never copied to the heap. It
 is streamed out of the binary's read-only mapping with JSON escaping.
 
+## Deliberate security differences
+
+Where parity and safety conflict, safety wins.
+
+- **Parse errors are answered.** A line that is not JSON gets `-32700` with `id: null`;
+  the SDK drops it.
+- **Paths are checked with symlinks resolved** (`paths.rs`). A read or write is allowed
+  only if the real file is under a real allowed root (or is a file that was listed
+  itself), and that real path is what gets opened. Node compares lexical paths, so a
+  link inside a root can point anywhere. A root that is itself reached through a link
+  still works. Image `imageUrl` values go through the same check, and anything that is
+  not a local path is fetched, never opened as a file (`HTTPS:/...` used to be).
+- **Writes are atomic**: a new temp file in the same directory, then rename. The mode
+  is kept and a read-only file is still refused. Unlike an in-place write, hard links
+  are split, the owner becomes the server's user, and the directory must be writable.
+- **Remote fetches** (`net.rs`): HTTPS only, at every redirect (up to 20, followed by
+  this binary). Every hop's addresses must be public, and curl is pinned to them with
+  `--resolve`. `PDF_SERVER_ALLOW_LOOPBACK_HTTP` allows `http://` to loopback, and
+  redirects between loopback URLs, but not a redirect from elsewhere to loopback.
+  15 s connect and 120 s total timeout; bodies stop at 50 MB. URLs with credentials,
+  non-ASCII host names (use punycode) and short or numeric IPv4 spellings are refused.
+  `~/.curlrc` is ignored. **With a proxy** the proxy resolves names, so the address
+  check is only as good as what resolves locally.
+- **Hostile files**: decoded streams are limited to 64 MB each and 256 MB per document,
+  the recovery scan to 256 MB files, object loading to 32 levels, and the form probe to
+  20,000 annotations and 200,000 options. Past a limit the object, or the whole form
+  listing, is skipped.
+
 ## Deviations / not ported
 
 - **HTTP transport is not ported.** Without `--stdio`, the original starts a Streamable
   HTTP server on `PORT` (3001). This binary prints a message and exits with status 2.
-- **Remote fetching shells out to `curl`.** I chose this over ureq+rustls to keep the
+- **Remote fetching shells out to `curl`** (stricter than Node, see above). I chose this over ureq+rustls to keep the
   binary small and avoid a TLS stack. It is called as
-  `curl -sS -L --http1.1 --compressed -A node` with redirects capped at 20. So
+  `curl -q -sS --http1.1 --compressed -A node`, once per redirect hop. So
   differences from Node's `fetch`:
   - `curl` must be on `PATH`.
   - curl honours `http(s)_proxy` env vars, which Node's fetch ignores.
-  - Every network failure reports Node's generic `fetch failed`.
+  - Network failures report Node's generic `fetch failed`; refusals say
+    `URL blocked: ...`.
   - The reason phrase in `Failed to fetch PDF: <status> <text>` comes from the HTTP/1.1
     status line.
 - **The form probe is a re-implementation, not pdf.js itself.** Known gaps:
@@ -86,6 +115,11 @@ is streamed out of the binary's read-only mapping with JSON escaping.
   long-polls still keep the process alive until they time out, as Node's timers do.
 
 ## Verification
+
+`cargo test` covers the parser limits (including 4,000 mutated files), path
+confinement, fetch checks and a stdio open/read/save run. The numbers below come from
+the original side-by-side comparison with Node, made before the security changes; it
+has not been repeated.
 
 The harness is in the scratchpad (`harness/diff.py`, `probe_cmp.py`, `jfuzz.py`,
 `remote.py`, `rss.py`). It runs the Node server and this binary side by side with the

@@ -14,11 +14,13 @@ processes. This folder has two tools for that:
 ```sh
 cd mcp/mcp-share && cargo build --release   # -> mcp/mcp-share/target/release/mcp-share
 cd mcp/pdf-mcp   && cargo build --release   # -> mcp/pdf-mcp/target/release/pdf-mcp
-cd mcp/mcp-share && cargo test --release    # integration tests (need python3)
+cd mcp/mcp-share && cargo test --release    # tests (need python3)
+cd mcp/pdf-mcp   && cargo test              # tests (need curl; loopback only)
 ```
 
-Neither binary needs a runtime. `mcp-share` depends only on `serde_json` and `libc`, and
-uses plain threads (no async runtime).
+Neither binary needs a runtime (`pdf-mcp` runs `curl` for remote PDFs). `mcp-share`
+depends only on `serde`, `serde_json` and `libc`, and uses plain threads (no async
+runtime).
 
 ## mcp-share
 
@@ -38,7 +40,9 @@ mcp-share --stop  <KEY|all>
   clients against each other to check this.
 - The key is `<name>-<fnv64>`. The hash covers the full command line, plus any env vars
   named with `--key-env` and the cwd if `--key-cwd` is given. A changed config therefore
-  never reuses an old daemon. Sockets have mode 0600 and the directory 0700.
+  never reuses an old daemon. Sockets have mode 0600 and the directory 0700. Without
+  `XDG_RUNTIME_DIR` the directory is `/tmp/mcp-share-<uid>`, and `mcp-share` exits with
+  an error unless that is a real directory, owned by you, with mode 0700.
 - How the daemon multiplexes newline-delimited JSON-RPC:
   - **Request ids** are remapped per client to unique upstream integers, and mapped back
     on the response. String and number ids both work.
@@ -58,7 +62,12 @@ mcp-share --stop  <KEY|all>
     the server gets the union of their roots, de-duplicated by uri, with a 5 s deadline.
     When a client joins on a cached `initialize`, the daemon sends
     `notifications/roots/list_changed` upstream so the server asks again. Without this,
-    the PDF server would only allow the first session's folders.
+    the PDF server would only allow the first session's folders. The same notification
+    is sent when such a client leaves, and if none is left the answer is an empty list,
+    so a closed session's folders are dropped.
+  - **Slow clients**: at most 32 MB of messages wait for one client
+    (`MCP_SHARE_MAX_QUEUE`, in bytes). A client that falls further behind is
+    disconnected.
   - **Other notifications** (`list_changed`, `resources/updated`, log messages) are
     broadcast to all clients.
   - **Large payloads**: message bodies are kept as raw JSON. Only `id`, `method` and
@@ -68,13 +77,21 @@ mcp-share --stop  <KEY|all>
   - When the last client leaves, the server stays up for `--idle` seconds (default 300),
     then the daemon shuts it down. It closes the child's stdin, waits 2 s, sends SIGTERM
     to the child's process group, and sends SIGKILL after another 2 s.
-  - If the server crashes, in-flight requests get JSON-RPC error -32000, and the daemon
-    removes its socket and exits.
+  - If the server exits (seen from its process, or from its stdout closing), in-flight
+    requests get JSON-RPC error -32000, and the daemon removes its socket and exits.
+  - If the daemon itself goes away (killed, or `--stop`), each proxy answers its
+    outstanding requests with error -32000.
   - Each proxy then reconnects on its own and starts a fresh daemon. It replays its
     saved `initialize` (with a private id whose answer it swallows) and `initialized`,
-    so the Claude session carries on. It gives up after 3 respawns in 60 s.
+    so the Claude session carries on. An `initialize` that was never answered is sent
+    again as it was. It gives up after 3 respawns in 60 s. `--stop` therefore restarts
+    the server for sessions that are still open.
 - The server's stderr and the daemon's own log go to `$XDG_RUNTIME_DIR/mcp-share/<key>.log`
   (truncated once it passes 5 MB).
+- `--status` and the log show the server command with secret-looking arguments, env
+  values and URL credentials replaced by `***`. This is a best guess by name and
+  shape, and the server's own stderr is logged as is. The real command line is still
+  visible to `ps`.
 
 ### Wrapping a server in Claude Code
 
@@ -84,18 +101,18 @@ mcp-share --stop  <KEY|all>
 {
   "mcpServers": {
     "pdf": {
-      "command": "/home/mgil/Develop/feather-code/mcp/mcp-share/target/release/mcp-share",
+      "command": "/path/to/feather-code/mcp/mcp-share/target/release/mcp-share",
       "args": ["--name", "pdf", "--", "node",
-               "/home/mgil/.npm/_npx/6583fba12287d067/node_modules/.bin/mcp-pdf-server", "--stdio"]
+               "/path/to/node_modules/.bin/mcp-pdf-server", "--stdio"]
     },
     "blender": {
-      "command": "/home/mgil/Develop/feather-code/mcp/mcp-share/target/release/mcp-share",
+      "command": "/path/to/feather-code/mcp/mcp-share/target/release/mcp-share",
       "args": ["--name", "blender", "--", "uvx", "mcp-for-blender"]
     },
     "comfy": {
-      "command": "/home/mgil/Develop/feather-code/mcp/mcp-share/target/release/mcp-share",
+      "command": "/path/to/feather-code/mcp/mcp-share/target/release/mcp-share",
       "args": ["--name", "comfy", "--key-env", "COMFY_URL", "--",
-               "/home/mgil/.local/share/comfyui-openclaw/venv/bin/comfy-mcp"]
+               "/path/to/venv/bin/comfy-mcp"]
     }
   }
 }
@@ -104,7 +121,7 @@ mcp-share --stop  <KEY|all>
 For the PDF server, the better choice is the native port, with no sharing needed:
 
 ```json
-{ "mcpServers": { "pdf": { "command": "/home/mgil/Develop/feather-code/mcp/pdf-mcp/target/release/pdf-mcp", "args": ["--stdio"] } } }
+{ "mcpServers": { "pdf": { "command": "/path/to/feather-code/mcp/pdf-mcp/target/release/pdf-mcp", "args": ["--stdio"] } } }
 ```
 
 Use `--key-env VAR` for any variable from the config's `"env"` block that changes the
@@ -127,7 +144,17 @@ pdf-mcp is a faithful port of server-pdf's stdio mode. It has:
 Remote URLs are fetched through `curl`. The details, deviations and verification are in
 [`pdf-mcp/NOTES.md`](pdf-mcp/NOTES.md). In short: it matched the Node server on 187/187
 scripted scenarios, 52/52 form-probe variants, 535/535 fuzzed tool calls, 12/12 live
-remote fetches, and 142 of 150 corrupted PDFs. It does **not** port HTTP mode.
+remote fetches, and 142 of 150 corrupted PDFs (measured before the hardening below).
+It does **not** port HTTP mode.
+
+It is deliberately stricter than the Node server:
+
+- Symlinks cannot lead reads or writes outside the allowed folders. A link inside a
+  folder that points elsewhere is refused.
+- Saves replace the file through a temp file, so a crash cannot leave it half written.
+- Remote PDFs must be HTTPS at every redirect, and private, local and link-local
+  addresses are refused. Fetches time out after 120 s and stop at 50 MB.
+- Very large or malformed structures in a PDF are skipped instead of crashing the server.
 
 ## Measured memory (RSS, this machine, 2026-12-17)
 
@@ -166,9 +193,9 @@ ran `initialize` + `tools/list` against one shared process: 13 and 44 tools).
   at the same moment, an elicitation could appear in the wrong window.
 - **The environment and cwd come from the session that started the daemon**, unless
   they are part of the key (`--key-env` / `--key-cwd`).
-- **Recovering from a crash** takes a short gap: a request written in the roughly 100 ms
-  window while the daemon is dying can be lost, and Claude then times out on it. A
-  server that crashes on startup is given up on after 3 respawns in 60 s.
+- **Recovering from a crash** takes a short gap. Requests that were in flight fail and
+  are not retried, since the server may already have acted on them. A server that
+  crashes on startup is given up on after 3 respawns in 60 s.
 - **Batches**: JSON-RPC batch arrays (removed from MCP in 2025-06) are split. Each reply
   comes back as its own line.
 - **Not yet tested end-to-end inside a real `claude` session.** Testing so far used

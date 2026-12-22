@@ -131,6 +131,19 @@ pub fn append_local_record(dir: &Path, record: &Value) -> Result<(), String> {
     file.write_all(line.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// The lines of a transcript up to the end of the file or a read error. Bytes that are not UTF-8 are replaced, so one
+/// damaged line costs at most itself and not the rest of the conversation.
+fn lines_lossy(mut r: impl BufRead) -> impl Iterator<Item = String> {
+    let mut buf = Vec::new();
+    std::iter::from_fn(move || {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string()),
+        }
+    })
+}
+
 fn file_mtime_size(path: &Path) -> Option<(u64, u64)> {
     let m = fs::metadata(path).ok()?;
     if !m.is_file() {
@@ -399,7 +412,7 @@ fn peek(path: &Path) -> (String, String, bool) {
     };
     let r = BufReader::new(f.take(256 * 1024));
     let (mut cwd, mut title, mut summary) = (String::new(), String::new(), String::new());
-    for line in r.lines().map_while(Result::ok) {
+    for line in lines_lossy(r) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -546,7 +559,7 @@ fn peek_codex(path: &Path) -> (String, String, String) {
     let mut native_id = String::new();
     let mut cwd = String::new();
     let mut title = String::new();
-    for line in r.lines().map_while(Result::ok) {
+    for line in lines_lossy(r) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -603,7 +616,7 @@ fn replay_codex(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
     let f = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut n = 0usize;
     let mut seen_response_user = false;
-    for (line_idx, line) in BufReader::new(f).lines().map_while(Result::ok).enumerate() {
+    for (line_idx, line) in lines_lossy(BufReader::new(f)).enumerate() {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1148,7 +1161,7 @@ fn peek_acp(path: &Path) -> (String, String, String) {
     let mut native_id = String::new();
     let mut cwd = String::new();
     let mut title = String::new();
-    for line in r.lines().map_while(Result::ok) {
+    for line in lines_lossy(r) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1193,7 +1206,7 @@ fn peek_acp(path: &Path) -> (String, String, String) {
 fn replay_acp(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
     let f = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut n = 0usize;
-    for (line_idx, line) in BufReader::new(f).lines().map_while(Result::ok).enumerate() {
+    for (line_idx, line) in lines_lossy(BufReader::new(f)).enumerate() {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1480,7 +1493,7 @@ fn peek_local(path: &Path, dir_backend: &str) -> (String, String, String, String
     let Ok(f) = fs::File::open(path) else {
         return (backend, stem, cwd, title);
     };
-    for line in BufReader::new(f.take(512 * 1024)).lines().map_while(Result::ok) {
+    for line in lines_lossy(BufReader::new(f.take(512 * 1024))) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1516,7 +1529,7 @@ fn is_local_archive_file(path: &Path) -> bool {
     let Ok(f) = fs::File::open(path) else {
         return false;
     };
-    for line in BufReader::new(f.take(32 * 1024)).lines().map_while(Result::ok) {
+    for line in lines_lossy(BufReader::new(f.take(32 * 1024))) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1539,7 +1552,7 @@ fn is_local_archive_file(path: &Path) -> bool {
 fn replay_local(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
     let f = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut n = 0usize;
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
+    for line in lines_lossy(BufReader::new(f)) {
         let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1563,7 +1576,7 @@ fn replay_claude(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
     let f = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut m = Mapper::default();
     let mut n = 0;
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
+    for line in lines_lossy(BufReader::new(f)) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1627,7 +1640,7 @@ pub fn replay_subagents(path: &str, tool_use_id: Option<&str>, emit: &dyn Fn(Val
         }
         let Ok(file) = fs::File::open(&f) else { continue };
         let mut m = Mapper::default();
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
+        for line in lines_lossy(BufReader::new(file)) {
             let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
             // Lines of the subagent itself have no parent; nested agents' lines already name theirs.
             if v.get("parent_tool_use_id").map_or(true, Value::is_null) {
@@ -1807,6 +1820,32 @@ pub fn summarize_for_fork(backend: &str, path: &str, max_chars: usize) -> String
     format!("{header}{body}").trim_end().to_string()
 }
 
+/// Every saved copy of a chat that may go to the Trash: `primary`, plus each native or archived transcript with the
+/// same backend and id. One left behind would bring the chat back into the list.
+pub fn session_copies(backend: &str, id: &str, primary: &Path) -> Vec<PathBuf> {
+    session_copies_in(backend, id, primary, &HistoryDirs::real())
+}
+
+pub fn session_copies_in(backend: &str, id: &str, primary: &Path, dirs: &HistoryDirs) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    if !id.is_empty() {
+        match backend {
+            "claude" => collect_claude(dirs, &mut entries),
+            "codex" => collect_codex(dirs, &mut entries),
+            "gemini" => collect_gemini(dirs, &mut entries),
+            "acp" => collect_openclaw(dirs, &mut entries),
+            _ => {}
+        }
+        collect_local_archive(dirs, &mut entries);
+    }
+    let mut out = vec![primary.to_path_buf()];
+    out.extend(entries.into_iter().filter(|e| e.backend == backend && e.native_id == id).map(|e| e.path));
+    out.retain(|p| is_allowed_session_path_in(p, dirs));
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Validates that `path` is a regular file (never a symlink) inside one of the known session roots
 /// before allowing Trash operations.
 pub fn is_allowed_session_path(path: &Path) -> bool {
@@ -1856,6 +1895,57 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn replay_goes_on_after_a_damaged_line() {
+        let root = temp_dir("damaged");
+        let path = root.join("s.jsonl");
+        let user = |t: &str| json!({"type": "user", "message": {"role": "user", "content": t}}).to_string();
+        let text = [user("one"), "@ not json".into(), "{\"type\":".into(), user("two"), user("caf@")].join("\n");
+        let bytes: Vec<u8> = text.bytes().map(|b| if b == b'@' { 0xe9 } else { b }).collect();
+        fs::write(&path, bytes).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let n = replay_for_backend("claude", &path.to_string_lossy(), &|ev| {
+            seen.borrow_mut().push(ev["text"].as_str().unwrap_or("").to_string());
+        });
+        assert_eq!(n, Ok(3));
+        assert_eq!(seen.into_inner(), ["one", "two", "caf\u{fffd}"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trashing_a_chat_finds_every_copy() {
+        let root = temp_dir("copies");
+        let dirs = HistoryDirs {
+            claude_projects: Some(root.join("claude")),
+            local_archive: Some(root.join("archive")),
+            ..Default::default()
+        };
+        let put = |rel: &str, line: Value| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, format!("{line}\n")).unwrap();
+            p
+        };
+        let user = json!({"type": "user", "message": {"role": "user", "content": "hi"}});
+        let meta = |id: &str| json!({"kind": "meta", "backend": "claude", "native_id": id});
+        let native = put("claude/p/id-1.jsonl", user.clone());
+        put("claude/p/id-2.jsonl", user);
+        let mut want = vec![
+            native.clone(),
+            put("archive/claude/run-a.jsonl", meta("id-1")),
+            put("archive/claude/run-b.jsonl", meta("id-1")),
+        ];
+        put("archive/claude/run-c.jsonl", meta("id-2"));
+        want.sort();
+        assert_eq!(session_copies_in("claude", "id-1", &native, &dirs), want);
+        for p in want {
+            fs::remove_file(p).unwrap();
+        }
+        let left = list_with_dirs(10, &dirs);
+        assert!(left.len() == 1 && left[0]["native_id"] == "id-2", "{left:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -4,6 +4,8 @@ mod fetch;
 mod forms;
 #[macro_use]
 mod json;
+mod net;
+mod paths;
 mod pdf;
 mod server;
 mod util;

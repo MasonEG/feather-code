@@ -10,7 +10,14 @@ use fltk::{
     window::Window,
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 type Palette = BTreeMap<String, String>;
 
@@ -23,7 +30,22 @@ fn parse(text: &str) -> Palette {
         .collect()
 }
 
-fn catalog() -> BTreeMap<String, Palette> {
+type Catalog = BTreeMap<String, Palette>;
+
+thread_local! {
+    static CATALOG: RefCell<Option<Rc<Catalog>>> = const { RefCell::new(None) };
+}
+
+fn catalog() -> Rc<Catalog> {
+    CATALOG.with_borrow_mut(|c| c.get_or_insert_with(|| Rc::new(load_catalog())).clone())
+}
+
+/// Picks up edited theme files; done when Settings opens.
+fn forget_catalog() {
+    CATALOG.set(None);
+}
+
+fn load_catalog() -> Catalog {
     let mut builtins = BTreeMap::new();
     // The generated file stores one JSON-escaped theme per line. The extra
     // themes are multiline template strings. Neither requires a JS runtime.
@@ -97,15 +119,36 @@ pub fn font_size_from_config(cfg: &Value) -> i32 {
         .unwrap_or(DEFAULT_FONT_SIZE)
 }
 
-pub fn system_dark() -> bool {
+/// GNOME reports 'default' for its light style, so only 'prefer-dark' means dark.
+/// Without a working `gsettings`, stay dark.
+fn scheme_is_dark(succeeded: bool, stdout: &[u8]) -> bool {
+    !succeeded || String::from_utf8_lossy(stdout).contains("prefer-dark")
+}
+
+fn query_system_dark() -> bool {
     if let Ok(theme) = std::env::var("GTK_THEME") {
         return theme.to_ascii_lowercase().contains("dark");
     }
     std::process::Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "color-scheme"])
         .output()
-        .map(|out| !String::from_utf8_lossy(&out.stdout).contains("prefer-light"))
+        .map(|out| scheme_is_dark(out.status.success(), &out.stdout))
         .unwrap_or(true)
+}
+
+pub fn system_dark() -> bool {
+    // Saving settings asks several times in a row; a later desktop change still shows.
+    thread_local! {
+        static LAST: Cell<Option<(Instant, bool)>> = const { Cell::new(None) };
+    }
+    match LAST.get() {
+        Some((at, dark)) if at.elapsed() < Duration::from_secs(5) => dark,
+        _ => {
+            let dark = query_system_dark();
+            LAST.set(Some((Instant::now(), dark)));
+            dark
+        }
+    }
 }
 
 fn rgb(value: &str) -> Option<Color> {
@@ -134,8 +177,9 @@ fn rgb(value: &str) -> Option<Color> {
 }
 
 /// Wraps and bounds text for FLTK's built-in alert/choice dialogs so an unwrapped
-/// multi-kilobyte line can never create an oversized Wayland surface or interpret `%`
-/// as a printf format specifier.
+/// multi-kilobyte line can never create an oversized Wayland surface. `@` is doubled
+/// because FLTK labels read it as a symbol name. `%` needs nothing: the text is
+/// passed to FLTK as an argument, not as the format.
 pub fn safe_dialog_text(s: &str) -> String {
     const MAX_LINE: usize = 76;
     const MAX_LINES: usize = 14;
@@ -167,7 +211,7 @@ pub fn safe_dialog_text(s: &str) -> String {
             last.push('…');
         }
     }
-    lines.join("\n").replace('%', "%%")
+    lines.join("\n").replace('@', "@@")
 }
 
 /// Bounded, themed, scrollable permission prompt window. Prevents huge tool inputs
@@ -374,7 +418,7 @@ fn slot(dark: bool) -> (&'static str, &'static str) {
 }
 
 /// Every loaded theme, ready to list in the theme picker and preview without re-reading disk.
-pub struct Gallery(BTreeMap<String, Palette>);
+pub struct Gallery(Rc<Catalog>);
 
 pub struct Listing {
     pub id: String,
@@ -385,6 +429,7 @@ pub struct Listing {
 
 impl Gallery {
     pub fn load() -> Self {
+        forget_catalog();
         Self(catalog())
     }
 
@@ -438,6 +483,31 @@ impl Gallery {
     }
 }
 
+/// One distinct menu label per entry. FLTK reads some characters as menu syntax and
+/// `add` replaces an entry with the same name, which would shift every later one.
+fn menu_titles(entries: &[(&str, &str)]) -> Vec<String> {
+    let mut titles: Vec<String> = Vec::with_capacity(entries.len());
+    for &(id, name) in entries {
+        let clean = |s: &str| {
+            s.replace(['|', '/', '\\', '&', '@', '\0'], " ")
+                .trim_start_matches('_')
+                .to_owned()
+        };
+        let mut base = clean(name);
+        if base.is_empty() {
+            base = clean(id);
+        }
+        let mut title = base.clone();
+        let mut n = 1;
+        while titles.contains(&title) {
+            n += 1;
+            title = format!("{base} ({n})");
+        }
+        titles.push(title);
+    }
+    titles
+}
+
 /// Keep menu IDs separate from display names (including duplicate user theme names).
 struct Selector {
     widget: Choice,
@@ -451,8 +521,7 @@ impl Selector {
         widget.set_label_size(13);
         widget.set_text_size(13);
         let mut ids = Vec::new();
-        for &(id, name) in entries {
-            let title = name.replace(['|', '/', '\\', '&', '@', '\0'], " ");
+        for (&(id, _), title) in entries.iter().zip(menu_titles(entries)) {
             widget.add_choice(&title);
             ids.push(id.to_owned());
         }
@@ -468,6 +537,7 @@ impl Selector {
 }
 
 pub fn settings(cfg: &mut Value) -> bool {
+    forget_catalog();
     let theme = Theme::from_config(cfg);
     let mut win = Window::new(0, 0, 424, 514, "Settings").center_screen();
     win.make_modal(true);
@@ -864,5 +934,30 @@ mod tests {
         assert_eq!(dark["theme_light"], "ayu-light");
         assert_eq!(gallery.current(&dark), "ayu-dark");
         assert_eq!(gallery.choose(&cfg, "no-such-theme"), cfg);
+    }
+
+    #[test]
+    fn only_prefer_dark_is_dark_when_gsettings_works() {
+        assert!(scheme_is_dark(true, b"'prefer-dark'\n"));
+        assert!(!scheme_is_dark(true, b"'default'\n"));
+        assert!(!scheme_is_dark(true, b"'prefer-light'\n"));
+        assert!(scheme_is_dark(false, b""));
+    }
+
+    #[test]
+    fn menu_titles_stay_one_per_entry() {
+        let titles = menu_titles(&[
+            ("a", "Night"),
+            ("b", "Night"),
+            ("c", "Night (2)"),
+            ("d", "_A/B"),
+            ("e", ""),
+        ]);
+        assert_eq!(titles, ["Night", "Night (2)", "Night (2) (2)", "A B", "e"]);
+    }
+
+    #[test]
+    fn dialog_text_keeps_percent_and_escapes_symbols() {
+        assert_eq!(safe_dialog_text("100% a@b"), "100% a@@b");
     }
 }

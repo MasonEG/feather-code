@@ -594,7 +594,7 @@ pub fn show_with_deadline(
     let mut body_y = 64;
     if !req.description.trim().is_empty() {
         let mut desc_lbl = Frame::new(18, 62, 644, 38, "");
-        desc_lbl.set_label(&fltk_escape(&theme::safe_dialog_text(&req.description)));
+        desc_lbl.set_label(&theme::safe_dialog_text(&req.description));
         desc_lbl.set_label_size((theme.size - 1).max(11));
         desc_lbl.set_label_color(theme.color("dim"));
         desc_lbl.set_align(Align::Inside | Align::Left | Align::TopLeft | Align::Wrap | Align::Clip);
@@ -628,7 +628,7 @@ pub fn show_with_deadline(
         let prompt_suffix = if q.required { " *" } else { " (optional)" };
         let prompt_full = format!("{}{}", q.prompt.trim(), prompt_suffix);
         let mut prompt_lbl = Frame::new(32, header_y, 616, 48, "");
-        prompt_lbl.set_label(&fltk_escape(&theme::safe_dialog_text(&prompt_full)));
+        prompt_lbl.set_label(&theme::safe_dialog_text(&prompt_full));
         prompt_lbl.set_label_font(Font::HelveticaBold);
         prompt_lbl.set_label_size(theme.size);
         prompt_lbl.set_label_color(theme.color("heading"));

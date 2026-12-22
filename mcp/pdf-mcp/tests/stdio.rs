@@ -267,6 +267,10 @@ fn remote_fetches_are_checked_at_every_hop() {
         let r = read(&mut s, path);
         assert_eq!(r["structuredContent"]["totalBytes"], json!(want), "{path}: {r}");
     }
+    // a host name, so curl is pinned with --resolve to the addresses that were checked
+    let by_name = base.replace("127.0.0.1", "localhost");
+    let r = s.tool("read_pdf_bytes", json!({"url": format!("{by_name}/form.pdf")}));
+    assert_eq!(r["structuredContent"]["totalBytes"], json!(want), "{r}");
     for (path, why) in [
         ("/private", "URL blocked"),
         ("/private-tls", "URL blocked"),

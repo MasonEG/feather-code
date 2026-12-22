@@ -19,12 +19,15 @@ them. Tight rows, keyboard first, themes in feather-fm's `.theme` format.
 
 ## Module map
 
-- `src/` (flat, plus the directories below): app shell, sessions, dialogs, state and persistence.
+- `src/` (flat files): widgets and dialogs, git, history, trust, hooks, storage and other shared code.
 - `src/backends/`: one driver per agent CLI (`claude`, `codex`, `gemini`, `acp`) and shared process code (`mod.rs`).
 - `src/inspector/`: the right-hand inspector (git status, diffs and revert, subagents, drafts).
 - `src/orchestrator/`: multi-agent orchestration (spawning, waiting, permissions, worktrees, MCP server).
-- Planned, not yet present: `src/session/`, `src/plugins/` and `src/desktop/`. Today these are the files
-  `src/session.rs` and `src/plugins.rs`; the desktop code is still in the flat `src/` files.
+- `src/desktop/`: the window's state and what each action does (`commands.rs` handles `Action`), tabs, sending,
+  menus, palette, rewind and saved chats. `src/main.rs` only starts the app.
+- `src/session/`: one chat tab's agent: starting, sending and queueing, events, usage and caps, archive.
+- `src/plugins/`: plugin discovery, manifests, components, installs and imports. `src/trust.rs` decides what a
+  project may load.
 - `mcp/`: the two companion crates and `mcp/README.md` (architecture and limits of sharing).
 - `assets/`: app icon and generated theme catalogues (`themes*.js`).
 - `tools/`: theme generators (`gen-themes.py`, `gen-gpui-themes.py`).
@@ -67,4 +70,4 @@ cargo test --manifest-path mcp/pdf-mcp/Cargo.toml              # needs curl (loo
 - `pdf-mcp` does not port the Node HTTP transport, and its form probe is a re-implementation, not pdf.js.
 - The app's live behaviour is only partly exercised (see the Status section of `README.md`). Run it by hand
   before a release.
-- `src/session.rs` and `src/plugins.rs` are still single files, and `src/main.rs` is large.
+- `src/orchestrator_ui.rs`, `src/orch_mcp.rs`, `src/history.rs` and `src/checkpoint.rs` are still over 1,700 lines.

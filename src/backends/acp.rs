@@ -647,6 +647,10 @@ impl Backend for Acp {
     fn pids(&self) -> Vec<u32> {
         vec![self.proc.pid]
     }
+
+    fn stop_groups(&self) -> Vec<u32> {
+        self.proc.groups()
+    }
 }
 
 #[cfg(test)]

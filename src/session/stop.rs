@@ -38,7 +38,7 @@ impl Session {
     /// Stops the chat and its subagents and waits until they are gone, so that none writes files any more. Returns how
     /// many processes they started run on by themselves.
     pub fn stop_and_wait(&mut self) -> Result<usize, String> {
-        let mut pids = self.live.as_ref().map(|b| b.pids()).unwrap_or_default();
+        let mut pids = self.live.as_ref().map(|b| b.stop_groups()).unwrap_or_default();
         if let Some(orch) = &self.orchestrator {
             pids.extend(orch.live_pids());
         }
@@ -80,7 +80,7 @@ impl Session {
                 );
             }
             self.stopping.retain(|(_, t)| t.elapsed() < Duration::from_secs(10));
-            self.stopping.extend(b.pids().into_iter().map(|p| (p, Instant::now())));
+            self.stopping.extend(b.stop_groups().into_iter().map(|p| (p, Instant::now())));
             b.stop();
         } else {
             self.plugin_registry = None;
@@ -134,5 +134,38 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_stop_waits_for_servers_of_earlier_turns() {
+        use std::os::unix::process::CommandExt;
+        struct Idle(u32);
+        impl Backend for Idle {
+            fn send(&self, _: &str, _: &[Attachment]) -> Result<(), String> {
+                Ok(())
+            }
+            fn respond(&self, _: &str, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn interrupt(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop(&self) {}
+            fn pids(&self) -> Vec<u32> {
+                Vec::new()
+            }
+            fn stop_groups(&self) -> Vec<u32> {
+                vec![self.0]
+            }
+        }
+        let mut server = std::process::Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
+        let mut tab = Session::new(&json!({}));
+        tab.live = Some(Arc::new(Idle(server.id())));
+        tab.stop();
+        let busy = tab.busy();
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert!(busy, "the server still runs");
+        assert!(!tab.busy());
     }
 }

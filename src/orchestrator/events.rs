@@ -289,6 +289,9 @@ impl OrchestratorInner {
                             "exited" => {
                                 rec.live = None;
                                 rec.bg_tasks = 0;
+                                if ev.get("resume_lost") == Some(&Value::Bool(true)) {
+                                    rec.native_id.clear();
+                                }
                                 let code = ev.get("code").and_then(Value::as_i64);
                                 let nonzero = code.is_some_and(|c| c != 0);
                                 if rec.status != "stopped" && (rec.status == "running" || nonzero) {

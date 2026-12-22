@@ -43,11 +43,11 @@ impl Orchestrator {
         self.inner.stop_subagent(&Caller::default(), &json!({"id": id}))
     }
 
-    /// Processes of the subagents that are up.
+    /// Process groups of the subagents that are up, with servers they left running.
     pub fn live_pids(&self) -> Vec<u32> {
         let (lock, _) = &*self.inner.state;
         let st = lock.lock().unwrap();
-        st.subagents.iter().filter_map(|r| r.live.as_ref()).flat_map(|b| b.pids()).collect()
+        st.subagents.iter().filter_map(|r| r.live.as_ref()).flat_map(|b| b.stop_groups()).collect()
     }
 
     pub fn stop_all(&self) {
@@ -70,7 +70,7 @@ impl OrchestratorInner {
     /// own lock while it emits an event.
     fn stop_backends(&self, lives: Vec<(String, Arc<dyn Backend>)>) {
         for (id, live) in lives {
-            let pids = live.pids();
+            let pids = live.stop_groups();
             live.stop();
             let (lock, _) = &*self.state;
             if let Some(r) = lock.lock().unwrap().subagents.iter_mut().find(|r| r.id == id) {

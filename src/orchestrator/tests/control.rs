@@ -403,3 +403,44 @@ fn a_gemini_childs_turns_add_up_once_also_after_a_resume() {
     orch.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn servers_from_earlier_turns_are_waited_for_and_a_lost_session_is_forgotten() {
+    struct Idle;
+    impl Backend for Idle {
+        fn send(&self, _: &str, _: &[Attachment]) -> Result<(), String> {
+            Ok(())
+        }
+        fn respond(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop(&self) {}
+        fn pids(&self) -> Vec<u32> {
+            Vec::new()
+        }
+        fn stop_groups(&self) -> Vec<u32> {
+            vec![u32::MAX >> 1]
+        }
+    }
+    let dir = temp_dir("leftover-groups");
+    let emits: Emits = Arc::default();
+    let e2 = Arc::clone(&emits);
+    let spawner: BackendSpawner = Arc::new(move |_, emit| {
+        e2.lock().unwrap().push(emit);
+        Ok(Arc::new(Idle))
+    });
+    let (orch, _) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+    let (a, _b) = (spawn(&orch, "a"), spawn(&orch, "b"));
+    assert_eq!(orch.live_pids().len(), 2);
+    orch.stop_subagent(&a).unwrap();
+    assert_eq!(orch.inner.exiting_pids(&a), [u32::MAX >> 1]);
+
+    finish(&emits, 1, "done");
+    emits.lock().unwrap()[1].clone()(json!({"kind": "state", "state": "exited", "code": 1, "resume_lost": true}));
+    assert_eq!(orch.inner.state.0.lock().unwrap().subagents[1].native_id, "");
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

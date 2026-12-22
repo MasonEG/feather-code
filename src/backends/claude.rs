@@ -6,6 +6,7 @@ use super::{at_mentions, b64, extract_images, flatten_text, home, version_key, A
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Where the CLI lives: $PATH, the npm/native installers' spots, then the copy the Claude desktop app keeps.
@@ -230,7 +231,13 @@ impl Mapper {
                     "duration_ms": o["duration_ms"],
                     "usage": o["usage"],
                     "is_error": o["is_error"],
-                    "text": if o["is_error"].as_bool() == Some(true) { o["result"].clone() } else { Value::Null },
+                    "text": if o["is_error"] != true {
+                        Value::Null
+                    } else if let Some(e) = o["errors"].as_array().filter(|_| o["result"].is_null()) {
+                        json!(e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+                    } else {
+                        o["result"].clone()
+                    },
                     "stop_reason": o["stop_reason"],
                 }));
                 self.set_state("idle", emit);
@@ -350,6 +357,8 @@ pub struct Claude {
     mapper: Arc<Mutex<Mapper>>,
     seq: Mutex<u64>,
     emit: Emit,
+    /// A message went out and we did not stop it: an exit before the conversation is open is a failure.
+    waiting: Arc<AtomicBool>,
 }
 
 impl Claude {
@@ -397,14 +406,16 @@ impl Claude {
 
         let mapper = Arc::new(Mutex::new(Mapper::default()));
         let m2 = mapper.clone();
-        let e2 = emit.clone();
-        let e3 = emit.clone();
+        let (watched, opening) = super::watch_opening(&emit);
+        let (e2, e3) = (watched.clone(), emit.clone());
+        let waiting = Arc::new(AtomicBool::new(false));
+        let (waiting2, resuming) = (waiting.clone(), !o.resume.is_empty());
         // The reader needs to answer some control requests itself; it gets stdin once the process exists.
         let slot: Arc<Mutex<Option<Arc<Proc>>>> = Arc::new(Mutex::new(None));
         let s2 = slot.clone();
         let proc = Proc::spawn(
             cmd,
-            emit.clone(),
+            watched,
             move |line| {
                 let Ok(v) = serde_json::from_str::<Value>(line) else {
                     e2(json!({"kind": "stderr", "text": line}));
@@ -415,7 +426,13 @@ impl Claude {
                     let _ = p.write_line(&r);
                 }
             },
-            move |code| e3(json!({"kind": "state", "state": "exited", "code": code})),
+            move |code| {
+                let reported = waiting2.load(Ordering::Acquire)
+                    && opening.lock().unwrap().report_unopened(&e3, "Claude", resuming, false, code);
+                if !reported {
+                    e3(json!({"kind": "state", "state": "exited", "code": code}));
+                }
+            },
         )?;
         *slot.lock().unwrap() = Some(proc.clone());
         // Subagent text and progress summaries through initialize, not flags: an unknown flag makes older CLIs
@@ -424,7 +441,7 @@ impl Claude {
             "subtype": "initialize", "forwardSubagentText": true, "agentProgressSummaries": true}}))?;
         mapper.lock().unwrap().state = "idle";
         emit(json!({"kind": "state", "state": "idle", "program": prog}));
-        Ok(Claude { proc, mapper, seq: Mutex::new(0), emit })
+        Ok(Claude { proc, mapper, seq: Mutex::new(0), emit, waiting })
     }
 
     fn control(&self, req: Value) -> Result<(), String> {
@@ -437,6 +454,7 @@ impl Claude {
 impl Backend for Claude {
     fn send(&self, text: &str, atts: &[Attachment]) -> Result<(), String> {
         let content = content_blocks(text, atts)?;
+        self.waiting.store(true, Ordering::Release);
         self.mapper.lock().unwrap().state = "running";
         (self.emit)(json!({"kind": "state", "state": "running"}));
         self.proc.write_line(&json!({
@@ -489,11 +507,16 @@ impl Backend for Claude {
     }
 
     fn stop(&self) {
+        self.waiting.store(false, Ordering::Release);
         self.proc.kill();
     }
 
     fn pids(&self) -> Vec<u32> {
         vec![self.proc.pid]
+    }
+
+    fn stop_groups(&self) -> Vec<u32> {
+        self.proc.groups()
     }
 }
 
@@ -566,5 +589,37 @@ mod tests {
         ];
         assert_eq!(run(&mut Mapper::default(), &lines, false).0, [json!({"kind": "user", "text": "hello"})]);
         assert!(run(&mut Mapper::default(), &lines, true).0.is_empty());
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_resumed_returns_the_message_and_is_given_up() {
+        use super::super::testing::{Events, TempDir};
+        let dir = TempDir::new();
+        let start = |script: &str| {
+            let ev = Events::default();
+            let program = dir.script(script);
+            let cwd = dir.0.display().to_string();
+            let opts = StartOpts { program, cwd, resume: "gone".into(), ..Default::default() };
+            let c = Claude::start(&opts, ev.emit()).unwrap();
+            c.send("hi", &[]).unwrap();
+            (c, ev)
+        };
+        let gone = |v: &Value| v["state"] == "exited";
+        // `read` twice: the initialize request, then the message.
+        let (_c, ev) = start(
+            r#"read a; read b
+echo '{"type":"result","is_error":true,"errors":["No conversation found with session ID: gone"]}'; exit 1"#,
+        );
+        let end = ev.wait("exit", gone);
+        assert_eq!((&end["unsent"], &end["resume_lost"]), (&json!(true), &json!(true)));
+        assert_eq!(ev.count(|v| v["kind"] == "result"), 1);
+        assert!(ev.all().iter().any(|v| v["text"].as_str().is_some_and(|t| t.contains("session ID: gone"))));
+
+        let (_c, ev) = start(r#"read a; read b; echo '{"type":"system","subtype":"init","session_id":"gone"}'; exit 1"#);
+        assert_ne!(ev.wait("exit", gone)["unsent"], true, "it had the message");
+
+        let (c, ev) = start("exec sleep 60");
+        c.stop();
+        assert_ne!(ev.wait("exit", gone)["unsent"], true, "we ended it");
     }
 }

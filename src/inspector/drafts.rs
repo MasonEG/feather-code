@@ -32,6 +32,22 @@ impl<K: Clone + Eq + std::hash::Hash> Drafts<K> {
         self.key = key;
         Some(next.unwrap_or_default())
     }
+
+    /// Forgets `text` of `key` after it was used, unless it was changed since. Returns whether the input, which now
+    /// shows `current`, has to be cleared.
+    pub(super) fn used(&mut self, key: &K, text: &str, current: &str) -> bool {
+        if self.key.as_ref().is_none_or(|k| k == key) {
+            return current.trim() == text.trim();
+        }
+        if self.saved.get(key).is_some_and(|s| s.trim() == text.trim()) {
+            self.saved.remove(key);
+        }
+        false
+    }
+
+    pub(super) fn key(&self) -> Option<&K> {
+        self.key.as_ref()
+    }
 }
 
 /// `(context, is_native, id)`: subagent ids repeat between tabs.
@@ -71,5 +87,21 @@ mod tests {
             drafts.switch(Some("b".into()), "").as_deref(),
             Some("msg for b")
         );
+    }
+
+    #[test]
+    fn a_used_draft_is_cleared_unless_it_was_edited() {
+        let mut drafts: Drafts<String> = Drafts::new();
+        let (a, b) = ("a".to_string(), "b".to_string());
+        drafts.switch(Some(a.clone()), "");
+        assert!(drafts.used(&a, "msg", "msg "));
+        assert!(!drafts.used(&a, "msg", "msg, and more"));
+        // Another repository is shown by the time the commit ends.
+        drafts.switch(Some(b.clone()), "msg");
+        assert!(!drafts.used(&a, "other", "for b"));
+        assert_eq!(drafts.switch(Some(a.clone()), "for b").as_deref(), Some("msg"));
+        drafts.switch(Some(b), "msg");
+        assert!(!drafts.used(&a, "msg", "msg"));
+        assert_eq!(drafts.switch(Some(a), "").as_deref(), Some(""));
     }
 }

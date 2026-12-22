@@ -47,9 +47,7 @@ impl Desktop {
         });
         if result.is_err() {
             // The agent was stopped, and queued messages went back into the draft.
-            if tab_idx == self.active {
-                self.ui.message.set_value(&self.tabs[tab_idx].session.draft);
-            }
+            self.sync_draft();
             self.schedule_changes_refresh(tab_idx, true);
             self.refresh();
         }
@@ -65,13 +63,9 @@ impl Desktop {
         if !self.confirm_restore(tab_idx, title, &storage)? {
             return Ok(());
         }
-        if tab_idx == self.active {
-            self.tabs[tab_idx].session.draft = self.ui.message.value();
-        }
+        self.sync_draft();
         let files_note = self.restore_files(tab_idx, &storage)?;
-        if tab_idx == self.active {
-            self.ui.message.set_value(&self.tabs[tab_idx].session.draft);
-        }
+        self.sync_draft();
         self.ensure_tab_log(tab_idx);
         self.tabs[tab_idx].show(&json!({"kind": "note", "text": format!("Undid the last rewind of files. {files_note}")}));
         self.schedule_changes_refresh(tab_idx, true);
@@ -96,9 +90,7 @@ impl Desktop {
         if !self.confirm_restore(tab_idx, &title, &cp.storage)? {
             return Ok(());
         }
-        if tab_idx == self.active {
-            self.tabs[tab_idx].session.draft = self.ui.message.value();
-        }
+        self.sync_draft();
         let files_note = self.restore_files(tab_idx, &cp.storage)?;
         self.ensure_tab_log(tab_idx);
         let summary = if let Some(log) = &mut self.tabs[tab_idx].log {
@@ -114,8 +106,8 @@ impl Desktop {
         self.tabs[tab_idx]
             .session
             .rewind_to_checkpoint(cp.turn_index, summary);
+        self.sync_draft();
         if tab_idx == self.active {
-            self.ui.message.set_value(&self.tabs[tab_idx].session.draft);
             self.ui.message.take_focus().ok();
         }
         self.tabs[tab_idx].show(&json!({

@@ -216,13 +216,15 @@ pub fn safe_dialog_text(s: &str) -> String {
 
 /// Bounded, themed, scrollable permission prompt window. Prevents huge tool inputs
 /// (such as full file writes) from creating giant unwrapped FLTK alert surfaces.
+/// Returns the decision, or `None` when `withdrawn` says that nobody waits for it any more.
 pub fn permission_dialog(
     title: &str,
     tool: &str,
     reason: &str,
     input: &Value,
     theme: &Theme,
-) -> &'static str {
+    withdrawn: &dyn Fn() -> bool,
+) -> Option<&'static str> {
     let mut win = Window::new(0, 0, 620, 390, "Permission required").center_screen();
     win.make_modal(true);
     win.make_resizable(true);
@@ -309,10 +311,12 @@ pub fn permission_dialog(
         });
     }
     win.show();
-    while win.shown() {
+    // Every event of an agent wakes `wait`.
+    while win.shown() && !withdrawn() {
         app::wait();
     }
-    let result = decision.get();
+    win.hide();
+    let result = (!withdrawn()).then(|| decision.get());
     app::delete_widget(win);
     result
 }

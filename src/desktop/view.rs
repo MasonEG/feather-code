@@ -82,7 +82,7 @@ impl Desktop {
     }
 
     pub(crate) fn select(&mut self, i: usize) {
-        self.keep_draft();
+        self.sync_draft();
         if let Some(log) = self.tabs[self.active].log.as_mut() {
             log.display.hide();
         }
@@ -99,7 +99,7 @@ impl Desktop {
         self.tabs[i].log.as_mut().unwrap().display.show();
         self.ui.set_edit_mode(false);
         self.ui.load(&self.tabs[i], &self.cfg);
-        self.composer_tab = Some(self.tabs[i].id);
+        self.draft_box.shows(&self.tabs[i]);
         self.ui.message.take_focus().ok();
         self.schedule_changes_refresh(i, false);
         self.refresh();

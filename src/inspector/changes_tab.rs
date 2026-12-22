@@ -406,6 +406,42 @@ impl Inspector {
         self.input_commit_msg.redraw();
     }
 
+    /// Notes that a commit starts in `cwd`; false when one is already running there.
+    pub fn begin_commit(&mut self, cwd: &str) -> bool {
+        let started = self.state.borrow_mut().committing.insert(cwd.trim().to_string());
+        self.sync_commit_button();
+        started
+    }
+
+    /// The commit of `message` in `cwd` ended. The message stays after a failure.
+    pub fn end_commit(&mut self, cwd: &str, message: &str, ok: bool) {
+        let key = cwd.trim().to_string();
+        let current = self.input_commit_msg.value();
+        let clear = {
+            let mut st = self.state.borrow_mut();
+            st.committing.remove(&key);
+            ok && st.commit_drafts.used(&key, message, &current)
+        };
+        if clear {
+            self.set_commit_message("");
+        }
+        self.sync_commit_button();
+    }
+
+    fn sync_commit_button(&mut self) {
+        let busy = {
+            let st = self.state.borrow();
+            st.commit_drafts.key().is_some_and(|k| st.committing.contains(k))
+        };
+        if busy {
+            self.btn_chg_commit.deactivate();
+            self.btn_chg_commit.set_tooltip("A commit is running");
+        } else {
+            self.btn_chg_commit.activate();
+            self.btn_chg_commit.set_tooltip("Commit staged changes");
+        }
+    }
+
     pub fn commit_message(&self) -> String {
         self.input_commit_msg.value()
     }
@@ -427,6 +463,7 @@ impl Inspector {
             Some(snap.cwd.trim().to_string()),
             &mut self.input_commit_msg,
         );
+        self.sync_commit_button();
         let had_wt = !self.state.borrow().changes.worktrees.is_empty();
         let has_wt = !snap.worktrees.is_empty();
 

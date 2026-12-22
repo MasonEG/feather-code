@@ -66,7 +66,7 @@ impl Desktop {
         if !self.confirm_stop(|t| ids.contains(&t.id), false) {
             return;
         }
-        self.keep_draft();
+        self.sync_draft();
         let active = self.tabs[self.active].id;
         let mut kept = Vec::new();
         let mut i = 0;

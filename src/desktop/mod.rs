@@ -1,6 +1,7 @@
 //! The window's state: `Desktop`, its tabs, and everything the main loop asks of them.
 mod action;
 mod commands;
+mod draft_box;
 mod events;
 mod inspector_actions;
 mod inspector_sync;
@@ -17,6 +18,7 @@ mod sidebar;
 mod tab;
 mod tabs;
 mod view;
+mod withdrawn;
 
 use crate::{
     backends::{Attachment, Emit},
@@ -54,6 +56,7 @@ use std::{
 };
 
 pub(crate) use action::Action;
+pub(crate) use draft_box::DraftBox;
 pub(crate) use notify::max_compare_group_seq;
 
 use inspector_sync::InspectorScan;
@@ -62,13 +65,16 @@ use notify::{
     format_compare_summary, next_attention_target, notifications_enabled,
     should_notify_attention_event, should_notify_turn_finished, AttentionCandidate,
 };
-use tab::store_draft;
 use view::find_in;
+use withdrawn::WITHDRAWN;
 
 pub(crate) type Sender = app::Sender<Action>;
 
 fn emitter(tx: Sender, id: usize) -> Emit {
-    Arc::new(move |ev| tx.send(Action::Event(id, ev)))
+    Arc::new(move |ev| {
+        WITHDRAWN.sent(id, &ev);
+        tx.send(Action::Event(id, ev))
+    })
 }
 
 pub(crate) struct Tab {
@@ -112,8 +118,7 @@ pub(crate) struct Desktop {
     pub(crate) interview_active: bool,
     pub(crate) compare_seq: u64,
     pub(crate) store: store::Store,
-    /// The tab whose draft is in the message box.
-    pub(crate) composer_tab: Option<usize>,
+    pub(crate) draft_box: DraftBox,
     pub(crate) inspector_scan: Option<std::rc::Rc<InspectorScan>>,
 }
 

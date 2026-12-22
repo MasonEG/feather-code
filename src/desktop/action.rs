@@ -29,6 +29,13 @@ pub(crate) enum Action {
     SelectSchema(String),
     InspectorCmd(InspectorCommand),
     ChangesLoaded(usize, u64, ChangesSnapshot),
+    /// A commit started in the inspector ended, with git's summary or error.
+    Committed {
+        tab_id: usize,
+        cwd: String,
+        message: String,
+        result: Result<String, String>,
+    },
     Refresh,
     Filter,
     FilterKey(Key),

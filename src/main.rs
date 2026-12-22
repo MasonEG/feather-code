@@ -2491,7 +2491,7 @@ impl Desktop {
                             Path::new(&wt.worktree_path),
                             wt.base_oid.as_deref(),
                         )?;
-                        if patch_res.patch.trim().is_empty() {
+                        if patch_res.patch.is_empty() {
                             return Err("Worktree has no changes to export as a patch.".into());
                         }
                         let mut chooser =
@@ -2507,7 +2507,7 @@ impl Desktop {
                             } else {
                                 save_path
                             };
-                            sys::write_atomic(&final_path, patch_res.patch.as_bytes())?;
+                            sys::write_atomic(&final_path, &patch_res.patch)?;
                             self.ensure_tab_log(self.active);
                             if let Some(log) = &mut self.tabs[self.active].log {
                                 log.push(&json!({
@@ -3518,7 +3518,13 @@ fn main() {
         desktop.select(active);
     }
     scan(tx);
-    std::thread::spawn(|| sys::prune_old(&backends::img_cache_dir(), 14));
+    std::thread::spawn(|| {
+        // Saved drafts may still have old pastes attached. If they cannot be read, delete nothing this time.
+        let saved = config_dir().join("native-state.json");
+        if let Ok(in_use) = std::fs::read_to_string(&saved).or_else(|e| if saved.exists() { Err(e) } else { Ok(String::new()) }) {
+            sys::prune_old(&backends::img_cache_dir(), 14, &in_use);
+        }
+    });
     let mut last = Instant::now() - Duration::from_secs(3);
     let mut dirty = true;
     let mut save_failed = false;

@@ -76,22 +76,156 @@ pub fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes a file through a temporary sibling and a rename, so a reader never sees half of it.
-pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+/// Follows symlinks at `path` itself (dangling ones too), so a write lands in the file the link names.
+fn link_target(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&p) {
+            Ok(to) if to.is_absolute() => p = to,
+            Ok(to) => p = p.parent().unwrap_or(std::path::Path::new("")).join(to),
+            Err(_) => return Ok(p),
+        }
     }
+    Err(format!("{}: too many symbolic links", path.display()))
+}
+
+/// Writes a file through a temporary sibling and a rename, so a reader never sees half of it. An existing file keeps
+/// its permissions, and a symlink stays a symlink: the file it names is replaced.
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    write_atomic_mode(path, data, false)
+}
+
+/// `write_atomic` for secrets: the file is readable by its owner only (0600), from the first byte on.
+#[allow(dead_code)]
+pub fn write_atomic_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    write_atomic_mode(path, data, true)
+}
+
+fn write_atomic_mode(path: &std::path::Path, data: &[u8], private: bool) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let path = &link_target(path)?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mode = if private {
+        Some(0o600)
+    } else {
+        std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o7777)
+    };
     // pid + a per-process counter, so two threads writing the same file at once do not share a temp file.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    let tmp = dir.join(format!(".feather-{}.{n}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp); // left by a crashed run that had the same pid
+    let write = || -> std::io::Result<()> {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true).mode(if mode.is_some() { 0o600 } else { 0o666 });
+        let mut f = o.open(&tmp)?;
+        f.write_all(data)?;
+        if let Some(m) = mode {
+            f.set_permissions(std::fs::Permissions::from_mode(m))?;
+        }
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
     })
+}
+
+/// Runs a helper that should answer at once. Past `timeout` it is killed and there is no output. A clipboard tool
+/// asks the window that owns the selection; when that is this app, whose event loop is waiting here, no answer comes.
+fn output_within(mut cmd: std::process::Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let ok = out.read_to_end(&mut v).is_ok();
+        let _ = tx.send(ok.then_some(v));
+    });
+    let end = std::time::Instant::now() + timeout;
+    let data = rx.recv_timeout(timeout).ok().flatten();
+    // Its output has ended (or time is up): it gets what is left of the time to exit by itself.
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return data.filter(|_| st.success()),
+            Ok(None) if data.is_some() && std::time::Instant::now() < end => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- waiting for agents to exit
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// `(state, parent, process group)` of a process.
+fn proc_stat(pid: u32) -> Option<(char, u32, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut f = stat.get(stat.rfind(')')? + 2..)?.split(' ');
+    Some((f.next()?.chars().next()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+}
+
+/// Whether process group `pgid` still has a member that can run (zombies cannot).
+fn group_alive(pgid: u32) -> bool {
+    if pgid <= 1 || unsafe { kill(-(pgid as i32), 0) } != 0 {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir("/proc") else { return true };
+    rd.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .any(|pid| proc_stat(pid).is_some_and(|(state, _, g)| g == pgid && !matches!(state, 'Z' | 'X')))
+}
+
+/// Every process below `roots`, whichever group it is in.
+pub fn descendants(roots: &[u32]) -> Vec<u32> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let t = ProcTable::read();
+    let mut out = Vec::new();
+    let mut stack = roots.to_vec();
+    while let Some(p) = stack.pop() {
+        for c in t.children.get(&p).into_iter().flatten() {
+            out.push(*c);
+            stack.push(*c);
+        }
+    }
+    out
+}
+
+/// Waits for stopped agents to be gone: `groups` are the process groups they led, `others` the processes below them
+/// that may have left the group. False when a group outlives `timeout`; true otherwise, with the number of `others`
+/// still running (servers left in the background, say) after a short grace period.
+pub fn wait_stopped(groups: &[u32], others: &[u32], timeout: std::time::Duration) -> (bool, usize) {
+    let step = std::time::Duration::from_millis(25);
+    let end = std::time::Instant::now() + timeout;
+    while groups.iter().any(|g| group_alive(*g)) {
+        if std::time::Instant::now() >= end {
+            return (false, 0);
+        }
+        std::thread::sleep(step);
+    }
+    let grace = end.min(std::time::Instant::now() + std::time::Duration::from_millis(500));
+    loop {
+        let left = others.iter().filter(|p| proc_stat(**p).is_some_and(|s| !matches!(s.0, 'Z' | 'X'))).count();
+        if left == 0 || std::time::Instant::now() >= grace {
+            return (true, left);
+        }
+        std::thread::sleep(step);
+    }
 }
 
 /// Percent-encodes a path for a file:// URI: every byte outside [A-Za-z0-9/._~-].
@@ -155,7 +289,6 @@ pub fn desktop_notify(title: &str, body: &str) -> Result<(), String> {
     spawn_detached(c).map_err(|e| format!("no notifier: {e}"))
 }
 
-/// Deletes files in `dir` last changed more than `days` ago (the image cache: pastes and transcript images).
 /// Marks a cached file as just used, so `prune_old` keeps it. Errors are ignored.
 pub fn touch(path: &std::path::Path) {
     if let Ok(f) = std::fs::File::options().append(true).open(path) {
@@ -163,12 +296,16 @@ pub fn touch(path: &std::path::Path) {
     }
 }
 
-pub fn prune_old(dir: &std::path::Path, days: u64) {
+/// Deletes files in `dir` last changed more than `days` ago (the image cache: pastes and transcript images), except
+/// those whose name appears in `in_use`, the saved tabs: a draft may still have an old paste attached.
+pub fn prune_old(dir: &std::path::Path, days: u64, in_use: &str) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let Some(cut) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(days * 86400)) else { return };
     for e in rd.flatten() {
         let Ok(m) = e.metadata() else { continue };
-        if m.is_file() && m.modified().map(|t| t < cut).unwrap_or(false) {
+        if m.is_file() && m.modified().map(|t| t < cut).unwrap_or(false)
+            && !in_use.contains(&*e.file_name().to_string_lossy())
+        {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -237,18 +374,20 @@ pub fn reveal(p: &std::path::Path) -> Result<(), String> {
 
 /// Moves paths to the freedesktop Trash with `gio trash` (per-volume trash included). Never deletes outright.
 pub fn trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
-    let out = std::process::Command::new("gio")
-        .arg("trash")
-        .arg("--")
-        .args(paths)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run gio: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!("gio trash failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    // In parts, for the limit on the length of a command line.
+    for part in paths.chunks(200) {
+        let out = std::process::Command::new("gio")
+            .arg("trash")
+            .arg("--")
+            .args(part)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run gio: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("gio trash failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
     }
+    Ok(())
 }
 
 /// The person's downloads folder: $XDG_DOWNLOAD_DIR, else the one named in ~/.config/user-dirs.dirs, else ~/Downloads,
@@ -312,48 +451,30 @@ pub fn clipboard_image() -> Option<(Vec<u8>, &'static str, &'static str)> {
         ("image/webp", "webp"),
         ("image/gif", "gif"),
     ];
+    // Listing the types is quick; the image itself can be large. Both are bounded, since this runs on the UI thread.
+    let short = std::time::Duration::from_millis(700);
+    let long = std::time::Duration::from_secs(3);
+    let run = |prog: &str, args: &[&str], limit| {
+        let mut c = std::process::Command::new(prog);
+        c.args(args);
+        output_within(c, limit)
+    };
+    let pick = |list: Vec<u8>| {
+        let list = String::from_utf8_lossy(&list).into_owned();
+        TYPES.iter().find(|(mime, _)| list.lines().any(|l| l.trim() == *mime)).copied()
+    };
     if let Some(wl) = crate::backends::find_program("", "wl-paste", &[]) {
-        if let Ok(out) = std::process::Command::new(&wl).arg("--list-types").output() {
-            if out.status.success() {
-                let list = String::from_utf8_lossy(&out.stdout);
-                for &(mime, ext) in TYPES {
-                    if list.lines().any(|l| l.trim() == mime) {
-                        if let Ok(img) = std::process::Command::new(&wl)
-                            .args(["--no-newline", "--type", mime])
-                            .output()
-                        {
-                            if img.status.success() && !img.stdout.is_empty() {
-                                return Some((img.stdout, ext, mime));
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(list) = run(&wl, &["--list-types"], short) {
+            // The compositor answered, so xclip has nothing to add.
+            let (mime, ext) = pick(list)?;
+            let img = run(&wl, &["--no-newline", "--type", mime], long)?;
+            return (!img.is_empty()).then_some((img, ext, mime));
         }
     }
-    if let Some(xc) = crate::backends::find_program("", "xclip", &[]) {
-        if let Ok(out) = std::process::Command::new(&xc)
-            .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
-            .output()
-        {
-            if out.status.success() {
-                let list = String::from_utf8_lossy(&out.stdout);
-                for &(mime, ext) in TYPES {
-                    if list.lines().any(|l| l.trim() == mime) {
-                        if let Ok(img) = std::process::Command::new(&xc)
-                            .args(["-selection", "clipboard", "-t", mime, "-o"])
-                            .output()
-                        {
-                            if img.status.success() && !img.stdout.is_empty() {
-                                return Some((img.stdout, ext, mime));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    let xc = crate::backends::find_program("", "xclip", &[])?;
+    let (mime, ext) = pick(run(&xc, &["-selection", "clipboard", "-t", "TARGETS", "-o"], short)?)?;
+    let img = run(&xc, &["-selection", "clipboard", "-t", mime, "-o"], long)?;
+    (!img.is_empty()).then_some((img, ext, mime))
 }
 
 /// Saves pasted image bytes into the image cache (updating mtime on cache hit) and returns the path.
@@ -369,4 +490,97 @@ pub fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<std::path::PathBuf, 
         write_atomic(&path, bytes)?;
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("feather-sys-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn write_atomic_keeps_modes_and_links_and_cleans_up() {
+        let d = temp("atomic");
+        for m in [0o600, 0o755, 0o444] {
+            let f = d.join(format!("m{m:o}"));
+            std::fs::write(&f, "old").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+            write_atomic(&f, b"new").unwrap();
+            assert_eq!((std::fs::read(&f).unwrap(), mode(&f)), (b"new".to_vec(), m));
+        }
+        // A new file gets the same mode as any other.
+        std::fs::write(d.join("plain"), "").unwrap();
+        write_atomic(&d.join("sub/fresh"), b"x").unwrap();
+        assert_eq!(mode(&d.join("sub/fresh")), mode(&d.join("plain")));
+        // Private: also when the file was open to everyone.
+        write_atomic_private(&d.join("secret"), b"x").unwrap();
+        write_atomic_private(&d.join("plain"), b"x").unwrap();
+        assert_eq!((mode(&d.join("secret")), mode(&d.join("plain"))), (0o600, 0o600));
+
+        std::fs::create_dir(d.join("real")).unwrap();
+        std::os::unix::fs::symlink("real/target", d.join("link")).unwrap();
+        for text in ["dangling", "existing"] {
+            write_atomic(&d.join("link"), text.as_bytes()).unwrap();
+            assert!(std::fs::symlink_metadata(d.join("link")).unwrap().is_symlink());
+            assert_eq!(std::fs::read_to_string(d.join("real/target")).unwrap(), text);
+        }
+
+        // The rename fails over a folder: nothing is left behind.
+        std::fs::create_dir_all(d.join("dir/full")).unwrap();
+        assert!(write_atomic(&d.join("dir"), b"x").is_err());
+        assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prune_keeps_images_that_saved_tabs_use() {
+        let d = temp("prune");
+        let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86400);
+        for n in ["paste-1.png", "paste-2.png", "new.png"] {
+            std::fs::write(d.join(n), "x").unwrap();
+            if n != "new.png" {
+                std::fs::File::options().append(true).open(d.join(n)).unwrap().set_modified(old).unwrap();
+            }
+        }
+        prune_old(&d, 14, r#"{"attachments":[{"path":"/c/img/paste-1.png"}]}"#);
+        assert!(d.join("paste-1.png").exists() && d.join("new.png").exists());
+        assert!(!d.join("paste-2.png").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn helpers_are_cut_off_and_agents_waited_for() {
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        let t = Instant::now();
+        assert_eq!(output_within(sh("printf hi"), Duration::from_secs(5)), Some(b"hi".to_vec()));
+        assert_eq!(output_within(sh("exit 1"), Duration::from_secs(5)), None);
+        assert_eq!(output_within(sh("exec sleep 20"), Duration::from_millis(100)), None);
+        assert!(t.elapsed() < Duration::from_secs(4));
+
+        let mut agent = sh("sleep 0.3").process_group(0).spawn().unwrap();
+        let pid = agent.id();
+        assert_eq!(wait_stopped(&[pid], &[], Duration::from_millis(50)), (false, 0));
+        // Not reaped yet, so it ends as a zombie: that counts as gone.
+        assert_eq!(wait_stopped(&[pid], &[], Duration::from_secs(5)), (true, 0));
+        agent.wait().unwrap();
+        assert_eq!(wait_stopped(&[pid, 0, 1], &[], Duration::from_millis(50)), (true, 0));
+    }
 }

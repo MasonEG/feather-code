@@ -150,47 +150,76 @@ pub fn validate_path_inside_root(root: &Path, rel_or_abs: &Path) -> Result<PathB
 // Internal git helpers
 // ---------------------------------------------------------------------------
 
-fn run_git_bytes(root: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Vec<u8>, String> {
+/// `git -C <root>`, set up for a program: file arguments are names, never patterns (`[id].js` is also a glob that
+/// matches `i.js`), names print unquoted, nothing asks on a terminal or reads our stdin, `status` and friends do not
+/// take the index lock, and an inherited GIT_DIR or GIT_INDEX_FILE cannot point it at another repository.
+pub fn git_cmd(root: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
+    cmd.args(["--literal-pathspecs", "--no-optional-locks", "-c", "core.quotePath=false", "-C"])
         .arg(root)
-        .args(["-c", "core.quotePath=false"])
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+        cmd.env_remove(v);
+    }
+    cmd
+}
 
-    if stdin_bytes.is_some() {
+/// `git diff` options for a patch that `git apply` reads back, whatever the person's own diff settings are.
+pub const PATCH_FLAGS: &[&str] = &[
+    "--binary",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-relative",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// Runs a git command to its end, feeding it `stdin`, and returns its stdout, or its error text when it fails.
+pub(crate) fn run_git(mut cmd: Command, stdin: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin.is_some() {
         cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
     }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to run git {:?}: {e}", args))?;
-
-    if let Some(input) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(input)
-                .map_err(|e| format!("Failed to write stdin to git {:?}: {e}", args))?;
+    let name = cmd_name(&cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to run {name}: {e}"))?;
+    let pipe = child.stdin.take();
+    let out = std::thread::scope(|s| {
+        if let (Some(mut pipe), Some(input)) = (pipe, stdin) {
+            // Beside the read, so neither side waits on a full pipe. A git that stops early says why on stderr.
+            s.spawn(move || pipe.write_all(input).is_ok());
         }
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed waiting on git {:?}: {e}", args))?;
-
+        child.wait_with_output()
+    })
+    .map_err(|e| format!("Failed waiting on {name}: {e}"))?;
     if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if stderr.is_empty() {
-            format!("git {:?} failed with status {}", args, out.status)
-        } else {
-            stderr
-        })
+        return Ok(out.stdout);
     }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        format!("{name} failed with {}", out.status)
+    } else {
+        stderr
+    })
+}
+
+/// `git <subcommand>` of a command made by `git_cmd`, for messages.
+fn cmd_name(cmd: &Command) -> String {
+    let mut args = cmd.get_args().skip_while(|a| *a != "-C").skip(2);
+    let mut sub = args.next();
+    while sub.is_some_and(|a| a == "-c") {
+        args.next();
+        sub = args.next();
+    }
+    format!("git {}", sub.unwrap_or_default().to_string_lossy())
+}
+
+fn run_git_bytes(root: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let mut cmd = git_cmd(root);
+    cmd.args(args);
+    run_git(cmd, stdin_bytes)
 }
 
 fn run_git_string(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -199,21 +228,15 @@ fn run_git_string(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_has_head(root: &Path) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+    git_cmd(root)
         .args(["rev-parse", "--verify", "HEAD"])
-        .stdin(Stdio::null())
         .output()
         .is_ok_and(|o| o.status.success())
 }
 
 fn git_empty_tree_oid(root: &Path) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = git_cmd(root)
         .args(["hash-object", "-t", "tree", "/dev/null"])
-        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Failed to compute empty tree OID: {e}"))?;
     if out.status.success() {
@@ -254,15 +277,16 @@ fn ensure_git_repo(root: &Path) -> Result<PathBuf, String> {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorktreePatchResult {
-    pub patch: String,
+    /// Bytes, not text: a patch holds lines of files in any encoding.
+    pub patch: Vec<u8>,
     pub untracked_files: Vec<String>,
     pub deleted_files: Vec<String>,
     pub file_count: usize,
 }
 
 struct WorktreeDiffParts {
-    tracked_patch: String,
-    untracked_patch: String,
+    tracked_patch: Vec<u8>,
+    untracked_patch: Vec<u8>,
     tracked_files: Vec<String>,
     untracked_files: Vec<String>,
     deleted_files: Vec<String>,
@@ -328,8 +352,8 @@ fn collect_worktree_diff(
         }
     };
 
-    let tracked_patch = run_git_string(&canon_wt, &["diff", "--binary", &base_ref])?;
-    let name_status_bytes = run_git_bytes(&canon_wt, &["diff", "--name-status", "-z", &base_ref], None)?;
+    let tracked_patch = run_git_bytes(&canon_wt, &[&["diff"], PATCH_FLAGS, &[&base_ref, "--"]].concat(), None)?;
+    let name_status_bytes = run_git_bytes(&canon_wt, &["diff", "--name-status", "--no-ext-diff", "--no-relative", "-z", &base_ref, "--"], None)?;
     let (tracked_files, deleted_files, tracked_count) = parse_name_status_z(&name_status_bytes);
 
     let untracked_bytes = run_git_bytes(
@@ -343,7 +367,7 @@ fn collect_worktree_diff(
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
 
-    let mut untracked_patch = String::new();
+    let mut untracked_patch = Vec::new();
     for rel in &untracked_files {
         let abs = validate_path_inside_root(&canon_wt, Path::new(rel))?;
         let meta = std::fs::symlink_metadata(&abs)
@@ -351,11 +375,10 @@ fn collect_worktree_diff(
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!("Unsupported non-regular untracked file in worktree: {rel}"));
         }
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&canon_wt)
-            .args(["-c", "core.quotePath=false", "diff", "--no-index", "--binary", "--", "/dev/null", rel])
-            .stdin(Stdio::null())
+        let out = git_cmd(&canon_wt)
+            .args(["diff", "--no-index"])
+            .args(PATCH_FLAGS)
+            .args(["--", "/dev/null", rel])
             .output()
             .map_err(|e| format!("Failed to diff untracked file {rel}: {e}"))?;
         // git diff --no-index exits with 1 when differences exist (normal), 0 when identical, >1 on error.
@@ -367,13 +390,7 @@ fn collect_worktree_diff(
                 stderr
             });
         }
-        let chunk = String::from_utf8_lossy(&out.stdout);
-        if !chunk.is_empty() {
-            if !untracked_patch.is_empty() && !untracked_patch.ends_with('\n') {
-                untracked_patch.push('\n');
-            }
-            untracked_patch.push_str(&chunk);
-        }
+        append_patch(&mut untracked_patch, &out.stdout);
     }
 
     let file_count = tracked_count + untracked_files.len();
@@ -387,6 +404,14 @@ fn collect_worktree_diff(
     })
 }
 
+/// Adds `more` to `patch`, starting on a new line.
+fn append_patch(patch: &mut Vec<u8>, more: &[u8]) {
+    if !more.is_empty() && patch.last().is_some_and(|b| *b != b'\n') {
+        patch.push(b'\n');
+    }
+    patch.extend_from_slice(more);
+}
+
 /// Generate a `git apply`-compatible patch (including binary files and untracked files)
 /// representing all changes in `worktree_path` relative to `base_oid` (or `HEAD`).
 pub fn generate_worktree_patch(
@@ -395,12 +420,7 @@ pub fn generate_worktree_patch(
 ) -> Result<WorktreePatchResult, String> {
     let parts = collect_worktree_diff(worktree_path, base_oid)?;
     let mut patch = parts.tracked_patch;
-    if !parts.untracked_patch.is_empty() {
-        if !patch.is_empty() && !patch.ends_with('\n') {
-            patch.push('\n');
-        }
-        patch.push_str(&parts.untracked_patch);
-    }
+    append_patch(&mut patch, &parts.untracked_patch);
     Ok(WorktreePatchResult {
         patch,
         untracked_files: parts.untracked_files,
@@ -420,7 +440,7 @@ pub fn apply_worktree_changes(
     let canon_wt = ensure_git_repo(worktree_path)?;
     let parts = collect_worktree_diff(&canon_wt, base_oid)?;
 
-    if parts.tracked_patch.trim().is_empty() && parts.untracked_files.is_empty() {
+    if parts.tracked_patch.is_empty() && parts.untracked_files.is_empty() {
         return Ok(0);
     }
 
@@ -431,11 +451,11 @@ pub fn apply_worktree_changes(
     }
 
     // 2. Pre-flight: check tracked/binary patch against repo_root without mutating anything.
-    if !parts.tracked_patch.trim().is_empty() {
+    if !parts.tracked_patch.is_empty() {
         run_git_bytes(
             &canon_repo,
-            &["apply", "--check", "-"],
-            Some(parts.tracked_patch.as_bytes()),
+            &["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn", "--check", "-"],
+            Some(&parts.tracked_patch),
         )
         .map_err(|e| format!("Worktree patch conflict check failed: {e}"))?;
     }
@@ -489,11 +509,11 @@ pub fn apply_worktree_changes(
     }
 
     // 4. Apply tracked/binary patch.
-    if !parts.tracked_patch.trim().is_empty() {
+    if !parts.tracked_patch.is_empty() {
         run_git_bytes(
             &canon_repo,
-            &["apply", "-"],
-            Some(parts.tracked_patch.as_bytes()),
+            &["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn", "-"],
+            Some(&parts.tracked_patch),
         )
         .map_err(|e| format!("Failed to apply worktree patch: {e}"))?;
     }
@@ -855,11 +875,8 @@ pub fn git_commit(root: &Path, message: &str) -> Result<String, String> {
         return Err("Commit message cannot be empty".to_string());
     }
 
-    let staged_check = Command::new("git")
-        .arg("-C")
-        .arg(&canon_root)
-        .args(["diff", "--cached", "--quiet"])
-        .stdin(Stdio::null())
+    let staged_check = git_cmd(&canon_root)
+        .args(["diff", "--cached", "--quiet", "--no-ext-diff"])
         .output()
         .map_err(|e| format!("Failed to check staged changes: {e}"))?;
 
@@ -1223,9 +1240,10 @@ mod tests {
         std::fs::write(wt.join("new_untracked.bin"), &[9u8, 0, 8, 7]).unwrap();
 
         let patch_res = generate_worktree_patch(&wt, Some(&base_oid)).unwrap();
-        assert!(patch_res.patch.contains("line2 committed"));
-        assert!(patch_res.patch.contains("new_untracked.txt"));
-        assert!(patch_res.patch.contains("GIT binary patch"));
+        let patch_text = String::from_utf8_lossy(&patch_res.patch);
+        assert!(patch_text.contains("line2 committed"));
+        assert!(patch_text.contains("new_untracked.txt"));
+        assert!(patch_text.contains("GIT binary patch"));
         assert!(patch_res.untracked_files.contains(&"new_untracked.txt".to_string()));
         assert!(patch_res.untracked_files.contains(&"new_untracked.bin".to_string()));
         assert!(patch_res.deleted_files.contains(&"to_delete.txt".to_string()));
@@ -1291,6 +1309,61 @@ mod tests {
         assert!(err2.contains("conflict"), "unexpected err2: {err2}");
 
         discard_worktree(&repo, &wt).unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn file_names_are_not_patterns() {
+        let repo = make_temp_dir("literal");
+        init_repo(&repo);
+        for f in ["[id].js", "i.js"] {
+            std::fs::write(repo.join(f), "a\n").unwrap();
+        }
+        stage_file(&repo, "[id].js").unwrap();
+        assert_eq!(run_git(&repo, &["ls-files", "--cached"]), "[id].js");
+        stage_all(&repo).unwrap();
+        unstage_file(&repo, "[id].js").unwrap();
+        assert_eq!(run_git(&repo, &["ls-files", "--cached"]), "i.js");
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-m", "base"]);
+        for f in ["[id].js", "i.js"] {
+            std::fs::write(repo.join(f), "b\n").unwrap();
+        }
+        stage_all(&repo).unwrap();
+        unstage_file(&repo, "[id].js").unwrap();
+        assert_eq!(run_git(&repo, &["diff", "--cached", "--name-only"]), "i.js");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn patches_keep_bytes_and_ignore_diff_settings() {
+        let repo = make_temp_dir("bytes-repo");
+        let wt = make_temp_dir("bytes-wt");
+        let _ = std::fs::remove_dir_all(&wt);
+        init_repo(&repo);
+        std::fs::write(repo.join("latin1.txt"), b"caf\xe9\n").unwrap();
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-m", "base"]);
+        run_git(&repo, &["worktree", "add", "--detach", &wt.to_string_lossy()]);
+        for (k, v) in [
+            ("diff.noprefix", "true"),
+            ("color.diff", "always"),
+            ("diff.external", "false"),
+            ("apply.whitespace", "fix"),
+        ] {
+            run_git(&repo, &["config", k, v]);
+        }
+        let want = b"caf\xe9\nna\xefve \n";
+        std::fs::write(wt.join("latin1.txt"), want).unwrap();
+        std::fs::write(wt.join("new.txt"), b"\xfc \n").unwrap();
+
+        let patch = generate_worktree_patch(&wt, None).unwrap().patch;
+        assert!(patch.windows(5).any(|w| w == b"na\xefve"));
+        run_git_bytes(&repo, &["apply", "--check", "-"], Some(&patch)).unwrap();
+        assert_eq!(apply_worktree_changes(&repo, &wt, None).unwrap(), 2);
+        assert_eq!(std::fs::read(repo.join("latin1.txt")).unwrap(), want);
+        assert_eq!(std::fs::read(repo.join("new.txt")).unwrap(), b"\xfc \n");
+        let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&repo);
     }
 

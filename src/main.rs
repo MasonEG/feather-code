@@ -7,6 +7,7 @@ mod connections;
 mod desktop;
 mod files;
 mod git_ops;
+mod handoff;
 mod history;
 mod hooks;
 mod inspector;

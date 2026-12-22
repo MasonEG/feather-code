@@ -1,7 +1,7 @@
 //! Closing, splitting, reordering, dropping and renaming. Stable IDs keep reordering from retargeting a live agent.
 use super::saved::{encode_saved_key, parse_saved_key, prepare_saved_session};
 use crate::{
-    history,
+    handoff, history,
     navigation::{Target, Target::*},
     sys, Desktop, Session,
 };
@@ -149,11 +149,11 @@ impl Desktop {
                 if s.backend != "claude" {
                     v["resume"] = json!("");
                     let ctx = if !s.history_path.is_empty() {
-                        history::summarize_for_fork(&s.backend, &s.history_path, 4000)
+                        history::summarize_for_fork(&s.backend, &s.history_path, handoff::MAX_CHARS)
                     } else {
                         tab.log
                             .as_ref()
-                            .map(|l| l.export_blocks_summary(4000))
+                            .map(|l| l.export_blocks_summary(handoff::MAX_CHARS))
                             .unwrap_or_default()
                     };
                     v["fork_context"] = json!(ctx);
@@ -178,7 +178,7 @@ impl Desktop {
                 }
                 let title = self.saved_title(&item);
                 let session = prepare_saved_session(&item, title, fork, &self.cfg, &|b, p| {
-                    history::summarize_for_fork(b, p, 4000)
+                    history::summarize_for_fork(b, p, handoff::MAX_CHARS)
                 });
                 self.open(session);
                 Some(self.tabs.len() - 1)

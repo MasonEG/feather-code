@@ -118,7 +118,7 @@ impl Desktop {
         let summary = if let Some(log) = &mut self.tabs[tab_idx].log {
             log.truncate_blocks(cp.transcript_blocks);
             if cp.turn_index > 1 {
-                log.export_blocks_summary(4000)
+                log.export_blocks_summary(handoff::MAX_CHARS)
             } else {
                 String::new()
             }

@@ -22,7 +22,7 @@ mod withdrawn;
 
 use crate::{
     backends::{Attachment, Emit},
-    checkpoint, composer, config_dir, connections, files, git_ops, history, inspector,
+    checkpoint, composer, config_dir, connections, files, git_ops, handoff, history, inspector,
     inspector::{
         ChangesSnapshot, CheckpointListItem, InspectorCommand, InspectorStatusData, InspectorTab,
         PendingPermissionItem, SubagentListItem, SubagentsViewData,

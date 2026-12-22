@@ -8,7 +8,7 @@
 
 use crate::backends::{claude::Mapper, flatten_text, home};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1796,86 +1796,40 @@ pub fn find_for_backend_in(backend: &str, id: &str, dirs: &HistoryDirs) -> Optio
     None
 }
 
-/// Builds a compact conversation context summary when forking a non-Claude session.
+/// What a new conversation is told about a saved one, see `handoff`.
 pub fn summarize_for_fork(backend: &str, path: &str, max_chars: usize) -> String {
-    if max_chars == 0 || path.trim().is_empty() {
-        return String::new();
-    }
-    let items: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
-    let blocks: std::cell::RefCell<BTreeMap<String, (String, String)>> =
-        std::cell::RefCell::new(BTreeMap::new());
+    use crate::handoff::Entry;
+    // Streamed pieces of one message share a key.
+    let found = std::cell::RefCell::new((Vec::<Entry>::new(), HashMap::<String, usize>::new()));
     let _ = replay_for_backend(backend, path, &|ev| {
-        let kind = ev["kind"].as_str().unwrap_or("");
-        match kind {
-            "user" => {
-                let text = ev["text"].as_str().unwrap_or("").trim();
-                if !text.is_empty() {
-                    items.borrow_mut().push(("User".into(), text.to_string()));
-                }
-            }
-            "block" => {
-                if ev["block"].as_str().unwrap_or("text") == "text" {
-                    let text = ev["text"].as_str().unwrap_or("").trim();
-                    if !text.is_empty() {
-                        items
-                            .borrow_mut()
-                            .push(("Assistant".into(), text.to_string()));
-                    }
-                }
-            }
-            "delta" if ev["block"].as_str().unwrap_or("text") == "text" => {
-                let key = ev["key"].as_str().unwrap_or("").to_string();
-                let text = ev["text"].as_str().unwrap_or("");
-                if !key.is_empty() && !text.is_empty() {
-                    blocks
-                        .borrow_mut()
-                        .entry(key)
-                        .or_insert_with(|| ("Assistant".into(), String::new()))
-                        .1
-                        .push_str(text);
-                }
-            }
-            _ => {}
+        let text = ev["text"].as_str().unwrap_or("");
+        let of_subagent = ev["parent"].as_str().is_some_and(|p| !p.is_empty());
+        if text.is_empty() || of_subagent {
+            return;
         }
+        let who = match ev["kind"].as_str() {
+            Some("user") => "User",
+            Some("block" | "delta") if ev["block"].as_str().unwrap_or("text") == "text" => {
+                "Assistant"
+            }
+            _ => return,
+        };
+        let (entries, streams) = &mut *found.borrow_mut();
+        if ev["kind"] == "delta" {
+            let key = ev["key"].as_str().unwrap_or("").to_string();
+            if let Some(&i) = streams.get(&key) {
+                entries[i].text.push_str(text);
+                return;
+            }
+            streams.insert(key, entries.len());
+        }
+        entries.push(Entry {
+            who: who.into(),
+            text: text.into(),
+            detail: false,
+        });
     });
-    let mut list = items.into_inner();
-    let blocks = blocks.into_inner();
-    if list.is_empty() && !blocks.is_empty() {
-        list.extend(blocks.into_values());
-    }
-    if list.is_empty() {
-        return String::new();
-    }
-    let header = format!("Forked conversation context (from {backend}):\n");
-    let mut body = String::new();
-    for (role, text) in &list {
-        let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if compact.is_empty() {
-            continue;
-        }
-        let clipped: String = compact.chars().take(600).collect();
-        let entry = format!("{role}: {clipped}\n");
-        if header.chars().count() + body.chars().count() + entry.chars().count() > max_chars {
-            break;
-        }
-        body.push_str(&entry);
-    }
-    if body.is_empty() {
-        let (role, text) = &list[0];
-        let avail = max_chars.saturating_sub(header.chars().count() + role.len() + 3);
-        let clipped: String = text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(avail)
-            .collect();
-        if clipped.is_empty() {
-            return String::new();
-        }
-        body = format!("{role}: {clipped}\n");
-    }
-    format!("{header}{body}").trim_end().to_string()
+    crate::handoff::summary(&found.into_inner().0, max_chars)
 }
 
 /// Every saved copy of a chat that may go to the Trash: `primary`, plus each native or archived transcript with the

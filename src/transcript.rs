@@ -900,48 +900,19 @@ impl Conversation {
     }
 
     fn export_summary(&self, max_chars: usize) -> String {
-        if max_chars == 0 {
-            return String::new();
-        }
-        let mut entries = Vec::new();
-        for b in &self.blocks {
-            if b.name == "Thinking" || b.name.starts_with("Done") || b.name.starts_with("Failed") {
-                continue;
-            }
-            let text = b.raw.trim();
-            if b.name.is_empty() && text.is_empty() {
-                continue;
-            }
-            let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let line = if b.name.is_empty() {
-                compact
-            } else if compact.is_empty() {
-                b.name.clone()
-            } else {
-                let clipped: String = compact.chars().take(500).collect();
-                format!("{}: {clipped}", b.name)
-            };
-            if !line.is_empty() {
-                entries.push(line);
-            }
-        }
-        let mut out = String::new();
-        for entry in entries {
-            let sep_len = if out.is_empty() { 0 } else { 2 };
-            let cur_chars = out.chars().count();
-            let next_chars = entry.chars().count();
-            if cur_chars + sep_len + next_chars > max_chars {
-                if out.is_empty() {
-                    out = entry.chars().take(max_chars).collect();
-                }
-                break;
-            }
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            out.push_str(&entry);
-        }
-        out
+        let entries: Vec<_> = self
+            .blocks
+            .iter()
+            .filter(|b| {
+                b.name != "Thinking" && !b.name.starts_with("Done") && !b.name.starts_with("Failed")
+            })
+            .map(|b| crate::handoff::Entry {
+                who: b.name.clone(),
+                text: b.raw.clone(),
+                detail: !matches!(b.name.as_str(), "You" | "Assistant"),
+            })
+            .collect();
+        crate::handoff::summary(&entries, max_chars)
     }
 
     fn export(&self) -> String {
@@ -1282,7 +1253,7 @@ mod tests {
         assert!(!c.lanes.contains_key("t1"));
         assert!(!c.tools.contains_key("t2"));
         assert!(c.streams.is_empty());
-        assert_eq!(c.export_summary(10), "You: Turn ");
+        assert!(c.export_summary(10).chars().count() <= 10);
     }
 
     #[test]

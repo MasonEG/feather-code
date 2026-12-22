@@ -1028,7 +1028,7 @@ impl Desktop {
                 turn_index: cp.turn_index,
                 label: cp.label.clone(),
                 timestamp_label: format_checkpoint_age(cp.timestamp_secs),
-                has_storage: !matches!(cp.storage, checkpoint::CheckpointStorage::None),
+                has_storage: cp.storage.is_usable(),
             })
             .collect();
         let context_entries = scan.context.clone();
@@ -1428,11 +1428,88 @@ impl Desktop {
         }
     }
 
+    /// Asks before files are restored, naming those that change.
+    fn confirm_restore(&self, tab_idx: usize, title: &str, storage: &checkpoint::CheckpointStorage) -> Result<bool, String> {
+        self.check_shared_files(tab_idx, storage)?;
+        let mut text = format!("{title}\n\n{}", checkpoint::preview_restore(storage)?.text());
+        if self.tabs[tab_idx].session.busy() {
+            text.push_str("\n\nThe agent is still working and will be stopped. It may change more files until then.");
+        }
+        Ok(dialog::choice2_default(&theme::safe_dialog_text(&text), "Cancel", "Rewind", "") == Some(1))
+    }
+
+    /// Fails while another chat works on the files of `storage`.
+    fn check_shared_files(&self, tab_idx: usize, storage: &checkpoint::CheckpointStorage) -> Result<(), String> {
+        match self.tabs.iter().enumerate().find(|(i, t)| {
+            *i != tab_idx && t.session.busy() && storage.shares_files(&t.session.cwd)
+        }) {
+            Some((_, t)) => Err(format!(
+                "Another chat is working in the same folder: {}. Stop it or let it finish, then rewind.",
+                t.title()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Stops the tab's agents and restores files. Returns what happened to them, for the transcript.
+    fn restore_files(&mut self, tab_idx: usize, storage: &checkpoint::CheckpointStorage) -> Result<String, String> {
+        self.check_shared_files(tab_idx, storage)?;
+        let result = self.tabs[tab_idx].session.stop_and_wait().and_then(|left| {
+            let session = &mut self.tabs[tab_idx].session;
+            match checkpoint::restore(storage) {
+                Ok(report) => {
+                    session.rewind_undo = report.undo.clone().or(session.rewind_undo.take());
+                    let mut note = report.text();
+                    if left > 0 {
+                        note.push_str(&format!("\nStill running, started by the agent: {left} background processes."));
+                    }
+                    Ok(note)
+                }
+                Err(e) => {
+                    session.rewind_undo = e.undo.or(session.rewind_undo.take());
+                    Err(e.message)
+                }
+            }
+        });
+        if result.is_err() {
+            // The agent was stopped, and queued messages went back into the draft.
+            if tab_idx == self.active {
+                self.ui.message.set_value(&self.tabs[tab_idx].session.draft);
+            }
+            self.schedule_changes_refresh(tab_idx, true);
+            self.refresh();
+        }
+        result
+    }
+
+    /// Puts back the files from before the last rewind of a tab. The conversation stays as it is.
+    fn undo_rewind(&mut self, tab_idx: usize) -> Result<(), String> {
+        let Some(storage) = self.tabs[tab_idx].session.rewind_undo.clone() else {
+            return Err("There is no rewind to undo.".into());
+        };
+        let title = "Put back the files from before the last rewind?\n\nThe conversation stays as it is.";
+        if !self.confirm_restore(tab_idx, title, &storage)? {
+            return Ok(());
+        }
+        if tab_idx == self.active {
+            self.tabs[tab_idx].session.draft = self.ui.message.value();
+        }
+        let files_note = self.restore_files(tab_idx, &storage)?;
+        if tab_idx == self.active {
+            self.ui.message.set_value(&self.tabs[tab_idx].session.draft);
+        }
+        self.ensure_tab_log(tab_idx);
+        self.tabs[tab_idx].show(&json!({"kind": "note", "text": format!("Undid the last rewind of files. {files_note}")}));
+        self.schedule_changes_refresh(tab_idx, true);
+        self.drain_changes_due();
+        self.refresh();
+        Ok(())
+    }
+
     fn rewind_tab_to_turn(
         &mut self,
         tab_idx: usize,
         turn_index: usize,
-        confirm: bool,
     ) -> Result<(), String> {
         let Some(cp) = self
             .tabs
@@ -1441,22 +1518,14 @@ impl Desktop {
         else {
             return Err(format!("Checkpoint for Turn {turn_index} not found."));
         };
-        if confirm {
-            let prompt = format!(
-                "Rewind workspace files and transcript to before Turn {}?\n\n{}",
-                cp.turn_index, cp.label
-            );
-            if dialog::choice2_default(&theme::safe_dialog_text(&prompt), "Cancel", "Rewind", "")
-                != Some(1)
-            {
-                return Ok(());
-            }
+        let title = format!("Rewind to before Turn {}?\n\n{}", cp.turn_index, cp.label);
+        if !self.confirm_restore(tab_idx, &title, &cp.storage)? {
+            return Ok(());
         }
-        self.tabs[tab_idx].session.stop();
-        if let Some(orch) = &self.tabs[tab_idx].session.orchestrator {
-            orch.stop_all();
+        if tab_idx == self.active {
+            self.tabs[tab_idx].session.draft = self.ui.message.value();
         }
-        checkpoint::restore_checkpoint(&cp)?;
+        let files_note = self.restore_files(tab_idx, &cp.storage)?;
         self.ensure_tab_log(tab_idx);
         let summary = if let Some(log) = &mut self.tabs[tab_idx].log {
             log.truncate_blocks(cp.transcript_blocks);
@@ -1475,12 +1544,10 @@ impl Desktop {
             self.ui.message.set_value(&self.tabs[tab_idx].session.draft);
             self.ui.message.take_focus().ok();
         }
-        if let Some(log) = &mut self.tabs[tab_idx].log {
-            log.push(&json!({
-                "kind": "note",
-                "text": format!("Rewound to before Turn {}", cp.turn_index),
-            }));
-        }
+        self.tabs[tab_idx].show(&json!({
+            "kind": "note",
+            "text": format!("Rewound to before Turn {}. {files_note}", cp.turn_index),
+        }));
         self.schedule_changes_refresh(tab_idx, true);
         self.drain_changes_due();
         self.refresh();
@@ -2491,7 +2558,7 @@ impl Desktop {
                             Path::new(&wt.worktree_path),
                             wt.base_oid.as_deref(),
                         )?;
-                        if patch_res.patch.trim().is_empty() {
+                        if patch_res.patch.is_empty() {
                             return Err("Worktree has no changes to export as a patch.".into());
                         }
                         let mut chooser =
@@ -2507,7 +2574,7 @@ impl Desktop {
                             } else {
                                 save_path
                             };
-                            sys::write_atomic(&final_path, patch_res.patch.as_bytes())?;
+                            sys::write_atomic(&final_path, &patch_res.patch)?;
                             self.ensure_tab_log(self.active);
                             if let Some(log) = &mut self.tabs[self.active].log {
                                 log.push(&json!({
@@ -2631,7 +2698,7 @@ impl Desktop {
                         self.drain_changes_due();
                     }
                     InspectorCommand::RewindCheckpoint(turn_index) => {
-                        self.rewind_tab_to_turn(self.active, turn_index, false)?;
+                        self.rewind_tab_to_turn(self.active, turn_index)?;
                     }
                     InspectorCommand::SetBudget {
                         warn_cost_usd,
@@ -2864,7 +2931,7 @@ impl Desktop {
                 }
             }
             Action::RewindToTurn(turn_index) => {
-                self.rewind_tab_to_turn(i, turn_index, true)?;
+                self.rewind_tab_to_turn(i, turn_index)?;
             }
             Action::OpenBudget => {
                 let eff = s.effective_budget(&self.cfg);
@@ -3285,6 +3352,14 @@ impl Desktop {
                 tag: format!("rewind:{}", cp.turn_index),
             });
         }
+        if tab.session.rewind_undo.is_some() {
+            entries.push(palette::Entry {
+                title: "Undo last rewind (files)".into(),
+                group: "checkpoint".into(),
+                shortcut: String::new(),
+                tag: "undo-rewind".into(),
+            });
+        }
         for t in &self.tabs {
             entries.push(palette::Entry {
                 title: t.title(),
@@ -3313,6 +3388,9 @@ impl Desktop {
             self.tabs[self.active].session.draft = text;
             self.ui.message.take_focus().ok();
             return Ok(());
+        }
+        if tag == "undo-rewind" {
+            return self.undo_rewind(self.active);
         }
         if let Some(turn_str) = tag.strip_prefix("rewind:") {
             if let Ok(turn_idx) = turn_str.parse::<usize>() {
@@ -3518,7 +3596,17 @@ fn main() {
         desktop.select(active);
     }
     scan(tx);
-    std::thread::spawn(|| sys::prune_old(&backends::img_cache_dir(), 14));
+    std::thread::spawn(|| {
+        // Saved drafts may still have old pastes attached, also in a state file that was set aside as damaged. If one
+        // cannot be read, delete nothing this time.
+        let Ok(files) = std::fs::read_dir(config_dir()) else { return };
+        let mut in_use = String::new();
+        for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("native-state.json")) {
+            let Ok(text) = std::fs::read(f.path()) else { return };
+            in_use.push_str(&String::from_utf8_lossy(&text));
+        }
+        sys::prune_old(&backends::img_cache_dir(), 14, &in_use);
+    });
     let mut last = Instant::now() - Duration::from_secs(3);
     let mut dirty = true;
     let mut save_failed = false;

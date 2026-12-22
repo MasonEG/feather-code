@@ -14,7 +14,6 @@ use std::{
     collections::HashSet,
     fs,
     path::Path,
-    process::Command,
     rc::Rc,
 };
 
@@ -38,9 +37,7 @@ pub fn list_workspace_files(cwd: &str, limit: usize) -> Vec<String> {
 }
 
 fn list_git_files(root: &Path, limit: usize) -> Option<Vec<String>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = crate::git_ops::git_cmd(root)
         .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
         .output()
         .ok()?;
@@ -719,7 +716,7 @@ mod tests {
     #[test]
     fn git_repo_lists_tracked_and_untracked_respecting_gitignore() {
         let root = temp_dir("git");
-        let init = Command::new("git")
+        let init = std::process::Command::new("git")
             .arg("-C")
             .arg(&root)
             .arg("init")

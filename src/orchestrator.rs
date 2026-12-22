@@ -1581,6 +1581,13 @@ impl Orchestrator {
         self.inner.stop_subagent(&Caller::default(), &json!({"id": id}))
     }
 
+    /// Processes of the subagents that are up.
+    pub fn live_pids(&self) -> Vec<u32> {
+        let (lock, _) = &*self.inner.state;
+        let st = lock.lock().unwrap();
+        st.subagents.iter().filter_map(|r| r.live.as_ref()).flat_map(|b| b.pids()).collect()
+    }
+
     pub fn stop_all(&self) {
         let ids: Vec<String> = {
             let (lock, _) = &*self.inner.state;

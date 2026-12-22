@@ -983,7 +983,7 @@ impl Desktop {
                 {
                     return Ok(());
                 }
-                sys::trash(&[path])?;
+                sys::trash(&history::session_copies(&backend, &session_id, &path))?;
                 self.history.retain(|v| {
                     !(v["backend"].as_str().unwrap_or("claude") == backend
                         && v["native_id"] == session_id)

@@ -386,6 +386,12 @@ pub struct Session {
     archive_delta_buf: Option<ArchiveDelta>,
     local_archive_dir: Option<PathBuf>,
     checkpoint_dir: Option<PathBuf>,
+    /// Agents told to stop, and when: they may take a moment to exit.
+    stopping: Vec<(u32, Instant)>,
+    /// Prompt that the last rewind put into the draft.
+    rewound_draft: String,
+    /// The files from before the last rewind.
+    pub rewind_undo: Option<CheckpointStorage>,
 }
 
 fn expand(path: &str) -> String {
@@ -621,6 +627,9 @@ impl Session {
             archive_delta_buf: None,
             local_archive_dir,
             checkpoint_dir: None,
+            stopping: Vec::new(),
+            rewound_draft: String::new(),
+            rewind_undo: None,
         };
         tab.select(backend, s, cfg);
         // A few older snapshots kept the Claude transcript ID after switching CLIs.
@@ -1102,16 +1111,11 @@ impl Session {
         max_ckpt.max(self.turns_sent as usize) + 1
     }
 
-    fn capture_checkpoint_storage(&self, turn_index: usize) -> CheckpointStorage {
-        let key = if !self.resume.trim().is_empty() {
-            self.resume.trim()
-        } else {
-            self.archive_key.as_str()
-        };
+    fn capture_checkpoint_storage(&self) -> CheckpointStorage {
         if let Some(base) = &self.checkpoint_dir {
-            crate::checkpoint::capture_checkpoint_fs_in(&self.cwd, key, turn_index, base)
+            crate::checkpoint::capture_checkpoint_fs_in(&self.cwd, base)
         } else {
-            crate::checkpoint::capture_checkpoint_fs(&self.cwd, key, turn_index)
+            crate::checkpoint::capture_checkpoint_fs(&self.cwd)
         }
     }
 
@@ -1140,7 +1144,7 @@ impl Session {
     }
 
     /// Reset session state when rewinding to before `turn_index`.
-    /// Stops any live backend, puts the target turn's prompt back into `draft`,
+    /// Stops any live backend, puts the target turn's prompt back into `draft` (before what is written or queued there),
     /// resets `turns_sent = turn_index - 1`, sets `fork_context` (for turns > 1),
     /// clears `resume`/`history_path`, and drops checkpoints `>= turn_index`.
     pub fn rewind_to_checkpoint(
@@ -1156,7 +1160,14 @@ impl Session {
             .cloned()?;
         self.stop();
         self.turns_sent = cp.turn_index.saturating_sub(1) as u64;
+        let mine = std::mem::take(&mut self.draft);
         self.draft = cp.prompt_text.clone();
+        // Keep unsent text, except the untouched prompt of an earlier rewind.
+        if !mine.trim().is_empty() && mine != self.rewound_draft && mine != cp.prompt_text {
+            self.draft.push_str("\n\n");
+            self.draft.push_str(&mine);
+        }
+        self.rewound_draft = cp.prompt_text.clone();
         self.fork = false;
         self.fork_context = if cp.turn_index > 1 {
             summary_context
@@ -1471,12 +1482,10 @@ impl Session {
         self.ensure_archive_key();
 
         let next_turn_index = self.next_turn_index();
-        let fs_snap = self.capture_checkpoint_storage(next_turn_index);
+        let fs_snap = self.capture_checkpoint_storage();
 
         if let Err(err) = self.live.as_ref().unwrap().send(&send_text, &files) {
-            if let CheckpointStorage::DirSnapshot { snapshot_dir, .. } = fs_snap {
-                let _ = std::fs::remove_dir_all(snapshot_dir);
-            }
+            fs_snap.discard();
             self.stop();
             return Err(err);
         }
@@ -2195,6 +2204,39 @@ impl Session {
         Ok(())
     }
 
+    /// Whether agents of this chat work, or have not exited yet after a stop.
+    pub fn busy(&self) -> bool {
+        self.running
+            || self.orchestrator.as_ref().is_some_and(|o| {
+                o.subagent_snapshots().iter().any(|s| s.status == "running")
+            })
+            || !crate::sys::wait_stopped(&self.stopping_pids(), &[], Duration::ZERO).0
+    }
+
+    /// Agents stopped lately. A stop kills them within two seconds, and later their ids may belong to others.
+    fn stopping_pids(&self) -> Vec<u32> {
+        self.stopping.iter().filter(|(_, t)| t.elapsed() < Duration::from_secs(10)).map(|(p, _)| *p).collect()
+    }
+
+    /// Stops the chat and its subagents and waits until they are gone, so that none writes files any more. Returns how
+    /// many processes they started run on by themselves.
+    pub fn stop_and_wait(&mut self) -> Result<usize, String> {
+        let mut pids = self.live.as_ref().map(|b| b.pids()).unwrap_or_default();
+        if let Some(orch) = &self.orchestrator {
+            pids.extend(orch.live_pids());
+        }
+        let below = crate::sys::descendants(&pids);
+        self.stop();
+        if let Some(orch) = &self.orchestrator {
+            orch.stop_all();
+        }
+        self.stopping.extend(pids.into_iter().map(|p| (p, Instant::now())));
+        match crate::sys::wait_stopped(&self.stopping_pids(), &below, Duration::from_secs(4)) {
+            (true, left) => Ok(left),
+            _ => Err("The agent has not exited yet, so no files were changed. Try again in a moment.".into()),
+        }
+    }
+
     pub fn stop(&mut self) {
         self.flush_archive_deltas();
         self.generation += 1;
@@ -2220,6 +2262,8 @@ impl Session {
                     self.trusted_project,
                 );
             }
+            self.stopping.retain(|(_, t)| t.elapsed() < Duration::from_secs(10));
+            self.stopping.extend(b.pids().into_iter().map(|p| (p, Instant::now())));
             b.stop();
         } else {
             self.plugin_registry = None;
@@ -2734,6 +2778,36 @@ mod tests {
         resilient.send(&cfg, Arc::new(|_| {})).unwrap();
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rewind_keeps_queued_and_typed_text() {
+        let work = temp_session_dir("rewind-draft");
+        let base = temp_session_dir("rewind-draft-base");
+        let cfg = json!({});
+        let mut tab = Session::new(&cfg);
+        tab.cwd = work.to_string_lossy().into_owned();
+        tab.set_checkpoint_dir(Some(base.clone()));
+        tab.live = Some(MockBackend::new(false));
+        for text in ["first prompt", "queued"] {
+            tab.draft = text.into();
+            tab.send(&cfg, Arc::new(|_| {})).unwrap();
+        }
+        tab.draft = "typed".into();
+        assert_eq!(tab.stop_and_wait(), Ok(0));
+        assert!(!tab.busy());
+        tab.rewind_to_checkpoint(1, String::new()).unwrap();
+        assert_eq!(tab.draft, "first prompt\n\nqueued\n\ntyped");
+
+        // Again, with that text still unsent.
+        tab.live = Some(MockBackend::new(false));
+        let unsent = std::mem::replace(&mut tab.draft, "second prompt".into());
+        tab.send(&cfg, Arc::new(|_| {})).unwrap();
+        tab.draft = unsent.clone();
+        tab.rewind_to_checkpoint(1, String::new()).unwrap();
+        assert_eq!(tab.draft, format!("second prompt\n\n{unsent}"));
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -381,6 +381,9 @@ pub struct Session {
     turns_sent: u64,
     plugin_registry: Option<crate::plugins::PluginRegistry>,
     trusted_project: bool,
+    tool_names: crate::plugin_bridge::ToolNames,
+    /// The generated --mcp-config file of the running backend; it may hold secrets.
+    mcp_file: String,
     archive_key: String,
     archive_meta_written: bool,
     archive_delta_buf: Option<ArchiveDelta>,
@@ -622,6 +625,8 @@ impl Session {
             turns_sent: 0,
             plugin_registry: None,
             trusted_project: false,
+            tool_names: Default::default(),
+            mcp_file: String::new(),
             archive_key: String::new(),
             archive_meta_written: false,
             archive_delta_buf: None,
@@ -857,6 +862,7 @@ impl Session {
         };
         // A stopped child may still be draining stdout when its replacement starts.
         let generation = self.generation;
+        let notes = emit.clone();
         let post: Emit = Arc::new(move |mut event| {
             event["generation"] = json!(generation);
             emit(event);
@@ -879,13 +885,17 @@ impl Session {
             }
         }
         let config_dir = crate::config_dir();
-        crate::plugin_bridge::prepare_start_opts(
+        let warnings = crate::plugin_bridge::prepare_start_opts(
             &self.backend,
             &mut opts,
             &registry,
             cfg,
             &config_dir,
         )?;
+        self.mcp_file = opts.mcp_config.clone();
+        for w in warnings {
+            notes(json!({"kind": "note", "text": w, "generation": generation}));
+        }
         if let Some(orch) = &self.orchestrator {
             orch.update_parent_context(ParentContext {
                 backend: self.backend.clone(),
@@ -908,6 +918,7 @@ impl Session {
                 &extra_servers,
                 &config_dir,
             )?;
+            self.mcp_file = opts.mcp_config.clone();
         }
         opts.show_replay = self.needs_agent_replay();
         self.process_cost_usd = 0.0;
@@ -1399,6 +1410,15 @@ impl Session {
         self.dispatch(cfg, emit)
     }
 
+    /// Brings a running session's hooks, commands and skills up to date after plugins or trust changed.
+    pub fn refresh_plugins(&mut self, cfg: &Value) {
+        if self.plugin_registry.is_some() {
+            let registry = crate::plugins::PluginRegistry::discover(&self.cwd, cfg);
+            self.trusted_project = registry.project_trusted;
+            self.plugin_registry = Some(registry);
+        }
+    }
+
     fn dispatch(&mut self, cfg: &Value, emit: Emit) -> Result<(), String> {
         if !self.budget.override_granted {
             let eff = self.effective_budget(cfg);
@@ -1427,8 +1447,8 @@ impl Session {
             let front = self.queue.front().unwrap();
             (front.0.clone(), front.1.clone())
         };
-        let trusted = crate::plugins::is_project_trusted(cfg, &self.cwd);
-        self.trusted_project = trusted;
+        self.refresh_plugins(cfg);
+        let trusted = self.trusted_project;
         let is_first_turn = self.turns_sent == 0;
         let prepared = if let Some(reg) = &self.plugin_registry {
             let selected_agent = if self.agent.is_empty() {
@@ -1610,6 +1630,7 @@ impl Session {
                 &self.backend,
                 &self.cwd,
                 self.trusted_project,
+                &mut self.tool_names,
             );
         }
         match ev["kind"].as_str() {
@@ -2268,6 +2289,7 @@ impl Session {
         } else {
             self.plugin_registry = None;
         }
+        crate::mcp::remove_generated(&std::mem::take(&mut self.mcp_file));
     }
 }
 
@@ -2276,6 +2298,7 @@ impl Drop for Session {
         if let Some(b) = self.live.take() {
             b.stop();
         }
+        crate::mcp::remove_generated(&self.mcp_file);
     }
 }
 
@@ -3437,6 +3460,7 @@ mod tests {
         };
         tab.plugin_registry = Some(crate::plugins::PluginRegistry {
             plugins: vec![crate::plugins::Plugin { enabled: true, hooks: vec![hook], ..Default::default() }],
+            ..Default::default()
         });
         tab.trusted_project = true;
         tab.event(&json!({"kind": "state", "state": "exited"}), &cfg, Arc::new(|_| {}));

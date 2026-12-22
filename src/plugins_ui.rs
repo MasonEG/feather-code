@@ -1,10 +1,10 @@
 //! Plugins Manager FLTK dialog, external backend plugin importer UI,
-//! and project hook trust prompt.
+//! and project trust prompt.
 
 use crate::modal::{self, EmitTo};
 use crate::paint;
 use crate::plugins::{
-    self, ImportCandidate, Plugin, PluginRegistry, PluginScope,
+    self, ImportCandidate, Plugin, PluginRegistry, PluginScope, PluginUpdate, StagedPlugin,
 };
 use crate::theme::{self, Theme};
 use fltk::{
@@ -22,6 +22,7 @@ use fltk::{
 };
 use serde_json::Value;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 fn esc(s: &str) -> String {
     s.replace('@', "@@")
@@ -41,14 +42,14 @@ fn shorten_home(path: &Path) -> String {
 }
 
 fn format_list_row(p: &Plugin) -> String {
-    let marker = if p.enabled { "●" } else { "○" };
+    let marker = if p.enabled && !p.untrusted { "●" } else { "○" };
     let name = if p.manifest.name.trim().is_empty() {
         p.id.as_str()
     } else {
         p.manifest.name.trim()
     };
     let ver = p.manifest.version.trim();
-    let scope = p.scope.as_str();
+    let scope = if p.untrusted { "project, untrusted" } else { p.scope.as_str() };
     let row = if ver.is_empty() {
         format!("{marker} {name}  [{scope}]")
     } else {
@@ -76,9 +77,17 @@ fn format_plugin_details(p: &Plugin) -> String {
     out.push_str(&format!(
         "Scope: {}   |   Status: {}\n",
         p.scope.as_str(),
-        if p.enabled { "Enabled" } else { "Disabled" }
+        match (p.enabled, p.untrusted) {
+            (false, _) => "Disabled",
+            (true, true) => "Not used until you trust this project",
+            (true, false) => "Enabled",
+        }
     ));
-    out.push_str(&format!("Path: {}\n", shorten_home(&p.root)));
+    if p.scope == PluginScope::Builtin {
+        out.push_str("Comes with feather-code\n");
+    } else {
+        out.push_str(&format!("Path: {}\n", shorten_home(&p.root)));
+    }
 
     if !p.manifest.description.trim().is_empty() {
         out.push('\n');
@@ -155,6 +164,8 @@ fn format_plugin_details(p: &Plugin) -> String {
         for h in &p.hooks {
             let n = h.hooks.len();
             let unit = if n == 1 { "command" } else { "commands" };
+            let runs = h.hooks.iter().any(|c| crate::hooks::is_supported(&h.event, &c.kind));
+            let unit = if runs { unit.to_string() } else { format!("{unit} (never runs: not supported)") };
             if h.matcher.trim().is_empty() {
                 out.push_str(&format!("  {} — {n} {unit}\n", h.event));
             } else {
@@ -218,6 +229,134 @@ fn empty_plugins_message(cwd: &str) -> String {
          or \"Import…\" to copy plugins and skills from Claude Code, Gemini CLI, \
          Antigravity, or Codex."
     )
+}
+
+/// Shows what plugins or a project would run and asks for a decision. Closing the window or Escape means no.
+fn review_dialog(theme: &Theme, title: &str, intro: &str, body: &str, accept: &str, reject: &str) -> bool {
+    let mut win = Window::new(0, 0, 680, 460, None).center_screen();
+    win.set_label(title);
+    win.make_modal(true);
+    win.set_color(theme.color("bg"));
+
+    let mut top = Frame::new(14, 10, 652, 74, None);
+    top.set_label(&esc(intro));
+    top.set_align(Align::Left | Align::Top | Align::Inside | Align::Wrap | Align::Clip);
+    top.set_label_size(theme.size.min(15));
+    top.set_label_color(theme.color("text"));
+
+    let mut buf = TextBuffer::default();
+    buf.set_text(body.trim_end());
+    let mut view = TextDisplay::new(14, 90, 652, 316, None);
+    view.set_buffer(buf);
+    view.wrap_mode(WrapMode::AtBounds, 0);
+    view.set_frame(FrameType::ThinDownBox);
+    view.set_color(theme.color("field"));
+    view.set_text_color(theme.color("field_fg"));
+    view.set_text_font(Font::Courier);
+    view.set_text_size((theme.size - 1).max(11));
+    view.set_scrollbar_size(12);
+
+    let mut no = Button::new(if accept.is_empty() { 526 } else { 378 }, 418, 140, 30, None);
+    no.set_label(reject);
+    paint::button(&mut no, theme, false);
+    let mut yes = Button::new(526, 418, 140, 30, None);
+    yes.set_label(accept);
+    paint::button(&mut yes, theme, true);
+    if accept.is_empty() {
+        yes.hide();
+    }
+    win.end();
+
+    let accepted = std::rc::Rc::new(std::cell::Cell::new(false));
+    let a = accepted.clone();
+    yes.set_callback(move |b| {
+        a.set(true);
+        if let Some(mut w) = b.window() {
+            w.hide();
+        }
+    });
+    no.set_callback(|b| {
+        if let Some(mut w) = b.window() {
+            w.hide();
+        }
+    });
+    win.set_callback(|w| w.hide());
+    win.show();
+    let _ = no.take_focus();
+    while win.shown() {
+        app::wait();
+    }
+    app::delete_widget(win);
+    accepted.get()
+}
+
+fn confirm_plugin(theme: &Theme, verb: &str, id: &str, review: &str) -> bool {
+    review_dialog(
+        theme,
+        &format!("{verb} plugin"),
+        &format!("{verb} '{id}'? Its hooks and MCP servers run on this computer with your rights. Only continue if you trust where it comes from."),
+        review,
+        verb,
+        "Cancel",
+    )
+}
+
+/// Asks once per run and folder about the project's plugins, schemas and agents, if they are not trusted as they are
+/// now. Until the user agrees, sessions work without them. Returns whether `cfg` changed and must be saved.
+pub fn ask_project_trust(cwd: &str, cfg: &mut Value, declined: &mut std::collections::HashSet<String>) -> bool {
+    if declined.contains(cwd) {
+        return false;
+    }
+    let Some(pending) = crate::trust::pending(cwd, cfg) else {
+        return false;
+    };
+    let theme = Theme::from_config(cfg);
+    let later = "You can decide later in Agent → Plugins…";
+    let agreed = match &pending.hash {
+        Ok(_) => review_dialog(
+            &theme,
+            "Trust this project?",
+            &format!(
+                "{}\nThis project brings plugins, schemas or agents that are new or have changed. They can run \
+                 commands and instruct the agent. Without trust, the session works without them. {later}",
+                shorten_home(Path::new(cwd))
+            ),
+            &pending.text,
+            "Trust project",
+            "Don't trust",
+        ),
+        Err(e) => {
+            review_dialog(
+                &theme,
+                "Project content not used",
+                &format!(
+                    "{}\nThis project's plugins, schemas and agents cannot be checked, so the session works without them: {e}",
+                    shorten_home(Path::new(cwd))
+                ),
+                &pending.text,
+                "",
+                "Close",
+            );
+            false
+        }
+    };
+    if let (true, Ok(hash)) = (agreed, &pending.hash) {
+        crate::trust::trust_project(cfg, cwd, hash);
+        return true;
+    }
+    declined.insert(cwd.to_string());
+    false
+}
+
+/// A result handed from a worker thread through a `Clone` message.
+type Handed<T> = Arc<Mutex<Option<T>>>;
+
+fn hand<T>(v: T) -> Handed<T> {
+    Arc::new(Mutex::new(Some(v)))
+}
+
+fn take<T>(h: &Handed<T>) -> Option<T> {
+    h.lock().unwrap().take()
 }
 
 fn prompt_git_url(theme: &Theme) -> Option<String> {
@@ -332,11 +471,11 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
         Toggle,
         AddFolder,
         InstallGit,
-        GitInstallDone(Result<std::path::PathBuf, String>),
+        GitInstallDone(Handed<Result<StagedPlugin, String>>),
         UpdatePlugin,
         GitUpdateDone {
             id: String,
-            res: Result<String, String>,
+            res: Handed<Result<Option<PluginUpdate>, String>>,
         },
         Import,
         Remove,
@@ -421,10 +560,19 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
         if let Some(idx) = selected_idx(list, reg) {
             let p = &reg.plugins[idx];
             buf.set_text(&format_plugin_details(p));
-            toggle_btn.set_label(if p.enabled { "Disable" } else { "Enable" });
+            toggle_btn.set_label(match (p.enabled, p.untrusted) {
+                (true, true) => "Trust…",
+                (true, false) => "Disable",
+                (false, _) => "Enable",
+            });
             toggle_btn.activate();
-            remove_btn.activate();
-            open_btn.activate();
+            if p.scope == PluginScope::Builtin {
+                remove_btn.deactivate();
+                open_btn.deactivate();
+            } else {
+                remove_btn.activate();
+                open_btn.activate();
+            }
             let can_update =
                 !busy && p.scope == PluginScope::User && p.root.join(".git").exists();
             if can_update {
@@ -498,7 +646,13 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                     if let Some(idx) = selected_idx(&list, &registry) {
                         let id = registry.plugins[idx].id.clone();
                         let next_enabled = !registry.plugins[idx].enabled;
-                        plugins::set_plugin_enabled(cfg, &id, next_enabled);
+                        if registry.plugins[idx].untrusted && !next_enabled {
+                            if !ask_project_trust(cwd, cfg, &mut Default::default()) {
+                                continue;
+                            }
+                        } else {
+                            plugins::set_plugin_enabled(cfg, &id, next_enabled);
+                        }
                         changed = true;
                         registry = PluginRegistry::discover(cwd, cfg);
                         repopulate(&mut list, &registry, Some(&id), None);
@@ -530,6 +684,18 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                 p.display()
                             )));
                         } else {
+                            match plugins::load_plugin(&p, PluginScope::Custom, true) {
+                                Ok(new) => {
+                                    let review = crate::trust::describe_plugin(&new);
+                                    if !confirm_plugin(&theme, "Add", &new.id, &review) {
+                                        continue;
+                                    }
+                                }
+                                Err(e) => {
+                                    dialog::alert_default(&theme::safe_dialog_text(&e));
+                                    continue;
+                                }
+                            }
                             match plugins::add_plugin_dir(cfg, &p.to_string_lossy()) {
                                 Ok(norm) => {
                                     changed = true;
@@ -581,8 +747,8 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                         let dest_dir = plugins::user_plugins_dir();
                         let bg_tx = tx.clone();
                         std::thread::spawn(move || {
-                            let res = plugins::install_plugin_from_git(&url, &dest_dir);
-                            bg_tx.send(Msg::GitInstallDone(res));
+                            let res = plugins::stage_plugin_from_git(&url, &dest_dir);
+                            bg_tx.send(Msg::GitInstallDone(hand(res)));
                             app::awake();
                         });
                     }
@@ -590,6 +756,18 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                 Msg::GitInstallDone(res) => {
                     git_busy = false;
                     hint.set_label(&esc(&hint_text));
+                    let res = match take(&res) {
+                        Some(Ok(staged)) => {
+                            confirm_plugin(&theme, "Install", &staged.plugin.id, &staged.review_text())
+                                .then(|| staged.install())
+                        }
+                        Some(Err(e)) => Some(Err(e)),
+                        None => None,
+                    };
+                    let Some(res) = res else {
+                        tx.send(Msg::Select);
+                        continue;
+                    };
                     match res {
                         Ok(dest) => {
                             let plugin_id = dest
@@ -663,8 +841,8 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                         let allowed_base = plugins::user_plugins_dir();
                         let bg_tx = tx.clone();
                         std::thread::spawn(move || {
-                            let res = plugins::update_git_plugin(&p.root, &allowed_base);
-                            bg_tx.send(Msg::GitUpdateDone { id: p.id, res });
+                            let res = plugins::fetch_plugin_update(&p.root, &allowed_base);
+                            bg_tx.send(Msg::GitUpdateDone { id: p.id, res: hand(res) });
                             app::awake();
                         });
                     }
@@ -672,6 +850,18 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                 Msg::GitUpdateDone { id, res } => {
                     git_busy = false;
                     hint.set_label(&esc(&hint_text));
+                    let res = match take(&res) {
+                        Some(Ok(Some(up))) => {
+                            confirm_plugin(&theme, "Update", &id, &up.review).then(|| plugins::apply_plugin_update(&up))
+                        }
+                        Some(Ok(None)) => Some(Ok("Already up to date.".to_string())),
+                        Some(Err(e)) => Some(Err(e)),
+                        None => None,
+                    };
+                    let Some(res) = res else {
+                        tx.send(Msg::Select);
+                        continue;
+                    };
                     match res {
                         Ok(status_msg) => {
                             changed = true;
@@ -736,7 +926,29 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                         let p = registry.plugins[idx].clone();
                         match p.scope {
                             PluginScope::Custom => {
-                                plugins::remove_plugin_dir(cfg, &p.root.to_string_lossy());
+                                if !plugins::remove_plugin_dir(cfg, &p.root.to_string_lossy()) {
+                                    // Found in a folder that holds several plugins.
+                                    let Some(dir) = plugins::registered_dir_of(cfg, &p.root) else {
+                                        dialog::alert_default(&theme::safe_dialog_text(&format!(
+                                            "'{}' is no longer in the list of plugin folders. Click Reload.",
+                                            p.id
+                                        )));
+                                        continue;
+                                    };
+                                    let prompt = theme::safe_dialog_text(&format!(
+                                        "'{}' was found in this folder, which can hold more plugins:\n{dir}\n\n\
+                                         Turn off only this plugin, or remove the folder with all its plugins from \
+                                         the list? No files are deleted.",
+                                        p.id
+                                    ));
+                                    match dialog::choice2_default(&prompt, "Cancel", "Disable plugin", "Remove folder") {
+                                        Some(1) => plugins::set_plugin_enabled(cfg, &p.id, false),
+                                        Some(2) => {
+                                            plugins::remove_plugin_dir(cfg, &dir);
+                                        }
+                                        _ => continue,
+                                    }
+                                }
                                 changed = true;
                                 registry = PluginRegistry::discover(cwd, cfg);
                                 repopulate(&mut list, &registry, None, None);
@@ -806,6 +1018,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                     }
                                 }
                             }
+                            PluginScope::Builtin => {}
                             PluginScope::Project => {
                                 dialog::alert_default(&theme::safe_dialog_text(&format!(
                                     "Project plugin '{}' lives in the repository:\n{}\n\n\
@@ -1012,8 +1225,22 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
                     }
                     let mut ok_count = 0usize;
                     let mut errors: Vec<String> = Vec::new();
+                    let mut staged = Vec::new();
                     for cand in selected {
-                        match plugins::import_candidate(cand) {
+                        match plugins::stage_candidate(cand, &plugins::user_plugins_dir()) {
+                            Ok(s) => staged.push((cand, s)),
+                            Err(e) => errors.push(format!("{}: {e}", cand.name)),
+                        }
+                    }
+                    if !staged.is_empty() {
+                        let review: Vec<String> = staged.iter().map(|(_, s)| s.review_text()).collect();
+                        let ids: Vec<&str> = staged.iter().map(|(_, s)| s.plugin.id.as_str()).collect();
+                        if !confirm_plugin(&theme, "Import", &ids.join("', '"), &review.join("\n")) {
+                            continue;
+                        }
+                    }
+                    for (cand, s) in staged {
+                        match s.install() {
                             Ok(dest) => {
                                 let plugin_id = dest
                                     .file_name()
@@ -1059,20 +1286,4 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
 
     app::delete_widget(win);
     imported
-}
-
-/// Prompts the user to trust project-local plugin hooks in `cwd`.
-/// If trusted, records `cwd` via `plugins::trust_project` and returns `true`.
-pub fn prompt_trust_project(cwd: &str, cfg: &mut Value) -> bool {
-    let msg = theme::safe_dialog_text(&format!(
-        "Project-local plugin hooks were found in:\n{cwd}\n\n\
-         Plugin hooks can execute shell commands automatically during your session. \
-         Do you trust this repository to run its plugin hooks?"
-    ));
-    if dialog::choice2_default(&msg, "Don't trust", "Trust project", "") == Some(1) {
-        plugins::trust_project(cfg, cwd);
-        true
-    } else {
-        false
-    }
 }

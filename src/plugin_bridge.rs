@@ -211,29 +211,8 @@ pub fn inject_orchestrator_opts(
 
     match backend {
         "claude" => {
-            let safe_key: String = tab_key
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            let safe_key = if safe_key.is_empty() {
-                "session".to_string()
-            } else {
-                safe_key
-            };
-            let filename = format!("mcp.generated.{safe_key}.json");
-            opts.mcp_config = crate::mcp::write_named(&merged, config_dir, &filename)?;
-            // The file holds the token.
-            std::fs::set_permissions(
-                &opts.mcp_config,
-                std::os::unix::fs::PermissionsExt::from_mode(0o600),
-            )
-            .map_err(|e| format!("cannot protect {}: {e}", opts.mcp_config))?;
+            crate::mcp::remove_generated(&opts.mcp_config);
+            opts.mcp_config = crate::mcp::write_generated(&merged, config_dir, tab_key)?;
             // Never force strict_mcp = true unless already set by user config.
             if ctx.depth < ctx.max_depth {
                 let block = format_orchestrator_instructions(backend, ctx);
@@ -278,27 +257,36 @@ pub fn inject_orchestrator_opts(
 }
 
 /// Populate backend-specific `StartOpts` fields from enabled plugins and user config.
+/// Returns warnings to show in the chat.
 pub fn prepare_start_opts(
     backend: &str,
     opts: &mut StartOpts,
     registry: &PluginRegistry,
     cfg: &Value,
     config_dir: &Path,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
     let merged = crate::mcp::merged_servers_for_session(registry, cfg);
     let has_merged = merged.as_object().is_some_and(|m| !m.is_empty());
 
     match BackendHandler::from_name(backend) {
         BackendHandler::Claude => {
             if has_merged || cfg["mcp_enabled"].as_bool() == Some(true) {
-                opts.mcp_config = crate::mcp::write(&merged, config_dir)?;
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let key = format!("s{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                opts.mcp_config = crate::mcp::write_generated(&merged, config_dir, &key)?;
                 if cfg["mcp_enabled"].as_bool() == Some(true) {
                     opts.strict_mcp = cfg["mcp_strict"] != false;
                 }
             }
             let agents: Vec<AgentDef> = registry.agents().into_iter().cloned().collect();
-            if let Some(json_str) = crate::agents::to_claude_agents_json(&agents) {
-                opts.agents_json = json_str;
+            let (json, left_out) = crate::agents::claude_agents_arg(&agents, &opts.agent);
+            opts.agents_json = json.unwrap_or_default();
+            if !left_out.is_empty() {
+                warnings.push(format!(
+                    "Too many plugin agents for one session. Not available here: {}. Turn off plugins you don't need in Agent → Plugins…",
+                    left_out.join(", ")
+                ));
             }
         }
         BackendHandler::Acp => {
@@ -310,7 +298,102 @@ pub fn prepare_start_opts(
             // and `on_session_event`.
         }
     }
-    Ok(())
+    Ok(warnings)
+}
+
+/// Runs `UserPromptSubmit` hooks on a thread. A small modal window covers a slow one, so the app keeps painting while
+/// nothing can be clicked or typed in the middle of sending.
+fn run_prompt_hooks(
+    entries: Vec<crate::plugins::HookEntry>,
+    payload: Value,
+    cwd: &str,
+    trusted_project: bool,
+) -> crate::hooks::HookOutcome {
+    use fltk::{app, enums::Align, frame::Frame, prelude::*, window::Window};
+    use std::sync::mpsc::RecvTimeoutError::Timeout;
+    if entries.is_empty() {
+        return Default::default();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cwd = cwd.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::hooks::run_hooks_sync(
+            &entries,
+            "UserPromptSubmit",
+            "",
+            &payload,
+            &cwd,
+            trusted_project,
+        ));
+    });
+    let mut wait = std::time::Duration::from_millis(200);
+    let mut win: Option<Window> = None;
+    let out = loop {
+        match rx.recv_timeout(wait) {
+            Err(Timeout) if win.is_none() && app::first_window().is_some() => {
+                let mut w = Window::new(0, 0, 280, 60, "Plugin hooks").center_screen();
+                Frame::new(10, 10, 260, 40, "Running plugin hooks…").set_align(Align::Inside | Align::Center);
+                w.end();
+                w.make_modal(true);
+                w.set_callback(|_| {}); // the hooks decide when it closes
+                w.show();
+                win = Some(w);
+                wait = std::time::Duration::ZERO;
+            }
+            Err(Timeout) if win.is_some() => {
+                let _ = app::wait_for(0.05);
+            }
+            Err(Timeout) => {}
+            r => break r,
+        }
+    };
+    if let Some(mut w) = win {
+        w.hide();
+        app::delete_widget(w);
+    }
+    out.unwrap_or_else(|_| crate::hooks::HookOutcome {
+        warnings: vec!["The plugin hooks for this prompt failed to run".into()],
+        ..Default::default()
+    })
+}
+
+/// Which tool each running tool call uses. Backends name the tool only when it starts, but hooks match on it when it
+/// ends. Keeps the newest calls only, in case results never arrive.
+#[derive(Default)]
+pub struct ToolNames(std::collections::VecDeque<(String, String)>);
+
+impl ToolNames {
+    const MAX: usize = 256;
+
+    fn started(&mut self, ev: &Value) {
+        if let (Some(id), Some(name)) = (ev["id"].as_str(), ev["name"].as_str()) {
+            self.0.retain(|(i, _)| i != id);
+            if self.0.len() >= Self::MAX {
+                self.0.pop_front();
+            }
+            self.0.push_back((id.into(), name.into()));
+        }
+    }
+
+    fn finished(&mut self, ev: &Value) -> Option<String> {
+        let id = ev["id"].as_str()?;
+        let at = self.0.iter().position(|(i, _)| i == id)?;
+        self.0.remove(at).map(|(_, name)| name)
+    }
+}
+
+/// A tool's own name and what Claude Code calls the same tool, which is what matchers are written for.
+fn matcher_names(tool: &str) -> Vec<String> {
+    let mut out = vec![tool.to_string()];
+    if let Some((server, name)) = tool.strip_prefix("mcp:").and_then(|t| t.split_once(':')) {
+        out.push(format!("mcp__{server}__{name}"));
+    }
+    match tool {
+        "shell" => out.push("Bash".into()),
+        "apply_patch" => out.push("Edit".into()),
+        _ => {}
+    }
+    out
 }
 
 /// Run `UserPromptSubmit` hooks, expand leading plugin `/command` or `/skill` prompts,
@@ -331,14 +414,7 @@ pub fn transform_prompt(
         "cwd": cwd,
         "prompt": raw_text,
     });
-    let outcome = crate::hooks::run_hooks_sync(
-        &hooks,
-        "UserPromptSubmit",
-        "",
-        &payload,
-        cwd,
-        trusted_project,
-    );
+    let outcome = run_prompt_hooks(hooks, payload, cwd, trusted_project);
     if outcome.blocked {
         return Err(outcome
             .reason
@@ -429,9 +505,11 @@ pub fn on_session_event(
     backend: &str,
     cwd: &str,
     trusted_project: bool,
+    tools: &mut ToolNames,
 ) {
     let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
     match kind {
+        "tool" => tools.started(ev),
         "tool_result" => {
             let is_error = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             let event = if is_error {
@@ -439,12 +517,20 @@ pub fn on_session_event(
             } else {
                 "PostToolUse"
             };
+            let started = tools.finished(ev);
             let target = ev
                 .get("name")
                 .or_else(|| ev.get("tool"))
                 .and_then(Value::as_str)
+                .or(started.as_deref())
                 .unwrap_or("");
-            let entries = registry.hooks_for(event);
+            let names = matcher_names(target);
+            let mut entries = registry.hooks_for(event);
+            entries.retain_mut(|e| {
+                let hit = names.iter().any(|n| crate::hooks::matcher_matches(&e.matcher, n));
+                e.matcher.clear(); // decided here
+                hit
+            });
             let payload = json!({
                 "event": event,
                 "backend": backend,
@@ -553,6 +639,7 @@ mod tests {
         };
         PluginRegistry {
             plugins: vec![plugin],
+            ..Default::default()
         }
     }
 
@@ -636,6 +723,53 @@ mod tests {
         let err = transform_prompt("claude", "secret", false, &reg, None, "/tmp", true)
             .expect_err("expected hook block");
         assert_eq!(err, "nope");
+    }
+
+    #[test]
+    fn tool_results_reach_matchers_by_the_name_of_their_call() {
+        let mark = std::env::temp_dir().join(format!("feather-post-tool-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let hook = |m: &str| HookEntry {
+            event: "PostToolUse".to_string(),
+            matcher: m.to_string(),
+            hooks: vec![HookCommand {
+                command: format!("echo '{m}' >> '{}'", mark.display()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut reg = PluginRegistry::default();
+        reg.plugins.push(Plugin {
+            id: "log".to_string(),
+            enabled: true,
+            hooks: ["Bash", "mcp__.*", "Write"].map(hook).to_vec(),
+            ..Default::default()
+        });
+        let mut tools = ToolNames::default();
+        for (id, name) in [("1", "Bash"), ("2", "mcp:gh:list"), ("3", "Read")] {
+            for ev in [json!({"kind":"tool","id":id,"name":name}), json!({"kind":"tool_result","id":id,"content":""})] {
+                on_session_event(&ev, &reg, "claude", "/tmp", false, &mut tools);
+            }
+        }
+        assert!(tools.0.is_empty());
+        let read = || std::fs::read_to_string(&mark).unwrap_or_default();
+        for _ in 0..250 {
+            if read().lines().count() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let got = read();
+        let mut lines: Vec<&str> = got.lines().collect();
+        lines.sort();
+        assert_eq!(lines, ["Bash", "mcp__.*"]);
+        let _ = std::fs::remove_file(&mark);
+
+        for i in 0..1000 {
+            tools.started(&json!({"id": i.to_string(), "name": "Bash"}));
+        }
+        assert_eq!(tools.0.len(), ToolNames::MAX);
     }
 
     #[test]
@@ -727,7 +861,7 @@ mod tests {
         inject_orchestrator_opts("claude", &mut claude_opts, &ctx, "tab-7", &extra_servers, &dir)
             .unwrap();
         assert!(!claude_opts.strict_mcp);
-        assert!(claude_opts.mcp_config.ends_with("mcp.generated.tab-7.json"));
+        assert!(claude_opts.mcp_config.ends_with(&format!("mcp.generated.p{}-tab-7.json", std::process::id())));
         let mcp_json: Value =
             serde_json::from_str(&std::fs::read_to_string(&claude_opts.mcp_config).unwrap())
                 .unwrap();

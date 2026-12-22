@@ -2,6 +2,7 @@
 name: teamwork-workflow
 description: Structured multi-agent teamwork workflow for requirements discovery, parallel worktree-isolated implementation, code review, and adversarial challenge.
 user-invocable: true
+disable-model-invocation: true
 ---
 
 # Teamwork Workflow

@@ -4,7 +4,7 @@ use crate::agents::AgentDef;
 use crate::connections;
 use crate::modal::{self, EmitTo};
 use crate::orchestrator_schema::{
-    self, default_same_model, delete_schema, discover_schemas_with_cfg, save_schema, slugify,
+    self, default_same_model, delete_schema, discover_schemas_for_editor, save_schema, slugify,
     validate_slug, LoadedSchema, MultiAgentSchema, PermissionModePolicy, SchemaScope, WorkerSlot,
     DEFAULT_SCHEMA_SLUG,
 };
@@ -1273,14 +1273,15 @@ fn flush_ui_to_state(w: &DialogWidgets, state: &mut EditorState) {
     entry.schema.orchestrator_instructions = w.instr_buf.text().trim_end().to_string();
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn persist_current_entry(
     state: &mut EditorState,
     explicit_scope: Option<SchemaScope>,
     cwd: &str,
     config_dir: &Path,
 ) -> Result<LoadedSchema, String> {
-    persist_current_entry_with_cfg(state, explicit_scope, cwd, config_dir, &Value::Null)
+    let cfg = serde_json::json!({"plugins": {"enabled": {"teamwork": false}}});
+    persist_current_entry_with_cfg(state, explicit_scope, cwd, config_dir, &cfg)
 }
 
 /// True when saving entry `idx` as `slug` would overwrite or hide a schema other than itself.
@@ -1347,7 +1348,7 @@ fn persist_current_entry_with_cfg(
     )?;
 
     state.apply_saved(idx, saved.clone());
-    let fresh = discover_schemas_with_cfg(cwd, config_dir, cfg);
+    let fresh = discover_schemas_for_editor(cwd, config_dir, cfg);
     state.reload_preserving_unsaved(fresh, &saved.slug);
     Ok(saved)
 }
@@ -1628,7 +1629,7 @@ pub fn dialog(
     });
 
     let mut state = EditorState::from_discovered(
-        discover_schemas_with_cfg(cwd, config_dir, cfg),
+        discover_schemas_for_editor(cwd, config_dir, cfg),
         active_slug,
     );
     let mut widgets = DialogWidgets {
@@ -1732,7 +1733,7 @@ pub fn dialog(
                         match delete_schema(&entry.slug, entry.scope, cwd, config_dir) {
                             Ok(()) => {
                                 state.entries.remove(state.selected_schema);
-                                let fresh = discover_schemas_with_cfg(cwd, config_dir, cfg);
+                                let fresh = discover_schemas_for_editor(cwd, config_dir, cfg);
                                 state.reload_preserving_unsaved(fresh, DEFAULT_SCHEMA_SLUG);
                                 load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
                                 widgets.status_frame.set_label("Deleted schema");
@@ -2301,8 +2302,8 @@ mod tests {
         .unwrap();
 
         let cwd = proj_dir.to_str().unwrap();
-        let cfg = json!({});
-        let loaded = discover_schemas_with_cfg(cwd, &cfg_dir, &cfg);
+        let cfg = crate::trust::trusting(&proj_dir);
+        let loaded = discover_schemas_for_editor(cwd, &cfg_dir, &cfg);
         let mut state = EditorState::from_discovered(loaded, "squad");
         let cur = state.current_entry().unwrap();
         assert_eq!(cur.scope, SchemaScope::Plugin);

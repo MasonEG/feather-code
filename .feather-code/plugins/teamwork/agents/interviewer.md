@@ -1,7 +1,7 @@
 ---
 name: interviewer
 description: Clarifies ambiguous user requirements using structured native interviews (ask_user_interview MCP tool or --orch-ctl interview CLI) after inspecting the codebase.
-tools: [Read, Grep, Glob, Bash]
+tools: [Read, Grep, Glob, Bash, mcp__feather-orchestrator__ask_user_interview]
 ---
 
 You are the **Interviewer** agent for the `teamwork` workflow.

@@ -28,29 +28,13 @@ pub struct AgentDef {
     pub path: PathBuf,
 }
 
-/// Backward-compatible scan for a session started in `cwd`, sorted by name;
-/// a project agent hides a user agent of the same name.
-pub fn scan(cwd: &str) -> Vec<Value> {
-    scan_standalone_defs(cwd)
-        .into_iter()
-        .map(|a| {
-            json!({
-                "name": a.name,
-                "description": clip(&a.description),
-                "model": a.model,
-                "source": a.source,
-                "path": a.path,
-            })
-        })
-        .collect()
-}
-
 /// Scan standalone user and project agent definitions.
 ///
 /// Precedence (later overrides earlier by `name`):
 /// 1. `~/.claude/agents` (`source: "user"`)
 /// 2. `~/.config/feather-code/agents` (`source: "user"`)
 /// 3. Ancestor directories from farthest to nearest (`cwd`), excluding `$HOME`:
+///    (callers leave these out by passing an empty `cwd` while the project is untrusted)
 ///    - `<dir>/.claude/agents` (`source: "project"`)
 ///    - `<dir>/.feather-code/agents` (`source: "project"`)
 pub fn scan_standalone_defs(cwd: &str) -> Vec<AgentDef> {
@@ -66,16 +50,7 @@ pub fn scan_standalone_defs(cwd: &str) -> Vec<AgentDef> {
     read_dir_agent_defs(&cfg_dir.join("agents"), "user", &mut found);
 
     // Nearest folder last, so it wins.
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut d = Some(Path::new(cwd));
-    while let Some(p) = d {
-        if p == h || p.as_os_str().is_empty() {
-            break;
-        }
-        dirs.push(p.to_path_buf());
-        d = p.parent();
-    }
-    for p in dirs.iter().rev() {
+    for p in crate::trust::project_dirs(cwd).iter().rev() {
         read_dir_agent_defs(&p.join(".claude/agents"), "project", &mut found);
         read_dir_agent_defs(&p.join(".feather-code/agents"), "project", &mut found);
     }
@@ -84,8 +59,12 @@ pub fn scan_standalone_defs(cwd: &str) -> Vec<AgentDef> {
 
 /// Parse a single Markdown agent file with optional YAML frontmatter.
 pub fn parse_agent_file(path: &Path, source: &str, plugin_id: Option<&str>) -> Option<AgentDef> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let (fm, body) = parse_frontmatter(&text);
+    parse_agent_text(&std::fs::read_to_string(path).ok()?, path, source, plugin_id)
+}
+
+/// Same, for text already read.
+pub fn parse_agent_text(text: &str, path: &Path, source: &str, plugin_id: Option<&str>) -> Option<AgentDef> {
+    let (fm, body) = parse_frontmatter(text);
     if fm.is_empty() && body.trim().is_empty() {
         return None;
     }
@@ -309,21 +288,31 @@ pub fn parse_frontmatter(text: &str) -> (BTreeMap<String, String>, String) {
     (out, body)
 }
 
+/// Linux refuses a single argument of 128 KiB or more; the whole map goes to `claude` as one.
+const MAX_AGENTS_ARG: usize = 120 << 10;
+
 /// Serialize custom/plugin agents into Claude Code's `--agents <json>` map shape:
 /// `{ "<qualified_name>": { "description": ..., "prompt": ..., "tools"?: [...], "model"?: ... } }`
 ///
-/// Returns `None` if `agents` is empty.
+/// Returns `None` if `agents` is empty. Leaves out agents that do not fit, see [`claude_agents_arg`].
+#[cfg(test)]
 pub fn to_claude_agents_json(agents: &[AgentDef]) -> Option<String> {
-    if agents.is_empty() {
-        return None;
-    }
+    claude_agents_arg(agents, "").0
+}
+
+/// The `--agents` argument and the names of the agents that did not fit into it. The agent called `selected` goes
+/// first, since the session cannot start without it.
+pub fn claude_agents_arg(agents: &[AgentDef], selected: &str) -> (Option<String>, Vec<String>) {
     let mut map = Map::new();
-    for a in agents {
-        let key = if a.qualified_name.is_empty() {
-            a.name.clone()
-        } else {
-            a.qualified_name.clone()
-        };
+    let mut size = 2;
+    let mut left_out = Vec::new();
+    let key_of = |a: &AgentDef| {
+        if a.qualified_name.is_empty() { a.name.clone() } else { a.qualified_name.clone() }
+    };
+    let mut order: Vec<&AgentDef> = agents.iter().collect();
+    order.sort_by_key(|a| key_of(a) != selected);
+    for a in order {
+        let key = key_of(a);
         if key.is_empty() {
             continue;
         }
@@ -336,12 +325,16 @@ pub fn to_claude_agents_json(agents: &[AgentDef]) -> Option<String> {
         if !a.model.is_empty() {
             entry.insert("model".into(), json!(a.model));
         }
-        map.insert(key, Value::Object(entry));
+        let entry = Value::Object(entry);
+        let len = json!(key).to_string().len() + entry.to_string().len() + 2;
+        if size + len > MAX_AGENTS_ARG {
+            left_out.push(key);
+            continue;
+        }
+        size += len;
+        map.insert(key, entry);
     }
-    if map.is_empty() {
-        return None;
-    }
-    serde_json::to_string(&Value::Object(map)).ok()
+    ((!map.is_empty()).then(|| Value::Object(map).to_string()), left_out)
 }
 
 /// Parse an inline YAML list (`[a, b]`) or comma-separated string (`a, b`) into items.
@@ -460,21 +453,15 @@ fn read_dir_agent_defs(dir: &Path, source: &str, out: &mut BTreeMap<String, Agen
         }
     }
     files.sort();
+    // A project's own agents may not be links to files elsewhere.
+    let project = dir.parent().and_then(Path::parent);
     for p in files {
+        if source == "project" && !project.is_some_and(|root| crate::trust::is_inside(root, &p)) {
+            continue;
+        }
         if let Some(def) = parse_agent_file(&p, source, None) {
             out.insert(def.name.clone(), def);
         }
-    }
-}
-
-fn clip(s: &str) -> String {
-    let s = s.replace("\\n", " ").replace('\n', " ");
-    if s.chars().count() > 200 {
-        let mut t: String = s.chars().take(199).collect();
-        t.push('…');
-        t
-    } else {
-        s
     }
 }
 
@@ -533,6 +520,22 @@ Focus on correctness first.
             body,
             "You are a meticulous code reviewer.\n\nFocus on correctness first.\n"
         );
+    }
+
+    #[test]
+    fn agents_argument_stays_under_the_kernel_limit() {
+        let agent = |n: &str, len: usize| AgentDef {
+            name: n.into(),
+            system_prompt: "\"\n".repeat(len / 4),
+            ..Default::default()
+        };
+        let all = [agent("a", 70_000), agent("b", 70_000), agent("c", 1000), agent("z", 60_000)];
+        let (json, left) = claude_agents_arg(&all, "z");
+        let json = json.unwrap();
+        assert!(json.len() < 128 << 10, "{}", json.len());
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("z").is_some() && v.get("c").is_some());
+        assert_eq!(left, ["a", "b"]);
     }
 
     #[test]

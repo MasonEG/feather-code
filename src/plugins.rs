@@ -2,10 +2,12 @@
 //! skill catalog generation, configuration helpers, and backend plugin importing.
 
 use crate::agents::{
-    parse_agent_file, parse_bool, parse_frontmatter, parse_list, scan_standalone_defs, AgentDef,
+    parse_agent_text, parse_bool, parse_frontmatter, parse_list, scan_standalone_defs, AgentDef,
 };
 use crate::backends::home;
-use crate::orchestrator_schema::{validate_slug, MultiAgentSchema};
+use crate::orchestrator_schema::{cap_modes, check_loaded, validate_slug, MultiAgentSchema};
+use crate::trust::{is_inside, read_inside};
+pub use crate::trust::is_project_trusted;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +22,8 @@ pub enum PluginScope {
     #[default]
     User,
     Custom,
+    /// Compiled into the app.
+    Builtin,
 }
 
 impl PluginScope {
@@ -28,6 +32,7 @@ impl PluginScope {
             PluginScope::Project => "project",
             PluginScope::User => "user",
             PluginScope::Custom => "custom",
+            PluginScope::Builtin => "built-in",
         }
     }
 }
@@ -189,6 +194,9 @@ pub struct Plugin {
     pub root: PathBuf,
     pub scope: PluginScope,
     pub enabled: bool,
+    /// Project content the user has not accepted: listed, never used.
+    #[serde(default)]
+    pub untrusted: bool,
     pub skills: Vec<SkillDef>,
     pub commands: Vec<CommandDef>,
     pub agents: Vec<AgentDef>,
@@ -218,6 +226,8 @@ pub struct ExpandedPrompt {
 #[derive(Clone, Debug, Default)]
 pub struct PluginRegistry {
     pub plugins: Vec<Plugin>,
+    /// Whether project content as a whole (see `trust.rs`) may be used.
+    pub project_trusted: bool,
 }
 
 /// A plugin/skill/extension discovered in another backend's directory that can be imported.
@@ -235,6 +245,10 @@ pub struct ImportCandidate {
 
 /// User-level plugins directory (`$XDG_CONFIG_HOME/feather-code/plugins` or `~/.config/feather-code/plugins`).
 pub fn user_plugins_dir() -> PathBuf {
+    if cfg!(test) {
+        // Tests must neither depend on nor run the developer's own plugins.
+        return std::env::temp_dir().join(format!("feather-no-user-plugins-{}", std::process::id()));
+    }
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -246,8 +260,7 @@ pub fn user_plugins_dir() -> PathBuf {
 /// Load a single native plugin from `root` (expecting `.feather-code/plugin.json`).
 pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plugin, String> {
     let manifest_path = root.join(".feather-code").join("plugin.json");
-    let raw = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+    let raw = read_inside(root, &manifest_path)?;
     let manifest: PluginManifest = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid {}: {e}", manifest_path.display()))?;
 
@@ -272,6 +285,7 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
         root: canon_root.clone(),
         scope,
         enabled,
+        untrusted: false,
         skills: Vec::new(),
         commands: Vec::new(),
         agents: Vec::new(),
@@ -295,7 +309,7 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     }
     let mut seen_skills = BTreeSet::new();
     for sp in skill_roots {
-        load_skills_from(&sp, &id, &canon_root, &mut seen_skills, &mut plugin.skills);
+        load_skills_from(&sp, &id, &canon_root, &mut seen_skills, &mut plugin.skills, &mut plugin.warnings);
     }
 
     // 2. Commands
@@ -312,7 +326,7 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     }
     let mut seen_cmds = BTreeSet::new();
     for cp in cmd_roots {
-        load_commands_from(&cp, &id, &canon_root, &mut seen_cmds, &mut plugin.commands);
+        load_commands_from(&cp, &id, &canon_root, &mut seen_cmds, &mut plugin.commands, &mut plugin.warnings);
     }
 
     // 3. Agents
@@ -329,7 +343,7 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     }
     let mut seen_agents = BTreeSet::new();
     for ap in agent_roots {
-        load_agents_from(&ap, &id, &canon_root, &mut seen_agents, &mut plugin.agents);
+        load_agents_from(&ap, &id, &canon_root, &mut seen_agents, &mut plugin.agents, &mut plugin.warnings);
     }
 
     // 4. Hooks
@@ -431,22 +445,57 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
         );
     }
 
+    for h in &plugin.hooks {
+        for c in &h.hooks {
+            if !crate::hooks::is_supported(&h.event, &c.kind) {
+                plugin.warnings.push(format!("{} {} hook is not supported here and never runs", h.event, c.kind));
+            }
+        }
+        if let Some(why) = crate::hooks::matcher_problem(&h.matcher) {
+            plugin.warnings.push(format!("{} hook matcher '{}': {why}", h.event, h.matcher));
+        }
+    }
+    if matches!(scope, PluginScope::User | PluginScope::Custom) {
+        // An installed plugin's agents may restrict themselves, but not outdo the session that starts them.
+        for a in &mut plugin.agents {
+            a.permission_mode = crate::orchestrator_schema::capped(&a.permission_mode);
+        }
+        plugin.schemas.iter_mut().for_each(|s| cap_modes(&mut s.schema));
+    }
     Ok(plugin)
 }
 
+/// The plugins one project folder brings along, whether or not they are trusted.
+pub fn project_plugins_in(dir: &Path) -> Vec<Plugin> {
+    let mut found = BTreeMap::new();
+    let container = dir.join(".feather-code").join("plugins");
+    if is_inside(dir, &container) {
+        scan_plugins_container(&container, PluginScope::Project, &Value::Null, &mut found);
+    }
+    if dir.join(".feather-code").join("plugin.json").is_file() {
+        load_into_map(dir, PluginScope::Project, &Value::Null, &mut found);
+    }
+    // A link to a folder outside the project is not project content.
+    found.into_values().filter(|p| is_inside(dir, &p.root)).collect()
+}
+
 impl PluginRegistry {
-    /// Discover plugins across user, custom (`cfg["plugins"]["dirs"]`), and project scopes.
-    /// Precedence (later overrides earlier by `plugin.id`):
-    /// 1. `user_plugins_dir()` (`PluginScope::User`)
-    /// 2. `cfg["plugins"]["dirs"]` (`PluginScope::Custom`)
-    /// 3. `<dir>/.feather-code/plugins` walking from `cwd` up to (excluding) `$HOME` (`PluginScope::Project`, nearest wins)
+    /// Discover plugins. Later entries win over earlier ones with the same id, except that a project's plugin never
+    /// replaces one the user installed:
+    /// 1. compiled in (`PluginScope::Builtin`)
+    /// 2. `user_plugins_dir()` (`PluginScope::User`)
+    /// 3. `cfg["plugins"]["dirs"]` (`PluginScope::Custom`)
+    /// 4. `.feather-code/plugins` in `cwd` and its parents up to the repository root (`PluginScope::Project`, nearest
+    ///    wins). Marked `untrusted` and left out of everything active until the user accepts them.
     pub fn discover(cwd: &str, cfg: &Value) -> Self {
         let mut by_id: BTreeMap<String, Plugin> = BTreeMap::new();
+        for mut p in builtin_plugins() {
+            p.enabled = is_plugin_enabled(cfg, &p.id);
+            by_id.insert(p.id.clone(), p);
+        }
 
-        // 1. User plugins
         scan_plugins_container(&user_plugins_dir(), PluginScope::User, cfg, &mut by_id);
 
-        // 2. Custom plugin dirs from config
         if let Some(dirs) = cfg
             .get("plugins")
             .and_then(|p| p.get("dirs"))
@@ -464,37 +513,38 @@ impl PluginRegistry {
             }
         }
 
-        // 3. Project plugins walking up from cwd to (excluding) $HOME (nearest wins)
-        let h = home();
-        let mut ancestors: Vec<PathBuf> = Vec::new();
-        let mut cur = Some(Path::new(cwd));
-        while let Some(p) = cur {
-            if p == h || p.as_os_str().is_empty() {
-                break;
+        let project_trusted = is_project_trusted(cfg, cwd);
+        let mut project: BTreeMap<String, Plugin> = BTreeMap::new();
+        for dir in crate::trust::project_dirs(cwd) {
+            for p in project_plugins_in(&dir) {
+                project.entry(p.id.clone()).or_insert(p);
             }
-            ancestors.push(p.to_path_buf());
-            cur = p.parent();
         }
-        for p in ancestors.iter().rev() {
-            scan_plugins_container(
-                &p.join(".feather-code").join("plugins"),
-                PluginScope::Project,
-                cfg,
-                &mut by_id,
-            );
-            if p.join(".feather-code").join("plugin.json").is_file() {
-                load_into_map(p, PluginScope::Project, cfg, &mut by_id);
+        let mut waiting = Vec::new();
+        for (id, mut p) in project {
+            p.untrusted = !project_trusted;
+            p.enabled = is_plugin_enabled(cfg, &id);
+            match by_id.get_mut(&id) {
+                Some(own) if own.scope != PluginScope::Builtin => own.warnings.push(format!(
+                    "This project has its own '{id}' plugin at {}; yours is used instead",
+                    p.root.display()
+                )),
+                // The built-in one stays in use while the project's is untrusted.
+                Some(_) if p.untrusted => waiting.push(p),
+                _ => {
+                    by_id.insert(id, p);
+                }
             }
         }
 
-        Self {
-            plugins: by_id.into_values().collect(),
-        }
+        let mut plugins: Vec<Plugin> = by_id.into_values().collect();
+        plugins.extend(waiting);
+        Self { plugins, project_trusted }
     }
 
-    /// All enabled plugins.
+    /// All enabled plugins that may be used here.
     pub fn enabled_plugins(&self) -> Vec<&Plugin> {
-        self.plugins.iter().filter(|p| p.enabled).collect()
+        self.plugins.iter().filter(|p| p.enabled && !p.untrusted).collect()
     }
 
     /// All commands from enabled plugins.
@@ -550,7 +600,7 @@ impl PluginRegistry {
             by_key.insert(key, a.clone());
         }
         // `scan_standalone_defs` already resolves project > user precedence.
-        for a in scan_standalone_defs(cwd) {
+        for a in scan_standalone_defs(if self.project_trusted { cwd } else { "" }) {
             let key = if a.qualified_name.is_empty() {
                 a.name.clone()
             } else {
@@ -656,13 +706,6 @@ impl PluginRegistry {
             .collect()
     }
 
-    /// Whether any enabled project-scoped plugin defines hooks.
-    pub fn has_enabled_project_hooks(&self) -> bool {
-        self.enabled_plugins()
-            .into_iter()
-            .any(|p| p.scope == PluginScope::Project && !p.hooks.is_empty())
-    }
-
     /// Expand a leading `/token [args...]` prompt if it matches an enabled command or skill.
     pub fn expand_slash_prompt(&self, raw: &str) -> Option<ExpandedPrompt> {
         let trimmed = raw.trim_start();
@@ -697,8 +740,8 @@ impl PluginRegistry {
         };
 
         let plugin_root = self
-            .plugins
-            .iter()
+            .enabled_plugins()
+            .into_iter()
             .find(|p| p.id == plugin_id)
             .map(|p| p.root.as_path());
 
@@ -837,68 +880,37 @@ pub fn add_plugin_dir(cfg: &mut Value, path: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-/// Remove a custom plugin directory from `cfg["plugins"]["dirs"]`.
-pub fn remove_plugin_dir(cfg: &mut Value, path: &str) {
-    let trimmed = path.trim();
-    let expanded = expand_tilde(trimmed);
-    let canon = expanded.canonicalize().ok();
-    if let Some(arr) = cfg
+/// Remove a custom plugin directory from `cfg["plugins"]["dirs"]`. Returns whether it was listed.
+pub fn remove_plugin_dir(cfg: &mut Value, path: &str) -> bool {
+    let canon = |p: &str| {
+        let p = expand_tilde(p.trim());
+        p.canonicalize().unwrap_or(p)
+    };
+    let gone = canon(path);
+    let Some(arr) = cfg
         .get_mut("plugins")
-        .and_then(Value::as_object_mut)
         .and_then(|p| p.get_mut("dirs"))
         .and_then(Value::as_array_mut)
-    {
-        arr.retain(|v| {
-            let Some(s) = v.as_str() else {
-                return true;
-            };
-            if s == trimmed || s == expanded.to_string_lossy() {
-                return false;
-            }
-            if let Some(ref c) = canon {
-                if let Ok(sc) = expand_tilde(s).canonicalize() {
-                    if &sc == c {
-                        return false;
-                    }
-                }
-            }
-            true
-        });
-    }
+    else {
+        return false;
+    };
+    let before = arr.len();
+    arr.retain(|v| v.as_str().is_none_or(|s| canon(s) != gone));
+    arr.len() != before
 }
 
-/// Whether project directory `cwd` is trusted to run project-scoped plugin hooks.
-pub fn is_project_trusted(cfg: &Value, cwd: &str) -> bool {
-    let norm = normalize_cwd(cwd);
-    cfg.get("plugins")
-        .and_then(|p| p.get("trusted_projects"))
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .any(|s| s == cwd || normalize_cwd(s) == norm)
+/// The registered folder that a custom plugin was found in: the plugin's own, or one holding several plugins.
+pub fn registered_dir_of(cfg: &Value, root: &Path) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    let dirs = cfg.get("plugins")?.get("dirs")?.as_array()?;
+    dirs.iter()
+        .filter_map(Value::as_str)
+        .find(|d| {
+            expand_tilde(d)
+                .canonicalize()
+                .is_ok_and(|c| c == root || root.parent() == Some(c.as_path()))
         })
-}
-
-/// Mark project directory `cwd` as trusted in `cfg`.
-pub fn trust_project(cfg: &mut Value, cwd: &str) {
-    let norm = normalize_cwd(cwd);
-    let plugins = ensure_plugins_object(cfg);
-    let list = plugins
-        .entry("trusted_projects")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if !list.is_array() {
-        *list = Value::Array(Vec::new());
-    }
-    if let Some(arr) = list.as_array_mut() {
-        if !arr
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|s| s == norm || normalize_cwd(s) == norm)
-        {
-            arr.push(Value::String(norm));
-        }
-    }
+        .map(String::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,21 +1078,65 @@ pub fn scan_importable(backend_filter: Option<&str>) -> Vec<ImportCandidate> {
     out
 }
 
-/// Import an `ImportCandidate` into `user_plugins_dir()`.
-pub fn import_candidate(cand: &ImportCandidate) -> Result<PathBuf, String> {
-    import_candidate_into(cand, &user_plugins_dir())
+/// A plugin that is ready to install but still outside the scanned folders, so nothing of it runs yet.
+/// Dropping it discards the files.
+pub struct StagedPlugin {
+    dir: TempDirGuard,
+    target: PathBuf,
+    pub plugin: Plugin,
+    pub notes: Vec<String>,
 }
 
-/// Import an `ImportCandidate` into an explicit destination plugins directory.
-pub fn import_candidate_into(
-    cand: &ImportCandidate,
-    dest_plugins_dir: &Path,
-) -> Result<PathBuf, String> {
+impl StagedPlugin {
+    fn new(dir: TempDirGuard, target: PathBuf, notes: Vec<String>) -> Result<Self, String> {
+        let plugin = load_plugin(&dir.path, PluginScope::User, true)?;
+        Ok(Self { dir, target, plugin, notes })
+    }
+
+    /// What the plugin would run, for the user to confirm.
+    pub fn review_text(&self) -> String {
+        let staged = self.plugin.root.to_string_lossy().into_owned();
+        let mut text = crate::trust::describe_plugin(&self.plugin).replace(&staged, &self.target.to_string_lossy());
+        for n in &self.notes {
+            text.push_str(&format!("Note: {}\n", crate::trust::visible(n)));
+        }
+        text
+    }
+
+    /// Moves the plugin into place.
+    pub fn install(self) -> Result<PathBuf, String> {
+        refuse_existing(&self.target)?;
+        if let Some(parent) = self.target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        std::fs::rename(&self.dir.path, &self.target)
+            .map_err(|e| format!("failed to install plugin to {}: {e}", self.target.display()))?;
+        Ok(self.target.clone())
+    }
+}
+
+fn refuse_existing(target: &Path) -> Result<(), String> {
+    if target.symlink_metadata().is_ok() {
+        return Err(format!(
+            "Plugin '{}' is already installed at {}. Remove it first.",
+            target.file_name().unwrap_or_default().to_string_lossy(),
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Copy an `ImportCandidate` to a staging folder next to `dest_plugins_dir`.
+pub fn stage_candidate(cand: &ImportCandidate, dest_plugins_dir: &Path) -> Result<StagedPlugin, String> {
     let id = sanitize_id(&cand.name);
     if id.is_empty() {
         return Err("candidate has empty name".to_string());
     }
-    let target = dest_plugins_dir.join(&id);
+    let dest = dest_plugins_dir.join(&id);
+    refuse_existing(&dest)?;
+    let guard = TempDirGuard::beside(dest_plugins_dir)?;
+    let target = guard.path.clone();
+    let mut links = 0;
     let meta_dir = target.join(".feather-code");
     std::fs::create_dir_all(&meta_dir)
         .map_err(|e| format!("failed to create {}: {e}", meta_dir.display()))?;
@@ -1095,17 +1151,19 @@ pub fn import_candidate_into(
     if cand.kind == "skill" {
         // Single-skill import: copy into skills/<id>/
         let dest_skill = target.join("skills").join(&id);
-        copy_dir_recursive(&cand.source_path, &dest_skill)?;
+        copy_dir_recursive(&cand.source_path, &dest_skill, &mut links)?;
     } else {
         // Copy standard component directories & .mcp.json if present
         for sub in ["skills", "commands", "agents", "hooks", "schemas"] {
             let src = cand.source_path.join(sub);
-            if src.is_dir() {
-                copy_dir_recursive(&src, &target.join(sub))?;
+            if src.is_symlink() {
+                links += 1;
+            } else if src.is_dir() {
+                copy_dir_recursive(&src, &target.join(sub), &mut links)?;
             }
         }
         let src_mcp = cand.source_path.join(".mcp.json");
-        if src_mcp.is_file() {
+        if src_mcp.is_file() && !src_mcp.is_symlink() {
             std::fs::copy(&src_mcp, target.join(".mcp.json"))
                 .map_err(|e| format!("failed to copy .mcp.json: {e}"))?;
         } else if let Ok(raw) = std::fs::read_to_string(cand.source_path.join("gemini-extension.json"))
@@ -1122,7 +1180,11 @@ pub fn import_candidate_into(
         }
     }
 
-    Ok(target)
+    let notes = match links {
+        0 => Vec::new(),
+        n => vec![format!("{n} symbolic links were not copied")],
+    };
+    StagedPlugin::new(guard, dest, notes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,14 +1193,67 @@ pub fn import_candidate_into(
 
 static GIT_INSTALL_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDirGuard(Option<PathBuf>);
+/// A private staging folder, deleted when dropped.
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    /// In `<plugins dir>-staging`: on the same file system, so a rename works, but never scanned for plugins.
+    fn beside(plugins_dir: &Path) -> Result<Self, String> {
+        let mut base = plugins_dir.as_os_str().to_owned();
+        base.push("-staging");
+        let base = PathBuf::from(base);
+        std::fs::create_dir_all(&base).map_err(|e| format!("failed to create {}: {e}", base.display()))?;
+        let seq = GIT_INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!("{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+        Ok(Self { path })
+    }
+}
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&self.path);
+        if let Some(base) = self.path.parent() {
+            let _ = std::fs::remove_dir(base); // only when empty
         }
     }
+}
+
+/// Refuses a downloaded tree with a symlink that is absolute or leads outside it. Has to run before anything in the
+/// tree is read or written.
+fn reject_escaping_links(root: &Path) -> Result<(), String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+            let e = e.map_err(|e| e.to_string())?;
+            let (path, kind) = (e.path(), e.file_type().map_err(|e| e.to_string())?);
+            if kind.is_dir() {
+                if e.file_name() != ".git" {
+                    dirs.push(path);
+                }
+            } else if kind.is_symlink() {
+                let to = std::fs::read_link(&path).map_err(|e| e.to_string())?;
+                let inside = !to.is_absolute()
+                    && match path.canonicalize() {
+                        Ok(real) => real.starts_with(&root),
+                        Err(_) => normalize_lexical(&dir.join(&to)).starts_with(&root),
+                    };
+                if !inside {
+                    let name = path.strip_prefix(&root).unwrap_or(&path);
+                    return Err(format!(
+                        "Not installed: {} links to {}, outside the plugin.",
+                        name.display(),
+                        to.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate a Git repository URL or local git repository directory for safe `git clone`.
@@ -1259,20 +1374,13 @@ fn synthesize_manifest_from_external(
     Value::Object(map)
 }
 
-/// Clone a plugin repository from `url` into `dest_plugins_dir/<id>`.
+/// Clone a plugin repository to a staging folder next to `dest_plugins_dir`.
 /// Supports native `.feather-code/plugin.json` as well as importing `.claude-plugin/plugin.json`
-/// and `gemini-extension.json`. Cleans up temporary staging files on failure.
-pub fn install_plugin_from_git(url: &str, dest_plugins_dir: &Path) -> Result<PathBuf, String> {
+/// and `gemini-extension.json`.
+pub fn stage_plugin_from_git(url: &str, dest_plugins_dir: &Path) -> Result<StagedPlugin, String> {
     let clean_url = validate_git_url(url)?;
-    std::fs::create_dir_all(dest_plugins_dir)
-        .map_err(|e| format!("failed to create {}: {e}", dest_plugins_dir.display()))?;
-
-    let seq = GIT_INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = dest_plugins_dir.join(format!(".tmp-git-install-{}-{seq}", std::process::id()));
-    if tmp_dir.exists() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-    let mut guard = TempDirGuard(Some(tmp_dir.clone()));
+    let guard = TempDirGuard::beside(dest_plugins_dir)?;
+    let tmp_dir = guard.path.clone();
 
     let out = std::process::Command::new("git")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1287,6 +1395,7 @@ pub fn install_plugin_from_git(url: &str, dest_plugins_dir: &Path) -> Result<Pat
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         return Err(format!("git clone failed: {detail}"));
     }
+    reject_escaping_links(&tmp_dir)?;
 
     let native_manifest = tmp_dir.join(".feather-code").join("plugin.json");
     let claude_manifest = tmp_dir.join(".claude-plugin").join("plugin.json");
@@ -1372,22 +1481,9 @@ pub fn install_plugin_from_git(url: &str, dest_plugins_dir: &Path) -> Result<Pat
         return Err("Plugin repository produced an invalid plugin ID".to_string());
     }
 
-    // Validate loadability before moving into place
-    load_plugin(&tmp_dir, PluginScope::User, true)?;
-
     let target = dest_plugins_dir.join(&id);
-    if target.exists() {
-        return Err(format!(
-            "Plugin '{}' is already installed at {}",
-            id,
-            target.display()
-        ));
-    }
-
-    std::fs::rename(&tmp_dir, &target)
-        .map_err(|e| format!("failed to install plugin to {}: {e}", target.display()))?;
-    guard.0 = None;
-    Ok(target)
+    refuse_existing(&target)?;
+    StagedPlugin::new(guard, target, Vec::new())
 }
 
 fn git_head_short(repo: &Path) -> Option<String> {
@@ -1405,46 +1501,92 @@ fn git_head_short(repo: &Path) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-/// Fast-forward update a git-installed plugin inside `allowed_base`.
-pub fn update_git_plugin(plugin_root: &Path, allowed_base: &Path) -> Result<String, String> {
+/// A fetched but not yet applied plugin update.
+#[derive(Clone, Debug)]
+pub struct PluginUpdate {
+    root: PathBuf,
+    commit: String,
+    /// What the new version would run, for the user to confirm.
+    pub review: String,
+}
+
+fn plugin_git(repo: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new("git");
+    c.env("GIT_TERMINAL_PROMPT", "0").arg("-C").arg(repo).stdin(std::process::Stdio::null());
+    c
+}
+
+fn git_ok(what: &str, cmd: &mut std::process::Command) -> Result<String, String> {
+    let out = cmd.output().map_err(|e| format!("failed to run git: {e}"))?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    if out.status.success() {
+        return Ok(text(&out.stdout));
+    }
+    let detail = if out.stderr.is_empty() { text(&out.stdout) } else { text(&out.stderr) };
+    Err(format!("git {what} failed: {detail}"))
+}
+
+/// Fetch the newest version of a git-installed plugin inside `allowed_base` and check it, without changing the
+/// installed one. `None` means it is up to date.
+pub fn fetch_plugin_update(plugin_root: &Path, allowed_base: &Path) -> Result<Option<PluginUpdate>, String> {
     let canon_base = allowed_base
         .canonicalize()
         .map_err(|e| format!("invalid plugins directory {}: {e}", allowed_base.display()))?;
-    let canon_root = plugin_root
+    let root = plugin_root
         .canonicalize()
         .map_err(|e| format!("invalid plugin path {}: {e}", plugin_root.display()))?;
-    if !canon_root.starts_with(&canon_base) || canon_root == canon_base {
+    if !root.starts_with(&canon_base) || root == canon_base {
         return Err(format!(
             "Refusing to update plugin outside {}",
             canon_base.display()
         ));
     }
-    if !canon_root.join(".git").exists() {
+    if !root.join(".git").exists() {
         return Err("Plugin is not a git repository".to_string());
     }
 
-    let old_oid = git_head_short(&canon_root);
-    let out = std::process::Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(&canon_root)
-        .args(["pull", "--ff-only"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to run git pull: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(format!("git pull failed: {detail}"));
+    git_ok("fetch", plugin_git(&root).args(["fetch", "--no-recurse-submodules"]))?;
+    let commit = git_ok("rev-parse", plugin_git(&root).args(["rev-parse", "@{u}"]))?;
+    if commit == git_ok("rev-parse", plugin_git(&root).args(["rev-parse", "HEAD"]))? {
+        return Ok(None);
     }
 
-    let new_oid = git_head_short(&canon_root);
-    match (old_oid, new_oid) {
-        (Some(o), Some(n)) if o == n => Ok("Already up to date".to_string()),
-        (Some(o), Some(n)) => Ok(format!("Updated ({o} -> {n})")),
-        _ => Ok("Updated".to_string()),
+    // Write the new version to a staging folder through a throwaway index.
+    let guard = TempDirGuard::beside(&canon_base)?;
+    let index = guard.path.join("index");
+    let tree = guard.path.join("tree");
+    std::fs::create_dir(&tree).map_err(|e| e.to_string())?;
+    let mut prefix = tree.as_os_str().to_owned();
+    prefix.push("/");
+    git_ok("read-tree", plugin_git(&root).env("GIT_INDEX_FILE", &index).args(["read-tree", &commit]))?;
+    let mut opt = std::ffi::OsString::from("--prefix=");
+    opt.push(prefix);
+    git_ok("checkout-index", plugin_git(&root).env("GIT_INDEX_FILE", &index).args(["checkout-index", "-a"]).arg(opt))?;
+    reject_escaping_links(&tree)?;
+    // Files this app generated for a Claude or Gemini plugin are not part of its repository.
+    for own in [".feather-code/plugin.json", ".mcp.json"] {
+        let (from, to) = (root.join(own), tree.join(own));
+        if from.is_file() && to.symlink_metadata().is_err() {
+            if let Some(d) = to.parent() {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        }
     }
+    let new = load_plugin(&tree, PluginScope::User, true)?;
+    let old = load_plugin(&root, PluginScope::User, true)?;
+    if new.id != old.id {
+        return Err(format!("The update renames the plugin to '{}'. Remove it and install it again.", new.id));
+    }
+    let review = crate::trust::describe_plugin(&new).replace(&*new.root.to_string_lossy(), &root.to_string_lossy());
+    Ok(Some(PluginUpdate { root, commit, review }))
+}
+
+/// Switch the installed plugin to a version that [`fetch_plugin_update`] fetched.
+pub fn apply_plugin_update(up: &PluginUpdate) -> Result<String, String> {
+    let old = git_head_short(&up.root).unwrap_or_default();
+    git_ok("merge", plugin_git(&up.root).args(["merge", "--ff-only", &up.commit]))?;
+    Ok(format!("Updated ({old} -> {})", git_head_short(&up.root).unwrap_or_default()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1475,14 +1617,6 @@ fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
-fn normalize_cwd(cwd: &str) -> String {
-    let p = Path::new(cwd);
-    p.canonicalize()
-        .unwrap_or_else(|_| normalize_lexical(p))
-        .to_string_lossy()
-        .into_owned()
-}
-
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -1500,7 +1634,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 /// Resolve a manifest-relative path and ensure it stays inside `canon_root`.
-fn resolve_inside_root(canon_root: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_inside_root(canon_root: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel_trimmed = rel.trim();
     if rel_trimmed.is_empty() {
         return Err("empty path".to_string());
@@ -1525,7 +1659,7 @@ fn resolve_inside_root(canon_root: &Path, rel: &str) -> Result<PathBuf, String> 
     Ok(joined)
 }
 
-fn extract_path_list(val: Option<&Value>) -> Vec<String> {
+pub(crate) fn extract_path_list(val: Option<&Value>) -> Vec<String> {
     match val {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(arr)) => arr
@@ -1586,7 +1720,7 @@ fn scan_plugins_container(
     let mut dirs: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
         .collect();
     dirs.sort();
     for dir in dirs {
@@ -1615,10 +1749,11 @@ fn load_skills_from(
     plugin_root: &Path,
     seen: &mut BTreeSet<PathBuf>,
     out: &mut Vec<SkillDef>,
+    warnings: &mut Vec<String>,
 ) {
     if path.is_file() {
         if path.file_name().is_some_and(|n| n == "SKILL.md") && seen.insert(path.to_path_buf()) {
-            if let Some(s) = parse_skill_file(path, plugin_id, plugin_root) {
+            if let Some(s) = parse_skill_file(path, plugin_id, plugin_root, warnings) {
                 out.push(s);
             }
         }
@@ -1629,7 +1764,7 @@ fn load_skills_from(
     }
     let direct = path.join("SKILL.md");
     if direct.is_file() && seen.insert(direct.clone()) {
-        if let Some(s) = parse_skill_file(&direct, plugin_id, plugin_root) {
+        if let Some(s) = parse_skill_file(&direct, plugin_id, plugin_root, warnings) {
             out.push(s);
         }
     }
@@ -1645,16 +1780,24 @@ fn load_skills_from(
     for sub in subdirs {
         let skill_md = sub.join("SKILL.md");
         if skill_md.is_file() && seen.insert(skill_md.clone()) {
-            if let Some(s) = parse_skill_file(&skill_md, plugin_id, plugin_root) {
+            if let Some(s) = parse_skill_file(&skill_md, plugin_id, plugin_root, warnings) {
                 out.push(s);
             }
         }
     }
 }
 
-fn parse_skill_file(path: &Path, plugin_id: &str, plugin_root: &Path) -> Option<SkillDef> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let (fm, body) = parse_frontmatter(&raw);
+/// Reads a component file that has to lie inside the plugin, noting why it was skipped otherwise.
+fn read_component(root: &Path, path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    read_inside(root, path).map_err(|e| warnings.push(format!("skipped {e}"))).ok()
+}
+
+fn parse_skill_file(path: &Path, plugin_id: &str, plugin_root: &Path, warnings: &mut Vec<String>) -> Option<SkillDef> {
+    parse_skill_text(&read_component(plugin_root, path, warnings)?, path, plugin_id, plugin_root)
+}
+
+fn parse_skill_text(raw: &str, path: &Path, plugin_id: &str, plugin_root: &Path) -> Option<SkillDef> {
+    let (fm, body) = parse_frontmatter(raw);
     let dir = path.parent()?.to_path_buf();
     let fallback_name = dir
         .file_name()
@@ -1709,10 +1852,11 @@ fn load_commands_from(
     plugin_root: &Path,
     seen: &mut BTreeSet<PathBuf>,
     out: &mut Vec<CommandDef>,
+    warnings: &mut Vec<String>,
 ) {
     if path.is_file() {
         if path.extension().is_some_and(|e| e == "md") && seen.insert(path.to_path_buf()) {
-            if let Some(c) = parse_command_file(path, None, plugin_id, plugin_root) {
+            if let Some(c) = parse_command_file(path, None, plugin_id, plugin_root, warnings) {
                 out.push(c);
             }
         }
@@ -1739,7 +1883,7 @@ fn load_commands_from(
                 for f in sub_files {
                     if seen.insert(f.clone()) {
                         if let Some(c) =
-                            parse_command_file(&f, Some(&sub_name), plugin_id, plugin_root)
+                            parse_command_file(&f, Some(&sub_name), plugin_id, plugin_root, warnings)
                         {
                             out.push(c);
                         }
@@ -1750,7 +1894,7 @@ fn load_commands_from(
             && entry.extension().is_some_and(|e| e == "md")
             && seen.insert(entry.clone())
         {
-            if let Some(c) = parse_command_file(&entry, None, plugin_id, plugin_root) {
+            if let Some(c) = parse_command_file(&entry, None, plugin_id, plugin_root, warnings) {
                 out.push(c);
             }
         }
@@ -1762,9 +1906,19 @@ fn parse_command_file(
     subfolder: Option<&str>,
     plugin_id: &str,
     plugin_root: &Path,
+    warnings: &mut Vec<String>,
 ) -> Option<CommandDef> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let (fm, body) = parse_frontmatter(&raw);
+    parse_command_text(&read_component(plugin_root, path, warnings)?, path, subfolder, plugin_id, plugin_root)
+}
+
+fn parse_command_text(
+    raw: &str,
+    path: &Path,
+    subfolder: Option<&str>,
+    plugin_id: &str,
+    plugin_root: &Path,
+) -> Option<CommandDef> {
+    let (fm, body) = parse_frontmatter(raw);
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1819,11 +1973,13 @@ fn load_agents_from(
     plugin_root: &Path,
     seen: &mut BTreeSet<PathBuf>,
     out: &mut Vec<AgentDef>,
+    warnings: &mut Vec<String>,
 ) {
     let source = format!("plugin:{plugin_id}");
     if path.is_file() {
         if path.extension().is_some_and(|e| e == "md") && seen.insert(path.to_path_buf()) {
-            if let Some(mut a) = parse_agent_file(path, &source, Some(plugin_id)) {
+            let text = read_component(plugin_root, path, warnings);
+            if let Some(mut a) = text.and_then(|t| parse_agent_text(&t, path, &source, Some(plugin_id))) {
                 a.system_prompt = expand_plugin_vars(&a.system_prompt, plugin_root);
                 out.push(a);
             }
@@ -1851,7 +2007,8 @@ fn load_agents_from(
     files.sort();
     for f in files {
         if seen.insert(f.clone()) {
-            if let Some(mut a) = parse_agent_file(&f, &source, Some(plugin_id)) {
+            let text = read_component(plugin_root, &f, warnings);
+            if let Some(mut a) = text.and_then(|t| parse_agent_text(&t, &f, &source, Some(plugin_id))) {
                 a.system_prompt = expand_plugin_vars(&a.system_prompt, plugin_root);
                 out.push(a);
             }
@@ -1867,10 +2024,10 @@ fn load_hooks_file(
     out: &mut Vec<HookEntry>,
     warnings: &mut Vec<String>,
 ) {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match read_inside(plugin_root, path) {
         Ok(r) => r,
         Err(e) => {
-            warnings.push(format!("failed to read hooks {}: {e}", path.display()));
+            warnings.push(format!("failed to read hooks {e}"));
             return;
         }
     };
@@ -1911,11 +2068,11 @@ fn parse_hooks_value(
             let mut cmds = Vec::new();
             if let Some(harr) = entry.get("hooks").and_then(Value::as_array) {
                 for h in harr {
-                    if let Some(cmd) = parse_hook_command(h, plugin_root) {
+                    if let Some(cmd) = parse_hook_command(h) {
                         cmds.push(cmd);
                     }
                 }
-            } else if let Some(cmd) = parse_hook_command(entry, plugin_root) {
+            } else if let Some(cmd) = parse_hook_command(entry) {
                 cmds.push(cmd);
             }
             if !cmds.is_empty() {
@@ -1932,7 +2089,7 @@ fn parse_hooks_value(
     }
 }
 
-fn parse_hook_command(val: &Value, plugin_root: &Path) -> Option<HookCommand> {
+fn parse_hook_command(val: &Value) -> Option<HookCommand> {
     let command = val.get("command").and_then(Value::as_str)?;
     if command.trim().is_empty() {
         return None;
@@ -1951,7 +2108,8 @@ fn parse_hook_command(val: &Value, plugin_root: &Path) -> Option<HookCommand> {
         .unwrap_or(30);
     Some(HookCommand {
         kind,
-        command: expand_plugin_vars(command, plugin_root),
+        // ${CLAUDE_PLUGIN_ROOT} stays: the shell gets it as a variable, and a path pasted in would be parsed as code.
+        command: command.to_string(),
         timeout_secs,
     })
 }
@@ -1963,10 +2121,10 @@ fn load_mcp_file(
     out: &mut Vec<PluginMcpServer>,
     warnings: &mut Vec<String>,
 ) {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match read_inside(plugin_root, path) {
         Ok(r) => r,
         Err(e) => {
-            warnings.push(format!("failed to read MCP config {}: {e}", path.display()));
+            warnings.push(format!("failed to read MCP config {e}"));
             return;
         }
     };
@@ -2061,7 +2219,7 @@ fn load_schemas_from(
             warnings.push(format!("schema {} skipped: {e}", f.display()));
             continue;
         }
-        let raw = match std::fs::read_to_string(&canon) {
+        let raw = match read_inside(canon_root, &canon) {
             Ok(r) => r,
             Err(e) => {
                 warnings.push(format!("failed to read schema {}: {e}", f.display()));
@@ -2075,6 +2233,17 @@ fn load_schemas_from(
                 continue;
             }
         };
+        let schema = match check_loaded(schema, &slug) {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!("schema {} skipped: {e}", f.display()));
+                continue;
+            }
+        };
+        if slug == crate::orchestrator_schema::DEFAULT_SCHEMA_SLUG {
+            warnings.push(format!("schema {} skipped: the built-in schema's name is reserved", f.display()));
+            continue;
+        }
         if seen_slugs.insert(slug.clone()) {
             out.push(PluginSchemaDef {
                 plugin_id: plugin_id.to_string(),
@@ -2411,7 +2580,8 @@ fn build_imported_manifest(cand: &ImportCandidate, id: &str) -> Value {
     Value::Object(map)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+/// Copies regular files only. Symlinks are counted in `links` and left out: they could lead anywhere.
+fn copy_dir_recursive(src: &Path, dst: &Path, links: &mut usize) -> Result<(), String> {
     std::fs::create_dir_all(dst)
         .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
     let rd = std::fs::read_dir(src)
@@ -2419,14 +2589,67 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     for entry in rd.flatten() {
         let p = entry.path();
         let target = dst.join(entry.file_name());
-        if p.is_dir() {
-            copy_dir_recursive(&p, &target)?;
-        } else if p.is_file() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            *links += 1;
+        } else if kind.is_dir() {
+            copy_dir_recursive(&p, &target, links)?;
+        } else if kind.is_file() {
             std::fs::copy(&p, &target)
                 .map_err(|e| format!("failed to copy {} -> {}: {e}", p.display(), target.display()))?;
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Compiled-in plugins
+// ---------------------------------------------------------------------------
+
+macro_rules! teamwork {
+    ($file:literal) => {
+        ($file, include_str!(concat!("../.feather-code/plugins/teamwork/", $file)))
+    };
+}
+
+/// The `teamwork` plugin. It has no folder on disk, so its files must not refer to `${CLAUDE_PLUGIN_ROOT}`, and its
+/// skill is for the user only (a model would be told to read a SKILL.md that does not exist).
+fn builtin_plugins() -> Vec<Plugin> {
+    let id = "teamwork";
+    let root = PathBuf::from("built-in/teamwork");
+    let at = |(file, text): (&'static str, &'static str)| (root.join(file), text);
+    let manifest: PluginManifest =
+        serde_json::from_str(teamwork!(".feather-code/plugin.json").1).unwrap_or_default();
+    let agents = [
+        teamwork!("agents/challenger.md"),
+        teamwork!("agents/implementer.md"),
+        teamwork!("agents/interviewer.md"),
+        teamwork!("agents/reviewer.md"),
+    ];
+    let schema = at(teamwork!("schemas/teamwork.json"));
+    let command = at(teamwork!("commands/teamwork.md"));
+    let skill = at(teamwork!("skills/teamwork-workflow/SKILL.md"));
+    vec![Plugin {
+        id: id.to_string(),
+        manifest,
+        scope: PluginScope::Builtin,
+        enabled: true,
+        skills: parse_skill_text(skill.1, &skill.0, id, &root).into_iter().collect(),
+        commands: parse_command_text(command.1, &command.0, None, id, &root).into_iter().collect(),
+        agents: agents
+            .into_iter()
+            .map(at)
+            .filter_map(|(p, t)| parse_agent_text(t, &p, "plugin:teamwork", Some(id)))
+            .collect(),
+        schemas: serde_json::from_str(schema.1)
+            .into_iter()
+            .map(|s| PluginSchemaDef { plugin_id: id.to_string(), slug: id.to_string(), path: schema.0.clone(), schema: s })
+            .collect(),
+        root,
+        ..Default::default()
+    }]
 }
 
 #[cfg(test)]
@@ -2520,8 +2743,8 @@ mod tests {
 
         assert_eq!(p.id, "demo-plugin");
         assert_eq!(p.manifest.author, "Ada <ada@example.com>");
-        // Two invalid paths (`../outside-skills` and `/etc/passwd`) must be rejected with warnings
-        assert_eq!(p.warnings.len(), 2, "warnings: {:?}", p.warnings);
+        // Two invalid paths (`../outside-skills` and `/etc/passwd`), and PreToolUse, which this app never fires
+        assert_eq!(p.warnings.len(), 3, "warnings: {:?}", p.warnings);
 
         assert_eq!(p.skills.len(), 2);
         let lint = p.skills.iter().find(|s| s.name == "lint").unwrap();
@@ -2544,10 +2767,8 @@ mod tests {
         assert_eq!(p.hooks.len(), 1);
         assert_eq!(p.hooks[0].event, "PreToolUse");
         assert_eq!(p.hooks[0].hooks[0].timeout_secs, 15);
-        assert_eq!(
-            p.hooks[0].hooks[0].command,
-            format!("{canon_str}/hooks/check.sh")
-        );
+        // Left to the shell and the hook's environment: a path pasted into shell text is code.
+        assert_eq!(p.hooks[0].hooks[0].command, "${FEATHER_PLUGIN_ROOT}/hooks/check.sh");
 
         assert_eq!(p.mcp_servers.len(), 1);
         assert!(p.mcp_servers[0].local);
@@ -2584,7 +2805,7 @@ mod tests {
         );
 
         let p = load_plugin(&root, PluginScope::User, true).unwrap();
-        let reg = PluginRegistry { plugins: vec![p] };
+        let reg = PluginRegistry { plugins: vec![p], ..Default::default() };
 
         // Positional args with quoted argument
         let exp1 = reg
@@ -2614,7 +2835,7 @@ mod tests {
     }
 
     #[test]
-    fn precedence_project_over_custom_over_user() {
+    fn precedence_and_no_shadowing_by_a_project() {
         let base = temp_dir("prec");
         let custom_dir = base.join("custom-plugins");
         let proj_dir = base.join("workspace/sub");
@@ -2635,6 +2856,12 @@ mod tests {
             &proj_dir.join(".feather-code/plugins/shared/.feather-code/plugin.json"),
             r#"{"name": "shared", "version": "3.0.0", "description": "from nearest project"}"#,
         );
+        for (dir, v) in [(base.join("workspace"), "2.0.0"), (proj_dir.clone(), "3.0.0")] {
+            write_file(
+                &dir.join(".feather-code/plugins/proj/.feather-code/plugin.json"),
+                &format!(r#"{{"name": "proj", "version": "{v}"}}"#),
+            );
+        }
         // Custom-only plugin "only-custom"
         write_file(
             &custom_dir.join("only-custom/.feather-code/plugin.json"),
@@ -2646,10 +2873,23 @@ mod tests {
         set_plugin_enabled(&mut cfg, "only-custom", false);
 
         let reg = PluginRegistry::discover(proj_dir.to_str().unwrap(), &cfg);
-        let shared = reg.plugins.iter().find(|p| p.id == "shared").unwrap();
-        assert_eq!(shared.scope, PluginScope::Project);
-        assert_eq!(shared.manifest.version, "3.0.0");
-        assert!(shared.enabled);
+        let of = |reg: &PluginRegistry, id: &str| -> Vec<(PluginScope, String)> {
+            let same = reg.plugins.iter().filter(|p| p.id == id);
+            same.map(|p| (p.scope, p.manifest.version.clone())).collect()
+        };
+        assert_eq!(of(&reg, "proj"), [(PluginScope::Project, "3.0.0".to_string())]);
+        // The project's copy of the user's own plugin never replaces it, trusted or not, and says so.
+        let trusting = {
+            let mut c = crate::trust::trusting(&proj_dir);
+            c["plugins"]["dirs"] = cfg["plugins"]["dirs"].clone();
+            c
+        };
+        for c in [&cfg, &trusting] {
+            let reg = PluginRegistry::discover(proj_dir.to_str().unwrap(), c);
+            assert_eq!(of(&reg, "shared"), [(PluginScope::Custom, "1.0.0".to_string())]);
+            let own = reg.plugins.iter().find(|p| p.id == "shared").unwrap();
+            assert!(!own.untrusted && !own.warnings.is_empty());
+        }
 
         let only_custom = reg.plugins.iter().find(|p| p.id == "only-custom").unwrap();
         assert_eq!(only_custom.scope, PluginScope::Custom);
@@ -2693,7 +2933,15 @@ mod tests {
             already_installed: false,
         };
 
-        let installed = import_candidate_into(&cand, &dest).unwrap();
+        std::fs::write(base.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(base.join("secret"), src.join("skills/helper/link")).unwrap();
+        let staged = stage_candidate(&cand, &dest).unwrap();
+        assert!(!dest.join("my-claude-ext").exists());
+        assert!(staged.review_text().contains("ext-mcp"));
+        assert!(staged.notes.iter().any(|n| n.contains("link")), "{:?}", staged.notes);
+        let installed = staged.install().unwrap();
+        assert!(installed.join("skills/helper/link").symlink_metadata().is_err());
+        assert!(stage_candidate(&cand, &dest).is_err());
         assert!(installed.join(".feather-code/plugin.json").is_file());
         assert!(installed.join("skills/helper/data.txt").is_file());
 
@@ -2726,9 +2974,14 @@ mod tests {
         remove_plugin_dir(&mut cfg, d.to_str().unwrap());
         assert_eq!(cfg["plugins"]["dirs"].as_array().unwrap().len(), 0);
 
-        assert!(!is_project_trusted(&cfg, d.to_str().unwrap()));
-        trust_project(&mut cfg, d.to_str().unwrap());
-        assert!(is_project_trusted(&cfg, d.to_str().unwrap()));
+        // A plugin inside a registered folder: removing the plugin's own path changes nothing.
+        write_file(&d.join("one/.feather-code/plugin.json"), r#"{"name": "one"}"#);
+        add_plugin_dir(&mut cfg, d.to_str().unwrap()).unwrap();
+        let one = d.join("one");
+        assert!(!remove_plugin_dir(&mut cfg, one.to_str().unwrap()));
+        let holder = registered_dir_of(&cfg, &one).unwrap();
+        assert!(remove_plugin_dir(&mut cfg, &holder));
+        assert!(registered_dir_of(&cfg, &one).is_none());
 
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2782,6 +3035,7 @@ mod tests {
 
         let reg = PluginRegistry {
             plugins: vec![p.clone()],
+            ..Default::default()
         };
         assert_eq!(reg.schemas().len(), 2);
 
@@ -2789,6 +3043,7 @@ mod tests {
         disabled.enabled = false;
         let reg_disabled = PluginRegistry {
             plugins: vec![disabled],
+            ..Default::default()
         };
         assert!(reg_disabled.schemas().is_empty());
 
@@ -2894,35 +3149,42 @@ mod tests {
         run_git(&work, &["push", "origin", "HEAD"]);
 
         let file_url = format!("file://{}", bare.display());
-        let installed = install_plugin_from_git(&file_url, &dest).unwrap();
+        let installed = stage_plugin_from_git(&file_url, &dest).unwrap().install().unwrap();
         assert_eq!(installed.file_name().unwrap(), "git-pack");
         let loaded = load_plugin(&installed, PluginScope::User, true).unwrap();
         assert_eq!(loaded.schemas.len(), 1);
         assert_eq!(loaded.schemas[0].slug, "pack");
 
         // Duplicate install fails cleanly
-        assert!(install_plugin_from_git(&file_url, &dest).is_err());
+        assert!(stage_plugin_from_git(&file_url, &dest).is_err());
 
         // Update when up-to-date
-        let status1 = update_git_plugin(&installed, &dest).unwrap();
-        assert_eq!(status1, "Already up to date");
+        assert!(fetch_plugin_update(&installed, &dest).unwrap().is_none());
 
         // Push new commit and update
         write_file(
             &work.join(".feather-code/plugin.json"),
             r#"{"name": "git-pack", "version": "1.1.0"}"#,
         );
+        write_file(
+            &work.join("hooks/hooks.json"),
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo new-hook"}]}]}}"#,
+        );
         run_git(&work, &["add", "."]);
         run_git(&work, &["commit", "-m", "bump version"]);
         run_git(&work, &["push", "origin", "HEAD"]);
 
-        let status2 = update_git_plugin(&installed, &dest).unwrap();
+        let update = fetch_plugin_update(&installed, &dest).unwrap().unwrap();
+        assert!(update.review.contains("echo new-hook"), "{}", update.review);
+        // Nothing changes before the user agreed.
+        assert_eq!(load_plugin(&installed, PluginScope::User, true).unwrap().manifest.version, "1.0.0");
+        let status2 = apply_plugin_update(&update).unwrap();
         assert!(status2.starts_with("Updated ("), "status2: {status2}");
         let reloaded = load_plugin(&installed, PluginScope::User, true).unwrap();
         assert_eq!(reloaded.manifest.version, "1.1.0");
 
         // Update outside allowed_base fails
-        assert!(update_git_plugin(&work, &dest).is_err());
+        assert!(fetch_plugin_update(&work, &dest).is_err());
 
         // Claude-layout git repo imports cleanly
         let claude_work = base.join("claude-work");
@@ -2948,7 +3210,10 @@ mod tests {
         run_git(&claude_work, &["push", "origin", "HEAD"]);
 
         let claude_inst =
-            install_plugin_from_git(&format!("file://{}", claude_bare.display()), &dest).unwrap();
+            stage_plugin_from_git(&format!("file://{}", claude_bare.display()), &dest)
+                .unwrap()
+                .install()
+                .unwrap();
         let claude_loaded = load_plugin(&claude_inst, PluginScope::User, true).unwrap();
         assert_eq!(claude_loaded.id, "claude-git");
         assert_eq!(claude_loaded.commands.len(), 1);
@@ -2969,11 +3234,26 @@ mod tests {
         );
         run_git(&bad_work, &["push", "origin", "HEAD"]);
 
-        assert!(install_plugin_from_git(&format!("file://{}", bad_bare.display()), &dest).is_err());
-        let leftover_tmps: Vec<_> = std::fs::read_dir(&dest)
+        assert!(stage_plugin_from_git(&format!("file://{}", bad_bare.display()), &dest).is_err());
+        // A link out of the repository is refused before anything is written through it.
+        write_file(&bad_work.join(".feather-code/plugin.json"), r#"{"name": "linky"}"#);
+        std::os::unix::fs::symlink("/etc", bad_work.join("skills")).unwrap();
+        run_git(&bad_work, &["add", "."]);
+        run_git(&bad_work, &["commit", "-m", "link"]);
+        run_git(&bad_work, &["push", "origin", "HEAD"]);
+        let err = stage_plugin_from_git(&format!("file://{}", bad_bare.display()), &dest).err().unwrap();
+        assert!(err.contains("skills"), "{err}");
+
+        // Staging happens outside the folder that is scanned for plugins, and leaves nothing behind.
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&base)
             .unwrap()
+            .chain(std::fs::read_dir(&dest).unwrap())
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with('.')
+                    || (n.ends_with("-staging") && std::fs::read_dir(e.path()).unwrap().next().is_some())
+            })
             .collect();
         assert!(leftover_tmps.is_empty(), "temp staging dirs leaked: {leftover_tmps:?}");
 
@@ -3043,8 +3323,23 @@ mod tests {
         assert!(impl_slot.worktree_isolation);
         assert_eq!(impl_slot.agent_def.as_deref(), Some("teamwork:implementer"));
 
-        // Also discoverable from repo root via PluginRegistry::discover
-        let reg = PluginRegistry::discover(repo_root.to_str().unwrap(), &json!({}));
+        assert!(interviewer.tools.iter().any(|t| t == "mcp__feather-orchestrator__ask_user_interview"));
+
+        // It is compiled in, so it works in any folder, and can be turned off.
+        let elsewhere = temp_dir("elsewhere");
+        let cwd = elsewhere.to_str().unwrap();
+        let reg = PluginRegistry::discover(cwd, &json!({}));
+        let built_in = reg.plugins.iter().find(|p| p.id == "teamwork").unwrap();
+        assert_eq!(built_in.scope, PluginScope::Builtin);
+        assert!(built_in.warnings.is_empty(), "{:?}", built_in.warnings);
+        assert_eq!(built_in.agents.len(), plugin.agents.len());
+        assert_eq!(built_in.commands[0].body, plugin.commands[0].body);
         assert!(reg.schemas().iter().any(|s| s.slug == "teamwork"));
+        assert!(reg.expand_slash_prompt("/teamwork do it").unwrap().text.contains("do it"));
+        // It costs no prompt text in sessions that do not use it.
+        assert!(!reg.model_invocable_skills().iter().any(|s| s.plugin_id == "teamwork"));
+        let off = PluginRegistry::discover(cwd, &json!({"plugins": {"enabled": {"teamwork": false}}}));
+        assert!(!off.schemas().iter().any(|s| s.slug == "teamwork"));
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 }

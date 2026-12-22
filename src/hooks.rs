@@ -4,8 +4,11 @@ use crate::plugins::{HookEntry, PluginScope};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Aggregate outcome of running all matching hooks for an event.
@@ -17,27 +20,108 @@ pub struct HookOutcome {
     pub warnings: Vec<String>,
 }
 
+/// Events that this app fires. Others are parsed and listed, but nothing ever runs for them.
+const EVENTS: &[&str] = &[
+    "UserPromptSubmit",
+    "SessionStart",
+    "SessionEnd",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Stop",
+    "Notification",
+    "SubagentStart",
+    "SubagentStop",
+];
+
+/// All hooks of one event together may take this long; those that would start later are skipped with a warning.
+const EVENT_BUDGET: Duration = Duration::from_secs(120);
+/// Output kept per stream. More is read, so the hook is not blocked, but dropped.
+const MAX_OUTPUT: usize = 1 << 20;
+/// How long to wait for the pipes after a hook ended; a background process it left behind may hold them forever.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+/// Whether a hook of this event and type ever runs.
+pub fn is_supported(event: &str, kind: &str) -> bool {
+    EVENTS.contains(&event) && (kind.is_empty() || kind == "command")
+}
+
 /// Match a hook `matcher` pattern against `target`.
 ///
-/// - Empty string or `"*"` matches everything.
-/// - Pipe-separated alternatives (`"Bash|Edit|Write"`) match if any alternative matches.
-/// - Simple `*` wildcards inside an alternative (e.g. `"mcp__*"`, `"*Edit*"`) match
-///   any sequence of zero or more characters.
+/// - An empty pattern or `*` matches everything.
+/// - `|` separates alternatives, also inside parentheses: `Bash|Edit`, `mcp__(github|jira)__.*`.
+/// - `*` and `.*` match any characters, `.+` at least one, `.` exactly one.
 pub fn matcher_matches(matcher: &str, target: &str) -> bool {
     let trimmed = matcher.trim();
-    if trimmed.is_empty() || trimmed == "*" {
-        return true;
+    trimmed.is_empty() || alternatives(trimmed).iter().any(|p| glob_match(&to_glob(p), target))
+}
+
+/// Why a matcher cannot work as written, if so.
+pub fn matcher_problem(matcher: &str) -> Option<&'static str> {
+    if matcher.contains(['[', ']', '{', '}', '\\', '?']) {
+        return Some("only names, |, (), *, .* and .+ are supported");
     }
-    for alt in trimmed.split('|') {
-        let pat = alt.trim();
-        if pat.is_empty() {
-            continue;
-        }
-        if pat == "*" || glob_match(pat, target) {
-            return true;
+    let mut depth = 0i32;
+    for c in matcher.chars() {
+        depth += (c == '(') as i32 - (c == ')') as i32;
+        if depth < 0 {
+            break;
         }
     }
-    false
+    (depth != 0).then_some("the parentheses do not match")
+}
+
+/// Expands `|` and `(a|b)` into plain patterns, at most 64.
+fn alternatives(pattern: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut todo = vec![pattern.to_string()];
+    while let Some(p) = todo.pop() {
+        if out.len() + todo.len() > 64 {
+            break;
+        }
+        let (parts, group) = split_top(&p);
+        if parts.len() > 1 {
+            todo.extend(parts);
+        } else if let Some((a, b)) = group {
+            todo.extend(split_top(&p[a + 1..b]).0.iter().map(|alt| format!("{}{alt}{}", &p[..a], &p[b + 1..])));
+        } else if !p.trim().is_empty() {
+            out.push(p.trim().trim_start_matches('^').trim_end_matches('$').to_string());
+        }
+    }
+    out
+}
+
+/// Splits at `|` outside parentheses, and finds the first parenthesized group.
+fn split_top(p: &str) -> (Vec<String>, Option<(usize, usize)>) {
+    let (mut parts, mut start, mut depth) = (Vec::new(), 0, 0usize);
+    let (mut open, mut group) = (0, None);
+    for (i, c) in p.char_indices() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    open = i;
+                }
+                depth += 1;
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && group.is_none() {
+                    group = Some((open, i));
+                }
+            }
+            '|' if depth == 0 => {
+                parts.push(p[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(p[start..].to_string());
+    (parts, group)
+}
+
+/// `.*` to `*` and `.+` to `?*`, where `?` is any one character, as is a lone `.`.
+fn to_glob(p: &str) -> String {
+    p.replace(".*", "*").replace(".+", "?*").replace('.', "?")
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -48,7 +132,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     let mut match_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
+        if pi < p.len() && (p[pi] == t[ti] || p[pi] == '?') {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -70,6 +154,83 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Kills the hook and everything it started. Only valid before the hook is waited for, while its id is still its own.
+fn kill_group(child: &mut Child) {
+    unsafe { kill(-(child.id() as i32), 9) };
+    let _ = child.kill();
+}
+
+/// Reads one output stream on its own thread.
+struct Capture {
+    text: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+    abandon: Arc<AtomicBool>,
+}
+
+impl Capture {
+    fn start(mut from: impl Read + Send + 'static) -> Self {
+        let text = Arc::new(Mutex::new(Vec::new()));
+        let abandon = Arc::new(AtomicBool::new(false));
+        let (tx, done) = mpsc::channel();
+        let (t, a) = (text.clone(), abandon.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 || a.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut t = t.lock().unwrap();
+                let room = MAX_OUTPUT.saturating_sub(t.len());
+                t.extend_from_slice(&buf[..n.min(room)]);
+            }
+            let _ = tx.send(());
+        });
+        Self { text, done, abandon }
+    }
+
+    fn finish(self) -> String {
+        let _ = self.done.recv_timeout(PIPE_GRACE);
+        self.abandon.store(true, Ordering::Relaxed);
+        let t = self.text.lock().unwrap();
+        String::from_utf8_lossy(&t).into_owned()
+    }
+}
+
+/// Runs one hook command. `Ok(None)` means it was killed at `deadline`.
+fn run_command(mut cmd: Command, payload: Arc<Vec<u8>>, deadline: Instant) -> std::io::Result<(Option<ExitStatus>, String, String)> {
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // On a thread: a hook that never reads its input would block this write.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        });
+    }
+    let out = child.stdout.take().map(Capture::start);
+    let err = child.stderr.take().map(Capture::start);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                kill_group(&mut child);
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let text = |c: Option<Capture>| c.map(Capture::finish).unwrap_or_default();
+    Ok((status, text(out), text(err)))
+}
+
 /// Execute all matching hooks synchronously, collecting blocking decisions,
 /// additional context snippets, and non-fatal warnings.
 pub fn run_hooks_sync(
@@ -82,7 +243,8 @@ pub fn run_hooks_sync(
 ) -> HookOutcome {
     let mut outcome = HookOutcome::default();
     let mut warned_untrusted: HashSet<String> = HashSet::new();
-    let payload_str = payload.to_string();
+    let payload = Arc::new(payload.to_string().into_bytes());
+    let started = Instant::now();
 
     for entry in entries {
         if entry.event != event || !matcher_matches(&entry.matcher, target) {
@@ -113,13 +275,19 @@ pub fn run_hooks_sync(
             }
             cmd.env("FEATHER_PLUGIN_ROOT", &entry.plugin_root)
                 .env("CLAUDE_PLUGIN_ROOT", &entry.plugin_root)
-                .env("FEATHER_HOOK_EVENT", event)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .env("FEATHER_HOOK_EVENT", event);
+            let left = EVENT_BUDGET.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                outcome.warnings.push(format!(
+                    "Hook '{}' ({}) skipped: the hooks before it took too long",
+                    event, entry.plugin_id
+                ));
+                continue;
+            }
+            let timeout = Duration::from_secs(hc.timeout_secs.clamp(1, 120)).min(left);
 
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
+            let (status, stdout, stderr) = match run_command(cmd, payload.clone(), Instant::now() + timeout) {
+                Ok(r) => r,
                 Err(e) => {
                     outcome.warnings.push(format!(
                         "Hook '{}' ({}) failed to start: {e}",
@@ -128,63 +296,13 @@ pub fn run_hooks_sync(
                     continue;
                 }
             };
-
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(payload_str.as_bytes());
-            }
-
-            let stdout_handle = child.stdout.take().map(|mut r| {
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = r.read_to_end(&mut buf);
-                    String::from_utf8_lossy(&buf).into_owned()
-                })
-            });
-            let stderr_handle = child.stderr.take().map(|mut r| {
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = r.read_to_end(&mut buf);
-                    String::from_utf8_lossy(&buf).into_owned()
-                })
-            });
-
-            let timeout = Duration::from_secs(hc.timeout_secs.clamp(1, 120));
-            let deadline = Instant::now() + timeout;
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break Some(st),
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            outcome.warnings.push(format!(
-                                "Hook '{}' ({}) timed out after {}s",
-                                event,
-                                entry.plugin_id,
-                                timeout.as_secs()
-                            ));
-                            break None;
-                        }
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    Err(e) => {
-                        outcome.warnings.push(format!(
-                            "Hook '{}' ({}) wait error: {e}",
-                            event, entry.plugin_id
-                        ));
-                        break None;
-                    }
-                }
-            };
-
-            let stdout = stdout_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let stderr = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-
             let Some(status) = status else {
+                outcome.warnings.push(format!(
+                    "Hook '{}' ({}) timed out after {}s",
+                    event,
+                    entry.plugin_id,
+                    timeout.as_secs()
+                ));
                 continue;
             };
 
@@ -262,6 +380,27 @@ pub fn run_hooks_sync(
     outcome
 }
 
+/// How many [`run_hooks_async`] threads are running.
+static RUNNING: Mutex<usize> = Mutex::new(0);
+static ENDED: Condvar = Condvar::new();
+
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        ENDED.notify_all();
+    }
+}
+
+/// Waits until no background hook runs, at most `limit`, so that hooks fired while quitting are not cut off.
+/// Returns whether all have ended.
+pub fn wait_idle(limit: Duration) -> bool {
+    let n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let (n, _) = ENDED.wait_timeout_while(n, limit, |n| *n > 0).unwrap_or_else(|e| e.into_inner());
+    *n == 0
+}
+
 /// Fire-and-forget execution of matching hooks on a detached background thread.
 /// Returns immediately without spawning a thread if no eligible hooks match.
 pub fn run_hooks_async(
@@ -284,7 +423,10 @@ pub fn run_hooks_async(
     if !has_eligible {
         return;
     }
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let running = Running;
     std::thread::spawn(move || {
+        let _running = running;
         let _ = run_hooks_sync(&entries, &event, &target, &payload, &cwd, trusted_project);
     });
 }
@@ -328,6 +470,78 @@ mod tests {
         assert!(matcher_matches("*Edit*", "MultiEditTool"));
         assert!(matcher_matches("Read|mcp__*", "mcp__fs__read"));
         assert!(!matcher_matches("Read|mcp__*", "Write"));
+    }
+
+    #[test]
+    fn regex_style_matchers() {
+        assert!(matcher_matches("mcp__.*", "mcp__github__list"));
+        assert!(!matcher_matches("mcp__.*", "Bash"));
+        assert!(matcher_matches("^(Edit|Write)$", "Write"));
+        assert!(!matcher_matches("Edit|Write", "MultiEdit"));
+        assert!(matcher_matches("mcp__(github|jira)__.*", "mcp__jira__get"));
+        assert!(!matcher_matches("mcp__(github|jira)__.*", "mcp__slack__get"));
+        assert!(matcher_matches(".*", ""));
+        assert!(!matcher_matches("a.+", "a"));
+        assert!(matcher_problem("Bash|mcp__.*").is_none());
+        for bad in ["[A-Z]+", "(Bash", "Bash)(", "a\\.b"] {
+            assert!(matcher_problem(bad).is_some(), "{bad}");
+        }
+        // Neither unbalanced nor explosive patterns may hang or panic.
+        matcher_matches("(((|", "x");
+        matcher_matches(&"(a|b)".repeat(40), "x");
+    }
+
+    fn timed(command: &str, timeout: u64, payload: &Value) -> (HookOutcome, Duration) {
+        let entry = make_entry("UserPromptSubmit", "", PluginScope::User, command, timeout);
+        let start = Instant::now();
+        let out = run_hooks_sync(&[entry], "UserPromptSubmit", "", payload, "/tmp", false);
+        (out, start.elapsed())
+    }
+
+    #[test]
+    fn a_large_payload_to_a_hook_that_does_not_read_is_no_hang() {
+        let big = json!({"prompt": "x".repeat(1 << 20)});
+        let (out, took) = timed("sleep 10", 1, &big);
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        assert!(out.warnings[0].contains("timed out"));
+        let (out, _) = timed("wc -c >/dev/null; echo no >&2; exit 2", 5, &big);
+        assert_eq!(out.reason.as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn a_timeout_kills_the_whole_process_group() {
+        let mark = std::env::temp_dir().join(format!("feather-hook-group-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let (_, took) = timed(&format!("(sleep 2; touch '{}') & wait", mark.display()), 1, &json!({}));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!mark.exists(), "a grandchild outlived the timeout");
+    }
+
+    #[test]
+    fn a_background_process_holding_the_pipes_does_not_delay_the_result() {
+        let (out, took) = timed("sleep 5 & echo no >&2; exit 2", 10, &json!({}));
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(out.reason.as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn wait_idle_waits_for_background_hooks() {
+        let mark = std::env::temp_dir().join(format!("feather-hook-idle-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let command = format!("sleep 0.4; touch '{}'", mark.display());
+        let entry = make_entry("SessionEnd", "", PluginScope::User, &command, 5);
+        run_hooks_async(vec![entry], "SessionEnd".into(), String::new(), json!({}), "/tmp".into(), false);
+        assert!(!wait_idle(Duration::from_millis(20)));
+        assert!(wait_idle(Duration::from_secs(10)));
+        assert!(mark.exists());
+        let _ = std::fs::remove_file(&mark);
+    }
+
+    #[test]
+    fn output_is_capped() {
+        let (out, _) = timed("head -c 5000000 /dev/zero | tr '\\0' x >&2; exit 2", 10, &json!({}));
+        assert_eq!(out.reason.unwrap().len(), MAX_OUTPUT);
     }
 
     #[test]

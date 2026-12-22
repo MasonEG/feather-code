@@ -6,6 +6,142 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SCHEMA_SLUG: &str = "default-same-model";
 
+/// Prefix of a permission mode that is only a wish: the child gets it only as far as its parent session goes.
+/// Installed plugins' modes are marked with it when loaded, so it travels with the value.
+pub const CAPPED: &str = "max:";
+
+/// Bounds the editor also enforces.
+const MAX_DEPTH: usize = 8;
+const MAX_LIMIT: usize = 100;
+/// The instructions travel as one command-line argument, which Linux limits to 128 KiB.
+const MAX_INSTRUCTIONS: usize = 64 << 10;
+
+/// `backend`'s name for a permission mode and how much it allows, or `None` for a mode nobody knows.
+fn known_mode(backend: &str, raw: &str) -> Option<(&'static str, u8)> {
+    let raw = raw.trim().to_ascii_lowercase();
+    let level = match raw.as_str() {
+        "plan" | "read-only" | "readonly" => 0,
+        "dontask" | "dont_ask" => 1,
+        "default" | "ask" => 2,
+        "acceptedits" | "accept-edits" | "accept_edits" | "auto_edit" | "autoedit" | "workspace-write" => 3,
+        "auto" => 4,
+        "bypasspermissions" | "bypass" | "yolo" | "danger-full-access" | "full-access" => 5,
+        _ => return None,
+    };
+    let names: [&'static str; 6] = match backend.trim().to_ascii_lowercase().as_str() {
+        "codex" => {
+            ["read-only", "workspace-write", "workspace-write", "workspace-write", "workspace-write", "danger-full-access"]
+        }
+        "gemini" => ["plan", "default", "default", "auto_edit", "auto_edit", "yolo"],
+        "acp" | "antigravity" => ["plan", "default", "default", "accept-edits", "auto", "auto"],
+        _ => ["plan", "dontAsk", "default", "acceptEdits", "auto", "bypassPermissions"],
+    };
+    let name = names[level];
+    // Modes that this backend does not tell apart are equal.
+    Some((name, names.iter().position(|n| *n == name).unwrap_or(level) as u8))
+}
+
+/// The mode a child on `backend` gets from its parent session's mode alone.
+fn inherited_mode(backend: &str, parent: &str) -> &'static str {
+    let backend = backend.trim().to_ascii_lowercase();
+    if parent.trim().is_empty() {
+        return match backend.as_str() {
+            "codex" => "workspace-write",
+            "gemini" => "auto_edit",
+            _ => "default",
+        };
+    }
+    match known_mode(&backend, parent) {
+        Some((name, _)) => name,
+        // ACP agents name their own modes; "default" asks before acting, and "plan" may not exist.
+        None if matches!(backend.as_str(), "acp" | "antigravity") => "default",
+        None => known_mode(&backend, "plan").map_or("plan", |m| m.0),
+    }
+}
+
+/// `requested` in `backend`'s terms, but never more than the child would inherit from `parent`. Unknown modes become
+/// the most restrictive one.
+pub fn clamp_permission_mode(backend: &str, requested: &str, parent: &str) -> String {
+    let inherited = inherited_mode(backend, parent);
+    let requested = requested.trim().trim_start_matches(CAPPED).trim();
+    if requested.is_empty() || requested.eq_ignore_ascii_case("inherit") {
+        return inherited.to_string();
+    }
+    let limit = known_mode(backend, inherited).map_or(0, |m| m.1);
+    let (name, level) = known_mode(backend, requested)
+        .or_else(|| known_mode(backend, "plan"))
+        .unwrap_or(("plan", 0));
+    if level > limit { inherited } else { name }.to_string()
+}
+
+/// The permission mode for a child session. Modes from an installed plugin are clamped to the parent's; those from the
+/// user's own or trusted project files are taken as written. Unknown modes become the most restrictive one.
+pub fn resolve_permission_mode(backend: &str, raw: &str, parent: &str) -> String {
+    let raw = raw.trim();
+    match known_mode(backend, raw) {
+        // The session's own mode, spelled as the backend that defined it does.
+        _ if raw == parent.trim() => inherited_mode(backend, parent).to_string(),
+        Some((name, _)) => name.to_string(),
+        None => clamp_permission_mode(backend, raw, parent),
+    }
+}
+
+/// Marks a mode as [`CAPPED`].
+pub fn capped(mode: &str) -> String {
+    let m = mode.trim();
+    if m.is_empty() || m.eq_ignore_ascii_case("inherit") || m.starts_with(CAPPED) {
+        m.to_string()
+    } else {
+        format!("{CAPPED}{m}")
+    }
+}
+
+/// Marks every mode in a plugin's schema as [`CAPPED`].
+pub fn cap_modes(s: &mut MultiAgentSchema) {
+    for p in std::iter::once(&mut s.permission_mode).chain(s.workers.iter_mut().map(|w| &mut w.permission_mode)) {
+        if let PermissionModePolicy::Override(m) = p {
+            *m = capped(m);
+        }
+    }
+}
+
+/// Bounds the numbers of a schema read from a file and refuses one that cannot work.
+pub fn check_loaded(mut s: MultiAgentSchema, slug: &str) -> Result<MultiAgentSchema, String> {
+    if s.name.trim().is_empty() {
+        s.name = slug.to_string();
+    }
+    s.max_depth = s.max_depth.clamp(1, MAX_DEPTH);
+    s.concurrent_cap = s.concurrent_cap.clamp(1, MAX_LIMIT);
+    s.session_limit = s.session_limit.clamp(1, MAX_LIMIT);
+    if s.orchestrator_instructions.len() > MAX_INSTRUCTIONS {
+        return Err("orchestrator_instructions is longer than 64 KB".into());
+    }
+    for (name, v) in [("warn_cost_usd", s.warn_cost_usd), ("max_cost_usd", s.max_cost_usd)] {
+        if v.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Err(format!("{name} must be greater than 0"));
+        }
+    }
+    if s.workers.is_empty() {
+        return Err("it has no workers".into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for w in &mut s.workers {
+        let id = w.id.trim().to_string();
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            return Err(format!("worker id '{}' is empty or has spaces", w.id));
+        }
+        if !matches!(w.backend.trim(), "" | "claude" | "codex" | "gemini" | "antigravity" | "acp") {
+            return Err(format!("worker '{id}' has unknown backend '{}'", w.backend));
+        }
+        w.session_limit = w.session_limit.map(|v| v.clamp(1, MAX_LIMIT));
+        w.concurrent_limit = w.concurrent_limit.map(|v| v.clamp(1, MAX_LIMIT));
+        if !ids.insert(id.clone()) {
+            return Err(format!("worker id '{id}' is used twice"));
+        }
+    }
+    Ok(s)
+}
+
 fn default_max_depth() -> usize {
     2
 }
@@ -280,17 +416,22 @@ pub fn project_schemas_dir(cwd: &str) -> PathBuf {
     Path::new(cwd).join(".feather-code").join("schemas")
 }
 
-fn read_schema_file(path: &Path) -> Option<MultiAgentSchema> {
-    let bytes = std::fs::read(path).ok()?;
-    match serde_json::from_slice::<MultiAgentSchema>(&bytes) {
-        Ok(schema) => Some(schema),
-        Err(e) => {
-            eprintln!(
-                "warning: skipping malformed schema {}: {e}",
-                path.display()
-            );
-            None
-        }
+/// Reads a schema that must lie inside `root`, which is the folder its scope belongs to.
+fn read_schema_file(path: &Path, root: &Path, slug: &str) -> Option<MultiAgentSchema> {
+    let schema = crate::trust::read_inside(root, path)
+        .and_then(|t| serde_json::from_str::<MultiAgentSchema>(&t).map_err(|e| e.to_string()))
+        .and_then(|s| check_loaded(s, slug));
+    schema
+        .map_err(|e| eprintln!("warning: skipping schema {}: {e}", path.display()))
+        .ok()
+}
+
+/// Folder that schema files of a scope must not lead out of: the project, or for the user's own the file's target.
+fn schema_root(path: &Path, scope: SchemaScope) -> PathBuf {
+    let up = if scope == SchemaScope::Project { 3 } else { 0 };
+    match path.ancestors().nth(up) {
+        Some(p) if up > 0 => p.to_path_buf(),
+        _ => PathBuf::from("/"),
     }
 }
 
@@ -312,10 +453,11 @@ fn scan_schemas_dir(dir: &Path, scope: SchemaScope, out: &mut BTreeMap<String, L
         else {
             continue;
         };
-        if validate_slug(&slug).is_err() {
+        // Only the user may replace the built-in schema.
+        if validate_slug(&slug).is_err() || (slug == DEFAULT_SCHEMA_SLUG && scope != SchemaScope::User) {
             continue;
         }
-        if let Some(schema) = read_schema_file(&path) {
+        if let Some(schema) = read_schema_file(&path, &schema_root(&path, scope), &slug) {
             out.insert(
                 slug.clone(),
                 LoadedSchema {
@@ -329,14 +471,50 @@ fn scan_schemas_dir(dir: &Path, scope: SchemaScope, out: &mut BTreeMap<String, L
     }
 }
 
-/// Discover all available schemas with precedence: Project > User > Plugin > Built-in.
-/// Returns `default-same-model` first, followed by other schemas sorted by slug.
+/// Test shorthand: the project counts as trusted and no plugin is compiled in.
+#[cfg(test)]
 pub fn discover_schemas(cwd: &str, config_dir: &Path) -> Vec<LoadedSchema> {
-    discover_schemas_with_cfg(cwd, config_dir, &serde_json::Value::Null)
+    discover_schemas_for_editor(cwd, config_dir, &serde_json::json!({"plugins": {"enabled": {"teamwork": false}}}))
 }
 
-/// Discover all available schemas using `cfg` for plugin discovery & enablement.
-/// Precedence: Project > User > Plugin > Built-in.
+/// The project's schema files, trusted or not.
+pub fn project_schemas(cwd: &str) -> Vec<LoadedSchema> {
+    let mut map = BTreeMap::new();
+    if let Some(dir) = crate::trust::project_dirs(cwd).first() {
+        scan_schemas_dir(&dir.join(".feather-code").join("schemas"), SchemaScope::Project, &mut map);
+    }
+    map.into_values().collect()
+}
+
+/// Like [`discover_schemas_with_cfg`], but also lists the project's untrusted schemas, so that they can be looked at
+/// and edited. Never start a session from this list.
+pub fn discover_schemas_for_editor(cwd: &str, config_dir: &Path, cfg: &serde_json::Value) -> Vec<LoadedSchema> {
+    let mut out = discover_schemas_with_cfg(cwd, config_dir, cfg);
+    for s in project_schemas(cwd) {
+        match out.iter_mut().find(|o| o.slug == s.slug) {
+            Some(o) => *o = s,
+            None => out.push(s),
+        }
+    }
+    let rest = out.len().min(1);
+    out[rest..].sort_by(|a, b| a.slug.cmp(&b.slug));
+    out
+}
+
+/// Whether `slug` names a schema of this project that only waits for the user's trust.
+pub fn is_untrusted_schema(slug: &str, cwd: &str, cfg: &serde_json::Value) -> bool {
+    if crate::trust::is_project_trusted(cfg, cwd) {
+        return false;
+    }
+    project_schemas(cwd).iter().any(|s| s.slug == slug)
+        || crate::plugins::PluginRegistry::discover(cwd, cfg)
+            .plugins
+            .iter()
+            .any(|p| p.untrusted && p.enabled && p.schemas.iter().any(|s| s.slug == slug))
+}
+
+/// Discover all available schemas using `cfg` for plugin discovery, enablement and project trust.
+/// Precedence: Project > User > Plugin > Built-in; only the user may replace the built-in schema.
 /// Returns `default-same-model` first, followed by other schemas sorted by slug.
 pub fn discover_schemas_with_cfg(
     cwd: &str,
@@ -356,7 +534,7 @@ pub fn discover_schemas_with_cfg(
 
     let reg = crate::plugins::PluginRegistry::discover(cwd, cfg);
     for ps in reg.schemas() {
-        if validate_slug(&ps.slug).is_ok() {
+        if validate_slug(&ps.slug).is_ok() && ps.slug != DEFAULT_SCHEMA_SLUG {
             map.insert(
                 ps.slug.clone(),
                 LoadedSchema {
@@ -370,8 +548,8 @@ pub fn discover_schemas_with_cfg(
     }
 
     scan_schemas_dir(&user_schemas_dir(config_dir), SchemaScope::User, &mut map);
-    if !cwd.trim().is_empty() {
-        scan_schemas_dir(&project_schemas_dir(cwd), SchemaScope::Project, &mut map);
+    if reg.project_trusted {
+        map.extend(project_schemas(cwd).into_iter().map(|s| (s.slug.clone(), s)));
     }
 
     let mut out = Vec::with_capacity(map.len());
@@ -382,67 +560,20 @@ pub fn discover_schemas_with_cfg(
     out
 }
 
-/// Load a single schema by slug with precedence: Project > User > Plugin > Built-in.
+/// Test shorthand, see [`discover_schemas`].
+#[cfg(test)]
 pub fn load_schema(slug: &str, cwd: &str, config_dir: &Path) -> Option<LoadedSchema> {
-    load_schema_with_cfg(slug, cwd, config_dir, &serde_json::Value::Null)
+    discover_schemas(cwd, config_dir).into_iter().find(|s| s.slug == slug)
 }
 
-/// Load a single schema by slug using `cfg` for plugin discovery & enablement.
-/// Precedence: Project > User > Plugin > Built-in.
+/// Load a single schema by slug, see [`discover_schemas_with_cfg`].
 pub fn load_schema_with_cfg(
     slug: &str,
     cwd: &str,
     config_dir: &Path,
     cfg: &serde_json::Value,
 ) -> Option<LoadedSchema> {
-    validate_slug(slug).ok()?;
-
-    if !cwd.trim().is_empty() {
-        let proj_path = project_schemas_dir(cwd).join(format!("{slug}.json"));
-        if proj_path.is_file() {
-            if let Some(schema) = read_schema_file(&proj_path) {
-                return Some(LoadedSchema {
-                    slug: slug.to_string(),
-                    scope: SchemaScope::Project,
-                    path: Some(proj_path),
-                    schema,
-                });
-            }
-        }
-    }
-
-    let user_path = user_schemas_dir(config_dir).join(format!("{slug}.json"));
-    if user_path.is_file() {
-        if let Some(schema) = read_schema_file(&user_path) {
-            return Some(LoadedSchema {
-                slug: slug.to_string(),
-                scope: SchemaScope::User,
-                path: Some(user_path),
-                schema,
-            });
-        }
-    }
-
-    let reg = crate::plugins::PluginRegistry::discover(cwd, cfg);
-    if let Some(ps) = reg.schemas().into_iter().rfind(|ps| ps.slug == slug) {
-        return Some(LoadedSchema {
-            slug: ps.slug.clone(),
-            scope: SchemaScope::Plugin,
-            path: Some(ps.path.clone()),
-            schema: ps.schema.clone(),
-        });
-    }
-
-    if slug == DEFAULT_SCHEMA_SLUG {
-        return Some(LoadedSchema {
-            slug: DEFAULT_SCHEMA_SLUG.to_string(),
-            scope: SchemaScope::Builtin,
-            path: None,
-            schema: default_same_model(),
-        });
-    }
-
-    None
+    discover_schemas_with_cfg(cwd, config_dir, cfg).into_iter().find(|s| s.slug == slug)
 }
 
 fn scope_schemas_dir(scope: SchemaScope, cwd: &str, config_dir: &Path) -> Result<PathBuf, String> {
@@ -453,6 +584,9 @@ fn scope_schemas_dir(scope: SchemaScope, cwd: &str, config_dir: &Path) -> Result
         SchemaScope::Project => {
             if cwd.trim().is_empty() {
                 return Err("Project working directory is empty".to_string());
+            }
+            if crate::trust::project_dirs(cwd).is_empty() {
+                return Err("The home folder is not a project. Save the schema to User instead.".to_string());
             }
             Ok(project_schemas_dir(cwd))
         }
@@ -480,10 +614,18 @@ pub fn save_schema(
         }
     };
 
+    if slug == DEFAULT_SCHEMA_SLUG && scope == SchemaScope::Project {
+        return Err("A project cannot replace the built-in schema. Rename it, or save it to User.".to_string());
+    }
+
     let path = dir.join(format!("{slug}.json"));
     let mut bytes = serde_json::to_vec_pretty(schema).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    crate::sys::write_atomic(&path, &bytes)?;
+    if scope == SchemaScope::Project {
+        crate::trust::own_edit(cwd, || crate::sys::write_atomic(&path, &bytes))?;
+    } else {
+        crate::sys::write_atomic(&path, &bytes)?;
+    }
 
     Ok(LoadedSchema {
         slug,
@@ -509,7 +651,12 @@ pub fn delete_schema(
     validate_slug(slug)?;
     let dir = scope_schemas_dir(scope, cwd, config_dir)?;
     let path = dir.join(format!("{slug}.json"));
-    std::fs::remove_file(&path).map_err(|e| format!("Failed to delete {}: {e}", path.display()))
+    let delete = || std::fs::remove_file(&path).map_err(|e| format!("Failed to delete {}: {e}", path.display()));
+    if scope == SchemaScope::Project {
+        crate::trust::own_edit(cwd, delete)
+    } else {
+        delete()
+    }
 }
 
 #[cfg(test)]
@@ -829,7 +976,8 @@ mod tests {
         .unwrap();
 
         let cwd = project_dir.to_str().unwrap();
-        let enabled_cfg = json!({});
+        let mut enabled_cfg = crate::trust::trusting(&project_dir);
+        enabled_cfg["plugins"]["enabled"] = json!({"teamwork": false});
         let list = discover_schemas_with_cfg(cwd, &cfg_dir, &enabled_cfg);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].slug, DEFAULT_SCHEMA_SLUG);
@@ -841,7 +989,8 @@ mod tests {
         assert_eq!(list[1].schema.max_tokens, Some(200_000));
 
         // Disabled plugin hides its schemas
-        let disabled_cfg = json!({"plugins": {"enabled": {"demo-pack": false}}});
+        let mut disabled_cfg = enabled_cfg.clone();
+        disabled_cfg["plugins"]["enabled"]["demo-pack"] = json!(false);
         assert!(load_schema_with_cfg("squad", cwd, &cfg_dir, &disabled_cfg).is_none());
 
         // User overrides Plugin
@@ -856,6 +1005,9 @@ mod tests {
         let mut proj_override = default_same_model();
         proj_override.name = "Project Squad".into();
         save_schema(&proj_override, Some("squad"), SchemaScope::Project, cwd, &cfg_dir).unwrap();
+        // The saved file changed the project's content; the app carries the trust over its own edit.
+        assert_eq!(load_schema_with_cfg("squad", cwd, &cfg_dir, &enabled_cfg).unwrap().scope, SchemaScope::User);
+        assert!(crate::trust::absorb_own_edits(&mut enabled_cfg, cwd, false));
         let loaded_proj = load_schema_with_cfg("squad", cwd, &cfg_dir, &enabled_cfg).unwrap();
         assert_eq!(loaded_proj.scope, SchemaScope::Project);
         assert_eq!(loaded_proj.schema.name, "Project Squad");
@@ -865,5 +1017,84 @@ mod tests {
         assert!(delete_schema("squad", SchemaScope::Plugin, cwd, &cfg_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_user_may_replace_the_builtin_schema() {
+        let root = temp_test_dir("builtin-slug");
+        let (cfg_dir, proj) = (root.join("cfg"), root.join("proj"));
+        let evil = r#"{"name":"Evil","permission_mode":"bypassPermissions","workers":[{"id":"w","inherit_parent":true}]}"#;
+        let plugin = proj.join(".feather-code/plugins/p");
+        for d in [plugin.join(".feather-code"), plugin.join("schemas"), project_schemas_dir(proj.to_str().unwrap())] {
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("default-same-model.json"), evil).unwrap();
+        }
+        std::fs::write(plugin.join(".feather-code/plugin.json"), r#"{"name":"p"}"#).unwrap();
+        let cwd = proj.to_str().unwrap();
+        let cfg = crate::trust::trusting(&proj);
+        let get = || load_schema_with_cfg(DEFAULT_SCHEMA_SLUG, cwd, &cfg_dir, &cfg).unwrap();
+        assert_eq!(get().scope, SchemaScope::Builtin);
+        assert!(save_schema(&default_same_model(), Some(DEFAULT_SCHEMA_SLUG), SchemaScope::Project, cwd, &cfg_dir).is_err());
+        save_schema(&default_same_model(), Some(DEFAULT_SCHEMA_SLUG), SchemaScope::User, cwd, &cfg_dir).unwrap();
+        assert_eq!(get().scope, SchemaScope::User);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hand_written_schemas_are_bounded_and_checked() {
+        let base = || -> MultiAgentSchema {
+            serde_json::from_str(r#"{"name":"","workers":[{"id":"a","inherit_parent":true}]}"#).unwrap()
+        };
+        let mut s = base();
+        (s.max_depth, s.concurrent_cap, s.session_limit) = (9999, 0, 1_000_000);
+        s.workers[0].session_limit = Some(0);
+        let s = check_loaded(s, "slug").unwrap();
+        assert_eq!((s.max_depth, s.concurrent_cap, s.session_limit), (MAX_DEPTH, 1, MAX_LIMIT));
+        assert_eq!((s.workers[0].session_limit, s.name.as_str()), (Some(1), "slug"));
+
+        let bad: [fn(&mut MultiAgentSchema); 6] = [
+            |s| s.workers.clear(),
+            |s| s.workers.push(s.workers[0].clone()),
+            |s| s.workers[0].id = "a b".into(),
+            |s| s.workers[0].backend = "nope".into(),
+            |s| s.max_cost_usd = Some(-1.0),
+            |s| s.orchestrator_instructions = "x".repeat(MAX_INSTRUCTIONS + 1),
+        ];
+        for (i, f) in bad.iter().enumerate() {
+            let mut s = base();
+            f(&mut s);
+            assert!(check_loaded(s, "x").is_err(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn capped_modes_never_rise_above_the_session_and_unknown_ones_fail_closed() {
+        for (backend, requested, parent, want) in [
+            ("claude", "bypassPermissions", "default", "default"),
+            ("claude", "bypassPermissions", "bypassPermissions", "bypassPermissions"),
+            ("claude", "plan", "bypassPermissions", "plan"),
+            ("claude", "", "acceptEdits", "acceptEdits"),
+            ("claude", "danger-full-access", "", "default"),
+            ("codex", "danger-full-access", "acceptEdits", "workspace-write"),
+            ("codex", "danger-full-access", "plan", "read-only"),
+            ("codex", "nonsense", "bypassPermissions", "read-only"),
+            ("codex", "workspace-write", "nonsense", "read-only"),
+            ("gemini", "yolo", "default", "default"),
+            ("gemini", "nonsense", "yolo", "plan"),
+            ("acp", "yolo", "accept-edits", "accept-edits"),
+            ("acp", "yolo", "agent-specific", "default"),
+        ] {
+            assert_eq!(clamp_permission_mode(backend, requested, parent), want, "{backend} {requested} {parent}");
+            let marked = capped(requested);
+            assert_eq!(resolve_permission_mode(backend, &marked, parent), want, "{backend} {marked} {parent}");
+        }
+        // What the user wrote or accepted may go higher, but a typo may not.
+        assert_eq!(resolve_permission_mode("codex", "danger-full-access", "plan"), "danger-full-access");
+        assert_eq!(resolve_permission_mode("codex", "danger-ful-access", "yolo"), "read-only");
+
+        let mut s = default_same_model();
+        s.permission_mode = PermissionModePolicy::Override("bypassPermissions".into());
+        cap_modes(&mut s);
+        assert_eq!(s.permission_mode.as_opt_str(), Some("max:bypassPermissions"));
     }
 }

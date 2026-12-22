@@ -1,5 +1,6 @@
 //! Glue between subagents and `crate::worktrees`: creation, rollback, discard and cleanup.
 
+use crate::git_ops::git_cmd;
 use super::*;
 
 /// RAII guard cleaning up a newly created `git worktree` if spawn fails before commit.
@@ -32,8 +33,8 @@ pub(super) fn create_git_worktree(
     tab_id: usize,
     subagent_id: &str,
 ) -> Result<(String, String, Option<String>), String> {
-    let top_out = Command::new("git")
-        .args(["-C", parent_cwd, "rev-parse", "--show-toplevel"])
+    let top_out = git_cmd(Path::new(parent_cwd))
+        .args(["rev-parse", "--show-toplevel"])
         .output()
         .map_err(|e| format!("Failed to run git rev-parse: {e}"))?;
     if !top_out.status.success() {
@@ -53,8 +54,8 @@ pub(super) fn create_git_worktree(
         return Err(format!("Could not determine git repository root for {parent_cwd}"));
     }
 
-    let base_oid = Command::new("git")
-        .args(["-C", &repo_root, "rev-parse", "--verify", "HEAD"])
+    let base_oid = git_cmd(Path::new(&repo_root))
+        .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -66,6 +67,7 @@ pub(super) fn create_git_worktree(
         &format!("t{tab_id}-p{}-{subagent_id}", std::process::id()),
     )?;
 
+    // Not `git_cmd`: the checkout hooks would inherit its literal-pathspec setting.
     let add_out = Command::new("git")
         .args(["-C", &repo_root, "worktree", "add", "--detach"])
         .arg(&wt_dir)
@@ -86,8 +88,8 @@ pub(super) fn create_git_worktree(
     Ok((repo_root, wt_str, base_oid))
 }
 
-#[allow(dead_code)]
 impl Orchestrator {
+    #[cfg(test)]
     /// Returns `(subagent_id, repo_root, worktree_path)` for all active/retained worktrees.
     pub fn worktree_paths(&self) -> Vec<(String, String, String)> {
         let (lock, _) = &*self.inner.state;

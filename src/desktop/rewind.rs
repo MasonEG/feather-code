@@ -40,7 +40,7 @@ impl Desktop {
                     Ok(note)
                 }
                 Err(e) => {
-                    session.rewind_undo = e.undo.or(session.rewind_undo.take());
+                    session.rewind_undo = e.undo.map(|u| *u).or(session.rewind_undo.take());
                     Err(e.message)
                 }
             }

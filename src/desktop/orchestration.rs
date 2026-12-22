@@ -1,6 +1,9 @@
 //! Sets up each tab's orchestrator and picks its multi-agent schema.
 use super::*;
 
+/// The orchestrator's shutdown signal and flag, filled in once it has started.
+type ShutdownSlot = OnceLock<(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicBool>)>;
+
 impl Desktop {
     fn parent_ctx_for(&self, s: &Session) -> ParentContext {
         ParentContext {
@@ -47,8 +50,7 @@ impl Desktop {
         } else {
             let tab_id = tab.id;
             let tx = self.tx;
-            let shutdown_slot: Arc<OnceLock<(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicBool>)>> =
-                Arc::new(OnceLock::new());
+            let shutdown_slot: Arc<ShutdownSlot> = Arc::new(OnceLock::new());
             let shutdown_slot_cb = Arc::clone(&shutdown_slot);
             let interview_handler: orchestrator::InterviewHandler =
                 Arc::new(move |caller_label, req| {

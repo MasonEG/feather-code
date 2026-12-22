@@ -8,7 +8,7 @@ use super::diff::entry_diff_text;
 use super::drafts::swap_input_draft;
 use super::format::{compute_diff_display_buffers, esc};
 use super::revert::{StageAction, conflict_message, is_unmerged, revert_allowed, revert_prompt, stage_action, validate_path_inside_root};
-use super::types::{ChangeEntry, ChangesSnapshot, InspectorCommand, WorktreeInfo};
+use super::types::{ChangeEntry, ChangesSnapshot, InspectorCommand};
 use super::widgets::sync_choice_items;
 
 impl Inspector {
@@ -440,21 +440,6 @@ impl Inspector {
             self.btn_chg_commit.activate();
             self.btn_chg_commit.set_tooltip("Commit staged changes");
         }
-    }
-
-    pub fn commit_message(&self) -> String {
-        self.input_commit_msg.value()
-    }
-
-    pub fn selected_worktree(&self) -> Option<WorktreeInfo> {
-        let s = self.state.borrow();
-        let id = s
-            .wt_state
-            .values
-            .get(self.choice_wt.value() as usize)
-            .cloned()
-            .or_else(|| s.selected_wt_id.clone())?;
-        s.changes.worktrees.iter().find(|w| w.id == id).cloned()
     }
 
     pub fn set_changes(&mut self, snap: &ChangesSnapshot) {

@@ -1,16 +1,6 @@
 //! Starting a backend process, and the model, effort and mode options of a running one.
 use super::*;
 
-pub(super) fn expand(path: &str) -> String {
-    if path == "~" {
-        backends::home().to_string_lossy().into_owned()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        backends::home().join(rest).to_string_lossy().into_owned()
-    } else {
-        path.into()
-    }
-}
-
 impl Session {
     pub fn set_model(&mut self, value: &str) -> Result<(), String> {
         let model = value.trim();

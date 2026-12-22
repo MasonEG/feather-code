@@ -2,6 +2,7 @@
 use super::*;
 
 impl Session {
+    #[cfg(test)]
     pub fn set_checkpoint_dir(&mut self, dir: Option<PathBuf>) {
         self.checkpoint_dir = dir;
     }

@@ -602,7 +602,7 @@ mod tests {
         assert_eq!(loaded.mcp_servers.len(), 1);
         assert!(loaded.skills[0]
             .body
-            .contains(&installed.canonicalize().unwrap().to_string_lossy().as_ref()));
+            .contains(installed.canonicalize().unwrap().to_string_lossy().as_ref()));
 
         let _ = std::fs::remove_dir_all(&base);
     }

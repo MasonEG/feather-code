@@ -192,11 +192,8 @@ fn glob_match_chars(p: &[char], t: &[char]) -> bool {
             return true;
         }
         for i in 0..t.len() {
-            if p.get(2) != Some(&'/') || t[i] == '/' {
-                let next_t = if p.get(2) == Some(&'/') { &t[i + 1..] } else { &t[i + 1..] };
-                if glob_match_chars(rest_p, next_t) {
-                    return true;
-                }
+            if (p.get(2) != Some(&'/') || t[i] == '/') && glob_match_chars(rest_p, &t[i + 1..]) {
+                return true;
             }
         }
         return false;
@@ -660,21 +657,7 @@ pub fn pick_file(cwd: &str, initial_query: &str, theme: &Theme) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "feather-code-files-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::util::temp_dir;
 
     #[test]
     fn non_git_walk_respects_gitignore_and_skips_defaults() {

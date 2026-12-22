@@ -56,7 +56,6 @@ pub(super) fn resolve_slot<'a>(schema: &'a MultiAgentSchema, slot_id: &str) -> R
     Err("Multiple worker slots configured; specify slot_id".to_string())
 }
 
-#[allow(dead_code)]
 impl Orchestrator {
     pub fn active_slot_counts(&self) -> Vec<SlotUsageSnapshot> {
         let (lock, _) = &*self.inner.state;

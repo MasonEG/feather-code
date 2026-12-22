@@ -227,7 +227,7 @@ fn run_git_string(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn git_has_head(root: &Path) -> bool {
+pub(crate) fn git_has_head(root: &Path) -> bool {
     git_cmd(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
@@ -1231,10 +1231,10 @@ mod tests {
         run_git(&wt, &["commit", "-m", "worker commit"]);
 
         // Make an uncommitted binary edit + untracked text + untracked binary file
-        std::fs::write(wt.join("bin_tracked.dat"), &[0u8, 1, 2, 255, 254]).unwrap();
+        std::fs::write(wt.join("bin_tracked.dat"), [0u8, 1, 2, 255, 254]).unwrap();
         run_git(&wt, &["add", "bin_tracked.dat"]);
         std::fs::write(wt.join("new_untracked.txt"), "hello untracked\n").unwrap();
-        std::fs::write(wt.join("new_untracked.bin"), &[9u8, 0, 8, 7]).unwrap();
+        std::fs::write(wt.join("new_untracked.bin"), [9u8, 0, 8, 7]).unwrap();
 
         let patch_res = generate_worktree_patch(&wt, Some(&base_oid)).unwrap();
         let patch_text = String::from_utf8_lossy(&patch_res.patch);

@@ -85,15 +85,10 @@ pub struct Attachment {
     #[serde(default)]
     pub mime: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub name: String,
 }
 
 impl Attachment {
-    pub fn is_image(&self) -> bool {
-        self.mime.starts_with("image/")
-    }
-
     /// An image type the model APIs accept inline (png, jpeg, gif, webp). SVG, BMP and the rest go as file
     /// references instead.
     pub fn is_api_image(&self) -> bool {

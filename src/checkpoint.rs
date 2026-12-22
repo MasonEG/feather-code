@@ -211,7 +211,7 @@ impl RestoreReport {
 pub struct RestoreError {
     pub message: String,
     /// Set when files may have changed already: restoring it brings them back.
-    pub undo: Option<CheckpointStorage>,
+    pub undo: Option<Box<CheckpointStorage>>,
 }
 
 impl From<String> for RestoreError {
@@ -451,7 +451,7 @@ fn filters(root: &Path, index: &Path, paths: &[&[u8]]) -> Result<HashMap<Vec<u8>
     // An empty value is an answer too, so do not skip empty fields here.
     let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
     let mut map = HashMap::new();
-    for f in fields.chunks_exact(3) {
+    for f in fields.as_chunks::<3>().0 {
         let value = String::from_utf8_lossy(f[2]);
         if !matches!(&*value, "unspecified" | "unset" | "set" | "") {
             map.entry(f[0].to_vec()).or_insert_with(|| value.into_owned());
@@ -656,7 +656,7 @@ fn capture_git(root: &Path, dir: &Path) -> Result<GitCapture, String> {
         lines.extend_from_slice(path);
         lines.push(0);
     }
-    let mut update = |args: &[&str], input: &[u8]| {
+    let update = |args: &[&str], input: &[u8]| {
         if input.is_empty() {
             return Ok(Vec::new());
         }
@@ -1225,7 +1225,7 @@ fn restore_git(storage: &CheckpointStorage, now: NewDir, trash_fn: TrashFn) -> R
         "Your files from before the rewind are saved in git as {name}. To get them back, choose \"Undo last rewind\" in \
          the command palette, or run: git restore --source={name} --worktree -- ."
     );
-    let failed = |e: String| RestoreError { message: format!("{e}\n\n{how}"), undo: Some(backup.clone()) };
+    let failed = |e: String| RestoreError { message: format!("{e}\n\n{how}"), undo: Some(Box::new(backup.clone())) };
     plan.clear(trash_fn).map_err(failed)?;
 
     let modes: Vec<Option<u32>> = plan
@@ -1421,7 +1421,7 @@ fn restore_dir(snapshot_dir: &Path, root: &Path, now: NewDir, trash_fn: TrashFn)
     } else {
         "The files it replaced are in the Trash."
     };
-    let failed = |e: String| RestoreError { message: format!("{e}\n\n{how}"), undo: backup.clone() };
+    let failed = |e: String| RestoreError { message: format!("{e}\n\n{how}"), undo: backup.clone().map(Box::new) };
     plan.clear(trash_fn).map_err(failed)?;
     for (path, mode) in plan.write.iter().zip(&modes) {
         let write = || -> Result<(), String> {

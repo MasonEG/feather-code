@@ -1,5 +1,7 @@
 //! Modal FLTK Schema Manager & Editor dialog for multi-agent orchestration schemas.
 
+use crate::util::escape_menu_label;
+use crate::util::shorten_home;
 use crate::agents::AgentDef;
 use crate::connections;
 use crate::modal::{self, EmitTo};
@@ -56,27 +58,6 @@ pub const STANDARD_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"]
 
 fn esc(s: &str) -> String {
     s.replace('@', "@@")
-}
-
-fn escape_choice_label(label: &str) -> String {
-    label
-        .replace(['|', '\t'], " ")
-        .replace('\\', "\\\\")
-        .replace('/', "\\/")
-        .replace('&', "&&")
-}
-
-fn shorten_home(path: &Path) -> String {
-    let h = crate::backends::home();
-    if let Ok(rel) = path.strip_prefix(&h) {
-        if rel.as_os_str().is_empty() {
-            "~".to_string()
-        } else {
-            format!("~/{}", rel.display())
-        }
-    } else {
-        path.display().to_string()
-    }
 }
 
 pub fn scope_tag(scope: SchemaScope) -> &'static str {
@@ -812,7 +793,7 @@ fn populate_choice(choice: &mut Choice, options: &[(String, String)], selected: 
     choice.clear();
     let mut values = Vec::with_capacity(options.len());
     for (val, label) in options {
-        choice.add_choice(&escape_choice_label(label));
+        choice.add_choice(&escape_menu_label(label));
         values.push(val.clone());
     }
     let idx = values.iter().position(|v| v == selected).unwrap_or(0);
@@ -829,7 +810,7 @@ fn populate_models_widget(
     widget.clear();
     widget.add("Default");
     for m in available_models_for_backend(cfg, backend) {
-        widget.add(&escape_choice_label(&m));
+        widget.add(&escape_menu_label(&m));
     }
     let trimmed = current_model.trim();
     widget.set_value(if trimmed.is_empty() {
@@ -858,7 +839,7 @@ fn populate_agents_widget(
     choice.clear();
     let mut values = Vec::with_capacity(options.len());
     for (val, label) in options {
-        choice.add_choice(&escape_choice_label(&label));
+        choice.add_choice(&escape_menu_label(&label));
         values.push(val);
     }
     let target = current_agent.map(str::trim).filter(|s| !s.is_empty());
@@ -1354,7 +1335,6 @@ fn persist_current_entry_with_cfg(
 }
 
 /// Modal FLTK Schema Manager & Editor dialog (alias preserving explicit `_with_cfg` naming).
-#[allow(dead_code)]
 pub fn dialog_with_cfg(
     cfg: &Value,
     cwd: &str,

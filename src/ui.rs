@@ -1,3 +1,4 @@
+use crate::util::escape_menu_label;
 use crate::{
     app, backends,
     inspector::{Inspector, DEFAULT_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH},
@@ -102,14 +103,6 @@ const ALL_BACKENDS: [(&str, &str); 5] = [
     ("gemini", "Gemini"),
     ("acp", "ACP"),
 ];
-
-fn escape_menu_label(label: &str) -> String {
-    label
-        .replace(['|', '\t'], " ")
-        .replace('\\', "\\\\")
-        .replace('/', "\\/")
-        .replace('&', "&&")
-}
 
 pub fn backend_choices_for(current: &str, cfg: &serde_json::Value) -> Vec<(String, String)> {
     ALL_BACKENDS
@@ -660,11 +653,11 @@ impl Ui {
                     tx.send(Action::Palette);
                     return true;
                 }
-                if app::is_event_ctrl() && !app::is_event_shift() && key == Key::from_char('v') {
-                    if crate::sys::clipboard_image().is_some() {
-                        tx.send(Action::PasteImage);
-                        return true;
-                    }
+                if app::is_event_ctrl() && !app::is_event_shift() && key == Key::from_char('v')
+                    && crate::sys::clipboard_image().is_some()
+                {
+                    tx.send(Action::PasteImage);
+                    return true;
                 }
             }
             false
@@ -1184,7 +1177,7 @@ impl Ui {
         let draft = self.message.value();
         let inner_w = (text_w - 8).max(40) as f64;
         draw::set_font(Font::Helvetica, t.size);
-        let lines = count_wrapped_lines(&draft, inner_w, |s| draw::width(s))
+        let lines = count_wrapped_lines(&draft, inner_w, draw::width)
             .clamp(1, MAX_AUTO_COMPOSE_ROWS) as i32;
         (line_h * lines + 12)
             .max(row + 4)

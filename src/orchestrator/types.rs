@@ -51,7 +51,6 @@ impl Default for OrchestratorOptions {
 }
 
 /// Snapshot of a tracked git worktree associated with a subagent.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WorktreeRecord {
     pub subagent_id: String,
@@ -62,7 +61,6 @@ pub struct WorktreeRecord {
 }
 
 /// Snapshot of a pending permission request from an orchestrated subagent.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize)]
 pub struct PendingPermission {
     pub subagent_id: String,
@@ -100,7 +98,6 @@ pub struct SubagentSnapshot {
 }
 
 /// Per-slot active/limit usage summary.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize)]
 pub struct SlotUsageSnapshot {
     pub slot_id: String,

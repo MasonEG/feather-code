@@ -8,7 +8,7 @@ use crate::backends::acp::Acp;
 use crate::backends::claude::Claude;
 use crate::backends::codex::Codex;
 use crate::backends::gemini::Gemini;
-use crate::backends::{home, Backend, Emit, StartOpts};
+use crate::backends::{Backend, Emit, StartOpts};
 use crate::hooks;
 use crate::mcp;
 use crate::orchestrator_schema::{MultiAgentSchema, WorkerSlot};
@@ -215,31 +215,7 @@ impl Drop for Orchestrator {
     }
 }
 
-#[allow(dead_code)]
 impl Orchestrator {
-    /// Start a new per-session orchestrator with the default production `BackendSpawner`.
-    pub fn start(
-        tab_id: usize,
-        schema_slug: String,
-        schema: MultiAgentSchema,
-        parent_ctx: ParentContext,
-        parent_emit: Emit,
-        global_active: Arc<AtomicUsize>,
-    ) -> Result<Self, String> {
-        Self::start_with_options(OrchestratorOptions {
-            tab_id,
-            schema_slug,
-            schema,
-            parent_ctx,
-            parent_emit,
-            global_active: Some(global_active),
-            spawner: None,
-            sock_path_override: None,
-            worktree_base_override: None,
-            interview_handler: None,
-        })
-    }
-
     /// Start a new per-session orchestrator with custom spawner / path overrides (for testing).
     pub fn start_with_options(opts: OrchestratorOptions) -> Result<Self, String> {
         let sock_path = opts
@@ -327,10 +303,12 @@ impl Orchestrator {
         })
     }
 
+    #[cfg(test)]
     pub fn tab_id(&self) -> usize {
         self.inner.tab_id
     }
 
+    #[cfg(test)]
     pub fn sock_path(&self) -> &Path {
         &self.inner.sock_path
     }
@@ -400,6 +378,7 @@ impl Orchestrator {
         }
     }
 
+    #[cfg(test)]
     /// Dispatch one RPC method as the main session.
     pub fn dispatch_rpc(&self, method: &str, params: &Value) -> Result<Value, String> {
         self.inner.dispatch_rpc(&Caller::default(), method, params)

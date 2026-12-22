@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[allow(dead_code)]
 impl Orchestrator {
     /// Set or clear the session cost/token budget cap flag.
     /// When `true`, `spawn_subagent` and `message_subagent` are rejected; crossing the cap also stops
@@ -29,6 +28,7 @@ impl Orchestrator {
         self.inner.stop_ids(&ids, ids.len(), Some(reason));
     }
 
+    #[cfg(test)]
     /// Returns whether the session cost/token budget cap is currently exceeded.
     pub fn is_budget_exceeded(&self) -> bool {
         self.inner.budget_exceeded.load(Ordering::Acquire)

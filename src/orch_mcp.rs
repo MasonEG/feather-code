@@ -176,7 +176,6 @@ fn env_token() -> String {
 }
 
 /// Run the MCP stdio server over `stdin`/`stdout` against `sock_path` (or `FEATHER_ORCH_SOCK`).
-#[allow(dead_code)]
 pub fn run_mcp_stdio(sock_path: Option<&Path>) -> Result<(), String> {
     let resolved = resolve_sock_path(sock_path)?;
     let stdin = std::io::stdin();
@@ -1249,7 +1248,6 @@ pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool
 }
 
 /// CLI entrypoint for `--orch-ctl`. Prints JSON to stdout and returns process exit code (`0` or `1`).
-#[allow(dead_code)]
 pub fn run_ctl(args: &[String]) -> i32 {
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
@@ -1279,22 +1277,12 @@ mod tests {
     use std::collections::BTreeMap;
     use crate::orchestrator_schema::{default_same_model, WorkerSlot};
     use std::io::Cursor;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::util::temp_dir;
 
-    fn temp_dir(prefix: &str) -> PathBuf {
-        let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "feather-orch-mcp-test-{prefix}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[derive(Clone, Copy)]
     enum MockBehavior {
@@ -2033,7 +2021,7 @@ mod tests {
                 serve_stdio(reader, server, orch.sock_path(), &token).unwrap();
             });
             let mut reader = BufReader::new(&client);
-            let mut ask = |msg: Value| writeln!(&client, "{msg}").unwrap();
+            let ask = |msg: Value| writeln!(&client, "{msg}").unwrap();
             let mut answer = || {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();

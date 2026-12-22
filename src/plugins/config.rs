@@ -132,16 +132,6 @@ fn ensure_plugins_object(cfg: &mut Value) -> &mut Map<String, Value> {
     entry.as_object_mut().expect("plugins is object")
 }
 
-pub(super) fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        home().join(rest)
-    } else if path == "~" {
-        home()
-    } else {
-        PathBuf::from(path)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

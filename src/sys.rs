@@ -29,22 +29,6 @@ impl ProcTable {
         ProcTable { children, rss_kb }
     }
 
-    /// Processes whose command line contains both words, children of matching processes excluded.
-    pub fn matching(&self, a: &str, b: &str) -> Vec<u32> {
-        let mut v = Vec::new();
-        for pid in self.rss_kb.keys() {
-            if let Ok(c) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-                let c = String::from_utf8_lossy(&c);
-                if c.contains(a) && c.contains(b) {
-                    v.push(*pid);
-                }
-            }
-        }
-        let set: std::collections::HashSet<u32> = v.iter().copied().collect();
-        v.retain(|p| !self.children.iter().any(|(pp, c)| set.contains(pp) && c.contains(p)));
-        v
-    }
-
     pub fn tree_rss_kb(&self, root: u32) -> u64 {
         let mut total = 0;
         let mut stack = vec![root];
@@ -310,33 +294,6 @@ pub fn prune_old(dir: &std::path::Path, days: u64, in_use: &str) {
     }
 }
 
-/// The desktop's file chooser: zenity, else kdialog. Paths chosen, or none when cancelled or neither is installed.
-pub fn pick_files(cwd: &str) -> Vec<String> {
-    let start = if cwd.ends_with('/') { cwd.to_string() } else { format!("{cwd}/") };
-    let mut tries: Vec<std::process::Command> = Vec::new();
-    if let Some(z) = crate::backends::find_program("", "zenity", &[]) {
-        let mut c = std::process::Command::new(z);
-        c.args(["--file-selection", "--multiple", "--separator=\n", "--title=Attach files", "--filename"]).arg(&start);
-        tries.push(c);
-    }
-    if let Some(k) = crate::backends::find_program("", "kdialog", &[]) {
-        let mut c = std::process::Command::new(k);
-        c.args(["--getopenfilename", &start, "--multiple", "--separate-output", "--title", "Attach files"]);
-        tries.push(c);
-    }
-    for mut c in tries {
-        c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let Ok(out) = c.output() else { continue };
-        // Exit 1 is a cancel: an answer, so do not ask the next chooser.
-        return if out.status.success() {
-            String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| l.starts_with('/')).map(String::from).collect()
-        } else {
-            Vec::new()
-        };
-    }
-    Vec::new()
-}
-
 /// Folder: opened in the file manager. File: selected in it through FileManager1.ShowItems, falling back to
 /// opening its folder when no file manager offers that (checked on a thread, so the caller never waits).
 pub fn reveal(p: &std::path::Path) -> Result<(), String> {
@@ -508,18 +465,12 @@ pub fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<std::path::PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::temp_dir;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
     use std::time::{Duration, Instant};
-
-    fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("feather-sys-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
@@ -527,7 +478,7 @@ mod tests {
 
     #[test]
     fn write_atomic_keeps_modes_and_links_and_cleans_up() {
-        let d = temp("atomic");
+        let d = temp_dir("atomic");
         for m in [0o600, 0o755, 0o444] {
             let f = d.join(format!("m{m:o}"));
             std::fs::write(&f, "old").unwrap();
@@ -561,7 +512,7 @@ mod tests {
 
     #[test]
     fn prune_keeps_images_that_saved_tabs_use() {
-        let d = temp("prune");
+        let d = temp_dir("prune");
         let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86400);
         for n in ["paste-1.png", "paste-2.png", "new.png"] {
             std::fs::write(d.join(n), "x").unwrap();

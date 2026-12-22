@@ -22,7 +22,7 @@ struct Thumb {
     w: i32,
     h: i32,
     /// Size of the pixels kept, twice the display size for sharp HiDPI drawing.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pixels: (i32, i32),
     draw: Box<dyn FnMut(i32, i32)>,
 }
@@ -46,6 +46,7 @@ fn shrink<I: ImageExt + 'static>(full: I) -> Thumb {
     Thumb {
         w,
         h,
+        #[cfg(test)]
         pixels: (small.data_w(), small.data_h()),
         draw: Box::new(move |x, y| small.draw(x, y, w, h)),
     }
@@ -132,7 +133,7 @@ impl ThumbStrip {
                 let ry = my - f.y();
                 let s = click_state.borrow();
                 for (i, item) in s.items.iter().enumerate() {
-                    if rx >= item.x && rx < item.x + item.w && ry >= 2 && ry < 2 + CHIP_H {
+                    if rx >= item.x && rx < item.x + item.w && (2..2 + CHIP_H).contains(&ry) {
                         // Top-right 16×16 corner removes the attachment.
                         if rx >= item.x + item.w - 18 && ry <= 18 {
                             tx.send(Action::RemoveAttachment(i));
@@ -260,7 +261,7 @@ mod tests {
     use super::*;
 
     fn bmp(w: i32, h: i32) -> Vec<u8> {
-        let row = (w as usize * 3 + 3) / 4 * 4;
+        let row = (w as usize * 3).next_multiple_of(4);
         let size = 54 + row * h as usize;
         let mut b = vec![0x55; size];
         b[..54].fill(0);

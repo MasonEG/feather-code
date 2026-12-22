@@ -203,11 +203,6 @@ pub const PERM_BEHAVIOR_ALLOW: &str = "allow";
 pub const PERM_BEHAVIOR_ALWAYS: &str = "always";
 pub const PERM_BEHAVIOR_DENY: &str = "deny";
 
-/// Canonical permission response behavior values expected by `Backend::respond` and `Orchestrator`.
-pub fn permission_button_behaviors() -> [&'static str; 3] {
-    [PERM_BEHAVIOR_ALLOW, PERM_BEHAVIOR_ALWAYS, PERM_BEHAVIOR_DENY]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +212,5 @@ mod tests {
         assert_eq!(PERM_BEHAVIOR_ALLOW, "allow");
         assert_eq!(PERM_BEHAVIOR_ALWAYS, "always");
         assert_eq!(PERM_BEHAVIOR_DENY, "deny");
-        assert_eq!(permission_button_behaviors(), ["allow", "always", "deny"]);
     }
 }

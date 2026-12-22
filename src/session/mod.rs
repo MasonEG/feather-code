@@ -33,7 +33,7 @@ mod usage;
 use archive::{next_archive_session_key, ArchiveDelta};
 use permissions::PendingMainPermission;
 use send::SentTurn;
-use start::expand;
+use crate::util::expand;
 use traces::{BgTask, NativeSubagentTrace};
 pub use usage::TurnSummary;
 use usage::{format_rate_limits, BudgetConfig, BudgetStatus, UsageTotals};

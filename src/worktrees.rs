@@ -2,9 +2,9 @@
 //! holds nothing that is not already in the repository; anything else stays on disk. Each worktree has one small
 //! JSON record next to the worktree folder, written before its agent starts, so it can be found after a crash.
 
+use crate::git_ops::git_cmd;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,14 +51,8 @@ fn process_start(pid: u32) -> Option<u64> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = git_cmd(dir)
         .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
     if out.status.success() {
@@ -444,7 +438,7 @@ mod tests {
         let found: Vec<String> = list(&base).into_iter().map(|r| r.path).collect();
         assert_eq!(found.len(), 2);
         assert!(found.contains(&kept.path) && found.contains(&crashed.path));
-        assert!(summary(&[kept.clone()]).contains(&kept.path));
+        assert!(summary(std::slice::from_ref(&kept)).contains(&kept.path));
 
         // The name of a kept worktree is never handed out again.
         assert_ne!(claim_dir(&base, "live").unwrap(), PathBuf::from(&kept.path));

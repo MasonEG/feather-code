@@ -154,7 +154,6 @@ impl OrchState {
     }
 }
 
-#[allow(dead_code)]
 impl Orchestrator {
     pub fn subagent_snapshots(&self) -> Vec<SubagentSnapshot> {
         let (lock, _) = &*self.inner.state;

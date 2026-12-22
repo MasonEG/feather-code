@@ -1,9 +1,10 @@
 //! Status tab: shows new `InspectorStatusData`.
 
+use crate::util::escape_menu_label;
 use fltk::prelude::*;
 use std::time::{Duration, Instant};
 use super::Inspector;
-use super::format::{esc, escape_menu_label, format_budget_status_line, format_checkpoint_row, format_commas, format_context_row, format_duration_ms, format_rss_kb, next_permission_selection, permission_detail, permission_row};
+use super::format::{esc, format_budget_status_line, format_checkpoint_row, format_commas, format_context_row, format_duration_ms, format_rss_kb, next_permission_selection, permission_detail, permission_row};
 use super::types::{BudgetInputValues, InspectorStatusData};
 use super::widgets::sync_choice_items;
 

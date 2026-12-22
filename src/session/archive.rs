@@ -38,6 +38,7 @@ pub(super) struct ArchiveDelta {
 }
 
 impl Session {
+    #[cfg(test)]
     pub fn set_local_archive_dir(&mut self, dir: Option<PathBuf>) {
         self.local_archive_dir = dir;
         self.archive_meta_written = false;

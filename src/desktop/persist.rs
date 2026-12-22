@@ -1,13 +1,9 @@
-//! Saves tab state and drafts, and reads the message box back into the session.
+//! Saves tab state, and reads the window's fields back into the session.
 use super::*;
 
 impl Desktop {
-    pub(super) fn keep_draft(&mut self) {
-        store_draft(&mut self.tabs, self.composer_tab, self.ui.message.value());
-    }
-
     pub(crate) fn save_state(&mut self) -> Result<(), String> {
-        self.tabs[self.active].session.draft = self.ui.message.value();
+        self.sync_draft();
         let tabs: Vec<_> = self.tabs.iter().map(|t| t.session.snapshot()).collect();
         let peer = self
             .peer
@@ -17,9 +13,9 @@ impl Desktop {
     }
 
     pub(crate) fn capture(&mut self) -> Result<(), String> {
+        self.sync_draft();
         let tab = &mut self.tabs[self.active];
         let s = &mut tab.session;
-        s.draft = self.ui.message.value();
         if s.live.is_none() {
             s.cwd = self.ui.cwd.value();
             s.agent = self

@@ -34,12 +34,6 @@ impl Desktop {
         }
         let tab = &mut self.tabs[i];
         let s = &mut tab.session;
-        // Only terminal events can restore queued turns. Include any typing since the last send.
-        let terminal = matches!(kind, "state" | "result");
-        if terminal && i == self.active {
-            s.draft = self.ui.message.value();
-        }
-        let queued = s.queue.len();
         s.event(&ev, &self.cfg, emitter(self.tx, id));
         if kind == "commands" {
             tab.models = ev["models"]
@@ -184,15 +178,15 @@ impl Desktop {
                         format!("{tool} requires approval")
                     } else {
                         format!("{tool}: {reason}")
-            // The agent may have been interrupted before this request got its turn.
-            if WITHDRAWN.contains(id, &ev) {
-                self.note_withdrawn(i, tool);
-                return;
-            }
                     };
                     let _ = sys::desktop_notify(&format!("Permission needed: {title}"), &body);
                 }
                 self.refresh();
+                return;
+            }
+            // The agent may have been interrupted before this request got its turn.
+            if WITHDRAWN.contains(id, &ev) {
+                self.note_withdrawn(i, tool);
                 return;
             }
             if !self.ui.window_focused && notifications_enabled(&self.cfg) {
@@ -203,18 +197,18 @@ impl Desktop {
                 };
                 let _ = sys::desktop_notify(&format!("Permission needed: {title}"), &body);
             }
-                &|| WITHDRAWN.contains(id, &ev),
             let decision = theme::permission_dialog(
-            let Some(decision) = decision else {
-                self.note_withdrawn(i, tool);
-                return;
-            };
                 &title,
                 tool,
                 reason,
                 &ev["input"],
                 &self.theme,
+                &|| WITHDRAWN.contains(id, &ev),
             );
+            let Some(decision) = decision else {
+                self.note_withdrawn(i, tool);
+                return;
+            };
             if let Some(b) = &self.tabs[i].session.live {
                 if let Err(e) = b.respond(ev["request_id"].as_str().unwrap_or(""), decision) {
                     dialog::alert_default(&theme::safe_dialog_text(&e))
@@ -286,11 +280,6 @@ impl Desktop {
                 self.tabs[i].unread = true;
             }
             if i == self.active {
-                if terminal
-                    && (queued > self.tabs[i].session.queue.len() || ev["unsent"] == true)
-                {
-                    self.ui.message.set_value(&self.tabs[i].session.draft);
-                }
                 self.ui.lock_options(self.tabs[i].session.live.is_some());
             }
             self.refresh();

@@ -1,14 +1,6 @@
 //! One chat tab: its transcript, pending history and draft.
 use super::*;
 
-/// Gives the message box's text back to the tab it was typed for, wherever that tab is now.
-/// Does nothing when that tab has been closed.
-pub(super) fn store_draft(tabs: &mut [Tab], owner: Option<usize>, text: String) {
-    if let Some(tab) = tabs.iter_mut().find(|t| Some(t.id) == owner) {
-        tab.session.draft = text;
-    }
-}
-
 impl Tab {
     pub(super) fn new(id: usize, session: Session) -> Self {
         let sent = session.checkpoints.iter().map(|c| c.prompt_text.clone());
@@ -75,24 +67,6 @@ impl Tab {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn typed_text_returns_to_the_tab_it_was_typed_for() {
-        let mut tabs: Vec<Tab> = (1..=3)
-            .map(|id| Tab::new(id, Session::new(&json!({}))))
-            .collect();
-        tabs[1].session.draft = "old".into();
-        // Moved since it was shown.
-        tabs.swap(0, 1);
-        store_draft(&mut tabs, Some(2), "typed".into());
-        assert_eq!(tabs[0].session.draft, "typed");
-        assert!(tabs[1..].iter().all(|t| t.session.draft.is_empty()));
-        // Closed since, or nothing shown yet.
-        store_draft(&mut tabs, Some(9), "lost".into());
-        store_draft(&mut tabs, None, String::new());
-        assert_eq!(tabs[0].session.draft, "typed");
-        assert!(tabs[1..].iter().all(|t| t.session.draft.is_empty()));
-    }
 
     #[test]
     fn lines_wait_for_history_that_is_still_loading() {

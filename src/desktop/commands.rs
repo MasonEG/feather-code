@@ -3,6 +3,20 @@ use super::*;
 
 impl Desktop {
     pub(crate) fn handle(&mut self, a: Action) -> Result<(), String> {
+        self.sync_draft();
+        let active = self.tabs[self.active].id;
+        let files = self.tabs[self.active].session.attachments.len();
+        let result = self.act(a);
+        // Queued messages can go back into the draft, with their files, during any action or event.
+        let changed = self.sync_draft();
+        let tab = &self.tabs[self.active];
+        if changed || (tab.id == active && tab.session.attachments.len() > files) {
+            self.refresh();
+        }
+        result
+    }
+
+    fn act(&mut self, a: Action) -> Result<(), String> {
         match a {
             Action::TranscriptClick(id, pos) => {
                 let mut load_lane: Option<(String, String)> = None;
@@ -230,6 +244,12 @@ impl Desktop {
                 }
                 return Ok(());
             }
+            Action::Committed {
+                tab_id,
+                cwd,
+                message,
+                result,
+            } => return self.committed(tab_id, &cwd, &message, result),
             Action::ToggleInspector => {
                 self.ui.inspector_open = !self.ui.inspector_open;
                 self.refresh();
@@ -244,12 +264,6 @@ impl Desktop {
                 self.refresh();
                 return Ok(());
             }
-            Action::Committed {
-                tab_id,
-                cwd,
-                message,
-                result,
-            } => return self.committed(tab_id, &cwd, &message, result),
             Action::InspectorCmd(cmd) => return self.inspector_command(cmd),
             _ => {}
         }
@@ -445,10 +459,7 @@ impl Desktop {
                 if let Some(orch) = &s.orchestrator {
                     orch.stop_running("Stopped by you");
                 }
-                let result = s.interrupt();
-                // Queued messages are back in the draft even when the interrupt failed.
-                self.ui.message.set_value(&s.draft);
-                result?;
+                s.interrupt()?;
             }
             Action::ChatMenu => {
                 self.chat_menu()?;

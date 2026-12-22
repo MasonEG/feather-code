@@ -142,7 +142,7 @@ fn main() {
         interview_active: false,
         compare_seq: 0,
         store,
-        composer_tab: None,
+        draft_box: Default::default(),
         inspector_scan: None,
     };
     let mut active = 0;

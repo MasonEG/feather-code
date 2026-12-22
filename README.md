@@ -109,12 +109,40 @@ cargo build --release --locked --features fltk/fltk-bundled
 ./target/release/feather-code
 ```
 
+### Building without CMake
+
+fltk-sys builds FLTK from source with CMake (3.28 or newer). If your system CMake is missing or older, either use the `fltk/fltk-bundled` feature above, or build in a container. The Ubuntu 24.04 package provides CMake 3.28.3:
+
+```bash
+podman run --rm -v "$PWD":/src:Z -w /src docker.io/library/ubuntu:24.04 bash -c '
+  apt-get update && apt-get install -y build-essential cmake pkg-config curl ca-certificates \
+    libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev \
+    libxfixes-dev libpango1.0-dev libgl1-mesa-dev libwayland-dev wayland-protocols \
+    libxkbcommon-dev libdbus-1-dev libdecor-0-dev &&
+  curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal &&
+  . "$HOME/.cargo/env" && cargo build --release --locked'
+```
+
+Docker works the same way (`docker run`). The binary lands in `target/release/` of your checkout. The container's `target/` is owned by your user, so you can rebuild on the host.
+
 ### Optional MCP companion binaries
 
 ```bash
 cargo build --release --manifest-path mcp/mcp-share/Cargo.toml   # multiplex local MCP servers across sessions
 cargo build --release --manifest-path mcp/pdf-mcp/Cargo.toml     # native Rust PDF MCP server (~3 MB vs ~190 MB Node)
 ```
+
+### Install (optional)
+
+Put the binary, the launcher entry and the icon in `~/.local` (make sure `~/.local/bin` is on your `PATH`):
+
+```bash
+install -Dm755 target/release/feather-code ~/.local/bin/feather-code
+install -Dm644 packaging/feather-code.desktop ~/.local/share/applications/feather-code.desktop
+install -Dm644 assets/icon.png ~/.local/share/icons/hicolor/512x512/apps/feather-code.png
+```
+
+Run `update-desktop-database ~/.local/share/applications` if your desktop does not pick up the entry at once.
 
 ### Configuration & state
 
@@ -125,6 +153,31 @@ cargo build --release --manifest-path mcp/pdf-mcp/Cargo.toml     # native Rust P
 - **MCP servers:** **Agent → MCP servers…** to enable/disable, share via `mcp-share`, or use native Rust replacements
 
 ---
+
+## Projects, Rewind and Worktrees
+
+### Plugins and project trust
+
+Plugins, schemas and agents can come with a project folder: `.feather-code/plugins`, `.feather-code/schemas`, `.feather-code/agents` and `.claude/agents`. They can run commands and instruct the agent, so nothing from a project is used until you trust it.
+
+When a project brings content that is new or has changed, **Trust this project?** lists it. **Trust project** accepts that exact content. **Don't trust** leaves it out, and the session works without it. Any later change to the content asks again. You can decide later in **Agent → Plugins…**, where untrusted items show **Trust…**. Plugin installs and updates are staged and shown before they take effect.
+
+### Rewind
+
+Before each turn the working folder is saved. Rewind restores the files and the transcript to before a chosen turn, from the palette (`Rewind: …`) or the inspector's **Rewind to Before Turn** button.
+
+- Files that did not exist at that checkpoint go to the Trash. Nothing is deleted outright.
+- The present state is saved first, in git (a private ref) or as a folder copy. **Undo last rewind (files)** in the palette restores it.
+- Rewind needs the agent to have exited, and no other chat working in that folder. Unsent text survives.
+- Branches, commits and the stash are never touched. The home folder and very large folders are not saved, and rewind says so.
+
+### Kept worktrees
+
+A subagent runs in its own git worktree. When the tab closes, the worktree is removed only if git proves it holds nothing you have not kept. Otherwise it stays on disk, is announced when the app closes, and is listed under **Kept worktrees…** in the palette. From there you can open it in your file manager or discard it.
+
+### Multiple app instances
+
+The first copy holds a lock on `~/.config/feather-code/instance.lock` and keeps the open tabs. A second copy still opens, and warns that its tabs will not be remembered after you quit. Its settings are still saved.
 
 ## Keyboard Shortcuts
 

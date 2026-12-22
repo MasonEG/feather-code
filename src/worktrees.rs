@@ -144,8 +144,23 @@ pub fn list(base: &Path) -> Vec<Record> {
     out
 }
 
-/// Ok only when the worktree provably holds nothing of its own; otherwise why it must stay. Files matched by
-/// .gitignore (build output) do not count, as in git's own `worktree remove`.
+/// Whether a git-ignored path is build output or a cache that its tool can make again.
+fn is_regenerable(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.split('/').any(|part| {
+        matches!(
+            part,
+            "target" | "node_modules" | "__pycache__" | ".venv" | "venv" | "dist" | "build" | ".cache"
+                | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox" | ".nox" | ".gradle" | ".next"
+                | ".nuxt" | ".svelte-kit" | ".turbo" | ".parcel-cache" | "CMakeFiles" | ".eggs"
+        ) || part.ends_with(".egg-info")
+    }) || name == ".DS_Store"
+        || name.ends_with(".pyc")
+}
+
+/// Ok only when the worktree provably holds nothing of its own; otherwise why it must stay. Git's own
+/// `worktree remove` deletes ignored files without a word, so an agent's .env or report is looked for here.
 fn check_clean(worktree: &Path, base_oid: Option<&str>) -> Result<(), String> {
     let unreadable = |e: String| format!("git could not check it: {e}");
     // Without its .git file, git would answer for whatever repository encloses the folder.
@@ -155,11 +170,30 @@ fn check_clean(worktree: &Path, base_oid: Option<&str>) -> Result<(), String> {
     }
     let status = git(
         worktree,
-        &["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
     )
     .map_err(unreadable)?;
-    if !status.is_empty() {
-        return Err("it has uncommitted changes".into());
+    let mut ignored = Vec::new();
+    for entry in status.split('\0').filter(|e| !e.is_empty()) {
+        match entry.strip_prefix("!! ") {
+            Some(path) if is_regenerable(path) => {}
+            Some(path) => ignored.push(path),
+            None => return Err("it has uncommitted changes".into()),
+        }
+    }
+    if let Some(first) = ignored.first() {
+        let more = match ignored.len() - 1 {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        return Err(format!("it has files that git ignores: {first}{more}"));
     }
     let base = base_oid.ok_or("its starting commit is unknown")?;
     if git(worktree, &["rev-parse", "--verify", "HEAD"]).map_err(unreadable)? != base {
@@ -330,7 +364,7 @@ mod tests {
         git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
         git(&repo, &["config", "user.name", "Test User"]).unwrap();
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
-        std::fs::write(repo.join(".gitignore"), "target\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "target\n__pycache__\n.env\nreports/\n*.csv\n").unwrap();
         git(&repo, &["add", "."]).unwrap();
         git(&repo, &["commit", "-m", "init"]).unwrap();
         let base = root.join("worktrees");
@@ -351,6 +385,8 @@ mod tests {
         let clean = add(&repo, &base, "clean");
         std::fs::create_dir(Path::new(&clean.path).join("target")).unwrap();
         std::fs::write(Path::new(&clean.path).join("target/out.o"), "x").unwrap();
+        std::fs::create_dir_all(Path::new(&clean.path).join("pkg/__pycache__")).unwrap();
+        std::fs::write(Path::new(&clean.path).join("pkg/__pycache__/m.pyc"), "x").unwrap();
         assert_eq!(release(&base, clean.clone(), false), None);
         assert!(!Path::new(&clean.path).exists());
 
@@ -362,6 +398,16 @@ mod tests {
             kept.reason
         };
         kept("modified", &|p| std::fs::write(p.join("a.txt"), "two\n").unwrap());
+        // Ignored files are work too, unless a tool can make them again.
+        let env = kept("ignored-file", &|p| std::fs::write(p.join(".env"), "KEY=1\n").unwrap());
+        assert_eq!(env, "it has files that git ignores: .env");
+        let two = kept("ignored-more", &|p| {
+            for dir in ["target", "reports", "data dir"] {
+                std::fs::create_dir(p.join(dir)).unwrap();
+                std::fs::write(p.join(dir).join("out.csv"), "1\n").unwrap();
+            }
+        });
+        assert!(two.ends_with(" and 1 more"), "{two}");
         // A user setting that hides untracked files must not hide them from this check.
         git(&repo, &["config", "status.showUntrackedFiles", "no"]).unwrap();
         kept("untracked", &|p| std::fs::write(p.join("new.txt"), "n\n").unwrap());

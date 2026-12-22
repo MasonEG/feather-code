@@ -456,7 +456,7 @@ impl Backend for Claude {
 
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String> {
         let (input, suggestions) = self.mapper.lock().unwrap().pending.remove(request_id)
-            .ok_or("The agent is no longer waiting for this answer")?;
+            .ok_or(super::NOT_WAITING)?;
         let response = match decision {
             "allow" => json!({"behavior": "allow", "updatedInput": input}),
             "always" => {

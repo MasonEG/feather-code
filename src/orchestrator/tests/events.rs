@@ -44,6 +44,54 @@ fn a_cancelled_permission_request_is_dropped_and_reported() {
 }
 
 #[test]
+fn a_permission_answer_that_did_not_get_through_can_be_given_again() {
+    struct Answers(Mutex<Vec<Result<(), String>>>);
+    impl Backend for Answers {
+        fn send(&self, _: &str, _: &[Attachment]) -> Result<(), String> {
+            Ok(())
+        }
+        fn respond(&self, _: &str, _: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(0)
+        }
+        fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop(&self) {}
+        fn pids(&self) -> Vec<u32> {
+            Vec::new()
+        }
+    }
+    let dir = temp_dir("perm-retry");
+    let emits: Emits = Arc::default();
+    let e2 = Arc::clone(&emits);
+    let spawner: BackendSpawner = Arc::new(move |_, emit| {
+        e2.lock().unwrap().push(emit);
+        let gone = crate::backends::NOT_WAITING.to_string();
+        Ok(Arc::new(Answers(Mutex::new(vec![Err("write failed".into()), Ok(()), Err(gone)]))))
+    });
+    let (orch, events) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+    let id = spawn(&orch, "a");
+    let emit = emits.lock().unwrap()[0].clone();
+    let resolved = || {
+        let events = events.lock().unwrap();
+        events.iter().filter(|e| e["kind"] == "orch_permission_resolved").count()
+    };
+    for r in ["r1", "r2"] {
+        emit(json!({"kind": "permission", "request_id": r, "tool": "Bash"}));
+    }
+
+    assert!(orch.respond_permission(&id, "r1", "allow").is_err());
+    assert_eq!((orch.pending_permissions().len(), resolved()), (2, 0));
+    orch.respond_permission(&id, "r1", "allow").unwrap();
+    assert_eq!((orch.pending_permissions().len(), resolved()), (1, 1));
+    // The agent moved on: the request can never be answered, so it must not linger.
+    assert!(orch.respond_permission(&id, "r2", "allow").is_err());
+    assert_eq!((orch.pending_permissions().len(), resolved()), (0, 2));
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn subagent_start_and_stop_hooks_dispatch() {
     let dir = temp_dir("hooks");
     let plugin_dir = dir.join(".feather-code/plugins/guard-plugin");
@@ -156,9 +204,9 @@ fn subagent_start_and_stop_hooks_dispatch() {
         )
         .unwrap();
         assert!(prompts.lock().unwrap()[0].contains("HOOK_CTX_LINE"));
-        assert!(stop_marker.is_file());
-        let stop_payload: Value =
-            serde_json::from_str(&std::fs::read_to_string(&stop_marker).unwrap()).unwrap();
+        let stop_payload: Value = eventually(|| {
+            serde_json::from_str(&std::fs::read_to_string(&stop_marker).ok()?).ok()
+        });
         assert_eq!(stop_payload["event"], "SubagentStop");
         assert_eq!(stop_payload["slot_id"], "ctx-slot");
         assert_eq!(stop_payload["status"], "completed");
@@ -452,7 +500,8 @@ fn subagent_stop_matches_agent_def_when_slot_id_differs() {
     )
     .unwrap();
     assert!(start_marker.is_file(), "SubagentStart should match agent_def");
-    assert!(stop_marker.is_file(), "SubagentStop should match agent_def");
+    // SubagentStop should match agent_def too; it runs in the background.
+    eventually(|| stop_marker.is_file().then_some(()));
 
     orch.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

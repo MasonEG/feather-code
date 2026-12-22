@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// Starts the SubagentStop hooks in the background. Nothing uses their verdict, and callers include the UI thread.
 pub(super) fn run_stop_hook(p: StopHookPayload) {
     let registry = PluginRegistry::discover(&p.parent_cwd, &p.cfg);
     let entries = registry.hooks_for("SubagentStop");
@@ -19,12 +20,12 @@ pub(super) fn run_stop_hook(p: StopHookPayload) {
         "status": p.status,
         "duration_ms": p.duration_ms,
     });
-    let _ = hooks::run_hooks_sync(
-        &entries,
-        "SubagentStop",
-        &p.hook_target,
-        &payload,
-        &p.parent_cwd,
+    hooks::run_hooks_async(
+        entries,
+        "SubagentStop".to_string(),
+        p.hook_target,
+        payload,
+        p.parent_cwd,
         p.trusted_project,
     );
 }

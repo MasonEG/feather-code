@@ -125,6 +125,9 @@ fn message_subagent_reincrements_global_active_respects_limits_and_refires_stop_
     )
     .unwrap();
 
+    let wait_for_stops = |n: usize| {
+        eventually(|| (std::fs::read_to_string(&stop_log).ok()?.lines().count() == n).then_some(()));
+    };
     let emits: Arc<Mutex<Vec<Emit>>> = Arc::new(Mutex::new(Vec::new()));
     let emits_ref = Arc::clone(&emits);
     let fail_next_send = Arc::new(AtomicBool::new(false));
@@ -197,10 +200,7 @@ fn message_subagent_reincrements_global_active_respects_limits_and_refires_stop_
     let child_emit = emits.lock().unwrap()[0].clone();
     child_emit(json!({"kind": "result", "is_error": false, "text": "t1"}));
     assert_eq!(shared_global.load(Ordering::Acquire), 0);
-    assert_eq!(
-        std::fs::read_to_string(&stop_log).unwrap().lines().count(),
-        1
-    );
+    wait_for_stops(1);
 
     // Simulate SendError on turn 2 -> global_active rolls back to 0 and status remains completed
     fail_next_send.store(true, Ordering::Release);
@@ -217,10 +217,7 @@ fn message_subagent_reincrements_global_active_respects_limits_and_refires_stop_
     // Finish turn 2 -> global_active returns to 0 and SubagentStop fires AGAIN (count = 2)
     child_emit(json!({"kind": "result", "is_error": false, "text": "t2"}));
     assert_eq!(shared_global.load(Ordering::Acquire), 0);
-    assert_eq!(
-        std::fs::read_to_string(&stop_log).unwrap().lines().count(),
-        2
-    );
+    wait_for_stops(2);
 
     // Verify session_limit = 1 blocks messaging a completed subagent while another subagent is active
     let sub2 = orch
@@ -345,6 +342,39 @@ fn wait_subagents_concurrent_completions_wait_all_vs_any_and_empty_ids() {
     assert_eq!(all_res["completed"].as_array().unwrap().len(), 2);
     assert_eq!(all_res["still_running"], json!([]));
 
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stopping_does_not_wait_for_stop_hooks() {
+    let dir = temp_dir("slow-hooks");
+    let plugin = dir.join(".feather-code/plugins/slow");
+    std::fs::create_dir_all(plugin.join(".feather-code")).unwrap();
+    std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+    std::fs::write(plugin.join(".feather-code/plugin.json"), r#"{"name": "slow"}"#).unwrap();
+    let log = dir.join("stops.log");
+    let command = format!("sleep 2; echo stop >> '{}'", log.display());
+    let hooks = json!({"hooks": {"SubagentStop": [{"hooks": [{"type": "command", "command": command}]}]}});
+    std::fs::write(plugin.join("hooks/hooks.json"), hooks.to_string()).unwrap();
+    let ctx = ParentContext {
+        trusted_project: true,
+        cfg: crate::trust::trusting(&dir),
+        ..test_ctx(&dir, &dir)
+    };
+    let (spawner, _, emits) = manual_spawner();
+    let (orch, _) = start_test_orch(&dir, default_same_model(), ctx, None, spawner);
+    let ids = [spawn(&orch, "a"), spawn(&orch, "b"), spawn(&orch, "c")];
+
+    let started = Instant::now();
+    finish(&emits, 2, "done");
+    orch.stop_all();
+    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+    for id in &ids[..2] {
+        assert_eq!(status_of(&orch, id), "stopped");
+    }
+    // They still run, once for each child.
+    eventually(|| (std::fs::read_to_string(&log).ok()?.lines().count() == 3).then_some(()));
     orch.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

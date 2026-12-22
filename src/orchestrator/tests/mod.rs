@@ -285,3 +285,15 @@ fn finish(emits: &Emits, n: usize, text: &str) {
     emit(json!({"kind": "block", "block": "text", "text": text}));
     emit(json!({"kind": "result", "is_error": false, "cost": 1.0, "duration_ms": 7}));
 }
+
+/// Polls for something a background thread does.
+fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(v) = check() {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

@@ -5,6 +5,7 @@
 //! - Only files that were certainly not there at the checkpoint are removed, and they go to the Trash. For that, a
 //!   checkpoint also lists what it saw but did not save (ignored, large and unreadable files).
 //! - Whatever is overwritten is saved first, so a rewind can be undone.
+//! - Files are saved byte for byte. Git's own form of a file can differ from the one on disk (line endings, filters).
 //! - Branches, commits and the stash are never touched.
 
 use crate::backends::home;
@@ -17,7 +18,7 @@ use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,11 @@ const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 /// Saved checkpoints kept on disk, over all chats.
 const KEEP_CHECKPOINTS: usize = 100;
 const KEEP_AGE: Duration = Duration::from_secs(14 * 86400);
+/// Filters (by the start of their name) that lose nothing, so git's form of a file is enough: the raw one would put
+/// large or secret contents into the repository.
+const LOSSLESS_FILTERS: &[&str] = &["lfs", "annex", "git-crypt", "transcrypt", "crypt"];
+/// Folders looked at for empty ones. Past that, a restore removes no folders at all.
+const MAX_FOLDERS: usize = 50_000;
 const BACKUP_REFS: &str = "refs/feather-code/rewind-backup/";
 const KEEP_BACKUP_REFS: usize = 10;
 
@@ -50,13 +56,15 @@ pub struct UsageSnapshot {
 pub enum CheckpointStorage {
     GitTree {
         repo_root: PathBuf,
-        /// Tracked files as they were on disk, plus untracked ones that are not ignored.
+        /// Tracked files byte for byte as they were on disk, plus untracked ones that are not ignored.
         worktree_tree_oid: String,
         /// Tree of the staged state; None when there was no index, or while a merge had conflicts.
         index_tree_oid: Option<String>,
         /// This checkpoint's own folder: `index` (a copy of the index file, if there was one) and lists of paths:
-        /// `kept` (seen but not saved), `unsaved` (those of them too large or unreadable) and `private` (saved
-        /// files that only their owner could read).
+        /// `kept` (seen but not saved), `unsaved` (those of them too large or unreadable), `private` (files that
+        /// only their owner could read), `filtered` (saved in git's form, not as on disk) and `empty` (folders
+        /// with nothing in them; absent when there were too many folders to look). `staged` lists blobs that only the
+        /// index refers to.
         dir: PathBuf,
         /// Commit and branch checked out; empty when unborn or detached.
         head: String,
@@ -359,9 +367,9 @@ fn join_nul<'a>(items: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     out
 }
 
-/// The path of the index file of this worktree.
-fn index_path(root: &Path) -> Result<PathBuf, String> {
-    let out = run_git(git(root, None, &["rev-parse", "--git-path", "index"]), None)?;
+/// The path of a file in the git folder of this worktree.
+fn git_path(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let out = run_git(git(root, None, &["rev-parse", "--git-path", name]), None)?;
     Ok(root.join(OsStr::from_bytes(out.strip_suffix(b"\n").unwrap_or(&out))))
 }
 
@@ -371,6 +379,140 @@ fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
     let time = fs::metadata(from)?.modified()?;
     fs::write(to, fs::read(from)?)?;
     fs::File::options().append(true).open(to)?.set_modified(time)
+}
+
+/// One file in an index.
+struct Entry<'a> {
+    path: &'a [u8],
+    mode: &'a str,
+    oid: &'a str,
+    /// Part of a merge conflict.
+    conflict: bool,
+    /// Marked "assume unchanged" or left out by a sparse checkout: git does not look at the file on disk.
+    unwatched: bool,
+    sparse: bool,
+}
+
+fn list_index(root: &Path, index: &Path) -> Result<Vec<u8>, String> {
+    if !index.exists() {
+        return Ok(Vec::new());
+    }
+    run_git(git(root, Some(index), &["ls-files", "-v", "-s", "-z"]), None)
+}
+
+/// Reads the answer of `list_index`: "<tag> <mode> <blob> <stage>\t<path>".
+fn entries(list: &[u8]) -> impl Iterator<Item = Entry<'_>> {
+    split_nul(list).filter_map(|item| {
+        let tab = item.iter().position(|b| *b == b'\t')?;
+        let mut f = std::str::from_utf8(&item[..tab]).ok()?.split(' ');
+        let (tag, mode, oid, stage) = (f.next()?, f.next()?, f.next()?, f.next()?);
+        let sparse = tag.eq_ignore_ascii_case("S");
+        let unwatched = sparse || tag.starts_with(|c: char| c.is_ascii_lowercase());
+        Some(Entry { path: &item[tab + 1..], mode, oid, conflict: stage != "0", unwatched, sparse })
+    })
+}
+
+/// The length of an object name in this list, 40 (SHA-1) if it is empty.
+fn list_oid_len(list: &[u8]) -> usize {
+    entries(list).next().map_or(40, |e| e.oid.len())
+}
+
+/// The size of each blob, None for those that are not in the repository.
+fn blob_sizes(root: &Path, oids: &[&str]) -> Result<Vec<Option<u64>>, String> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cmd = git(root, None, &["cat-file", "--batch-check=%(objectsize)"]);
+    let out = run_git(cmd, Some((oids.join("\n") + "\n").as_bytes()))?;
+    let sizes: Vec<_> = String::from_utf8_lossy(&out).lines().map(|l| l.parse().ok()).collect();
+    if sizes.len() != oids.len() {
+        return Err("Unexpected answer from git cat-file".into());
+    }
+    Ok(sizes)
+}
+
+/// Whether anything can make git's form of a file differ from the one on disk: a setting or an attributes file.
+fn may_convert<'a>(root: &Path, config: &[(String, String)], mut files: impl Iterator<Item = &'a [u8]>) -> bool {
+    let on = |v: &str| !matches!(v, "false" | "no" | "off" | "0");
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home().join(".config"), PathBuf::from);
+    config.iter().any(|(k, v)| k == "core.attributesfile" || (k == "core.autocrlf" && on(v)))
+        || files.any(|f| f.rsplit(|b| *b == b'/').next() == Some(b".gitattributes"))
+        || git_path(root, "info/attributes").is_ok_and(|p| p.exists())
+        || config_home.join("git/attributes").exists()
+        || Path::new("/etc/gitattributes").exists()
+}
+
+/// The filter of each path that has one. An encoding conversion counts as a filter too.
+fn filters(root: &Path, index: &Path, paths: &[&[u8]]) -> Result<HashMap<Vec<u8>, String>, String> {
+    let cmd = git(root, Some(index), &["check-attr", "-z", "--stdin", "filter", "working-tree-encoding"]);
+    let out = run_git(cmd, Some(&join_nul(paths.iter().copied())))?;
+    // An empty value is an answer too, so do not skip empty fields here.
+    let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+    let mut map = HashMap::new();
+    for f in fields.chunks_exact(3) {
+        let value = String::from_utf8_lossy(f[2]);
+        if !matches!(&*value, "unspecified" | "unset" | "set" | "") {
+            map.entry(f[0].to_vec()).or_insert_with(|| value.into_owned());
+        }
+    }
+    Ok(map)
+}
+
+/// Stores files as they are on disk, untouched by filters. Returns their blobs in the same order.
+fn hash_raw(root: &Path, paths: &[&[u8]]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One path a line, in quotes, which allows for line breaks in names.
+    let mut input = Vec::new();
+    for path in paths {
+        input.push(b'"');
+        for b in *path {
+            match b {
+                b'\n' => input.extend_from_slice(b"\\n"),
+                b'"' | b'\\' => input.extend_from_slice(&[b'\\', *b]),
+                _ => input.push(*b),
+            }
+        }
+        input.extend_from_slice(b"\"\n");
+    }
+    let out = run_git(git(root, None, &["hash-object", "-w", "--no-filters", "--stdin-paths"]), Some(&input))?;
+    let oids: Vec<String> = String::from_utf8_lossy(&out).lines().map(String::from).collect();
+    if oids.len() != paths.len() {
+        return Err("Unexpected answer from git hash-object".into());
+    }
+    Ok(oids)
+}
+
+/// Folders below `root` that are empty, without entering `skip` (relative, with a slash at the end). None when there
+/// are too many folders to look at, or one cannot be read.
+fn empty_folders(root: &Path, skip: &HashSet<&[u8]>) -> Option<Vec<PathBuf>> {
+    let mut empty = Vec::new();
+    let mut looked = 0;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        looked += 1;
+        if looked > MAX_FOLDERS {
+            return None;
+        }
+        let mut any = false;
+        for e in fs::read_dir(root.join(&rel)).ok()? {
+            let e = e.ok()?;
+            any = true;
+            if e.file_type().ok()?.is_dir() && e.file_name() != ".git" {
+                let sub = rel.join(e.file_name());
+                if !skip.contains([sub.as_os_str().as_bytes(), b"/"].concat().as_slice()) {
+                    stack.push(sub);
+                }
+            }
+        }
+        if !any {
+            empty.push(rel);
+        }
+    }
+    Some(empty)
 }
 
 struct GitCapture {
@@ -386,26 +528,70 @@ fn capture_git(root: &Path, dir: &Path) -> Result<GitCapture, String> {
     // Work on a copy of the index. It carries the file times git knows, so unchanged files are not read again.
     let saved = dir.join("index");
     let work = dir.join("work");
-    let has_index = match copy_index(&index_path(root)?, &saved) {
+    let has_index = match copy_index(&git_path(root, "index")?, &saved) {
         Ok(()) => true,
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(e) => return Err(format!("cannot read the git index: {e}")),
     };
+    // `--missing-ok`: a partial clone does not have every blob.
     let mut index_tree_oid = None;
+    let mut changed = Vec::new();
     if has_index {
         copy_index(&saved, &work).map_err(|e| e.to_string())?;
-        index_tree_oid = git_text(root, Some(&work), &["write-tree"]).ok();
-        run_git(git(root, Some(&work), &["add", "-u"]), None)?;
+        index_tree_oid = git_text(root, Some(&work), &["write-tree", "--missing-ok"]).ok();
+        changed = run_git(git(root, Some(&saved), &["diff-files", "--name-only", "--no-relative", "-z"]), None)?;
+    }
+    let changed: HashSet<&[u8]> = split_nul(&changed).collect();
+    let config = run_git(git(root, None, &["config", "-z", "--get-regexp", "^core\\.(autocrlf|attributesfile|filemode)$"]), None)
+        .unwrap_or_default();
+    let config: Vec<(String, String)> = split_nul(&config)
+        .filter_map(|l| String::from_utf8_lossy(l).split_once('\n').map(|(k, v)| (k.into(), v.to_ascii_lowercase())))
+        .collect();
+    let modes_count = !config.iter().rev().find(|(k, _)| k == "core.filemode").is_some_and(|(_, v)| v == "false");
+
+    let (mut unsaved, mut kept, mut private) = (Vec::new(), Vec::new(), Vec::new());
+    // Files to save, as (path, mode in the tree, size); links; files that git takes for unchanged, with their blob.
+    let (mut take, mut links, mut gone, mut same) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let tree_mode = |meta: &fs::Metadata, tracked: Option<&str>| match tracked {
+        Some(m) if !modes_count && m.starts_with("100") => m.to_string(),
+        _ if modes_count && meta.mode() & 0o100 != 0 => "100755".into(),
+        _ => "100644".into(),
+    };
+    let list = list_index(root, &saved)?;
+    let mut last: &[u8] = b"";
+    for e in entries(&list).filter(|e| !e.unwatched && e.mode != "160000") {
+        if e.path == last {
+            continue; // another side of a conflict
+        }
+        last = e.path;
+        let touched = e.conflict || changed.contains(e.path);
+        match fs::symlink_metadata(root.join(OsStr::from_bytes(e.path))) {
+            Ok(m) if m.is_file() => {
+                if m.mode() & 0o077 == 0 {
+                    private.push(e.path);
+                }
+                if touched {
+                    take.push((e.path, tree_mode(&m, Some(e.mode)), m.len()));
+                } else {
+                    same.push((e, m.len()));
+                }
+            }
+            Ok(m) if m.is_symlink() => {
+                if touched {
+                    links.push(e.path);
+                }
+            }
+            _ => gone.push(e.path),
+        }
     }
 
     // Untracked files. The size limits keep a stray dataset or disk image out of the repository's object store.
-    let mut list = git(root, Some(&work), &["ls-files", "--others", "--exclude-standard", "-z"]);
-    let out = list.env("LC_ALL", "C").output().map_err(|e| format!("cannot run git: {e}"))?;
+    let mut cmd = git(root, Some(&saved), &["ls-files", "--others", "--exclude-standard", "-z"]);
+    let out = cmd.env("LC_ALL", "C").output().map_err(|e| format!("cannot run git: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     let complete = !String::from_utf8_lossy(&out.stderr).contains("could not open directory");
-    let (mut add, mut unsaved, mut kept, mut private) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut total = 0u64;
     for rel in split_nul(&out.stdout) {
         if rel.ends_with(b"/") {
@@ -414,24 +600,90 @@ fn capture_git(root: &Path, dir: &Path) -> Result<GitCapture, String> {
         }
         let path = root.join(OsStr::from_bytes(rel));
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        let size = if meta.is_file() { meta.len() } else { 0 };
-        let fits = size <= MAX_SNAPSHOT_FILE_BYTES && total + size <= MAX_SNAPSHOT_TOTAL_BYTES;
-        if !fits || (meta.is_file() && fs::File::open(&path).is_err()) {
+        if !meta.is_file() {
+            links.push(rel);
+            continue;
+        }
+        let size = meta.len();
+        if size > MAX_SNAPSHOT_FILE_BYTES || total + size > MAX_SNAPSHOT_TOTAL_BYTES || fs::File::open(&path).is_err() {
             unsaved.push(rel);
             continue;
         }
         total += size;
-        if meta.is_file() && meta.mode() & 0o077 == 0 {
+        if meta.mode() & 0o077 == 0 {
             private.push(rel);
         }
-        add.push(rel);
+        take.push((rel, tree_mode(&meta, None), size));
     }
-    if !add.is_empty() {
-        let cmd = git(root, Some(&work), &["update-index", "--add", "--remove", "-z", "--stdin"]);
-        run_git(cmd, Some(&join_nul(add)))?;
+
+    // Where git converts files, its blob of an unchanged file need not be what is on disk. Line endings always show in
+    // the size; for a filter only the contents tell.
+    let mut filtered = Vec::new();
+    let paths = || take.iter().map(|t| t.0).chain(same.iter().map(|(e, _)| e.path));
+    if may_convert(root, &config, paths()) {
+        let filter = filters(root, &saved, &paths().collect::<Vec<_>>())?;
+        let by_git = |path: &[u8], size: u64| {
+            filter.get(path).is_some_and(|f| {
+                size > MAX_SNAPSHOT_FILE_BYTES || LOSSLESS_FILTERS.iter().any(|l| f.starts_with(l))
+            })
+        };
+        let sizes = blob_sizes(root, &same.iter().map(|(e, _)| e.oid).collect::<Vec<_>>())?;
+        for ((e, size), blob_size) in same.iter().zip(sizes) {
+            if by_git(e.path, *size) {
+                filtered.push(e.path);
+            } else if filter.contains_key(e.path) || blob_size != Some(*size) {
+                take.push((e.path, e.mode.to_string(), *size));
+            }
+        }
+        take.retain(|(path, _, size)| {
+            let git_does = by_git(path, *size);
+            if git_does {
+                filtered.push(path);
+                links.push(path); // goes the same way as links: `update-index` reads it
+            }
+            !git_does
+        });
     }
-    let tree = git_text(root, Some(&work), &["write-tree"])?;
+    let blobs = hash_raw(root, &take.iter().map(|t| t.0).collect::<Vec<_>>())?;
+    let mut lines = Vec::new();
+    let zero = "0".repeat(list_oid_len(&list));
+    for (mode, oid, path) in gone
+        .iter()
+        .map(|p| ("0", &zero, *p))
+        .chain(take.iter().zip(&blobs).map(|((p, mode, _), oid)| (mode.as_str(), oid, *p)))
+    {
+        lines.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
+        lines.extend_from_slice(path);
+        lines.push(0);
+    }
+    let mut update = |args: &[&str], input: &[u8]| {
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        run_git(git(root, Some(&work), &[&["update-index", "--add", "--remove", "--replace", "-z"], args].concat()), Some(input))
+    };
+    update(&["--index-info"], &lines)?;
+    update(&["--stdin"], &join_nul(links))?;
+    let tree = git_text(root, Some(&work), &["write-tree", "--missing-ok"])?;
     let _ = fs::remove_file(&work);
+
+    // Blobs that no commit holds: `git gc` may drop them once nothing is staged any more. Those that are missing
+    // already (partial clones) are not this checkpoint's concern.
+    let staged = if head.is_empty() || !has_index {
+        Vec::new()
+    } else {
+        run_git(git(root, Some(&saved), &["diff-index", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "HEAD"]), None)?
+    };
+    let mut staged: Vec<&str> = split_nul(&staged)
+        .filter(|l| l.starts_with(b":"))
+        .filter_map(|l| std::str::from_utf8(l).ok()?.split(' ').nth(3))
+        .chain(entries(&list).filter(|e| e.conflict || head.is_empty()).map(|e| e.oid))
+        .filter(|oid| oid.bytes().any(|b| b != b'0'))
+        .collect();
+    staged.sort_unstable();
+    staged.dedup();
+    let sizes = blob_sizes(root, &staged)?;
+    let staged: Vec<&[u8]> = staged.iter().zip(sizes).filter(|(_, s)| s.is_some()).map(|(o, _)| o.as_bytes()).collect();
 
     // What else is there. Ignored folders are named as a whole, so this does not list node_modules. A folder that is
     // not ignored itself but only holds ignored files comes before those files; skip it, or new files in it would
@@ -451,6 +703,11 @@ fn capture_git(root: &Path, dir: &Path) -> Result<GitCapture, String> {
     write("kept", &kept)?;
     write("unsaved", &unsaved)?;
     write("private", &private)?;
+    write("filtered", &filtered)?;
+    write("staged", &staged)?;
+    if let Some(empty) = empty_folders(root, &kept.iter().copied().collect()) {
+        write("empty", &empty.iter().map(|p| p.as_os_str().as_bytes()).collect::<Vec<_>>())?;
+    }
 
     Ok(GitCapture {
         storage: CheckpointStorage::GitTree {
@@ -610,6 +867,12 @@ struct Plan {
     trash: Vec<PathBuf>,
     /// Files in the way of `write` that the backup does not hold, so they go to the Trash too.
     replaced: Vec<PathBuf>,
+    /// Files whose contents stay, but that others can read now and could not before.
+    lock_down: Vec<PathBuf>,
+    /// Mode and blob for each file in `write` (git only).
+    blobs: Vec<(String, String)>,
+    /// Folders that were there at the checkpoint, so they stay even when they end up empty. None: unknown, keep all.
+    old_dirs: Option<HashSet<PathBuf>>,
     warnings: Vec<String>,
 }
 
@@ -623,6 +886,7 @@ impl Plan {
             .write
             .iter()
             .chain(&self.trash)
+            .chain(&self.lock_down)
             .map(|p| p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().into_owned())
             .collect();
         files.sort();
@@ -681,16 +945,17 @@ impl Plan {
         Ok(())
     }
 
-    /// Moves what must leave to the Trash, along with folders that end up empty.
+    /// Moves what must leave to the Trash, and removes folders created since that end up empty.
     fn clear(&self, trash_fn: TrashFn) -> Result<(), String> {
         let all: Vec<PathBuf> = self.trash.iter().chain(&self.replaced).cloned().collect();
         if all.is_empty() {
             return Ok(());
         }
         trash_fn(&all).map_err(|e| format!("Rewind stopped before restoring any file: {e}. Files it moved are in the Trash."))?;
+        let Some(old_dirs) = &self.old_dirs else { return Ok(()) };
         for p in &all {
             for d in p.ancestors().skip(1).take_while(|d| *d != self.root && d.starts_with(&self.root)) {
-                if fs::remove_dir(d).is_err() {
+                if old_dirs.contains(d) || fs::remove_dir(d).is_err() {
                     break;
                 }
             }
@@ -781,23 +1046,6 @@ impl Drop for IndexLock {
     }
 }
 
-/// Paths in an index that git does not compare with the disk: `(sparse, all)`, where sparse ones need not be there.
-fn unwatched(root: &Path, index: &Path) -> Result<(HashSet<Vec<u8>>, HashSet<Vec<u8>>), String> {
-    let (mut sparse, mut all) = (HashSet::new(), HashSet::new());
-    if index.exists() {
-        for item in split_nul(&run_git(git(root, Some(index), &["ls-files", "-v", "-z"]), None)?) {
-            let (Some(tag), Some(path)) = (item.first(), item.get(2..)) else { continue };
-            if tag.eq_ignore_ascii_case(&b'S') {
-                sparse.insert(path.to_vec());
-            }
-            if *tag == b'S' || tag.is_ascii_lowercase() {
-                all.insert(path.to_vec());
-            }
-        }
-    }
-    Ok((sparse, all))
-}
-
 /// Compares the repository with a checkpoint. Saves the present state into `now_dir` on the way: it is the backup.
 fn plan_git(storage: &CheckpointStorage, now_dir: &Path) -> Result<(Plan, CheckpointStorage), String> {
     let CheckpointStorage::GitTree { repo_root, worktree_tree_oid, dir, head, branch, complete, .. } = storage else {
@@ -820,6 +1068,16 @@ fn plan_git(storage: &CheckpointStorage, now_dir: &Path) -> Result<(Plan, Checkp
     };
 
     let mut plan = Plan { root: repo_root.clone(), ..Default::default() };
+    // A folder with saved files gets them back in any case; what matters here is the others.
+    if let Ok(empty) = fs::read(dir.join("empty")) {
+        plan.old_dirs = Some(
+            split_nul(&empty)
+                .chain(kept.iter().copied())
+                .flat_map(|rel| Path::new(OsStr::from_bytes(rel)).ancestors())
+                .map(|d| repo_root.join(d))
+                .collect(),
+        );
+    }
     if head != now_head || branch != now_branch {
         let name = |branch: &str, head: &str| match (branch, head.get(..7)) {
             ("", Some(h)) => format!("commit {h}"),
@@ -835,12 +1093,13 @@ fn plan_git(storage: &CheckpointStorage, now_dir: &Path) -> Result<(Plan, Checkp
     }
     plan.warn_unsaved(split_nul(&list("unsaved")?).count());
 
-    let (sparse, _) = unwatched(repo_root, &dir.join("index"))?;
-    let (_, unwatched_now) = unwatched(repo_root, &now_dir.join("index"))?;
+    let (then_list, now_list) =
+        (list_index(repo_root, &dir.join("index"))?, list_index(repo_root, &now_dir.join("index"))?);
+    let sparse: HashSet<&[u8]> = entries(&then_list).filter(|e| e.sparse).map(|e| e.path).collect();
+    let unwatched_now: HashSet<&[u8]> = entries(&now_list).filter(|e| e.unwatched).map(|e| e.path).collect();
     let abs = |rel: &[u8]| repo_root.join(OsStr::from_bytes(rel));
     let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
     let mut writes: HashSet<&[u8]> = HashSet::new();
-    let mut blobs = Vec::new();
     let mut left = 0usize;
     let args = ["diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", now_tree, worktree_tree_oid];
     let diff = run_git(git(repo_root, None, &args), None)
@@ -869,7 +1128,7 @@ fn plan_git(storage: &CheckpointStorage, now_dir: &Path) -> Result<(Plan, Checkp
             if (status == "A" || unwatched_now.contains(rel)) && fs::symlink_metadata(&path).is_ok_and(|m| !m.is_dir()) {
                 plan.replaced.push(path.clone());
             }
-            blobs.push(blob.to_string());
+            plan.blobs.push((mode_then.to_string(), blob.to_string()));
             writes.insert(rel);
             plan.write.push(path);
         }
@@ -886,24 +1145,20 @@ fn plan_git(storage: &CheckpointStorage, now_dir: &Path) -> Result<(Plan, Checkp
         ));
     }
 
-    // Everything needed must still be in the repository (`git gc` may have dropped it).
-    let index = dir.join("index");
-    if index.exists() {
-        let staged = run_git(git(repo_root, Some(&index), &["ls-files", "-s", "-z"]), None)
-            .map_err(|e| format!("The saved index cannot be read: {e}"))?;
-        blobs.extend(split_nul(&staged).filter(|l| !l.starts_with(b"160000")).filter_map(|l| {
-            Some(String::from_utf8_lossy(l.split(|b| *b == b' ').nth(1)?).into_owned())
-        }));
-    }
-    blobs.sort();
-    blobs.dedup();
-    if !blobs.is_empty() {
-        let input = blobs.join("\n") + "\n";
-        let cmd = git(repo_root, None, &["cat-file", "--batch-check=%(objecttype)"]);
-        let out = run_git(cmd, Some(input.as_bytes()))?;
-        if String::from_utf8_lossy(&out).lines().any(|l| l.ends_with("missing")) {
-            return Err("Git has cleaned up part of this checkpoint, so its files cannot be restored".into());
+    // Private files with the same contents: git does not see that others can read them now.
+    for rel in split_nul(&list("private")?).filter(|r| !writes.contains(r) && !unwatched_now.contains(r)) {
+        let path = abs(rel);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.mode() & 0o077 != 0) {
+            plan.lock_down.push(path);
         }
+    }
+
+    // Everything needed must still be in the repository (`git gc` may have dropped it).
+    let staged = list("staged")?;
+    let mut need: Vec<&str> = plan.blobs.iter().map(|b| b.1.as_str()).collect();
+    need.extend(split_nul(&staged).filter_map(|o| std::str::from_utf8(o).ok()));
+    if blob_sizes(repo_root, &need)?.contains(&None) {
+        return Err("Git has cleaned up part of this checkpoint, so its files cannot be restored".into());
     }
     Ok((plan, now.storage))
 }
@@ -943,12 +1198,25 @@ fn restore_git(storage: &CheckpointStorage, now: NewDir, trash_fn: TrashFn) -> R
     let CheckpointStorage::GitTree { repo_root, worktree_tree_oid, dir, .. } = storage else {
         return Err("Not a git checkpoint".to_string().into());
     };
-    let lock = IndexLock::take(index_path(repo_root)?)?;
+    let lock = IndexLock::take(git_path(repo_root, "index")?)?;
     let (plan, backup) = plan_git(storage, &now.path)?;
     plan.check()?;
-    // The files to write, from an index of their own.
+    // Files saved in git's form are written by git, from an index of their own. The others are written as they are.
+    let names = |name: &str| -> HashSet<PathBuf> {
+        let list = fs::read(dir.join(name)).unwrap_or_default();
+        split_nul(&list).map(|r| repo_root.join(OsStr::from_bytes(r))).collect()
+    };
+    let (filtered, private) = (names("filtered"), names("private"));
+    let by_git: Vec<&[u8]> = plan
+        .write
+        .iter()
+        .filter(|p| filtered.contains(*p))
+        .filter_map(|p| Some(p.strip_prefix(repo_root).ok()?.as_os_str().as_bytes()))
+        .collect();
     let target = now.path.join("target");
-    git_text(repo_root, Some(&target), &["read-tree", worktree_tree_oid])?;
+    if !by_git.is_empty() {
+        git_text(repo_root, Some(&target), &["read-tree", worktree_tree_oid])?;
+    }
     let name = backup_ref(&backup).map_err(|e| format!("Cannot save the present files, so nothing was changed: {e}"))?;
     now.keep();
 
@@ -965,34 +1233,39 @@ fn restore_git(storage: &CheckpointStorage, now: NewDir, trash_fn: TrashFn) -> R
         .iter()
         .map(|p| fs::symlink_metadata(p).ok().filter(fs::Metadata::is_file).map(|m| m.mode() & 0o7777))
         .collect();
-    let private_list = fs::read(dir.join("private")).unwrap_or_default();
-    let private: HashSet<&[u8]> = split_nul(&private_list).collect();
-    let rels: Vec<&[u8]> =
-        plan.write.iter().filter_map(|p| Some(p.strip_prefix(repo_root).ok()?.as_os_str().as_bytes())).collect();
-    if !rels.is_empty() {
+    let part_way = |e: String| failed(format!("The rewind stopped part-way: {e}"));
+    let raw: Vec<_> = plan.write.iter().zip(&plan.blobs).filter(|(p, _)| !filtered.contains(*p)).collect();
+    write_blobs(repo_root, &raw).map_err(part_way)?;
+    // After the others, since those may include the .gitattributes that tell how.
+    if !by_git.is_empty() {
         let mut cmd = git(repo_root, Some(&target), &["-c", "core.sparseCheckout=false"]);
         cmd.args(["checkout-index", "-f", "-z", "--stdin"]);
-        run_git(cmd, Some(&join_nul(rels.iter().copied())))
-            .map_err(|e| failed(format!("The rewind stopped part-way: {e}")))?;
+        run_git(cmd, Some(&join_nul(by_git))).map_err(part_way)?;
+        let _ = fs::remove_file(&target);
     }
-    let _ = fs::remove_file(&target);
-    for ((path, rel), old) in plan.write.iter().zip(&rels).zip(modes) {
+    for ((path, (tree_mode, _)), old) in plan.write.iter().zip(&plan.blobs).zip(modes) {
         let Ok(meta) = fs::symlink_metadata(path) else {
-            return Err(failed(format!("The rewind stopped part-way: git did not write {}", path.display())));
+            return Err(part_way(format!("{} was not written", path.display())));
         };
         if !meta.is_file() {
             continue;
         }
         // Git only knows "executable or not". Keep the rest of the mode, above all "nobody else may read this".
-        let mode = meta.mode() & 0o7777;
+        let mode = if tree_mode == "100755" { 0o777 } else { 0o666 } & !umask();
         let want = match old {
+            _ if private.contains(path) => mode & 0o700,
             Some(o) if (o & 0o111 == 0) == (mode & 0o111 == 0) => o,
             Some(o) if o & 0o077 == 0 => mode & 0o700,
-            _ if private.contains(rel) => mode & 0o700,
             _ => mode,
         };
-        if want != mode {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(want));
+        if want != meta.mode() & 0o7777 {
+            fs::set_permissions(path, fs::Permissions::from_mode(want))
+                .map_err(|e| part_way(format!("{}: {e}", path.display())))?;
+        }
+    }
+    for path in &plan.lock_down {
+        if let Ok(m) = fs::symlink_metadata(path) {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(m.mode() & 0o700));
         }
     }
     lock.install(&dir.join("index")).map_err(|e| failed(format!("Files are restored, but not what was staged: {e}")))?;
@@ -1001,12 +1274,72 @@ fn restore_git(storage: &CheckpointStorage, now: NewDir, trash_fn: TrashFn) -> R
     let mut notes = plan.warnings.clone();
     notes.push(how.clone());
     Ok(RestoreReport {
-        written: plan.write.len(),
+        written: plan.write.len() + plan.lock_down.len(),
         trashed: plan.trash.len(),
         notes,
         undo: Some(backup),
         unavailable: None,
     })
+}
+
+/// The permissions that new files do not get.
+fn umask() -> u32 {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mask = status.lines().find_map(|l| l.strip_prefix("Umask:"));
+    mask.and_then(|m| u32::from_str_radix(m.trim(), 8).ok()).unwrap_or(0o022)
+}
+
+/// Writes blobs to files and links exactly as they are, one at a time. The files are private until their mode is set.
+fn write_blobs(root: &Path, files: &[(&PathBuf, &(String, String))]) -> Result<(), String> {
+    use std::io::{BufRead, Read, Write};
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut child = git(root, None, &["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let (Some(mut input), Some(out)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err("cannot talk to git".into());
+    };
+    let done = std::thread::scope(|s| {
+        s.spawn(move || files.iter().try_for_each(|(_, (_, oid))| writeln!(input, "{oid}")).is_ok());
+        let mut out = std::io::BufReader::new(out);
+        files.iter().try_for_each(|(path, (mode, oid))| {
+            let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+            // "<blob> blob <size>", the contents, a line break.
+            let mut head = String::new();
+            out.read_line(&mut head).map_err(fail)?;
+            let size: u64 = match head.trim_end().split(' ').collect::<Vec<_>>()[..] {
+                [_, "blob", size] => size.parse().map_err(|_| "Unexpected answer from git cat-file")?,
+                _ => return Err(format!("{}: git has no blob {oid}", path.display())),
+            };
+            let mut data = Vec::new();
+            (&mut out).take(size).read_to_end(&mut data).map_err(fail)?;
+            let mut end = [0];
+            out.read_exact(&mut end).map_err(fail)?;
+            if data.len() as u64 != size {
+                return Err(format!("{}: git stopped early", path.display()));
+            }
+            // A link here now is in the backup. Take it away, so that nothing is written through it.
+            match fs::symlink_metadata(path) {
+                Ok(m) if m.is_dir() => remove_empty_dirs(path).map_err(fail)?,
+                Ok(m) if m.is_symlink() || mode == "120000" => fs::remove_file(path).map_err(fail)?,
+                _ => {}
+            }
+            if mode == "120000" {
+                fs::create_dir_all(path.parent().unwrap_or(root)).map_err(fail)?;
+                std::os::unix::fs::symlink(OsStr::from_bytes(&data), path).map_err(fail)
+            } else {
+                crate::sys::write_atomic_private(path, &data).map_err(|e| format!("{}: {e}", path.display()))
+            }
+        })
+        // Dropping `out` here lets git, and with it the thread above, end after an error.
+    });
+    let _ = child.wait();
+    done
 }
 
 /// Compares a folder with its snapshot. Also returns the mode each file of `write` gets.
@@ -1016,6 +1349,9 @@ fn plan_dir(snapshot_dir: &Path, root: &Path) -> Result<(Plan, Vec<u32>), String
     }
     let (manifest, complete) = read_manifest(snapshot_dir)?;
     let mut plan = Plan { root: root.to_path_buf(), ..Default::default() };
+    plan.old_dirs = complete.then(|| {
+        manifest.iter().filter(|(_, (k, _))| *k == Seen::Folder).map(|(rel, _)| root.join(rel)).collect()
+    });
     let mut writes = Vec::new();
     for (rel, (kind, mode)) in &manifest {
         if *kind != Seen::Saved {
@@ -1575,6 +1911,152 @@ mod tests {
     }
 
     #[test]
+    fn git_files_come_back_byte_for_byte() {
+        // Each converts or hides line endings, or drops part of a file, in its own way.
+        for (name, config, attributes) in [
+            ("input", "input", ""),
+            ("true", "true", ""),
+            ("auto", "false", "* text=auto\n"),
+            ("ident", "false", "*.txt text=auto ident\n"),
+            ("filter", "false", "*.txt filter=redact\n"),
+        ] {
+            let lab = Lab::plain(&format!("bytes-{name}"));
+            init_git_repo(&lab.repo);
+            lab.git(&["config", "core.autocrlf", config]);
+            lab.git(&["config", "filter.redact.clean", "sed s/[0-9]/x/g"]); // same size, other bytes
+            if !attributes.is_empty() {
+                lab.write(".gitattributes", attributes);
+            }
+            let crlf = "one 1\r\ntwo $Id: 1234 $\r\n";
+            for f in ["clean.txt", "edited.txt", "endings.txt", "lf.txt"] {
+                lab.write(f, if f == "lf.txt" { "l 5\n" } else { crlf });
+            }
+            lab.git(&["add", "-A"]);
+            lab.git(&["commit", "-qm", "base"]);
+            lab.write("new.txt", "n 7\r\n");
+            let status = lab.git(&["status", "--porcelain"]);
+            assert_eq!(status, "?? new.txt", "{name}");
+            let cp = lab.save();
+            assert!(preview_restore(&cp).unwrap().files.is_empty(), "{name}");
+
+            let after = [("edited.txt", "agent 2\r\n"), ("endings.txt", &crlf.replace('\r', "")), ("new.txt", "n 8\n")];
+            for (f, text) in after {
+                lab.write(f, text);
+            }
+            fs::remove_file(lab.repo.join("lf.txt")).unwrap();
+            assert_eq!(preview_restore(&cp).unwrap().files, ["edited.txt", "endings.txt", "lf.txt", "new.txt"], "{name}");
+            let undo = lab.restore(&cp).unwrap().undo.unwrap();
+            for f in ["clean.txt", "edited.txt", "endings.txt"] {
+                assert_eq!(lab.read(f), crlf, "{name}: {f}");
+            }
+            assert_eq!([lab.read("lf.txt"), lab.read("new.txt")], ["l 5\n", "n 7\r\n"], "{name}");
+            assert_eq!(lab.git(&["status", "--porcelain"]), status, "{name}");
+            lab.restore(&undo).unwrap();
+            for (f, text) in after {
+                assert_eq!(lab.read(f), text, "{name}: {f}");
+            }
+            assert!(!lab.repo.join("lf.txt").exists());
+        }
+    }
+
+    #[test]
+    fn git_files_and_folders_can_swap_places() {
+        let lab = Lab::new("swap");
+        lab.write("dir/x", "x\n");
+        lab.git(&["add", "-A"]);
+        lab.git(&["commit", "-qm", "dir"]);
+        let cp = lab.save();
+        fs::remove_file(lab.repo.join("a.txt")).unwrap();
+        lab.write("a.txt/inner", "i\n");
+        fs::remove_dir_all(lab.repo.join("dir")).unwrap();
+        lab.write("dir", "file\n");
+        fs::remove_file(lab.repo.join("b.txt")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", lab.repo.join("b.txt")).unwrap();
+        let status = lab.git(&["status", "--porcelain"]);
+
+        let undo = lab.restore(&cp).unwrap().undo.unwrap();
+        assert_eq!([lab.read("a.txt"), lab.read("dir/x"), lab.read("b.txt")], ["a1\n", "x\n", "b1\n"]);
+        assert_eq!(lab.git(&["status", "--porcelain"]), "");
+        lab.restore(&undo).unwrap();
+        assert_eq!([lab.read("a.txt/inner"), lab.read("dir")], ["i\n", "file\n"]);
+        assert_eq!(fs::read_link(lab.repo.join("b.txt")).unwrap(), Path::new("elsewhere"));
+        assert_eq!(lab.git(&["status", "--porcelain"]), status);
+    }
+
+    #[test]
+    fn git_lossless_filters_stay_in_charge() {
+        let lab = Lab::new("lfs");
+        // Stands in for LFS: the repository only gets a changed form.
+        lab.git(&["config", "filter.lfs.clean", "tr a-z A-Z"]);
+        lab.git(&["config", "filter.lfs.smudge", "tr A-Z a-z"]);
+        lab.write(".gitattributes", "*.bin filter=lfs\n");
+        lab.write("x.bin", "secret\n");
+        lab.git(&["add", "-A"]);
+        lab.git(&["commit", "-qm", "lfs"]);
+        let cp = lab.save();
+        lab.write("x.bin", "other\n");
+        let undo = lab.restore(&cp).unwrap().undo.unwrap();
+        assert_eq!((lab.read("x.bin").as_str(), lab.git(&["status", "--porcelain"]).as_str()), ("secret\n", ""));
+        for s in [&cp, &undo] {
+            let CheckpointStorage::GitTree { worktree_tree_oid, .. } = s else { panic!() };
+            let blob = lab.git(&["show", &format!("{worktree_tree_oid}:x.bin")]);
+            assert_eq!(blob, blob.to_uppercase(), "raw contents were stored");
+        }
+    }
+
+    #[test]
+    fn git_partial_sparse_clone_can_be_rewound() {
+        let origin = Lab::new("origin");
+        origin.write("in/a.txt", "a\n");
+        origin.write("out-of-cone/b.txt", "only on the server\n");
+        origin.git(&["add", "-A"]);
+        origin.git(&["commit", "-qm", "more"]);
+        origin.git(&["config", "uploadpack.allowFilter", "true"]);
+        let lab = Lab::plain("partial-clone");
+        let url = format!("file://{}", origin.repo.display());
+        lab.git(&["clone", "-q", "--filter=blob:none", "--sparse", &url, "."]);
+        lab.git(&["sparse-checkout", "set", "in"]);
+        let blob = lab.git(&["rev-parse", "HEAD:out-of-cone/b.txt"]);
+        let missing = || lab.git(&["rev-list", "--objects", "--all", "--missing=print"]).contains(&format!("?{blob}"));
+        assert!(missing());
+        let cp = lab.save();
+        lab.write("in/a.txt", "agent\n");
+        lab.write("in/new.txt", "n\n");
+        let report = lab.restore(&cp).unwrap();
+        assert_eq!((report.written, report.trashed), (1, 1));
+        assert_eq!((lab.read("in/a.txt").as_str(), lab.git(&["status", "--porcelain"]).as_str()), ("a\n", ""));
+        assert!(!lab.repo.join("out-of-cone").exists() && missing());
+    }
+
+    #[test]
+    fn git_private_tracked_files_and_old_folders_stay_as_they_were() {
+        let lab = Lab::new("private");
+        for f in ["gone.key", "replaced.key", "opened.key"] {
+            lab.write(f, "k\n");
+            lab.chmod(f, 0o600);
+        }
+        lab.git(&["add", "-A"]);
+        lab.git(&["commit", "-qm", "keys"]);
+        // The chat works in a folder that is still empty.
+        let cwd = lab.repo.join("a/work");
+        fs::create_dir_all(&cwd).unwrap();
+        let cp = capture_checkpoint_fs_in(&cwd.to_string_lossy(), &lab.base);
+
+        fs::remove_file(lab.repo.join("gone.key")).unwrap();
+        fs::remove_file(lab.repo.join("replaced.key")).unwrap();
+        lab.write("replaced.key", "other\n");
+        lab.chmod("opened.key", 0o644);
+        lab.write("a/work/new/deep/f.txt", "n\n");
+        assert_eq!(preview_restore(&cp).unwrap().files, ["a/work/new/deep/f.txt", "gone.key", "opened.key", "replaced.key"]);
+        lab.restore(&cp).unwrap();
+        for f in ["gone.key", "replaced.key", "opened.key"] {
+            assert_eq!((lab.read(f).as_str(), lab.mode(f)), ("k\n", 0o600), "{f}");
+        }
+        assert!(cwd.is_dir() && !cwd.join("new").exists());
+        assert_eq!(lab.git(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
     fn git_restore_that_cannot_work_changes_nothing() {
         let lab = Lab::new("preflight");
         lab.write("dir/file.txt", "1\n");
@@ -1642,20 +2124,22 @@ mod tests {
         lab.chmod("secret", 0o600);
         std::os::unix::fs::symlink("secret", lab.repo.join("link")).unwrap();
         lab.write("sub/keep.txt", "k\n");
+        fs::create_dir(lab.repo.join("empty")).unwrap();
         let cp = lab.save();
 
         lab.write("shrinks.bin", "now small enough to be saved\n");
         lab.write("secret", "2\n");
         lab.chmod("secret", 0o644);
         lab.write("new/file.txt", "n\n");
+        lab.write("empty/file.txt", "n\n");
         // A file replaced by a link: the file it points to must not be written.
         fs::remove_file(lab.repo.join("sub/keep.txt")).unwrap();
         std::os::unix::fs::symlink("../big.bin", lab.repo.join("sub/keep.txt")).unwrap();
 
-        assert_eq!(preview_restore(&cp).unwrap().files, ["new/file.txt", "secret", "sub/keep.txt"]);
+        assert_eq!(preview_restore(&cp).unwrap().files, ["empty/file.txt", "new/file.txt", "secret", "sub/keep.txt"]);
         let report = lab.restore(&cp).unwrap();
-        assert_eq!(lab.binned(), ["new+file.txt", "sub+keep.txt"]);
-        assert!(!lab.repo.join("new").exists());
+        assert_eq!(lab.binned(), ["empty+file.txt", "new+file.txt", "sub+keep.txt"]);
+        assert!(!lab.repo.join("new").exists() && lab.repo.join("empty").is_dir());
         assert_eq!(lab.read("shrinks.bin"), "now small enough to be saved\n");
         assert_eq!(fs::metadata(lab.repo.join("big.bin")).unwrap().len(), big.len() as u64);
         assert_eq!([lab.read("secret"), lab.read("sub/keep.txt")], ["1\n", "k\n"]);

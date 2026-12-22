@@ -656,7 +656,7 @@ pub fn commit_diff(root: &Path, hash: &str) -> Result<String, String> {
     if trimmed.len() < 4 || trimmed.len() > 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("Invalid commit hash: {hash}"));
     }
-    run_git_string(&canon_root, &["show", "--stat", "--patch", trimmed])
+    crate::inspector::show_commit_capped(&canon_root, trimmed)
 }
 
 /// Deterministically draft a conventional commit message from changed entries and diff text.

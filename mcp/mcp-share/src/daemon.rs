@@ -66,7 +66,10 @@ struct Pending {
 
 enum Init {
     None,
-    Pending { up_id: u64, waiters: Vec<(u64, Value)> },
+    Pending {
+        up_id: u64,
+        waiters: Vec<(u64, Value)>,
+    },
     Done(Box<RawValue>),
 }
 
@@ -102,7 +105,11 @@ static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
 fn st() -> MutexGuard<'static, State> {
-    STATE.get().unwrap().lock().unwrap_or_else(|e| e.into_inner())
+    STATE
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn raw(v: &Value) -> Box<RawValue> {
@@ -129,11 +136,16 @@ fn parse_line(line: &[u8]) -> Vec<Msg> {
     let first = line.iter().find(|b| !b.is_ascii_whitespace());
     if first == Some(&b'[') {
         match serde_json::from_slice::<Vec<Box<RawValue>>>(line) {
-            Ok(items) => items.iter().filter_map(|r| serde_json::from_str::<Msg>(r.get()).ok()).collect(),
+            Ok(items) => items
+                .iter()
+                .filter_map(|r| serde_json::from_str::<Msg>(r.get()).ok())
+                .collect(),
             Err(_) => vec![],
         }
     } else {
-        serde_json::from_slice::<Msg>(line).map(|m| vec![m]).unwrap_or_default()
+        serde_json::from_slice::<Msg>(line)
+            .map(|m| vec![m])
+            .unwrap_or_default()
     }
 }
 
@@ -204,7 +216,12 @@ impl State {
             .filter(|p| self.clients.contains_key(&p.cid))
             .max_by_key(|p| p.since)
             .map(|p| p.cid);
-        busy.or_else(|| self.clients.iter().max_by_key(|(_, c)| c.last_active).map(|(id, _)| *id))
+        busy.or_else(|| {
+            self.clients
+                .iter()
+                .max_by_key(|(_, c)| c.last_active)
+                .map(|(id, _)| *id)
+        })
     }
 }
 
@@ -247,7 +264,10 @@ fn handle_client(cid: u64, mut m: Msg) {
                     Init::None => {
                         let up = s.next_up;
                         s.next_up += 1;
-                        s.init = Init::Pending { up_id: up, waiters: vec![(cid, id)] };
+                        s.init = Init::Pending {
+                            up_id: up,
+                            waiters: vec![(cid, id)],
+                        };
                         m.insert("id".into(), raw(&json!(up)));
                         let b = line_of(&m);
                         s.to_up(b);
@@ -268,7 +288,16 @@ fn handle_client(cid: u64, mut m: Msg) {
                 }
             }
             m.insert("id".into(), raw(&json!(up)));
-            s.pending.insert(up, Pending { cid, orig_id: id, method, progress, since: now });
+            s.pending.insert(
+                up,
+                Pending {
+                    cid,
+                    orig_id: id,
+                    method,
+                    progress,
+                    since: now,
+                },
+            );
             let b = line_of(&m);
             s.to_up(b);
         }
@@ -281,14 +310,24 @@ fn handle_client(cid: u64, mut m: Msg) {
                 } else if s.clients.get(&cid).map(|c| c.roots_cap).unwrap_or(false) {
                     // A late joiner: the server never asked it for roots. Make it re-ask
                     // (the answer is the union over all clients, see roots/list fan-out).
-                    let b = jline(&json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}));
+                    let b = jline(
+                        &json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}),
+                    );
                     s.to_up(b);
                 }
             }
             "notifications/cancelled" => {
-                let Some(mut params) = mget::<Value>(&m, "params") else { return };
-                let Some(rid) = params.get("requestId").cloned() else { return };
-                let found = s.pending.iter().find(|(_, p)| p.cid == cid && p.orig_id == rid).map(|(k, _)| *k);
+                let Some(mut params) = mget::<Value>(&m, "params") else {
+                    return;
+                };
+                let Some(rid) = params.get("requestId").cloned() else {
+                    return;
+                };
+                let found = s
+                    .pending
+                    .iter()
+                    .find(|(_, p)| p.cid == cid && p.orig_id == rid)
+                    .map(|(k, _)| *k);
                 if let Some(up) = found {
                     if let Some(p) = s.pending.remove(&up) {
                         if let Some(t) = p.progress {
@@ -343,15 +382,35 @@ fn handle_upstream(mut m: Msg) {
                 return;
             }
             if method == "roots/list" {
-                let targets: Vec<u64> = s.clients.iter().filter(|(_, c)| c.roots_cap).map(|(k, _)| *k).collect();
+                let targets: Vec<u64> = s
+                    .clients
+                    .iter()
+                    .filter(|(_, c)| c.roots_cap)
+                    .map(|(k, _)| *k)
+                    .collect();
                 if targets.len() > 1 {
                     let fan = s.next_fan;
                     s.next_fan += 1;
-                    s.fanouts.insert(fan, Fanout { orig: id, remaining: targets.len(), roots: vec![], since: Instant::now() });
+                    s.fanouts.insert(
+                        fan,
+                        Fanout {
+                            orig: id,
+                            remaining: targets.len(),
+                            roots: vec![],
+                            since: Instant::now(),
+                        },
+                    );
                     for cid in targets {
                         let local = s.next_srv;
                         s.next_srv += 1;
-                        s.srv_reqs.insert(local, SrvReq { cid, orig: Value::Null, fan: Some(fan) });
+                        s.srv_reqs.insert(
+                            local,
+                            SrvReq {
+                                cid,
+                                orig: Value::Null,
+                                fan: Some(fan),
+                            },
+                        );
                         m.insert("id".into(), raw(&json!(local)));
                         let b = line_of(&m);
                         s.to_client(cid, b);
@@ -367,7 +426,14 @@ fn handle_upstream(mut m: Msg) {
                 if let [only] = targets[..] {
                     let local = s.next_srv;
                     s.next_srv += 1;
-                    s.srv_reqs.insert(local, SrvReq { cid: only, orig: id, fan: None });
+                    s.srv_reqs.insert(
+                        local,
+                        SrvReq {
+                            cid: only,
+                            orig: id,
+                            fan: None,
+                        },
+                    );
                     m.insert("id".into(), raw(&json!(local)));
                     let b = line_of(&m);
                     s.to_client(only, b);
@@ -378,20 +444,33 @@ fn handle_upstream(mut m: Msg) {
                 Some(cid) => {
                     let local = s.next_srv;
                     s.next_srv += 1;
-                    s.srv_reqs.insert(local, SrvReq { cid, orig: id, fan: None });
+                    s.srv_reqs.insert(
+                        local,
+                        SrvReq {
+                            cid,
+                            orig: id,
+                            fan: None,
+                        },
+                    );
                     m.insert("id".into(), raw(&json!(local)));
                     let b = line_of(&m);
                     s.to_client(cid, b);
                 }
                 None => {
-                    let b = err_line(&id, -32603, "mcp-share: no client connected to handle this request");
+                    let b = err_line(
+                        &id,
+                        -32603,
+                        "mcp-share: no client connected to handle this request",
+                    );
                     s.to_up(b);
                 }
             }
         }
         (Some(method), None) => match method.as_str() {
             "notifications/progress" => {
-                let Some(mut params) = mget::<Value>(&m, "params") else { return };
+                let Some(mut params) = mget::<Value>(&m, "params") else {
+                    return;
+                };
                 let key = match params.get("progressToken") {
                     Some(Value::String(t)) => t.clone(),
                     Some(other) => other.to_string(),
@@ -406,9 +485,17 @@ fn handle_upstream(mut m: Msg) {
             }
             "notifications/cancelled" => {
                 // server cancelling one of its own requests to a client
-                let Some(mut params) = mget::<Value>(&m, "params") else { return };
-                let Some(rid) = params.get("requestId").cloned() else { return };
-                let found = s.srv_reqs.iter().find(|(_, r)| r.fan.is_none() && r.orig == rid).map(|(k, r)| (*k, r.cid));
+                let Some(mut params) = mget::<Value>(&m, "params") else {
+                    return;
+                };
+                let Some(rid) = params.get("requestId").cloned() else {
+                    return;
+                };
+                let found = s
+                    .srv_reqs
+                    .iter()
+                    .find(|(_, r)| r.fan.is_none() && r.orig == rid)
+                    .map(|(k, r)| (*k, r.cid));
                 if let Some((local, cid)) = found {
                     s.srv_reqs.remove(&local);
                     params["requestId"] = json!(local);
@@ -431,7 +518,10 @@ fn handle_upstream(mut m: Msg) {
             };
             if let Init::Pending { up_id, .. } = &s.init {
                 if *up_id == up {
-                    let Init::Pending { waiters, .. } = std::mem::replace(&mut s.init, Init::None) else { unreachable!() };
+                    let Init::Pending { waiters, .. } = std::mem::replace(&mut s.init, Init::None)
+                    else {
+                        unreachable!()
+                    };
                     let ok = m.get("result").cloned();
                     for (cid, wid) in waiters {
                         m.insert("id".into(), raw(&wid));
@@ -481,28 +571,60 @@ fn register(stream: &UnixStream, pid: i32) -> Option<u64> {
         let _ = w.shutdown(Shutdown::Write);
     });
     let now = Instant::now();
-    s.clients.insert(cid, Client { tx, queued, stream: stream.try_clone().ok()?, pid, connected: now, last_active: now, last_request: now, roots_cap: false });
+    s.clients.insert(
+        cid,
+        Client {
+            tx,
+            queued,
+            stream: stream.try_clone().ok()?,
+            pid,
+            connected: now,
+            last_active: now,
+            last_request: now,
+            roots_cap: false,
+        },
+    );
     s.idle_since = None;
-    log!("client {cid} connected (pid {pid}, parent {} {}), {} total", util::ppid(pid), util::comm(util::ppid(pid)), s.clients.len());
+    log!(
+        "client {cid} connected (pid {pid}, parent {} {}), {} total",
+        util::ppid(pid),
+        util::comm(util::ppid(pid)),
+        s.clients.len()
+    );
     Some(cid)
 }
 
 fn disconnect(cid: u64) {
     let mut s = st();
-    let Some(gone) = s.clients.remove(&cid) else { return };
-    let mine: Vec<u64> = s.pending.iter().filter(|(_, p)| p.cid == cid).map(|(k, _)| *k).collect();
+    let Some(gone) = s.clients.remove(&cid) else {
+        return;
+    };
+    let mine: Vec<u64> = s
+        .pending
+        .iter()
+        .filter(|(_, p)| p.cid == cid)
+        .map(|(k, _)| *k)
+        .collect();
     for up in mine {
         if let Some(p) = s.pending.remove(&up) {
             if let Some(t) = p.progress {
                 s.progress.remove(&t);
             }
-            log!("client {cid} left with {} in flight; cancelling upstream id {up}", p.method);
+            log!(
+                "client {cid} left with {} in flight; cancelling upstream id {up}",
+                p.method
+            );
             let b = jline(&json!({"jsonrpc":"2.0","method":"notifications/cancelled",
                 "params":{"requestId":up,"reason":"mcp-share: client disconnected"}}));
             s.to_up(b);
         }
     }
-    let srv: Vec<u64> = s.srv_reqs.iter().filter(|(_, r)| r.cid == cid).map(|(k, _)| *k).collect();
+    let srv: Vec<u64> = s
+        .srv_reqs
+        .iter()
+        .filter(|(_, r)| r.cid == cid)
+        .map(|(k, _)| *k)
+        .collect();
     for local in srv {
         if let Some(r) = s.srv_reqs.remove(&local) {
             match r.fan {
@@ -604,7 +726,9 @@ fn client_thread(stream: UnixStream) {
 fn reap_child(grace: Duration) {
     // Held until the child is gone, so a second caller cannot exit the process early.
     let mut guard = CHILD.lock().unwrap();
-    let Some(mut child) = guard.take() else { return };
+    let Some(mut child) = guard.take() else {
+        return;
+    };
     let pgid = child.id() as i32;
     let wait = |child: &mut Child, d: Duration| -> bool {
         let end = Instant::now() + d;
@@ -650,14 +774,23 @@ fn upstream_died() {
         }
         s.exiting = true;
         s.remove_sock_if_ours();
-        log!("upstream server exited; failing {} in-flight request(s)", s.pending.len());
+        log!(
+            "upstream server exited; failing {} in-flight request(s)",
+            s.pending.len()
+        );
         let pend: Vec<Pending> = s.pending.drain().map(|(_, p)| p).collect();
         for p in pend {
-            s.to_client(p.cid, err_line(&p.orig_id, -32000, "mcp-share: upstream MCP server exited"));
+            s.to_client(
+                p.cid,
+                err_line(&p.orig_id, -32000, "mcp-share: upstream MCP server exited"),
+            );
         }
         if let Init::Pending { waiters, .. } = std::mem::replace(&mut s.init, Init::None) {
             for (cid, id) in waiters {
-                s.to_client(cid, err_line(&id, -32000, "mcp-share: upstream MCP server exited"));
+                s.to_client(
+                    cid,
+                    err_line(&id, -32000, "mcp-share: upstream MCP server exited"),
+                );
             }
         }
         // drop senders so writer threads flush and close the sockets
@@ -682,11 +815,16 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
         }
     };
     let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
-    let ino = fs::metadata(&sock).map(|m| (m.dev(), m.ino())).unwrap_or((0, 0));
+    let ino = fs::metadata(&sock)
+        .map(|m| (m.dev(), m.ino()))
+        .unwrap_or((0, 0));
 
     let log = util::open_log(key);
     let mut c = Command::new(&cmd[0]);
-    c.args(&cmd[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).process_group(0);
+    c.args(&cmd[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .process_group(0);
     c.stderr(log.try_clone().map(Stdio::from).unwrap_or(Stdio::null()));
     let mut child = match c.spawn() {
         Ok(ch) => ch,
@@ -696,7 +834,12 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
             return 1;
         }
     };
-    log!("started {:?} as pid {} (socket {})", util::redact(cmd), child.id(), sock.display());
+    log!(
+        "started {:?} as pid {} (socket {})",
+        util::redact(cmd),
+        child.id(),
+        sock.display()
+    );
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let child_pid = child.id() as i32;
@@ -734,7 +877,10 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
         init: Init::None,
         initialized_sent: false,
         idle_since: Some(Instant::now()),
-        max_queue: std::env::var("MCP_SHARE_MAX_QUEUE").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_QUEUE),
+        max_queue: std::env::var("MCP_SHARE_MAX_QUEUE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_QUEUE),
         forwarded: 0,
         init_cache_hits: 0,
     }));
@@ -750,7 +896,10 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
             }
             let msgs = parse_line(&line);
             if msgs.is_empty() && !line.iter().all(u8::is_ascii_whitespace) {
-                log!("non-JSON line on upstream stdout ignored: {}", String::from_utf8_lossy(&line[..line.len().min(200)]).trim_end());
+                log!(
+                    "non-JSON line on upstream stdout ignored: {}",
+                    String::from_utf8_lossy(&line[..line.len().min(200)]).trim_end()
+                );
             }
             for m in msgs {
                 handle_upstream(m);
@@ -762,7 +911,10 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
     util::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(500));
         // A grandchild can keep stdout open after the server dies, so also watch the process.
-        let dead = CHILD.try_lock().is_ok_and(|mut g| g.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))));
+        let dead = CHILD.try_lock().is_ok_and(|mut g| {
+            g.as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
+        });
         if dead {
             std::thread::sleep(Duration::from_millis(300)); // let its last replies drain
             upstream_died();
@@ -772,12 +924,20 @@ pub fn run(key: &str, idle: u64, cmd: &[String]) -> i32 {
             if s.exiting {
                 return;
             }
-            let late: Vec<u64> = s.fanouts.iter().filter(|(_, f)| f.since.elapsed() > Duration::from_secs(5)).map(|(k, _)| *k).collect();
+            let late: Vec<u64> = s
+                .fanouts
+                .iter()
+                .filter(|(_, f)| f.since.elapsed() > Duration::from_secs(5))
+                .map(|(k, _)| *k)
+                .collect();
             for fan in late {
                 log!("roots/list fan-out timed out; answering with partial union");
                 s.finish_fan(fan);
             }
-            let out = s.clients.is_empty() && s.idle_since.map(|t| t.elapsed().as_secs() >= s.idle_timeout).unwrap_or(false);
+            let out = s.clients.is_empty()
+                && s.idle_since
+                    .map(|t| t.elapsed().as_secs() >= s.idle_timeout)
+                    .unwrap_or(false);
             if out {
                 // Same lock as the check, so a client cannot register in between.
                 s.exiting = true;

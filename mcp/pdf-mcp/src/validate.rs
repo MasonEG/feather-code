@@ -7,7 +7,11 @@ use serde_json::{Map, Value};
 
 pub enum S {
     Str(Option<usize>),
-    Num { min: Option<f64>, max: Option<f64>, int: bool },
+    Num {
+        min: Option<f64>,
+        max: Option<f64>,
+        int: bool,
+    },
     Bool,
     Enum(&'static [&'static str]),
     Literal(&'static str),
@@ -24,19 +28,39 @@ pub struct F {
 }
 
 pub fn req(s: S) -> F {
-    F { s, optional: false, default: None }
+    F {
+        s,
+        optional: false,
+        default: None,
+    }
 }
 pub fn opt(s: S) -> F {
-    F { s, optional: true, default: None }
+    F {
+        s,
+        optional: true,
+        default: None,
+    }
 }
 pub fn def(s: S, d: Value) -> F {
-    F { s, optional: false, default: Some(d) }
+    F {
+        s,
+        optional: false,
+        default: Some(d),
+    }
 }
 pub fn num() -> S {
-    S::Num { min: None, max: None, int: false }
+    S::Num {
+        min: None,
+        max: None,
+        int: false,
+    }
 }
 pub fn num_min(m: f64) -> S {
-    S::Num { min: Some(m), max: None, int: false }
+    S::Num {
+        min: Some(m),
+        max: None,
+        int: false,
+    }
 }
 pub fn str_() -> S {
     S::Str(None)
@@ -65,27 +89,46 @@ pub fn parsed_type(v: Option<&Value>) -> &'static str {
 fn type_issue(path: &[String], expected: &str, v: Option<&Value>, out: &mut Vec<Issue>) {
     out.push(Issue {
         path: path.to_vec(),
-        message: format!("Invalid input: expected {}, received {}", expected, parsed_type(v)),
+        message: format!(
+            "Invalid input: expected {}, received {}",
+            expected,
+            parsed_type(v)
+        ),
         code: "invalid_type",
         expected: Some(expected.to_string()),
     });
 }
 
 fn push(path: &[String], code: &'static str, msg: String, out: &mut Vec<Issue>) {
-    out.push(Issue { path: path.to_vec(), message: msg, code, expected: None });
+    out.push(Issue {
+        path: path.to_vec(),
+        message: msg,
+        code,
+        expected: None,
+    });
 }
 
 fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-pub fn parse(s: &S, v: Option<&Value>, path: &mut Vec<String>, out: &mut Vec<Issue>) -> Option<Value> {
+pub fn parse(
+    s: &S,
+    v: Option<&Value>,
+    path: &mut Vec<String>,
+    out: &mut Vec<Issue>,
+) -> Option<Value> {
     match s {
         S::Str(min) => match v {
             Some(Value::String(st)) => {
                 if let Some(m) = min {
                     if utf16_len(st) < *m {
-                        push(path, "too_small", format!("Too small: expected string to have >={} characters", m), out);
+                        push(
+                            path,
+                            "too_small",
+                            format!("Too small: expected string to have >={} characters", m),
+                            out,
+                        );
                     }
                 }
                 v.cloned()
@@ -104,12 +147,22 @@ pub fn parse(s: &S, v: Option<&Value>, path: &mut Vec<String>, out: &mut Vec<Iss
                 }
                 if let Some(m) = min {
                     if f < *m {
-                        push(path, "too_small", format!("Too small: expected number to be >={}", js_num(*m)), out);
+                        push(
+                            path,
+                            "too_small",
+                            format!("Too small: expected number to be >={}", js_num(*m)),
+                            out,
+                        );
                     }
                 }
                 if let Some(m) = max {
                     if f > *m {
-                        push(path, "too_big", format!("Too big: expected number to be <={}", js_num(*m)), out);
+                        push(
+                            path,
+                            "too_big",
+                            format!("Too big: expected number to be <={}", js_num(*m)),
+                            out,
+                        );
                     }
                 }
                 v.cloned()
@@ -130,14 +183,24 @@ pub fn parse(s: &S, v: Option<&Value>, path: &mut Vec<String>, out: &mut Vec<Iss
             Some(Value::String(st)) if vals.contains(&st.as_str()) => v.cloned(),
             _ => {
                 let list: Vec<String> = vals.iter().map(|x| format!("\"{}\"", x)).collect();
-                push(path, "invalid_value", format!("Invalid option: expected one of {}", list.join("|")), out);
+                push(
+                    path,
+                    "invalid_value",
+                    format!("Invalid option: expected one of {}", list.join("|")),
+                    out,
+                );
                 None
             }
         },
         S::Literal(l) => match v {
             Some(Value::String(st)) if st == l => v.cloned(),
             _ => {
-                push(path, "invalid_value", format!("Invalid input: expected \"{}\"", l), out);
+                push(
+                    path,
+                    "invalid_value",
+                    format!("Invalid input: expected \"{}\"", l),
+                    out,
+                );
                 None
             }
         },
@@ -153,7 +216,12 @@ pub fn parse(s: &S, v: Option<&Value>, path: &mut Vec<String>, out: &mut Vec<Iss
                 }
                 if let Some(m) = min {
                     if a.len() < *m && out.len() == before {
-                        push(path, "too_small", format!("Too small: expected array to have >={} items", m), out);
+                        push(
+                            path,
+                            "too_small",
+                            format!("Too small: expected array to have >={} items", m),
+                            out,
+                        );
                     }
                 }
                 Some(Value::Array(res))
@@ -221,7 +289,11 @@ pub fn parse(s: &S, v: Option<&Value>, path: &mut Vec<String>, out: &mut Vec<Iss
                     .map(|(k, _)| format!("\"{}\"", k))
                     .collect();
                 if !unknown.is_empty() {
-                    let msg = format!("Unrecognized key{}: {}", if unknown.len() > 1 { "s" } else { "" }, unknown.join(", "));
+                    let msg = format!(
+                        "Unrecognized key{}: {}",
+                        if unknown.len() > 1 { "s" } else { "" },
+                        unknown.join(", ")
+                    );
                     push(path, "unrecognized_keys", msg, out);
                 }
             }
@@ -246,7 +318,13 @@ pub fn run(s: &S, v: Option<&Value>) -> Result<Value, Vec<Issue>> {
 pub fn format_sdk(issues: &[Issue]) -> String {
     issues
         .iter()
-        .map(|i| if i.path.is_empty() { i.message.clone() } else { format!("{}: {}", i.path.join("."), i.message) })
+        .map(|i| {
+            if i.path.is_empty() {
+                i.message.clone()
+            } else {
+                format!("{}: {}", i.path.join("."), i.message)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -275,11 +353,25 @@ pub const DEFAULT_PDF: &str = "https://arxiv.org/pdf/1706.03762";
 
 fn command_fields(action_optional: bool) -> Vec<(&'static str, F)> {
     vec![
-        ("action", if action_optional { opt(S::Enum(ACTIONS)) } else { req(S::Enum(ACTIONS)) }),
+        (
+            "action",
+            if action_optional {
+                opt(S::Enum(ACTIONS))
+            } else {
+                req(S::Enum(ACTIONS))
+            },
+        ),
         ("page", opt(num_min(1.0))),
         ("query", opt(str_())),
         ("matchIndex", opt(num_min(0.0))),
-        ("scale", opt(S::Num { min: Some(0.5), max: Some(3.0), int: false })),
+        (
+            "scale",
+            opt(S::Num {
+                min: Some(0.5),
+                max: Some(3.0),
+                int: false,
+            }),
+        ),
         ("annotations", opt(S::Array(Box::new(S::Record), None))),
         ("ids", opt(S::Array(Box::new(str_()), None))),
         ("color", opt(str_())),
@@ -287,13 +379,25 @@ fn command_fields(action_optional: bool) -> Vec<(&'static str, F)> {
         (
             "fields",
             opt(S::Array(
-                Box::new(S::Obj(vec![("name", req(str_())), ("value", req(S::Union(vec![str_(), S::Bool])))], false)),
+                Box::new(S::Obj(
+                    vec![
+                        ("name", req(str_())),
+                        ("value", req(S::Union(vec![str_(), S::Bool]))),
+                    ],
+                    false,
+                )),
                 None,
             )),
         ),
         (
             "intervals",
-            opt(S::Array(Box::new(S::Obj(vec![("start", opt(num_min(1.0))), ("end", opt(num_min(1.0)))], false)), None)),
+            opt(S::Array(
+                Box::new(S::Obj(
+                    vec![("start", opt(num_min(1.0))), ("end", opt(num_min(1.0)))],
+                    false,
+                )),
+                None,
+            )),
         ),
         ("path", opt(str_())),
         ("overwrite", opt(S::Bool)),
@@ -309,7 +413,14 @@ pub fn tool_schema(name: &str) -> Option<S> {
                 ("offset", def(num_min(0.0), Value::from(0))),
                 (
                     "byteCount",
-                    def(S::Num { min: Some(1.0), max: Some(MAX_CHUNK_BYTES), int: false }, Value::from(524288)),
+                    def(
+                        S::Num {
+                            min: Some(1.0),
+                            max: Some(MAX_CHUNK_BYTES),
+                            int: false,
+                        },
+                        Value::from(524288),
+                    ),
                 ),
             ],
             false,
@@ -325,7 +436,13 @@ pub fn tool_schema(name: &str) -> Option<S> {
         "interact" => {
             let mut f = vec![("viewUUID", req(str_()))];
             f.extend(command_fields(true));
-            f.push(("commands", opt(S::Array(Box::new(S::Obj(command_fields(false), false)), None))));
+            f.push((
+                "commands",
+                opt(S::Array(
+                    Box::new(S::Obj(command_fields(false), false)),
+                    None,
+                )),
+            ));
             S::Obj(f, false)
         }
         "submit_page_data" => S::Obj(
@@ -334,19 +451,36 @@ pub fn tool_schema(name: &str) -> Option<S> {
                 (
                     "pages",
                     req(S::Array(
-                        Box::new(S::Obj(vec![("page", req(num())), ("text", opt(str_())), ("image", opt(str_()))], false)),
+                        Box::new(S::Obj(
+                            vec![
+                                ("page", req(num())),
+                                ("text", opt(str_())),
+                                ("image", opt(str_())),
+                            ],
+                            false,
+                        )),
                         None,
                     )),
                 ),
             ],
             false,
         ),
-        "submit_save_data" => {
-            S::Obj(vec![("requestId", req(str_())), ("data", opt(str_())), ("error", opt(str_()))], false)
-        }
-        "submit_viewer_state" => {
-            S::Obj(vec![("requestId", req(str_())), ("state", opt(str_())), ("error", opt(str_()))], false)
-        }
+        "submit_save_data" => S::Obj(
+            vec![
+                ("requestId", req(str_())),
+                ("data", opt(str_())),
+                ("error", opt(str_())),
+            ],
+            false,
+        ),
+        "submit_viewer_state" => S::Obj(
+            vec![
+                ("requestId", req(str_())),
+                ("state", opt(str_())),
+                ("error", opt(str_())),
+            ],
+            false,
+        ),
         "poll_pdf_commands" => S::Obj(vec![("viewUUID", req(str_()))], false),
         "save_pdf" => S::Obj(vec![("url", req(str_())), ("data", req(str_()))], false),
         _ => return None,
@@ -355,8 +489,18 @@ pub fn tool_schema(name: &str) -> Option<S> {
 
 // ------------------------------------------------------------ annotations
 
-const ANN_TYPES: &[&str] =
-    &["highlight", "underline", "strikethrough", "note", "rectangle", "circle", "line", "freetext", "stamp", "image"];
+const ANN_TYPES: &[&str] = &[
+    "highlight",
+    "underline",
+    "strikethrough",
+    "note",
+    "rectangle",
+    "circle",
+    "line",
+    "freetext",
+    "stamp",
+    "image",
+];
 const UPD_TYPES: &[&str] = &[
     "highlight",
     "underline",
@@ -372,15 +516,28 @@ const UPD_TYPES: &[&str] = &[
 ];
 
 fn rect() -> S {
-    S::Obj(vec![("x", req(num())), ("y", req(num())), ("width", req(num())), ("height", req(num()))], true)
+    S::Obj(
+        vec![
+            ("x", req(num())),
+            ("y", req(num())),
+            ("width", req(num())),
+            ("height", req(num())),
+        ],
+        true,
+    )
 }
 
 /// Shape of each annotation type: (key, schema, optional). For update schemas
 /// every key except type/id becomes optional and some min(1)s are dropped.
 fn ann_shape(t: &'static str, update: bool) -> Vec<(&'static str, F)> {
-    let page = || S::Num { min: Some(1.0), max: None, int: true };
+    let page = || S::Num {
+        min: Some(1.0),
+        max: None,
+        int: true,
+    };
     let o = |s: S| if update { opt(s) } else { req(s) };
-    let mut v: Vec<(&'static str, F)> = vec![("type", req(S::Literal(t))), ("id", req(S::Str(Some(1))))];
+    let mut v: Vec<(&'static str, F)> =
+        vec![("type", req(S::Literal(t))), ("id", req(S::Str(Some(1))))];
     if t == "imported" {
         v.push(("x", opt(num())));
         v.push(("y", opt(num())));
@@ -402,7 +559,14 @@ fn ann_shape(t: &'static str, update: bool) -> Vec<(&'static str, F)> {
         "note" => {
             v.push(("x", o(num())));
             v.push(("y", o(num())));
-            v.push(("content", if update { opt(str_()) } else { req(S::Str(Some(1))) }));
+            v.push((
+                "content",
+                if update {
+                    opt(str_())
+                } else {
+                    req(S::Str(Some(1)))
+                },
+            ));
             v.push(("color", opt(str_())));
         }
         "rectangle" | "circle" => {
@@ -426,14 +590,28 @@ fn ann_shape(t: &'static str, update: bool) -> Vec<(&'static str, F)> {
         "freetext" => {
             v.push(("x", o(num())));
             v.push(("y", o(num())));
-            v.push(("content", if update { opt(str_()) } else { req(S::Str(Some(1))) }));
+            v.push((
+                "content",
+                if update {
+                    opt(str_())
+                } else {
+                    req(S::Str(Some(1)))
+                },
+            ));
             v.push(("fontSize", opt(num())));
             v.push(("color", opt(str_())));
         }
         "stamp" => {
             v.push(("x", o(num())));
             v.push(("y", o(num())));
-            v.push(("label", if update { opt(str_()) } else { req(S::Str(Some(1))) }));
+            v.push((
+                "label",
+                if update {
+                    opt(str_())
+                } else {
+                    req(S::Str(Some(1)))
+                },
+            ));
             v.push(("color", opt(str_())));
             v.push(("rotation", opt(num())));
         }
@@ -465,7 +643,9 @@ pub fn parse_annotation(v: &Value, update: bool) -> Result<Value, Vec<Issue>> {
         }
     };
     let t = match m.get("type") {
-        Some(Value::String(s)) if types.contains(&s.as_str()) => *types.iter().find(|x| **x == s).unwrap_or(&"highlight"),
+        Some(Value::String(s)) if types.contains(&s.as_str()) => {
+            *types.iter().find(|x| **x == s).unwrap_or(&"highlight")
+        }
         _ => {
             let opts: Vec<String> = types.iter().map(|o| format!("'{}'", o)).collect();
             return Err(vec![Issue {
@@ -496,7 +676,17 @@ pub fn parse_annotation(v: &Value, update: bool) -> Result<Value, Vec<Issue>> {
 pub fn format_annotation_issues(index: usize, ty: Option<&Value>, issues: &[Issue]) -> String {
     let joined = issues
         .iter()
-        .map(|i| format!("{}: {}", if i.path.is_empty() { "(def)".to_string() } else { i.path.join(".") }, i.message))
+        .map(|i| {
+            format!(
+                "{}: {}",
+                if i.path.is_empty() {
+                    "(def)".to_string()
+                } else {
+                    i.path.join(".")
+                },
+                i.message
+            )
+        })
         .collect::<Vec<_>>()
         .join("; ");
     let t = match ty {
@@ -525,7 +715,10 @@ pub fn issues_json(issues: &[Issue]) -> String {
             s.push('\n');
         }
         s.push_str("    ],\n");
-        s.push_str(&format!("    \"message\": {}\n", crate::json::to_string(&Value::String(i.message.clone()))));
+        s.push_str(&format!(
+            "    \"message\": {}\n",
+            crate::json::to_string(&Value::String(i.message.clone()))
+        ));
         s.push_str("  }");
         if n + 1 < issues.len() {
             s.push(',');

@@ -8,7 +8,8 @@ use std::time::Duration;
 fn query(sock: &std::path::Path, req: &str) -> Option<Value> {
     let mut s = UnixStream::connect(sock).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    s.write_all(format!("{{\"mcp_share\":\"{req}\"}}\n").as_bytes()).ok()?;
+    s.write_all(format!("{{\"mcp_share\":\"{req}\"}}\n").as_bytes())
+        .ok()?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()
@@ -51,14 +52,20 @@ pub fn status(as_json: bool) -> i32 {
         return 0;
     }
     if all.is_empty() {
-        println!("no mcp-share daemons running ({})", util::runtime_dir().display());
+        println!(
+            "no mcp-share daemons running ({})",
+            util::runtime_dir().display()
+        );
     }
     let (mut tot_d, mut tot_c) = (0u64, 0u64);
     for v in &all {
         let g = |k: &str| v[k].as_u64().unwrap_or(0);
         tot_d += g("rss_kb");
         tot_c += g("child_rss_kb");
-        let cmd: Vec<&str> = v["cmd"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let cmd: Vec<&str> = v["cmd"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
         println!(
             "{}  daemon pid {} ({})  server pid {} ({}, {} proc)  up {}s  clients {}{}",
             v["key"].as_str().unwrap_or("?"),
@@ -78,7 +85,12 @@ pub fn status(as_json: bool) -> i32 {
         for c in v["clients"].as_array().into_iter().flatten() {
             println!(
                 "    client {} pid {} <- {} {}  inflight {}  idle {}s",
-                c["id"], c["pid"], c["parent_pid"], c["parent"].as_str().unwrap_or(""), c["inflight"], c["idle_s"]
+                c["id"],
+                c["pid"],
+                c["parent_pid"],
+                c["parent"].as_str().unwrap_or(""),
+                c["inflight"],
+                c["idle_s"]
             );
         }
     }

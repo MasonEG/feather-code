@@ -106,9 +106,9 @@ pub fn parse_interview_request(params: &Value) -> Result<InterviewRequest, Strin
     let timeout_ms = match obj.get("timeout_ms") {
         None | Some(Value::Null) => Some(DEFAULT_INTERVIEW_TIMEOUT_MS),
         Some(v) => {
-            let raw = v
-                .as_u64()
-                .ok_or_else(|| "Interview 'timeout_ms' must be a non-negative integer".to_string())?;
+            let raw = v.as_u64().ok_or_else(|| {
+                "Interview 'timeout_ms' must be a non-negative integer".to_string()
+            })?;
             if raw == 0 {
                 Some(0)
             } else {
@@ -296,9 +296,7 @@ pub fn parse_interview_request(params: &Value) -> Result<InterviewRequest, Strin
         }
 
         let allow_other = match q_obj.get("allow_other") {
-            None | Some(Value::Null) => {
-                !matches!(kind, QuestionKind::Text)
-            }
+            None | Some(Value::Null) => !matches!(kind, QuestionKind::Text),
             Some(v) => v
                 .as_bool()
                 .ok_or_else(|| format!("Question '{id}' 'allow_other' must be a boolean"))?,
@@ -397,7 +395,11 @@ pub fn build_interview_summary(req: &InterviewRequest, resp: &InterviewResponse)
 }
 
 impl OrchestratorInner {
-    pub(super) fn ask_user_interview(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
+    pub(super) fn ask_user_interview(
+        &self,
+        caller: &Caller,
+        params: &Value,
+    ) -> Result<Value, String> {
         let req = parse_interview_request(params)?;
         let caller_label = {
             let (lock, _) = &*self.state;

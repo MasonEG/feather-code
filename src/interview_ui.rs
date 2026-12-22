@@ -1,10 +1,10 @@
 //! Native FLTK interactive interview modal and pure unit-testable state machine.
 
+use crate::modal::{self, EmitTo};
 use crate::orchestrator::{
     build_interview_summary, InterviewAnswer, InterviewOption, InterviewQuestion, InterviewRequest,
     InterviewResponse, QuestionKind,
 };
-use crate::modal::{self, EmitTo};
 use crate::theme::Theme;
 use fltk::{
     app,
@@ -58,11 +58,7 @@ fn match_option_index(options: &[InterviewOption], needle: &str) -> Option<usize
     options
         .iter()
         .position(|o| {
-            o.value
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|v| v == n)
-                || o.label.trim() == n
+            o.value.as_deref().map(str::trim).is_some_and(|v| v == n) || o.label.trim() == n
         })
         .or_else(|| {
             options.iter().position(|o| {
@@ -854,7 +850,12 @@ pub fn show_with_deadline(
             }
         }
         let rem_str = deadline
-            .map(|d| format!(" · {}", format_remaining(d.saturating_duration_since(Instant::now()))))
+            .map(|d| {
+                format!(
+                    " · {}",
+                    format_remaining(d.saturating_duration_since(Instant::now()))
+                )
+            })
             .unwrap_or_default();
         progress.set_label(&format!(
             "Question {} of {}{}",
@@ -1221,14 +1222,28 @@ mod tests {
     fn ctrl_enter_meant_for_the_message_box_does_not_submit() {
         let ms = Duration::from_millis;
         // Opened mid-sentence: the rest of it lands in the field, then Ctrl+Enter.
-        let mut g = SubmitGuard { typed: true, ..Default::default() };
+        let mut g = SubmitGuard {
+            typed: true,
+            ..Default::default()
+        };
         assert!(!g.allow(ms(400)));
         assert!(!g.allow(ms(450)), "key repeat");
         assert!(g.allow(ms(1100)), "pressed again");
 
-        assert!(!SubmitGuard::default().allow(ms(60_000)), "defaults need a second press");
-        assert!(SubmitGuard { typed: true, ..Default::default() }.allow(ms(3000)));
-        assert!(SubmitGuard { engaged: true, ..Default::default() }.allow(ms(100)));
+        assert!(
+            !SubmitGuard::default().allow(ms(60_000)),
+            "defaults need a second press"
+        );
+        assert!(SubmitGuard {
+            typed: true,
+            ..Default::default()
+        }
+        .allow(ms(3000)));
+        assert!(SubmitGuard {
+            engaged: true,
+            ..Default::default()
+        }
+        .allow(ms(100)));
     }
 
     #[test]

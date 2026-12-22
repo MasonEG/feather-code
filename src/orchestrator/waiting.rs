@@ -8,7 +8,11 @@ impl OrchestratorInner {
         let (lock, cvar) = &*self.state;
         let mut st = lock.lock().unwrap();
         for done in result["completed"].as_array().into_iter().flatten() {
-            if let Some(r) = st.subagents.iter_mut().find(|r| done["id"] == r.id.as_str()) {
+            if let Some(r) = st
+                .subagents
+                .iter_mut()
+                .find(|r| done["id"] == r.id.as_str())
+            {
                 r.delivered_to.remove(caller.key());
             }
         }

@@ -8,7 +8,14 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub fn locate_openclaw(explicit: &str) -> Option<String> {
-    super::find_program(explicit, "openclaw", &[home().join(".openclaw/bin/openclaw").to_string_lossy().into()])
+    super::find_program(
+        explicit,
+        "openclaw",
+        &[home()
+            .join(".openclaw/bin/openclaw")
+            .to_string_lossy()
+            .into()],
+    )
 }
 
 pub fn locate_agy(explicit: &str) -> Option<String> {
@@ -22,7 +29,9 @@ pub fn locate_agy(explicit: &str) -> Option<String> {
         "agy",
         &[
             h.join(".local/bin/agy").to_string_lossy().into(),
-            h.join(".gemini/antigravity/bin/agy").to_string_lossy().into(),
+            h.join(".gemini/antigravity/bin/agy")
+                .to_string_lossy()
+                .into(),
         ],
     )
 }
@@ -81,7 +90,9 @@ fn call(proc: &Proc, st: &mut St, method: &str, params: Value) -> Result<(), Str
     st.next_id += 1;
     let mode = params["modeId"].as_str().unwrap_or("").to_string();
     st.calls.insert(st.next_id, (method.to_string(), mode));
-    proc.write_line(&json!({"jsonrpc": "2.0", "id": st.next_id, "method": method, "params": params}))
+    proc.write_line(
+        &json!({"jsonrpc": "2.0", "id": st.next_id, "method": method, "params": params}),
+    )
 }
 
 /// Startup failed: tell the UI, hand back the message that was waiting, and stop the process so that the next
@@ -104,7 +115,9 @@ fn fail(p: &Proc, st: &mut St, emit: &dyn Fn(Value), mut text: String, resume_lo
 }
 
 fn cancel_permission(p: &Proc, id: &Value) {
-    let _ = p.write_line(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
+    let _ = p.write_line(
+        &json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}),
+    );
 }
 
 /// Answers every open permission request with "cancelled", as ACP requires when a turn is cancelled.
@@ -122,12 +135,17 @@ const MAX_INLINE_IMAGE: u64 = 5 << 20;
 fn blocks(st: &St, text: &str, atts: &[Attachment]) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     for a in atts {
-        let small = std::fs::metadata(&a.path).map(|m| m.is_file() && m.len() <= MAX_INLINE_IMAGE).unwrap_or(false);
+        let small = std::fs::metadata(&a.path)
+            .map(|m| m.is_file() && m.len() <= MAX_INLINE_IMAGE)
+            .unwrap_or(false);
         if st.prompt_image && a.is_api_image() && small {
             let bytes = std::fs::read(&a.path).map_err(|e| format!("{}: {e}", a.path))?;
             out.push(json!({"type": "image", "mimeType": a.mime, "data": b64(&bytes)}));
         } else {
-            let name = std::path::Path::new(&a.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = std::path::Path::new(&a.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             out.push(json!({"type": "resource_link", "uri": crate::sys::file_uri(&a.path), "name": name}));
         }
     }
@@ -142,7 +160,12 @@ fn prompt(proc: &Proc, st: &mut St, text: &str, atts: &[Attachment]) -> Result<(
     st.turn += 1;
     st.seg += 1;
     let sid = st.session.clone();
-    call(proc, st, "session/prompt", json!({"sessionId": sid, "prompt": content}))
+    call(
+        proc,
+        st,
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": content}),
+    )
 }
 
 impl Acp {
@@ -185,7 +208,13 @@ impl Acp {
             ..Default::default()
         }));
         let slot: Arc<Mutex<Option<Arc<Proc>>>> = Arc::new(Mutex::new(None));
-        let (s2, st2, st3, e2, e3) = (slot.clone(), st.clone(), st.clone(), emit.clone(), emit.clone());
+        let (s2, st2, st3, e2, e3) = (
+            slot.clone(),
+            st.clone(),
+            st.clone(),
+            emit.clone(),
+            emit.clone(),
+        );
 
         let proc = Proc::spawn(
             cmd,
@@ -204,15 +233,27 @@ impl Acp {
                 let (failed, early, unsent) = {
                     let mut st = st3.lock().unwrap();
                     let early = !st.ready && !st.stopped;
-                    (st.failed, early, early && !std::mem::take(&mut st.queued).is_empty())
+                    (
+                        st.failed,
+                        early,
+                        early && !std::mem::take(&mut st.queued).is_empty(),
+                    )
                 };
                 if failed {
                     return; // already reported
                 }
                 if early {
-                    let status = code.map(|c| format!(" with status {c}")).unwrap_or_default();
-                    let lost = if unsent { " Your message was not sent." } else { "" };
-                    e3(json!({"kind": "error", "text": format!("The agent exited{status} before it was ready.{lost}")}));
+                    let status = code
+                        .map(|c| format!(" with status {c}"))
+                        .unwrap_or_default();
+                    let lost = if unsent {
+                        " Your message was not sent."
+                    } else {
+                        ""
+                    };
+                    e3(
+                        json!({"kind": "error", "text": format!("The agent exited{status} before it was ready.{lost}")}),
+                    );
                 }
                 if unsent {
                     e3(json!({"kind": "result", "is_error": true}));
@@ -223,11 +264,16 @@ impl Acp {
         *slot.lock().unwrap() = Some(proc.clone());
         {
             let mut g = st.lock().unwrap();
-            call(&proc, &mut g, "initialize", json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-                "clientInfo": {"name": "feather-code", "version": env!("CARGO_PKG_VERSION")}
-            }))?;
+            call(
+                &proc,
+                &mut g,
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                    "clientInfo": {"name": "feather-code", "version": env!("CARGO_PKG_VERSION")}
+                }),
+            )?;
         }
         emit(json!({"kind": "state", "state": "running", "program": argv.join(" ")}));
         Ok(Acp { proc, st, emit })
@@ -235,14 +281,27 @@ impl Acp {
 }
 
 fn update_effort(st: &mut St, opts: &Value, emit: &dyn Fn(Value)) {
-    st.effort = opts.as_array().into_iter().flatten()
+    st.effort = opts
+        .as_array()
+        .into_iter()
+        .flatten()
         .find(|o| o["category"] == "thought_level" && o["type"] == "select")
-        .cloned().unwrap_or_default();
+        .cloned()
+        .unwrap_or_default();
     // ACP allows either a flat list or named groups of select values.
-    let choices: Vec<&Value> = st.effort["options"].as_array().into_iter().flatten()
-        .flat_map(|option| option["options"].as_array().map(Vec::as_slice)
-            .unwrap_or_else(|| std::slice::from_ref(option)))
-        .filter(|o| o["value"].is_string() && o["name"].as_str().is_some_and(|name| !name.is_empty()))
+    let choices: Vec<&Value> = st.effort["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|option| {
+            option["options"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(option))
+        })
+        .filter(|o| {
+            o["value"].is_string() && o["name"].as_str().is_some_and(|name| !name.is_empty())
+        })
         .collect();
     emit(json!({"kind": "effort", "current": st.effort["currentValue"], "choices": choices}));
 }
@@ -260,7 +319,12 @@ fn update_models(st: &mut St, r: &Value, emit: &dyn Fn(Value)) {
             .as_array()
             .into_iter()
             .flatten()
-            .flat_map(|o| o["options"].as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(o)))
+            .flat_map(|o| {
+                o["options"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(o))
+            })
         {
             if let Some(val) = item["value"].as_str() {
                 models.push(json!(val));
@@ -268,7 +332,11 @@ fn update_models(st: &mut St, r: &Value, emit: &dyn Fn(Value)) {
         }
     } else if let Some(avail) = r["models"]["availableModels"].as_array() {
         for m in avail {
-            if let Some(id) = m["modelId"].as_str().or(m["id"].as_str()).or(m["value"].as_str()) {
+            if let Some(id) = m["modelId"]
+                .as_str()
+                .or(m["id"].as_str())
+                .or(m["value"].as_str())
+            {
                 models.push(json!(id));
             }
         }
@@ -335,20 +403,42 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
     match (method, id) {
         // A response to one of ours.
         (None, Some(id)) => {
-            let Some((m, mode)) = id.as_u64().and_then(|i| st.calls.remove(&i)) else { return };
+            let Some((m, mode)) = id.as_u64().and_then(|i| st.calls.remove(&i)) else {
+                return;
+            };
             if m == "session/prompt" {
                 st.cancelling = false;
                 cancel_permissions(p, st, emit); // the turn is over, so nobody waits for these
             }
             if let Some(err) = v.get("error") {
-                let why = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
+                let why = err["message"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| err.to_string());
                 match m.as_str() {
-                    "initialize" => fail(p, st, emit, format!("The agent did not start: {why}."), false),
-                    "session/new" => fail(p, st, emit, format!("The agent could not open a conversation: {why}."), false),
+                    "initialize" => fail(
+                        p,
+                        st,
+                        emit,
+                        format!("The agent did not start: {why}."),
+                        false,
+                    ),
+                    "session/new" => fail(
+                        p,
+                        st,
+                        emit,
+                        format!("The agent could not open a conversation: {why}."),
+                        false,
+                    ),
                     // Asking for the same conversation again would fail for ever, unless the agent only wants
                     // a login first (-32000, "authentication required").
-                    "session/load" => fail(p, st, emit, format!("The agent could not reopen this conversation: {why}."),
-                                           err["code"] != -32000),
+                    "session/load" => fail(
+                        p,
+                        st,
+                        emit,
+                        format!("The agent could not reopen this conversation: {why}."),
+                        err["code"] != -32000,
+                    ),
                     _ => {
                         emit(json!({"kind": "error", "text": format!("{m}: {why}")}));
                         if m == "session/prompt" {
@@ -365,8 +455,12 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
             let r = &v["result"];
             match m.as_str() {
                 "initialize" => {
-                    st.load_session = r["agentCapabilities"]["loadSession"].as_bool().unwrap_or(false);
-                    st.prompt_image = r["agentCapabilities"]["promptCapabilities"]["image"].as_bool().unwrap_or(false);
+                    st.load_session = r["agentCapabilities"]["loadSession"]
+                        .as_bool()
+                        .unwrap_or(false);
+                    st.prompt_image = r["agentCapabilities"]["promptCapabilities"]["image"]
+                        .as_bool()
+                        .unwrap_or(false);
                     let mut params = json!({"cwd": st.cwd, "mcpServers": st.mcp_servers});
                     if !st.resume.is_empty() && st.load_session {
                         params["sessionId"] = json!(st.resume);
@@ -377,31 +471,60 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                     }
                 }
                 "session/new" | "session/load" => {
-                    st.session = r["sessionId"].as_str().map(String::from).unwrap_or_else(|| st.resume.clone());
+                    st.session = r["sessionId"]
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| st.resume.clone());
                     st.ready = true;
                     st.loading = false;
                     if std::mem::take(&mut st.replay_shown) {
-                        emit(json!({"kind": "note", "text": "End of earlier messages", "replay": true, "archive": true}));
+                        emit(
+                            json!({"kind": "note", "text": "End of earlier messages", "replay": true, "archive": true}),
+                        );
                     }
-                    let (model, effort, perm_mode) = (st.model.clone(), st.want_effort.clone(), st.want_mode.clone());
-                    st.mode = r["modes"]["currentModeId"].as_str().unwrap_or("").to_string();
-                    emit(json!({"kind": "init", "native_id": st.session, "model": model, "cwd": st.cwd,
-                                "modes": r["modes"]}));
+                    let (model, effort, perm_mode) = (
+                        st.model.clone(),
+                        st.want_effort.clone(),
+                        st.want_mode.clone(),
+                    );
+                    st.mode = r["modes"]["currentModeId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    emit(
+                        json!({"kind": "init", "native_id": st.session, "model": model, "cwd": st.cwd,
+                                "modes": r["modes"]}),
+                    );
                     update_effort(st, &r["configOptions"], emit);
                     update_models(st, r, emit);
                     update_modes(st, r, emit);
                     let sid = st.session.clone();
                     if !model.is_empty() {
                         if let Some(cid) = st.model_opt["id"].as_str().map(String::from) {
-                            let _ = call(p, st, "session/set_config_option", json!({"sessionId": sid, "configId": cid, "value": model}));
+                            let _ = call(
+                                p,
+                                st,
+                                "session/set_config_option",
+                                json!({"sessionId": sid, "configId": cid, "value": model}),
+                            );
                         } else {
-                            let _ = call(p, st, "session/set_model", json!({"sessionId": sid, "modelId": model}));
+                            let _ = call(
+                                p,
+                                st,
+                                "session/set_model",
+                                json!({"sessionId": sid, "modelId": model}),
+                            );
                         }
                     }
                     if !effort.is_empty() {
                         if let Some(cid) = st.effort["id"].as_str().map(String::from) {
                             if st.effort["currentValue"].as_str() != Some(effort.as_str()) {
-                                let _ = call(p, st, "session/set_config_option", json!({"sessionId": sid, "configId": cid, "value": effort}));
+                                let _ = call(
+                                    p,
+                                    st,
+                                    "session/set_config_option",
+                                    json!({"sessionId": sid, "configId": cid, "value": effort}),
+                                );
                             }
                         }
                     }
@@ -411,9 +534,19 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                             .or(r["modes"]["currentModeId"].as_str());
                         if cur != Some(perm_mode.as_str()) {
                             if let Some(cid) = st.mode_opt["id"].as_str().map(String::from) {
-                                let _ = call(p, st, "session/set_config_option", json!({"sessionId": sid, "configId": cid, "value": perm_mode}));
+                                let _ = call(
+                                    p,
+                                    st,
+                                    "session/set_config_option",
+                                    json!({"sessionId": sid, "configId": cid, "value": perm_mode}),
+                                );
                             } else {
-                                let _ = call(p, st, "session/set_mode", json!({"sessionId": sid, "modeId": perm_mode}));
+                                let _ = call(
+                                    p,
+                                    st,
+                                    "session/set_mode",
+                                    json!({"sessionId": sid, "modeId": perm_mode}),
+                                );
                             }
                         }
                     }
@@ -445,7 +578,9 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                     update_modes(st, r, emit);
                 }
                 "session/prompt" => {
-                    emit(json!({"kind": "result", "stop_reason": r["stopReason"], "is_error": false}));
+                    emit(
+                        json!({"kind": "result", "stop_reason": r["stopReason"], "is_error": false}),
+                    );
                     emit(json!({"kind": "state", "state": "idle"}));
                 }
                 _ => {}
@@ -458,7 +593,10 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
             } else if m == "session/request_permission" {
                 let tc = &v["params"]["toolCall"];
                 let rid = format!("acp-{}", id);
-                let opts = v["params"]["options"].as_array().cloned().unwrap_or_default();
+                let opts = v["params"]["options"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 st.perms.insert(rid.clone(), (id, opts.clone()));
                 emit(json!({"kind": "permission", "request_id": rid,
                             "tool": tc["title"].as_str().or(tc["kind"].as_str()).unwrap_or("tool"),
@@ -473,8 +611,15 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
             let u = &v["params"]["update"];
             let key = |st: &St, b: &str| format!("acp:{}:{}:{b}", st.turn, st.seg);
             // While loading, old messages and tools arrive looking like new ones. Settings are always current.
-            let old = st.loading && !matches!(u["sessionUpdate"].as_str(),
-                Some("config_option_update" | "current_mode_update" | "available_commands_update"));
+            let old = st.loading
+                && !matches!(
+                    u["sessionUpdate"].as_str(),
+                    Some(
+                        "config_option_update"
+                            | "current_mode_update"
+                            | "available_commands_update"
+                    )
+                );
             if old && !st.show_replay {
                 return; // the transcript already came from disk
             }
@@ -489,10 +634,14 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                 emit(json!({"kind": "note", "text": "Earlier messages in this conversation"}));
             }
             match u["sessionUpdate"].as_str().unwrap_or("") {
-                "agent_message_chunk" => emit(json!({"kind": "delta", "key": key(st, "t"), "block": "text",
-                                                      "text": flatten_text(&u["content"])})),
-                "agent_thought_chunk" => emit(json!({"kind": "delta", "key": key(st, "r"), "block": "thinking",
-                                                      "text": flatten_text(&u["content"])})),
+                "agent_message_chunk" => emit(
+                    json!({"kind": "delta", "key": key(st, "t"), "block": "text",
+                                                      "text": flatten_text(&u["content"])}),
+                ),
+                "agent_thought_chunk" => emit(
+                    json!({"kind": "delta", "key": key(st, "r"), "block": "thinking",
+                                                      "text": flatten_text(&u["content"])}),
+                ),
                 "user_message_chunk" => {
                     st.seg += 1;
                     let mut ev = json!({"kind": "user", "text": flatten_text(&u["content"])});
@@ -522,7 +671,9 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                         emit(json!({"kind": "mode_changed", "mode": mid}));
                     }
                 }
-                "available_commands_update" => emit(json!({"kind": "commands", "commands": u["availableCommands"]})),
+                "available_commands_update" => {
+                    emit(json!({"kind": "commands", "commands": u["availableCommands"]}))
+                }
                 _ => {}
             }
         }
@@ -563,19 +714,28 @@ impl Backend for Acp {
     }
 
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String> {
-        let (id, opts) = self.st.lock().unwrap().perms.remove(request_id)
+        let (id, opts) = self
+            .st
+            .lock()
+            .unwrap()
+            .perms
+            .remove(request_id)
             .ok_or(super::NOT_WAITING)?;
         let want: &[&str] = match decision {
             "always" => &["allow_always", "allow_once"],
             "allow" => &["allow_once", "allow_always"],
             _ => &["reject_once", "reject_always"],
         };
-        let pick = want.iter().find_map(|k| opts.iter().find(|o| o["kind"] == *k)).and_then(|o| o["optionId"].as_str());
+        let pick = want
+            .iter()
+            .find_map(|k| opts.iter().find(|o| o["kind"] == *k))
+            .and_then(|o| o["optionId"].as_str());
         let outcome = match pick {
             Some(oid) => json!({"outcome": "selected", "optionId": oid}),
             None => json!({"outcome": "cancelled"}),
         };
-        self.proc.write_line(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}))
+        self.proc
+            .write_line(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}))
     }
 
     fn interrupt(&self) -> Result<(), String> {
@@ -592,7 +752,9 @@ impl Backend for Acp {
         }
         st.cancelling = st.calls.values().any(|(m, _)| m == "session/prompt");
         let sid = st.session.clone();
-        let sent = self.proc.write_line(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}));
+        let sent = self.proc.write_line(
+            &json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}),
+        );
         cancel_permissions(&self.proc, &mut st, &*self.emit);
         sent
     }
@@ -614,26 +776,49 @@ impl Backend for Acp {
             "effort" if value.is_empty() => Ok(()), // "default": the agent already has one
             "mode" => {
                 if let Some(cid) = st.mode_opt["id"].as_str().map(String::from) {
-                    call(&self.proc, &mut st, "session/set_config_option",
-                        json!({"sessionId": sid, "configId": cid, "value": value}))
+                    call(
+                        &self.proc,
+                        &mut st,
+                        "session/set_config_option",
+                        json!({"sessionId": sid, "configId": cid, "value": value}),
+                    )
                 } else {
-                    call(&self.proc, &mut st, "session/set_mode",
-                        json!({"sessionId": sid, "modeId": value}))
+                    call(
+                        &self.proc,
+                        &mut st,
+                        "session/set_mode",
+                        json!({"sessionId": sid, "modeId": value}),
+                    )
                 }
             }
             "model" => {
                 if let Some(cid) = st.model_opt["id"].as_str().map(String::from) {
-                    call(&self.proc, &mut st, "session/set_config_option",
-                        json!({"sessionId": sid, "configId": cid, "value": value}))
+                    call(
+                        &self.proc,
+                        &mut st,
+                        "session/set_config_option",
+                        json!({"sessionId": sid, "configId": cid, "value": value}),
+                    )
                 } else {
-                    call(&self.proc, &mut st, "session/set_model",
-                        json!({"sessionId": sid, "modelId": value}))
+                    call(
+                        &self.proc,
+                        &mut st,
+                        "session/set_model",
+                        json!({"sessionId": sid, "modelId": value}),
+                    )
                 }
             }
             "effort" => {
-                let config_id = st.effort["id"].as_str().ok_or("This agent has no effort option")?.to_string();
-                call(&self.proc, &mut st, "session/set_config_option",
-                    json!({"sessionId": sid, "configId": config_id, "value": value}))
+                let config_id = st.effort["id"]
+                    .as_str()
+                    .ok_or("This agent has no effort option")?
+                    .to_string();
+                call(
+                    &self.proc,
+                    &mut st,
+                    "session/set_config_option",
+                    json!({"sessionId": sid, "configId": config_id, "value": value}),
+                )
             }
             _ => Err(format!("unknown option {key}")),
         }
@@ -721,17 +906,25 @@ for line in sys.stdin:
                 program: format!("python3 {d}/agent.py {how} {d}/log"),
                 ..opts
             };
-            Fake { acp: Acp::start(&opts, ev.emit()).unwrap(), ev, dir }
+            Fake {
+                acp: Acp::start(&opts, ev.emit()).unwrap(),
+                ev,
+                dir,
+            }
         }
 
         /// What the agent received.
         fn log(&self) -> Vec<Value> {
-            std::fs::read_to_string(self.dir.0.join("log")).unwrap_or_default().lines()
-                .map(|l| serde_json::from_str(l).unwrap()).collect()
+            std::fs::read_to_string(self.dir.0.join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
         }
 
         fn wait_state(&self, state: &str) -> Value {
-            self.ev.wait(state, |v| v["kind"] == "state" && v["state"] == state)
+            self.ev
+                .wait(state, |v| v["kind"] == "state" && v["state"] == state)
         }
     }
 
@@ -742,7 +935,11 @@ for line in sys.stdin:
     }
 
     fn resuming(show_replay: bool) -> StartOpts {
-        StartOpts { resume: "s1".into(), show_replay, ..Default::default() }
+        StartOpts {
+            resume: "s1".into(),
+            show_replay,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -754,17 +951,33 @@ for line in sys.stdin:
             ("load_auth", "s1", "log in first", false),
             ("exit", "", "status 4", false),
         ] {
-            let f = Fake::start(how, StartOpts { resume: resume.into(), ..Default::default() });
+            let f = Fake::start(
+                how,
+                StartOpts {
+                    resume: resume.into(),
+                    ..Default::default()
+                },
+            );
             f.acp.send("hello", &[]).ok();
             let end = f.wait_state("exited");
             assert_eq!(end["unsent"], true, "{how}");
             assert_eq!(end["resume_lost"] == true, lost, "{how}");
-            assert!(f.acp.proc.write_line(&json!(1)).is_err() || how == "exit", "{how}: still open");
+            assert!(
+                f.acp.proc.write_line(&json!(1)).is_err() || how == "exit",
+                "{how}: still open"
+            );
             std::thread::sleep(std::time::Duration::from_millis(400)); // a second report would come with the exit
             assert_eq!(f.ev.count(|v| v["state"] == "exited"), 1, "{how}");
-            let errors: Vec<Value> = f.ev.all().into_iter().filter(|v| v["kind"] == "error").collect();
+            let errors: Vec<Value> =
+                f.ev.all()
+                    .into_iter()
+                    .filter(|v| v["kind"] == "error")
+                    .collect();
             assert_eq!(errors.len(), 1, "{how}: {errors:?}");
-            assert!(errors[0]["text"].as_str().unwrap().contains(why), "{how}: {errors:?}");
+            assert!(
+                errors[0]["text"].as_str().unwrap().contains(why),
+                "{how}: {errors:?}"
+            );
         }
     }
 
@@ -786,16 +999,29 @@ for line in sys.stdin:
         f.acp.send("go", &[]).unwrap();
         let ask = f.ev.wait("permission", |v| v["kind"] == "permission");
         f.acp.interrupt().unwrap();
-        let gone = f.ev.wait("cancelled", |v| v["kind"] == "permission_cancelled");
+        let gone =
+            f.ev.wait("cancelled", |v| v["kind"] == "permission_cancelled");
         assert_eq!(gone["request_id"], ask["request_id"]);
         // The agent asks again after the cancel, and ends the turn only when that is answered too.
         let end = f.ev.wait("result", |v| v["kind"] == "result");
         assert_eq!(end["stop_reason"], "cancelled");
         assert_eq!(f.ev.count(|v| v["kind"] == "permission"), 1);
-        let answers: Vec<Value> = f.log().into_iter().filter(|m| m.get("method").is_none()).collect();
-        assert_eq!(answers.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), [77, 78]);
-        assert!(answers.iter().all(|m| m["result"]["outcome"]["outcome"] == "cancelled"));
-        assert!(f.acp.respond(ask["request_id"].as_str().unwrap(), "allow").is_err());
+        let answers: Vec<Value> = f
+            .log()
+            .into_iter()
+            .filter(|m| m.get("method").is_none())
+            .collect();
+        assert_eq!(
+            answers.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(),
+            [77, 78]
+        );
+        assert!(answers
+            .iter()
+            .all(|m| m["result"]["outcome"]["outcome"] == "cancelled"));
+        assert!(f
+            .acp
+            .respond(ask["request_id"].as_str().unwrap(), "allow")
+            .is_err());
     }
 
     #[test]
@@ -803,11 +1029,17 @@ for line in sys.stdin:
         let f = Fake::start("ok", resuming(false));
         f.acp.send("new", &[]).unwrap();
         f.ev.wait("result", |v| v["kind"] == "result");
-        assert_eq!(f.ev.count(|v| v["replay"] == true || v["kind"] == "user"), 0);
+        assert_eq!(
+            f.ev.count(|v| v["replay"] == true || v["kind"] == "user"),
+            0
+        );
         assert_eq!(f.ev.count(|v| v["kind"] == "commands"), 1);
         let ev = f.ev.all();
         let texts: Vec<&Value> = ev.iter().filter(|v| v["kind"] == "delta").collect();
-        assert_eq!((&texts[0]["text"], &texts[1]["text"], texts.len()), (&json!("one"), &json!("two"), 2));
+        assert_eq!(
+            (&texts[0]["text"], &texts[1]["text"], texts.len()),
+            (&json!("one"), &json!("two"), 2)
+        );
         assert_ne!(texts[0]["key"], texts[1]["key"]);
         assert_eq!(ev.iter().filter(|v| v["kind"] == "tool").count(), 1);
     }
@@ -817,23 +1049,48 @@ for line in sys.stdin:
         let f = Fake::start("ok", resuming(true));
         f.acp.send("new", &[]).unwrap();
         f.ev.wait("result", |v| v["kind"] == "result");
-        let old: Vec<String> = f.ev.all().iter().filter(|v| v["replay"] == true)
-            .map(|v| v["kind"].as_str().unwrap().to_string()).collect();
-        assert_eq!(old, ["note", "user", "delta", "tool", "tool_result", "note"]);
-        assert_eq!(f.ev.count(|v| v["kind"] == "tool" && v["replay"] != true), 1);
+        let old: Vec<String> =
+            f.ev.all()
+                .iter()
+                .filter(|v| v["replay"] == true)
+                .map(|v| v["kind"].as_str().unwrap().to_string())
+                .collect();
+        assert_eq!(
+            old,
+            ["note", "user", "delta", "tool", "tool_result", "note"]
+        );
+        assert_eq!(
+            f.ev.count(|v| v["kind"] == "tool" && v["replay"] != true),
+            1
+        );
     }
 
     #[test]
     fn the_older_set_mode_call_confirms_or_reverts_the_mode() {
-        let f = Fake::start("ok", StartOpts { permission_mode: "plan".into(), ..Default::default() });
-        f.ev.wait("plan mode", |v| v["kind"] == "mode_changed" && v["mode"] == "plan");
+        let f = Fake::start(
+            "ok",
+            StartOpts {
+                permission_mode: "plan".into(),
+                ..Default::default()
+            },
+        );
+        f.ev.wait("plan mode", |v| {
+            v["kind"] == "mode_changed" && v["mode"] == "plan"
+        });
         f.acp.set_option("mode", "default").unwrap();
-        f.ev.wait("default mode", |v| v["kind"] == "mode_changed" && v["mode"] == "default");
+        f.ev.wait("default mode", |v| {
+            v["kind"] == "mode_changed" && v["mode"] == "default"
+        });
         f.acp.set_option("mode", "bad").unwrap();
         f.ev.wait("error", |v| v["kind"] == "error");
         // Sent right after the error, under the same lock that this takes.
         drop(f.acp.st.lock().unwrap());
-        let modes: Vec<Value> = f.ev.all().into_iter().filter(|v| v["kind"] == "mode_changed").map(|v| v["mode"].clone()).collect();
+        let modes: Vec<Value> =
+            f.ev.all()
+                .into_iter()
+                .filter(|v| v["kind"] == "mode_changed")
+                .map(|v| v["mode"].clone())
+                .collect();
         assert_eq!(modes, ["plan", "default", "default"]);
     }
 }

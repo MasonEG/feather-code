@@ -1,10 +1,12 @@
 //! Status tab: control callbacks, layout and syncing the composer dropdowns.
 
-use fltk::prelude::*;
-use super::Inspector;
 use super::dialogs::prompt_budget_dialog;
 use super::format::permission_detail;
-use super::types::{InspectorCommand, PERM_BEHAVIOR_ALLOW, PERM_BEHAVIOR_ALWAYS, PERM_BEHAVIOR_DENY};
+use super::types::{
+    InspectorCommand, PERM_BEHAVIOR_ALLOW, PERM_BEHAVIOR_ALWAYS, PERM_BEHAVIOR_DENY,
+};
+use super::Inspector;
+use fltk::prelude::*;
 
 impl Inspector {
     pub(super) fn wire_status_callbacks(&mut self) {
@@ -313,7 +315,14 @@ impl Inspector {
         }
     }
 
-    pub(super) fn layout_status_tab(&mut self, cx: i32, body_y: i32, cw: i32, body_h: i32, t_size: i32) {
+    pub(super) fn layout_status_tab(
+        &mut self,
+        cx: i32,
+        body_y: i32,
+        cw: i32,
+        body_h: i32,
+        t_size: i32,
+    ) {
         let prev_scroll = self.status_scroll.yposition();
         self.status_scroll.scroll_to(0, 0);
         self.status_scroll.resize(cx, body_y, cw, body_h);
@@ -394,12 +403,8 @@ impl Inspector {
             (inner_w - bud_w - 4).max(76),
             row_h,
         );
-        self.lbl_rate_limits.resize(
-            cx + card_pad,
-            bbtn_y + row_h + 4,
-            inner_w,
-            rate_h,
-        );
+        self.lbl_rate_limits
+            .resize(cx + card_pad, bbtn_y + row_h + 4, inner_w, rate_h);
         sy += usage_h + 6;
 
         // Card 3: Plugins & MCP
@@ -475,8 +480,12 @@ impl Inspector {
             self.hdr_checkpoints
                 .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
             self.lbl_checkpoints_empty.hide();
-            self.list_checkpoints
-                .resize(cx + card_pad, sy + card_pad + line_h + 2, inner_w, list_h);
+            self.list_checkpoints.resize(
+                cx + card_pad,
+                sy + card_pad + line_h + 2,
+                inner_w,
+                list_h,
+            );
             self.list_checkpoints.show();
             let btn_y = sy + card_pad + line_h + list_h + 6;
             self.btn_rewind_checkpoint
@@ -488,8 +497,12 @@ impl Inspector {
             self.card_checkpoints.resize(cx, sy, sw, cp_h);
             self.hdr_checkpoints
                 .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
-            self.lbl_checkpoints_empty
-                .resize(cx + card_pad, sy + card_pad + line_h, inner_w, line_h);
+            self.lbl_checkpoints_empty.resize(
+                cx + card_pad,
+                sy + card_pad + line_h,
+                inner_w,
+                line_h,
+            );
             self.lbl_checkpoints_empty.show();
             self.list_checkpoints.hide();
             self.btn_rewind_checkpoint.hide();

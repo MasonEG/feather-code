@@ -46,7 +46,11 @@ pub struct Dict {
 
 impl Dict {
     pub fn get_raw(&self, k: &str) -> Option<&Obj> {
-        self.entries.iter().rev().find(|(kk, _)| kk == k.as_bytes()).map(|(_, v)| v)
+        self.entries
+            .iter()
+            .rev()
+            .find(|(kk, _)| kk == k.as_bytes())
+            .map(|(_, v)| v)
     }
     pub fn has(&self, k: &str) -> bool {
         self.get_raw(k).is_some()
@@ -69,7 +73,10 @@ impl Dict {
         let mut idx: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut rest = Vec::new();
         for k in seen {
-            match std::str::from_utf8(&k).ok().and_then(crate::json::is_array_index) {
+            match std::str::from_utf8(&k)
+                .ok()
+                .and_then(crate::json::is_array_index)
+            {
                 Some(n) => idx.push((n, k)),
                 None => rest.push(k),
             }
@@ -142,7 +149,12 @@ pub struct Chunks {
 impl Chunks {
     fn new(src: Box<dyn ReadAt>) -> Chunks {
         let size = src.size();
-        Chunks { src, chunks: HashMap::new(), size, error: None }
+        Chunks {
+            src,
+            chunks: HashMap::new(),
+            size,
+            error: None,
+        }
     }
     fn chunk(&mut self, idx: u64) -> Option<&Vec<u8>> {
         if !self.chunks.contains_key(&idx) {
@@ -203,7 +215,10 @@ fn is_ws(c: u8) -> bool {
     matches!(c, 0 | 9 | 10 | 12 | 13 | 32)
 }
 fn is_delim(c: u8) -> bool {
-    matches!(c, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+    matches!(
+        c,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -332,7 +347,11 @@ impl<'a> Lexer<'a> {
         }
         {
             // pdf.js getNumber: "Invalid number" unless followed by ws, '(', '<' or EOF
-            let d = if c == Some(b'.') { self.b.at(self.pos + 1) } else { c };
+            let d = if c == Some(b'.') {
+                self.b.at(self.pos + 1)
+            } else {
+                c
+            };
             match d {
                 Some(b'0'..=b'9') | None | Some(b'(') | Some(b'<') => {}
                 Some(x) if is_ws(x) => {}
@@ -350,7 +369,8 @@ impl<'a> Lexer<'a> {
             } else if (ch == b'e' || ch == b'E') && !seen_e && !s.is_empty() {
                 let n1 = self.b.at(self.pos + 1);
                 let ok = matches!(n1, Some(b'0'..=b'9'))
-                    || (matches!(n1, Some(b'+') | Some(b'-')) && matches!(self.b.at(self.pos + 2), Some(b'0'..=b'9')));
+                    || (matches!(n1, Some(b'+') | Some(b'-'))
+                        && matches!(self.b.at(self.pos + 2), Some(b'0'..=b'9')));
                 if !ok {
                     break;
                 }
@@ -373,7 +393,11 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
             c = self.peek();
         }
-        let v: f64 = if s.is_empty() || s == "." { 0.0 } else { s.parse().unwrap_or(0.0) };
+        let v: f64 = if s.is_empty() || s == "." {
+            0.0
+        } else {
+            s.parse().unwrap_or(0.0)
+        };
         if neg {
             -v
         } else {
@@ -389,7 +413,10 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
             if c == b'#' {
                 let h = self.peek().and_then(|x| (x as char).to_digit(16));
-                let l = self.b.at(self.pos + 1).and_then(|x| (x as char).to_digit(16));
+                let l = self
+                    .b
+                    .at(self.pos + 1)
+                    .and_then(|x| (x as char).to_digit(16));
                 if let (Some(h), Some(l)) = (h, l) {
                     out.push((h * 16 + l) as u8);
                     self.pos += 2;
@@ -584,7 +611,9 @@ fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     use miniz_oxide::inflate::{decompress_to_vec_with_limit, TINFLStatus};
     match decompress_to_vec_with_limit(&data[2..], limit) {
         Ok(v) => Ok(v),
-        Err(e) if e.status == TINFLStatus::HasMoreOutput => Err("FormatError: stream too large".into()),
+        Err(e) if e.status == TINFLStatus::HasMoreOutput => {
+            Err("FormatError: stream too large".into())
+        }
         Err(e) => Ok(e.output),
     }
 }
@@ -594,7 +623,9 @@ fn row_size(colors: usize, bpc: usize, columns: usize) -> Result<(usize, usize),
     let pixel_bits = colors.checked_mul(bpc);
     let row_bits = pixel_bits.and_then(|b| b.checked_mul(columns));
     match (pixel_bits, row_bits) {
-        (Some(p), Some(r)) if colors <= 64 && bpc <= 16 && r <= MAX_ROW * 8 => Ok((r.div_ceil(8), p.div_ceil(8).max(1))),
+        (Some(p), Some(r)) if colors <= 64 && bpc <= 16 && r <= MAX_ROW * 8 => {
+            Ok((r.div_ceil(8), p.div_ceil(8).max(1)))
+        }
         _ => Err("FormatError: bad predictor parameters".into()),
     }
 }
@@ -661,7 +692,12 @@ fn tiff_predict(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Resul
 
 fn ascii_hex(data: &[u8]) -> Vec<u8> {
     let mut m = Mem(data);
-    let mut lx = Lexer { b: &mut m, pos: 0, illegal: false, eof: false };
+    let mut lx = Lexer {
+        b: &mut m,
+        pos: 0,
+        illegal: false,
+        eof: false,
+    };
     lx.hex_string()
 }
 
@@ -778,8 +814,8 @@ fn aes128_cbc_encrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 const PAD: [u8; 32] = [
-    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00,
-    0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -818,7 +854,11 @@ impl Crypt {
                 if data.len() < 16 {
                     return Vec::new();
                 }
-                let key = if cfm == Cfm::AesV2 { self.obj_key(num, gen, true) } else { self.key.clone() };
+                let key = if cfm == Cfm::AesV2 {
+                    self.obj_key(num, gen, true)
+                } else {
+                    self.key.clone()
+                };
                 let body = &data[16..];
                 let body = &body[..body.len() - body.len() % 16];
                 aes_cbc_decrypt(&key, &data[..16], body, true)
@@ -940,7 +980,12 @@ impl Doc {
     }
 
     fn lexer_at(&mut self, pos: u64) -> Lexer<'_> {
-        Lexer { b: &mut self.c, pos, illegal: false, eof: false }
+        Lexer {
+            b: &mut self.c,
+            pos,
+            illegal: false,
+            eof: false,
+        }
     }
 
     fn find_startxref(&mut self) -> Option<u64> {
@@ -1046,7 +1091,9 @@ impl Doc {
                 let s = self.make_stream(d.clone(), dp, None)?;
                 let data = self.decode_stream(&s, true)?;
                 let w: Vec<usize> = match d.get_raw("W") {
-                    Some(Obj::Arr(a)) => a.iter().map(|x| x.num().unwrap_or(0.0) as usize).collect(),
+                    Some(Obj::Arr(a)) => {
+                        a.iter().map(|x| x.num().unwrap_or(0.0) as usize).collect()
+                    }
                     _ => return Err("no W".into()),
                 };
                 if w.len() < 3 || w.iter().any(|&x| x > 8) {
@@ -1135,7 +1182,12 @@ impl Doc {
         Ok((num, gen, obj, data_pos))
     }
 
-    fn make_stream(&mut self, dict: Rc<Dict>, start: u64, objref: Option<(u32, u32)>) -> R<Rc<Stream>> {
+    fn make_stream(
+        &mut self,
+        dict: Rc<Dict>,
+        start: u64,
+        objref: Option<(u32, u32)>,
+    ) -> R<Rc<Stream>> {
         let mut len: Option<u64> = match dict.get_raw("Length") {
             Some(Obj::Num(n)) if *n >= 0.0 => Some(*n as u64),
             Some(Obj::Ref(n, g)) => {
@@ -1224,7 +1276,12 @@ impl Doc {
                 end - start
             }
         };
-        Ok(Rc::new(Stream { dict, start, len, objref }))
+        Ok(Rc::new(Stream {
+            dict,
+            start,
+            len,
+            objref,
+        }))
     }
 
     pub fn decode_stream(&mut self, s: &Stream, is_xref: bool) -> R<Vec<u8>> {
@@ -1234,7 +1291,8 @@ impl Doc {
         }
         if !is_xref {
             if let (Some(cr), Some((n, g))) = (&self.crypt, s.objref) {
-                let is_xref_type = matches!(s.dict.get_raw("Type"), Some(Obj::Name(t)) if t == b"XRef");
+                let is_xref_type =
+                    matches!(s.dict.get_raw("Type"), Some(Obj::Name(t)) if t == b"XRef");
                 if !is_xref_type {
                     data = cr.decrypt(cr.stm_f, n, g, &data);
                 }
@@ -1275,10 +1333,16 @@ impl Doc {
                     let raw = inflate(&data, limit)?;
                     match parms.get(i).cloned().flatten() {
                         Some(p) => {
-                            let pred = p.get_raw("Predictor").and_then(|x| x.num()).unwrap_or(1.0) as u32;
-                            let colors = p.get_raw("Colors").and_then(|x| x.num()).unwrap_or(1.0) as usize;
-                            let bpc = p.get_raw("BitsPerComponent").and_then(|x| x.num()).unwrap_or(8.0) as usize;
-                            let cols = p.get_raw("Columns").and_then(|x| x.num()).unwrap_or(1.0) as usize;
+                            let pred =
+                                p.get_raw("Predictor").and_then(|x| x.num()).unwrap_or(1.0) as u32;
+                            let colors =
+                                p.get_raw("Colors").and_then(|x| x.num()).unwrap_or(1.0) as usize;
+                            let bpc = p
+                                .get_raw("BitsPerComponent")
+                                .and_then(|x| x.num())
+                                .unwrap_or(8.0) as usize;
+                            let cols =
+                                p.get_raw("Columns").and_then(|x| x.num()).unwrap_or(1.0) as usize;
                             if pred >= 10 {
                                 png_predict(&raw, colors, bpc, cols)?
                             } else if pred == 2 {
@@ -1293,7 +1357,12 @@ impl Doc {
                 b"ASCIIHexDecode" | b"AHx" => ascii_hex(&data),
                 b"ASCII85Decode" | b"A85" => ascii85(&data),
                 b"Crypt" => data,
-                other => return Err(format!("unsupported filter {}", String::from_utf8_lossy(other))),
+                other => {
+                    return Err(format!(
+                        "unsupported filter {}",
+                        String::from_utf8_lossy(other)
+                    ))
+                }
             };
             if data.len() > limit {
                 return Err("FormatError: stream too large".into());
@@ -1323,7 +1392,12 @@ impl Doc {
         let (trailers, objs, xref_stms) = index_scan(&all, |start| {
             // `new Parser({lexer}).getObj()` at startPos: did it hit EOF?
             let mut m = Mem(&all[start..]);
-            let mut lx = Lexer { b: &mut m, pos: 0, illegal: false, eof: false };
+            let mut lx = Lexer {
+                b: &mut m,
+                pos: 0,
+                illegal: false,
+                eof: false,
+            };
             parse_obj(&mut lx, None, 0);
             lx.eof
         });
@@ -1462,7 +1536,11 @@ impl Doc {
             Some(d) => d.clone(),
             None => return Ok(()),
         };
-        if !d.get_raw("Filter").map(|f| f.is_name("Standard")).unwrap_or(false) {
+        if !d
+            .get_raw("Filter")
+            .map(|f| f.is_name("Standard"))
+            .unwrap_or(false)
+        {
             return Err("unsupported security handler".into());
         }
         let num = |k: &str| d.get_raw(k).and_then(|x| x.num());
@@ -1521,7 +1599,7 @@ impl Doc {
         } else {
             (Cfm::Rc4, Cfm::Rc4)
         };
-        
+
         let key: Vec<u8> = if r >= 5 {
             use sha2::{Digest, Sha256};
             if u.len() < 48 {
@@ -1551,7 +1629,11 @@ impl Doc {
             aes_cbc_decrypt(&ik[..32], &[0u8; 16], &ue[..32], false)
         } else {
             use md5::{Digest, Md5};
-            let n = if r == 2 { 5 } else { (length_bits / 8).clamp(5, 16) };
+            let n = if r == 2 {
+                5
+            } else {
+                (length_bits / 8).clamp(5, 16)
+            };
             let mut h = Md5::new();
             h.update(PAD);
             h.update(&o);
@@ -1599,9 +1681,17 @@ impl Doc {
         };
         match o {
             Obj::Str(s) => Obj::Str(cr.decrypt(cr.str_f, num, gen, &s)),
-            Obj::Arr(a) => Obj::Arr(Rc::new(a.iter().map(|x| self.decrypt_strings(x.clone(), num, gen)).collect())),
+            Obj::Arr(a) => Obj::Arr(Rc::new(
+                a.iter()
+                    .map(|x| self.decrypt_strings(x.clone(), num, gen))
+                    .collect(),
+            )),
             Obj::Dict(d) => Obj::Dict(Rc::new(Dict {
-                entries: d.entries.iter().map(|(k, v)| (k.clone(), self.decrypt_strings(v.clone(), num, gen))).collect(),
+                entries: d
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.decrypt_strings(v.clone(), num, gen)))
+                    .collect(),
             })),
             other => other,
         }
@@ -1623,7 +1713,12 @@ impl Doc {
         let first = s.dict.get_raw("First").and_then(|x| x.num()).unwrap_or(0.0) as u64;
         let data = self.decode_stream(&s, false)?;
         let mut m = Mem(&data);
-        let mut lx = Lexer { b: &mut m, pos: 0, illegal: false, eof: false };
+        let mut lx = Lexer {
+            b: &mut m,
+            pos: 0,
+            illegal: false,
+            eof: false,
+        };
         let mut hdr = Vec::new();
         for _ in 0..n {
             let a = match lx.next() {
@@ -1642,7 +1737,12 @@ impl Doc {
         for (num, off) in hdr {
             let start = first.saturating_add(off);
             let mut m2 = Mem(&data);
-            let mut lx2 = Lexer { b: &mut m2, pos: start, illegal: false, eof: false };
+            let mut lx2 = Lexer {
+                b: &mut m2,
+                pos: start,
+                illegal: false,
+                eof: false,
+            };
             let o = parse_obj(&mut lx2, None, 0);
             parsed += lx2.pos.saturating_sub(start);
             if parsed > 2 * data.len() as u64 + 4096 {
@@ -1685,7 +1785,11 @@ impl Doc {
             Err(_) => {
                 let had_crypt = self.crypt.is_some();
                 if !self.reconstructed && self.reconstruct().is_ok() {
-                    let ok = if had_crypt { self.recrypt_after_recovery() } else { self.setup_crypt_quiet() };
+                    let ok = if had_crypt {
+                        self.recrypt_after_recovery()
+                    } else {
+                        self.setup_crypt_quiet()
+                    };
                     if had_crypt && ok.is_err() {
                         self.broken = true;
                     }
@@ -1730,7 +1834,11 @@ impl Doc {
                     return Err("FormatError: parse error".into());
                 }
                 let decrypt = self.crypt.is_some() && Some(num) != self.encrypt_ref;
-                let obj = if decrypt { self.decrypt_strings(obj, n, g) } else { obj };
+                let obj = if decrypt {
+                    self.decrypt_strings(obj, n, g)
+                } else {
+                    obj
+                };
                 match (obj, data_pos) {
                     (Obj::Dict(d), Some(dp)) => {
                         let s = self.make_stream(d, dp, Some((n, g)))?;
@@ -1784,13 +1892,19 @@ pub fn pdf_string(b: &[u8]) -> String {
     if !b.is_empty() && b[0] >= 0xEF {
         if b.len() >= 2 && b[0] == 0xFE && b[1] == 0xFF {
             let body = &b[2..b.len() - (b.len() % 2)];
-            let units: Vec<u16> = body.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = body
+                .chunks(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
             if let Ok(s) = String::from_utf16(&units) {
                 return strip_esc(s);
             }
         } else if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE {
             let body = &b[2..b.len() - (b.len() % 2)];
-            let units: Vec<u16> = body.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = body
+                .chunks(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
             if let Ok(s) = String::from_utf16(&units) {
                 return strip_esc(s);
             }
@@ -1883,7 +1997,6 @@ fn pdfdoc_char(c: u8) -> char {
     char::from_u32(code).unwrap_or('\u{fffd}')
 }
 
-
 // ------------------------------------------------------------------ indexObjects scan
 
 fn js_ws(c: u8) -> bool {
@@ -1936,7 +2049,11 @@ fn match_obj_hdr(b: &[u8], p: usize) -> Option<usize> {
 
 /// Global regex search for /\b(alt1|alt2|...)\b/ from `from`; returns
 /// (match start, match end, alternative index).
-fn regex_search(b: &[u8], from: usize, alts: &[&dyn Fn(&[u8], usize) -> Option<usize>]) -> Option<(usize, usize, usize)> {
+fn regex_search(
+    b: &[u8],
+    from: usize,
+    alts: &[&dyn Fn(&[u8], usize) -> Option<usize>],
+) -> Option<(usize, usize, usize)> {
     let n = b.len();
     let boundary = |i: usize| -> bool {
         let l = i > 0 && js_word(b[i - 1]);
@@ -1960,7 +2077,13 @@ fn regex_search(b: &[u8], from: usize, alts: &[&dyn Fn(&[u8], usize) -> Option<u
 }
 
 fn lit<'a>(w: &'a [u8]) -> impl Fn(&[u8], usize) -> Option<usize> + 'a {
-    move |b: &[u8], p: usize| if b[p..].starts_with(w) { Some(p + w.len()) } else { None }
+    move |b: &[u8], p: usize| {
+        if b[p..].starts_with(w) {
+            Some(p + w.len())
+        } else {
+            None
+        }
+    }
 }
 
 fn skip_until(b: &[u8], mut off: usize, what: &[u8]) -> usize {
@@ -1976,7 +2099,10 @@ fn skip_until(b: &[u8], mut off: usize, what: &[u8]) -> usize {
 }
 
 /// Returns (trailer positions, objects (num, gen, offset), xref stream offsets).
-fn index_scan(b: &[u8], eof_at: impl Fn(usize) -> bool) -> (Vec<u64>, Vec<(u32, u32, u64)>, Vec<u64>) {
+fn index_scan(
+    b: &[u8],
+    eof_at: impl Fn(usize) -> bool,
+) -> (Vec<u64>, Vec<(u32, u32, u64)>, Vec<u64>) {
     let n = b.len();
     let mut trailers = Vec::new();
     let mut xref_stms = Vec::new();
@@ -2008,7 +2134,8 @@ fn index_scan(b: &[u8], eof_at: impl Fn(usize) -> bool) -> (Vec<u64>, Vec<(u32, 
     };
     let endobj_alts: [&dyn Fn(&[u8], usize) -> Option<usize>; 4] =
         [&lit(b"endobj"), &match_obj_hdr, &lit(b"xref"), &trailer_lt];
-    let startxref_alts: [&dyn Fn(&[u8], usize) -> Option<usize>; 2] = [&lit(b"startxref"), &match_obj_hdr];
+    let startxref_alts: [&dyn Fn(&[u8], usize) -> Option<usize>; 2] =
+        [&lit(b"startxref"), &match_obj_hdr];
     let mut pos = 0usize;
     while pos < n {
         let ch = b[pos];
@@ -2034,7 +2161,9 @@ fn index_scan(b: &[u8], eof_at: impl Fn(usize) -> bool) -> (Vec<u64>, Vec<(u32, 
             pos += skip_until(b, pos, b"trailer");
             trailers.push(pos as u64);
             pos += skip_until(b, pos, b"startxref");
-        } else if let Some(hdr_end) = match_obj_hdr(token, 0).filter(|&e| e == token.len() || !js_word(token[e])) {
+        } else if let Some(hdr_end) =
+            match_obj_hdr(token, 0).filter(|&e| e == token.len() || !js_word(token[e]))
+        {
             let _ = hdr_end;
             // parse the two numbers
             let mut i = 0;
@@ -2101,6 +2230,9 @@ fn index_scan(b: &[u8], eof_at: impl Fn(usize) -> bool) -> (Vec<u64>, Vec<(u32, 
             pos += token.len() + 1;
         }
     }
-    let objs = order.iter().map(|k| (*k, entries[k].0, entries[k].1)).collect();
+    let objs = order
+        .iter()
+        .map(|k| (*k, entries[k].0, entries[k].1))
+        .collect();
     (trailers, objs, xref_stms)
 }

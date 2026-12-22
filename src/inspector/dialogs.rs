@@ -1,12 +1,26 @@
 //! Modal dialogs: context file editor, recent commits viewer and budget limits.
 
-use crate::{paint, sys, theme, transcript, Theme};
-use fltk::{app, browser::HoldBrowser, button::Button, dialog, enums::{Align, Event, Font, FrameType, Key}, frame::Frame, input::Input, text::{TextBuffer, TextDisplay, TextEditor, WrapMode}, window::Window};
-use fltk::prelude::*;
-use std::{cell::{Cell, RefCell}, path::Path, rc::Rc};
 use super::format::{compute_diff_display_buffers, esc, parse_budget_inputs};
 use super::types::BudgetInputValues;
 use super::widgets::{style_browser, style_text_display};
+use crate::{paint, sys, theme, transcript, Theme};
+use fltk::prelude::*;
+use fltk::{
+    app,
+    browser::HoldBrowser,
+    button::Button,
+    dialog,
+    enums::{Align, Event, Font, FrameType, Key},
+    frame::Frame,
+    input::Input,
+    text::{TextBuffer, TextDisplay, TextEditor, WrapMode},
+    window::Window,
+};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    rc::Rc,
+};
 
 /// Built-in FLTK `TextEditor` modal for editing a context/rule file and saving atomically.
 /// Returns `Ok(true)` if saved, `Ok(false)` if cancelled.
@@ -257,7 +271,13 @@ pub fn prompt_budget_dialog(
     win.make_modal(true);
     win.set_color(theme.color("panel"));
 
-    let mut hdr = Frame::new(16, 12, 408, 22, "Configure optional cost & billed-token limits");
+    let mut hdr = Frame::new(
+        16,
+        12,
+        408,
+        22,
+        "Configure optional cost & billed-token limits",
+    );
     hdr.set_align(Align::Left | Align::Inside);
     hdr.set_label_font(Font::HelveticaBold);
     hdr.set_label_size(theme.size);
@@ -310,12 +330,18 @@ pub fn prompt_budget_dialog(
     let inp_warn_tok = make_field(
         130,
         "Warn tokens",
-        current.warn_tokens.map(|v| v.to_string()).unwrap_or_default(),
+        current
+            .warn_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
     );
     let inp_max_tok = make_field(
         164,
         "Max tokens cap",
-        current.max_tokens.map(|v| v.to_string()).unwrap_or_default(),
+        current
+            .max_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
     );
 
     let mut btn_clear = Button::new(16, 212, 108, 32, "Clear All");

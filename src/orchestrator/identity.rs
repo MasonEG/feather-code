@@ -13,7 +13,11 @@ pub(super) fn new_token() -> Result<String, String> {
 /// Compares without stopping at the first difference, so timing does not reveal a token.
 fn token_eq(a: &str, b: &str) -> bool {
     a.len() == b.len()
-        && std::hint::black_box(a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
+        && std::hint::black_box(
+            a.bytes()
+                .zip(b.bytes())
+                .fold(0u8, |acc, (x, y)| acc | (x ^ y)),
+        ) == 0
 }
 
 impl OrchestratorInner {
@@ -30,7 +34,8 @@ impl OrchestratorInner {
             }
         }
         found.ok_or_else(|| {
-            "Orchestrator token is missing or no longer valid; restart the agent session".to_string()
+            "Orchestrator token is missing or no longer valid; restart the agent session"
+                .to_string()
         })
     }
 }

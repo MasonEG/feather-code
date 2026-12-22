@@ -187,7 +187,9 @@ impl Session {
         let stats = UsageSnapshot {
             cost_usd: self.total_cost_usd(),
             input_tokens: self.input_tokens.saturating_add(self.subagent_input_tokens),
-            output_tokens: self.output_tokens.saturating_add(self.subagent_output_tokens),
+            output_tokens: self
+                .output_tokens
+                .saturating_add(self.subagent_output_tokens),
             cache_read_tokens: self.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens,
         };
@@ -286,7 +288,11 @@ mod tests {
         let plugin = dir.join(".feather-code/plugins/guard");
         std::fs::create_dir_all(plugin.join(".feather-code")).unwrap();
         std::fs::create_dir_all(plugin.join("hooks")).unwrap();
-        std::fs::write(plugin.join(".feather-code/plugin.json"), r#"{"name":"guard"}"#).unwrap();
+        std::fs::write(
+            plugin.join(".feather-code/plugin.json"),
+            r#"{"name":"guard"}"#,
+        )
+        .unwrap();
         let hooks = plugin.join("hooks/hooks.json");
         std::fs::write(&hooks, r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"grep -q bad && exit 2; exit 0"}]}]}}"#)
             .unwrap();
@@ -308,11 +314,18 @@ mod tests {
         assert_eq!(mock.sent_prompts().len(), 1);
         // The agent removes the guard, then its turn ends and the queued message is due.
         std::fs::remove_file(&hooks).unwrap();
-        tab.event(&json!({"kind": "state", "state": "idle"}), &cfg, emit.clone());
+        tab.event(
+            &json!({"kind": "state", "state": "idle"}),
+            &cfg,
+            emit.clone(),
+        );
         assert_eq!(mock.sent_prompts().len(), 1);
         assert_eq!(tab.draft, "bad");
         assert!(events.lock().unwrap().iter().any(|e| {
-            e["kind"] == "error" && e["text"].as_str().is_some_and(|t| t.contains(crate::trust::LAPSED))
+            e["kind"] == "error"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains(crate::trust::LAPSED))
         }));
         // Once the user has seen it and said no, the session goes on without the plugin.
         crate::trust::decline(&cwd, &crate::trust::fingerprint(&cwd).unwrap());
@@ -386,7 +399,11 @@ mod tests {
         assert!(tab.fork_context.is_empty());
 
         // Finish turn 1, send turn 2
-        tab.event(&json!({"kind": "state", "state": "idle"}), &cfg, emit.clone());
+        tab.event(
+            &json!({"kind": "state", "state": "idle"}),
+            &cfg,
+            emit.clone(),
+        );
         tab.draft = "Second prompt".into();
         tab.send(&cfg, emit).unwrap();
 
@@ -412,7 +429,10 @@ mod tests {
             tab.resume = "gone".into();
             tab.fork_context = "earlier work".into();
             tab.draft = "first".into();
-            tab.attachments.push(Attachment { path: "/tmp/a.png".into(), ..Default::default() });
+            tab.attachments.push(Attachment {
+                path: "/tmp/a.png".into(),
+                ..Default::default()
+            });
             let emit: Emit = Arc::new(|_| {});
             tab.send(&cfg, emit.clone()).unwrap();
             tab.draft = "second".into();

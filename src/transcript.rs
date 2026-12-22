@@ -83,7 +83,8 @@ impl Transcript {
         self.display.set_selection_color(theme.color("sel_bg"));
         self.display
             .set_highlight_data_ext(self.styles.clone(), style_table(theme));
-        self.display.set_scrollbar_size((theme.size - 2).clamp(9, 16));
+        self.display
+            .set_scrollbar_size((theme.size - 2).clamp(9, 16));
         self.display.redraw();
     }
 
@@ -130,8 +131,7 @@ impl Transcript {
 
     pub fn following(&self) -> bool {
         if self.display.visible_r() {
-            self.follow
-                .set(at_end(&self.display, self.buffer.length()));
+            self.follow.set(at_end(&self.display, self.buffer.length()));
         }
         self.follow.get()
     }
@@ -300,64 +300,64 @@ pub fn style_table(theme: &Theme) -> Vec<StyleTableEntryExt> {
         size: theme.size,
     };
     vec![
-        style("text", Font::Helvetica),                          // 'A' BODY
-        style("heading", Font::HelveticaBold),                   // 'B' HEADING
-        style("accent", Font::HelveticaBold),                    // 'C' USER
+        style("text", Font::Helvetica),        // 'A' BODY
+        style("heading", Font::HelveticaBold), // 'B' HEADING
+        style("accent", Font::HelveticaBold),  // 'C' USER
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
             ..style("code", Font::Courier)
-        },                                                       // 'D' CODE
-        style("dim", Font::Helvetica),                           // 'E' DIM
-        style("bad", Font::Helvetica),                           // 'F' ERROR
-        style("exec", Font::CourierBold),                        // 'G' TOOL
-        style("text", Font::HelveticaItalic),                    // 'H' ITALIC
+        }, // 'D' CODE
+        style("dim", Font::Helvetica),         // 'E' DIM
+        style("bad", Font::Helvetica),         // 'F' ERROR
+        style("exec", Font::CourierBold),      // 'G' TOOL
+        style("text", Font::HelveticaItalic),  // 'H' ITALIC
         StyleTableEntryExt {
             attr: TextAttr::StrikeThrough,
             ..style("dim", Font::Helvetica)
-        },                                                       // 'I' STRIKE
+        }, // 'I' STRIKE
         StyleTableEntryExt {
             attr: TextAttr::Underline,
             ..style("accent", Font::Helvetica)
-        },                                                       // 'J' LINK
+        }, // 'J' LINK
         StyleTableEntryExt {
             attr: TextAttr::BgColor,
             ..style("code", Font::Courier)
-        },                                                       // 'K' INLINE
-        style("good", Font::HelveticaBold),                      // 'L' GOOD
-        style("text", Font::Courier),                            // 'M' COLUMN
-        style("heading", Font::CourierBold),                     // 'N' HEADER
+        }, // 'K' INLINE
+        style("good", Font::HelveticaBold),    // 'L' GOOD
+        style("text", Font::Courier),          // 'M' COLUMN
+        style("heading", Font::CourierBold),   // 'N' HEADER
         StyleTableEntryExt {
             attr: TextAttr::Underline,
             ..style("accent", Font::Courier)
-        },                                                       // 'O' TABLE_LINK
+        }, // 'O' TABLE_LINK
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
             ..style("accent", Font::CourierBold)
-        },                                                       // 'P' SYN_KEYWORD
+        }, // 'P' SYN_KEYWORD
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
             ..style("good", Font::Courier)
-        },                                                       // 'Q' SYN_STRING
+        }, // 'Q' SYN_STRING
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
             ..style("dim", Font::CourierItalic)
-        },                                                       // 'R' SYN_COMMENT
+        }, // 'R' SYN_COMMENT
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
             ..style("exec", Font::Courier)
-        },                                                       // 'S' SYN_NUMBER
+        }, // 'S' SYN_NUMBER
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
             ..style("good", Font::Courier)
-        },                                                       // 'T' DIFF_ADD
+        }, // 'T' DIFF_ADD
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
             ..style("bad", Font::Courier)
-        },                                                       // 'U' DIFF_DEL
+        }, // 'U' DIFF_DEL
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
             ..style("accent", Font::CourierBold)
-        },                                                       // 'V' DIFF_HUNK
+        }, // 'V' DIFF_HUNK
     ]
 }
 
@@ -417,14 +417,19 @@ fn search(text: &str, query: &str, from: usize, backward: bool) -> Option<Range<
             .or_else(|| starts().rev().find_map(at))
     } else {
         let after = starts().skip_while(|&(i, _)| i < from);
-        after.filter_map(at).next().or_else(|| starts().find_map(at))
+        after
+            .filter_map(at)
+            .next()
+            .or_else(|| starts().find_map(at))
     }
 }
 
 fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
     use std::path::Path;
     if url.starts_with('-') {
-        return Err(format!("Not opening {url}: it looks like a command option."));
+        return Err(format!(
+            "Not opening {url}: it looks like a command option."
+        ));
     }
     if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
         if fltk::dialog::choice2_default(
@@ -754,7 +759,11 @@ impl Block {
                         self.lane_streams.insert(key.into(), self.lane_dropped + i);
                         let is_think = field("block") == "thinking";
                         self.lane_children.push(Block {
-                            name: if is_think { "Thinking".into() } else { "Subagent".into() },
+                            name: if is_think {
+                                "Thinking".into()
+                            } else {
+                                "Subagent".into()
+                            },
                             style: if is_think { DIM } else { HEADING },
                             ..Default::default()
                         });
@@ -800,7 +809,8 @@ impl Block {
                 .unwrap_or(&raw);
                 let idx = self.lane_children.len();
                 if !id.is_empty() {
-                    self.lane_tool_map.insert(id.into(), self.lane_dropped + idx);
+                    self.lane_tool_map
+                        .insert(id.into(), self.lane_dropped + idx);
                 }
                 self.lane_children.push(Block {
                     name: format!("{name}  {}", summary(arg)),
@@ -1024,9 +1034,8 @@ impl Conversation {
                 .iter()
                 .find_map(|k| input[*k].as_str())
                 .unwrap_or(&b.raw);
-                let is_lane = kind == "tool"
-                    && !id.is_empty()
-                    && matches!(raw_name, "Agent" | "Task");
+                let is_lane =
+                    kind == "tool" && !id.is_empty() && matches!(raw_name, "Agent" | "Task");
                 if is_lane {
                     let sub_type = input["subagent_type"]
                         .as_str()
@@ -1420,7 +1429,10 @@ mod tests {
         c.update(&json!({"kind":"tool_result","parent":"a","id":"0","content":""}));
         let lane = &c.blocks[1];
         assert!(lane.lane_children.len() <= MAX_CHILDREN);
-        assert_eq!(lane.lane_dropped + lane.lane_children.len(), MAX_CHILDREN * 2);
+        assert_eq!(
+            lane.lane_dropped + lane.lane_children.len(),
+            MAX_CHILDREN * 2
+        );
         assert_eq!(lane.lane_children.last().unwrap().style, GOOD);
         assert!(c.export().contains("earlier steps"));
     }
@@ -1437,7 +1449,9 @@ mod tests {
 
     #[test]
     fn option_like_targets_are_refused() {
-        assert!(open_target("-psn", "/", &[]).unwrap_err().contains("option"));
+        assert!(open_target("-psn", "/", &[])
+            .unwrap_err()
+            .contains("option"));
         assert_eq!(
             not_an_option(std::path::Path::new("-a.png")),
             std::path::Path::new("./-a.png")

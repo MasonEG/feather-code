@@ -158,7 +158,10 @@ mod tests {
         );
 
         let p = load_plugin(&root, PluginScope::User, true).unwrap();
-        let reg = PluginRegistry { plugins: vec![p], ..Default::default() };
+        let reg = PluginRegistry {
+            plugins: vec![p],
+            ..Default::default()
+        };
 
         // Positional args with quoted argument
         let exp1 = reg
@@ -169,7 +172,9 @@ mod tests {
         assert_eq!(exp1.model_hint.as_deref(), Some("sonnet"));
 
         // $ARGUMENTS substitution via unambiguous short name
-        let exp2 = reg.expand_slash_prompt("/explain src/main.rs --brief").unwrap();
+        let exp2 = reg
+            .expand_slash_prompt("/explain src/main.rs --brief")
+            .unwrap();
         assert_eq!(exp2.text, "Explain: src/main.rs --brief");
 
         // Skill without $ARGUMENTS appends User arguments

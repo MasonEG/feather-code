@@ -1,11 +1,14 @@
 //! Applies the theme to every inspector widget.
 
-use crate::{paint, transcript, Theme};
-use fltk::{app, draw, enums::{Align, Event, Font, FrameType}};
-use fltk::prelude::*;
-use super::Inspector;
 use super::types::InspectorTab;
 use super::widgets::{draw_choice_widget, style_browser, style_text_display};
+use super::Inspector;
+use crate::{paint, transcript, Theme};
+use fltk::prelude::*;
+use fltk::{
+    app, draw,
+    enums::{Align, Event, Font, FrameType},
+};
 
 impl Inspector {
     pub fn apply_theme(&mut self, t: &Theme) {
@@ -16,7 +19,8 @@ impl Inspector {
 
         self.status_scroll.set_frame(FrameType::NoBox);
         self.status_scroll.set_color(t.color("panel"));
-        self.status_scroll.set_scrollbar_size((t.size - 2).clamp(9, 16));
+        self.status_scroll
+            .set_scrollbar_size((t.size - 2).clamp(9, 16));
         self.subagents_group.set_frame(FrameType::NoBox);
         self.subagents_group.set_color(t.color("panel"));
         self.changes_group.set_frame(FrameType::NoBox);
@@ -50,7 +54,10 @@ impl Inspector {
             let theme = t.clone();
             btn.set_frame(FrameType::NoBox);
             btn.handle(|w, ev| {
-                if matches!(ev, Event::Enter | Event::Leave | Event::Focus | Event::Unfocus) {
+                if matches!(
+                    ev,
+                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
+                ) {
                     w.redraw();
                 }
                 false
@@ -68,7 +75,13 @@ impl Inspector {
                 };
                 paint::surface(x, y, w, h, bg, theme.color("outline"), theme.radius);
                 if active {
-                    draw::draw_rect_fill(x + 2, y + h - 2, (w - 4).max(1), 2, theme.color("accent"));
+                    draw::draw_rect_fill(
+                        x + 2,
+                        y + h - 2,
+                        (w - 4).max(1),
+                        2,
+                        theme.color("accent"),
+                    );
                 }
                 draw::set_font(
                     if active {
@@ -182,10 +195,16 @@ impl Inspector {
         self.input_model.set_frame(FrameType::ThinDownBox);
         self.input_model.set_color(t.color("button"));
         self.input_model.input().set_color(t.color("button"));
-        self.input_model.input().set_text_color(t.color("button_fg"));
+        self.input_model
+            .input()
+            .set_text_color(t.color("button_fg"));
         self.input_model.input().set_text_size((t.size - 1).max(11));
-        self.input_model.menu_button().set_label_color(t.color("dim"));
-        self.input_model.menu_button().set_text_size((t.size - 1).max(11));
+        self.input_model
+            .menu_button()
+            .set_label_color(t.color("dim"));
+        self.input_model
+            .menu_button()
+            .set_text_size((t.size - 1).max(11));
 
         for inp in [&mut self.input_sub_msg, &mut self.input_commit_msg] {
             inp.set_frame(FrameType::ThinDownBox);

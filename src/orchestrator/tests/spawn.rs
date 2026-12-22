@@ -18,7 +18,11 @@ fn grandchildren_inherit_worktree_model_and_mode_from_their_caller() {
             worktree_isolation: true,
             ..Default::default()
         },
-        WorkerSlot { id: "helper".into(), inherit_parent: true, ..Default::default() },
+        WorkerSlot {
+            id: "helper".into(),
+            inherit_parent: true,
+            ..Default::default()
+        },
         WorkerSlot {
             id: "wild".into(),
             backend: "codex".into(),
@@ -29,11 +33,19 @@ fn grandchildren_inherit_worktree_model_and_mode_from_their_caller() {
     ];
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
     let (orch, _) = start_test_orch(&dir, schema, test_ctx(&dir, &repo), None, spawner);
-    let a = orch.dispatch_rpc("spawn_subagent", &json!({"slot_id": "impl", "prompt": "a"})).unwrap();
+    let a = orch
+        .dispatch_rpc("spawn_subagent", &json!({"slot_id": "impl", "prompt": "a"}))
+        .unwrap();
     let wt = a["worktree_path"].as_str().unwrap();
     std::fs::write(Path::new(wt).join("new.txt"), "x").unwrap();
     for args in [&["add", "."][..], &["commit", "-m", "child work"]] {
-        assert!(Command::new("git").args(args).current_dir(wt).output().unwrap().status.success());
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(wt)
+            .output()
+            .unwrap()
+            .status
+            .success());
     }
 
     let h = json!({"slot_id": "helper", "prompt": "h"});
@@ -45,13 +57,18 @@ fn grandchildren_inherit_worktree_model_and_mode_from_their_caller() {
     // Its own worktree starts from the caller's commit, and its mode is capped at the caller's.
     let w = json!({"slot_id": "wild", "prompt": "w"});
     let w = as_child(&orch, &starts, 0, "spawn_subagent", w).unwrap();
-    assert!(Path::new(w["worktree_path"].as_str().unwrap()).join("new.txt").is_file());
+    assert!(Path::new(w["worktree_path"].as_str().unwrap())
+        .join("new.txt")
+        .is_file());
     assert_eq!(w["permission_mode"], "workspace-write");
 
     // The nested, unchanged worktree goes; the one with a commit stays.
     orch.shutdown();
     let kept = orch.cleanup_worktrees();
-    assert_eq!(kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), [wt]);
+    assert_eq!(
+        kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(),
+        [wt]
+    );
     assert!(!Path::new(w["worktree_path"].as_str().unwrap()).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -61,10 +78,19 @@ fn permission_modes_are_capped_across_backends() {
     let cap = |b: &str, m: &str, cb: &str, cm: &str| cap_permission_mode(b, m.into(), cb, cm);
     assert_eq!(cap("claude", "bypassPermissions", "claude", "plan"), "plan");
     assert_eq!(cap("claude", "plan", "claude", "bypassPermissions"), "plan");
-    assert_eq!(cap("codex", "workspace-write", "claude", "default"), "read-only");
-    assert_eq!(cap("gemini", "yolo", "codex", "workspace-write"), "auto_edit");
+    assert_eq!(
+        cap("codex", "workspace-write", "claude", "default"),
+        "read-only"
+    );
+    assert_eq!(
+        cap("gemini", "yolo", "codex", "workspace-write"),
+        "auto_edit"
+    );
     assert_eq!(cap("acp", "auto", "claude", "auto"), "accept-edits");
-    assert_eq!(cap("claude", "bypassPermissions", "acp", "auto"), "bypassPermissions");
+    assert_eq!(
+        cap("claude", "bypassPermissions", "acp", "auto"),
+        "bypassPermissions"
+    );
     assert_eq!(cap("claude", "default", "acp", "made-up"), "plan");
 }
 
@@ -140,7 +166,10 @@ fn a_spawn_in_flight_is_undone_by_shutdown_and_by_stop() {
 
         if shut_down {
             request(&stream);
-            assert!(reply(&stream)["error"].as_str().unwrap().contains("shutting down"));
+            assert!(reply(&stream)["error"]
+                .as_str()
+                .unwrap()
+                .contains("shutting down"));
             assert_eq!(starts.lock().unwrap().len(), 1);
         }
         orch.shutdown();
@@ -417,17 +446,40 @@ fn agent_def_attachment_and_cross_backend_permission_normalization() {
 
     let sent = prompts.lock().unwrap();
     assert!(!sent[0].contains("<agent_instructions"));
-    assert!(sent[1].contains("<agent_instructions name=\"auditor\">\nAlways verify invariants.\n</agent_instructions>"));
+    assert!(sent[1].contains(
+        "<agent_instructions name=\"auditor\">\nAlways verify invariants.\n</agent_instructions>"
+    ));
 
     use crate::orchestrator_schema::resolve_permission_mode;
     assert_eq!(resolve_permission_mode("codex", "plan", ""), "read-only");
-    assert_eq!(resolve_permission_mode("codex", "acceptEdits", ""), "workspace-write");
-    assert_eq!(resolve_permission_mode("codex", "bypassPermissions", ""), "danger-full-access");
-    assert_eq!(resolve_permission_mode("claude", "workspace-write", ""), "acceptEdits");
-    assert_eq!(resolve_permission_mode("claude", "yolo", ""), "bypassPermissions");
-    assert_eq!(resolve_permission_mode("gemini", "acceptEdits", ""), "auto_edit");
-    assert_eq!(resolve_permission_mode("gemini", "danger-full-access", ""), "yolo");
-    assert_eq!(resolve_permission_mode("acp", "acceptEdits", ""), "accept-edits");
+    assert_eq!(
+        resolve_permission_mode("codex", "acceptEdits", ""),
+        "workspace-write"
+    );
+    assert_eq!(
+        resolve_permission_mode("codex", "bypassPermissions", ""),
+        "danger-full-access"
+    );
+    assert_eq!(
+        resolve_permission_mode("claude", "workspace-write", ""),
+        "acceptEdits"
+    );
+    assert_eq!(
+        resolve_permission_mode("claude", "yolo", ""),
+        "bypassPermissions"
+    );
+    assert_eq!(
+        resolve_permission_mode("gemini", "acceptEdits", ""),
+        "auto_edit"
+    );
+    assert_eq!(
+        resolve_permission_mode("gemini", "danger-full-access", ""),
+        "yolo"
+    );
+    assert_eq!(
+        resolve_permission_mode("acp", "acceptEdits", ""),
+        "accept-edits"
+    );
     assert_eq!(resolve_permission_mode("acp", "yolo", ""), "auto");
 
     orch.shutdown();
@@ -485,10 +537,8 @@ fn multi_tab_concurrent_global_cap_stress() {
             let pk = Arc::clone(&peak);
             handles.push(std::thread::spawn(move || {
                 b.wait();
-                let res = target.dispatch_rpc(
-                    "spawn_subagent",
-                    &json!({"prompt": format!("stress {i}")}),
-                );
+                let res = target
+                    .dispatch_rpc("spawn_subagent", &json!({"prompt": format!("stress {i}")}));
                 let cur = g.load(Ordering::Acquire);
                 pk.fetch_max(cur, Ordering::AcqRel);
                 res
@@ -507,7 +557,10 @@ fn multi_tab_concurrent_global_cap_stress() {
         assert_eq!(cap_err_count, 7);
         assert_eq!(shared_global.load(Ordering::Acquire), 5);
         assert!(peak.load(Ordering::Acquire) <= 5);
-        assert_eq!(orch_a.session_active_count() + orch_b.session_active_count(), 5);
+        assert_eq!(
+            orch_a.session_active_count() + orch_b.session_active_count(),
+            5
+        );
 
         orch_a.shutdown();
         orch_b.shutdown();
@@ -555,10 +608,7 @@ fn multi_tab_concurrent_global_cap_stress() {
                 b.wait();
                 (
                     is_a,
-                    target.dispatch_rpc(
-                        "spawn_subagent",
-                        &json!({"prompt": format!("nocap {i}")}),
-                    ),
+                    target.dispatch_rpc("spawn_subagent", &json!({"prompt": format!("nocap {i}")})),
                 )
             }));
         }

@@ -15,10 +15,16 @@ impl ProcTable {
         let mut rss_kb = HashMap::new();
         if let Ok(rd) = std::fs::read_dir("/proc") {
             for e in rd.flatten() {
-                let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+                let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
                 // Fields after the command name, which is in parentheses and may contain spaces.
-                let Some(rest) = stat.rfind(')').map(|i| &stat[i + 2..]) else { continue };
+                let Some(rest) = stat.rfind(')').map(|i| &stat[i + 2..]) else {
+                    continue;
+                };
                 let f: Vec<&str> = rest.split(' ').collect();
                 let ppid: u32 = f.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 let rss: u64 = f.get(21).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -33,7 +39,9 @@ impl ProcTable {
         let mut total = 0;
         let mut stack = vec![root];
         while let Some(p) = stack.pop() {
-            total += pss_kb(p).or_else(|| self.rss_kb.get(&p).copied()).unwrap_or(0);
+            total += pss_kb(p)
+                .or_else(|| self.rss_kb.get(&p).copied())
+                .unwrap_or(0);
             if let Some(c) = self.children.get(&p) {
                 stack.extend(c);
             }
@@ -45,14 +53,21 @@ impl ProcTable {
 /// Proportional set size of one process, if the kernel lets us read it.
 fn pss_kb(pid: u32) -> Option<u64> {
     let t = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
-    t.lines().find(|l| l.starts_with("Pss:"))?.split_whitespace().nth(1)?.parse().ok()
+    t.lines()
+        .find(|l| l.starts_with("Pss:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 // ---------------------------------------------------------------- small file-system and desktop helpers
 
 /// Starts a program without a shell and reaps it on a thread, so finished children never linger as zombies.
 pub fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<()> {
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -88,12 +103,17 @@ fn write_atomic_mode(path: &std::path::Path, data: &[u8], private: bool) -> Resu
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let path = &link_target(path)?;
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mode = if private {
         Some(0o600)
     } else {
-        std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o7777)
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o7777)
     };
     // pid + a per-process counter, so two threads writing the same file at once do not share a temp file.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -102,7 +122,9 @@ fn write_atomic_mode(path: &std::path::Path, data: &[u8], private: bool) -> Resu
     let _ = std::fs::remove_file(&tmp); // left by a crashed run that had the same pid
     let write = || -> std::io::Result<()> {
         let mut o = std::fs::OpenOptions::new();
-        o.write(true).create_new(true).mode(if mode.is_some() { 0o600 } else { 0o666 });
+        o.write(true)
+            .create_new(true)
+            .mode(if mode.is_some() { 0o600 } else { 0o666 });
         let mut f = o.open(&tmp)?;
         f.write_all(data)?;
         if let Some(m) = mode {
@@ -122,7 +144,12 @@ fn write_atomic_mode(path: &std::path::Path, data: &[u8], private: bool) -> Resu
 fn output_within(mut cmd: std::process::Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
     let mut out = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -158,7 +185,11 @@ extern "C" {
 fn proc_stat(pid: u32) -> Option<(char, u32, u32)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut f = stat.get(stat.rfind(')')? + 2..)?.split(' ');
-    Some((f.next()?.chars().next()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+    Some((
+        f.next()?.chars().next()?,
+        f.next()?.parse().ok()?,
+        f.next()?.parse().ok()?,
+    ))
 }
 
 /// Whether process group `pgid` still has a member that can run (zombies cannot).
@@ -166,10 +197,14 @@ fn group_alive(pgid: u32) -> bool {
     if pgid <= 1 || unsafe { kill(-(pgid as i32), 0) } != 0 {
         return false;
     }
-    let Ok(rd) = std::fs::read_dir("/proc") else { return true };
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return true;
+    };
     rd.flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .any(|pid| proc_stat(pid).is_some_and(|(state, _, g)| g == pgid && !matches!(state, 'Z' | 'X')))
+        .any(|pid| {
+            proc_stat(pid).is_some_and(|(state, _, g)| g == pgid && !matches!(state, 'Z' | 'X'))
+        })
 }
 
 /// Every process below `roots`, whichever group it is in.
@@ -203,7 +238,10 @@ pub fn wait_stopped(groups: &[u32], others: &[u32], timeout: std::time::Duration
     }
     let grace = end.min(std::time::Instant::now() + std::time::Duration::from_millis(500));
     loop {
-        let left = others.iter().filter(|p| proc_stat(**p).is_some_and(|s| !matches!(s.0, 'Z' | 'X'))).count();
+        let left = others
+            .iter()
+            .filter(|p| proc_stat(**p).is_some_and(|s| !matches!(s.0, 'Z' | 'X')))
+            .count();
         if left == 0 || std::time::Instant::now() >= grace {
             return (true, left);
         }
@@ -236,7 +274,11 @@ pub fn gv(s: &str) -> String {
 
 /// Image media type by extension; "" for anything else.
 pub fn mime_of(path: &std::path::Path) -> &'static str {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -250,7 +292,9 @@ pub fn mime_of(path: &std::path::Path) -> &'static str {
 
 /// Escapes the few characters notification servers read as markup in a body.
 fn markup_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// A desktop notification: notify-send when installed, otherwise the freedesktop Notifications service over gdbus.
@@ -265,10 +309,25 @@ pub fn desktop_notify(title: &str, body: &str) -> Result<(), String> {
     }
     let mut c = std::process::Command::new("gdbus");
     c.args([
-        "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications",
-        "--method", "org.freedesktop.Notifications.Notify",
+        "call",
+        "--session",
+        "--dest",
+        "org.freedesktop.Notifications",
+        "--object-path",
+        "/org/freedesktop/Notifications",
+        "--method",
+        "org.freedesktop.Notifications.Notify",
     ]);
-    c.args([gv("feather-code"), "0".into(), gv(""), gv(title), gv(&body), "[]".into(), "{}".into(), "8000".into()]);
+    c.args([
+        gv("feather-code"),
+        "0".into(),
+        gv(""),
+        gv(title),
+        gv(&body),
+        "[]".into(),
+        "{}".into(),
+        "8000".into(),
+    ]);
     spawn_detached(c).map_err(|e| format!("no notifier: {e}"))
 }
 
@@ -282,11 +341,18 @@ pub fn touch(path: &std::path::Path) {
 /// Deletes files in `dir` last changed more than `days` ago (the image cache: pastes and transcript images), except
 /// those whose name appears in `in_use`, the saved tabs: a draft may still have an old paste attached.
 pub fn prune_old(dir: &std::path::Path, days: u64, in_use: &str) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let Some(cut) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(days * 86400)) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let Some(cut) =
+        std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(days * 86400))
+    else {
+        return;
+    };
     for e in rd.flatten() {
         let Ok(m) = e.metadata() else { continue };
-        if m.is_file() && m.modified().map(|t| t < cut).unwrap_or(false)
+        if m.is_file()
+            && m.modified().map(|t| t < cut).unwrap_or(false)
             && !in_use.contains(&*e.file_name().to_string_lossy())
         {
             let _ = std::fs::remove_file(e.path());
@@ -306,12 +372,23 @@ pub fn reveal(p: &std::path::Path) -> Result<(), String> {
         return open(p);
     }
     let uri = file_uri(&p.to_string_lossy());
-    let dir = p.parent().unwrap_or(std::path::Path::new("/")).to_path_buf();
+    let dir = p
+        .parent()
+        .unwrap_or(std::path::Path::new("/"))
+        .to_path_buf();
     std::thread::spawn(move || {
         let ok = std::process::Command::new("gdbus")
             .args([
-                "call", "--session", "--timeout", "4", "--dest", "org.freedesktop.FileManager1",
-                "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems",
+                "call",
+                "--session",
+                "--timeout",
+                "4",
+                "--dest",
+                "org.freedesktop.FileManager1",
+                "--object-path",
+                "/org/freedesktop/FileManager1",
+                "--method",
+                "org.freedesktop.FileManager1.ShowItems",
             ])
             .arg(format!("[{}]", gv(&uri)))
             .arg(gv(""))
@@ -341,7 +418,10 @@ pub fn trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
             .output()
             .map_err(|e| format!("cannot run gio: {e}"))?;
         if !out.status.success() {
-            return Err(format!("gio trash failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(format!(
+                "gio trash failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
     }
     Ok(())
@@ -355,7 +435,8 @@ pub fn trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
     std::fs::create_dir_all(&bin).map_err(|e| format!("fake trash: {e}"))?;
     for path in paths {
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::fs::rename(path, bin.join(n.to_string())).map_err(|e| format!("fake trash {}: {e}", path.display()))?;
+        std::fs::rename(path, bin.join(n.to_string()))
+            .map_err(|e| format!("fake trash {}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -366,7 +447,10 @@ pub fn download_dir() -> std::path::PathBuf {
     let home = crate::backends::home();
     let sub = |v: &str| -> std::path::PathBuf {
         let v = v.trim().trim_matches('"');
-        let v = v.strip_prefix("$HOME").map(|r| format!("{}{}", home.display(), r)).unwrap_or_else(|| v.to_string());
+        let v = v
+            .strip_prefix("$HOME")
+            .map(|r| format!("{}{}", home.display(), r))
+            .unwrap_or_else(|| v.to_string());
         std::path::PathBuf::from(v)
     };
     if let Some(v) = std::env::var_os("XDG_DOWNLOAD_DIR") {
@@ -375,7 +459,10 @@ pub fn download_dir() -> std::path::PathBuf {
             return p;
         }
     }
-    let dirs = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| home.join(".config")).join("user-dirs.dirs");
+    let dirs = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("user-dirs.dirs");
     if let Ok(s) = std::fs::read_to_string(dirs) {
         for line in s.lines() {
             if let Some(v) = line.trim().strip_prefix("XDG_DOWNLOAD_DIR=") {
@@ -387,12 +474,26 @@ pub fn download_dir() -> std::path::PathBuf {
         }
     }
     let d = home.join("Downloads");
-    if d.is_dir() { d } else { home }
+    if d.is_dir() {
+        d
+    } else {
+        home
+    }
 }
 
 /// Saves text under a cleaned-up name in the downloads folder, never over an existing file (name-2.md, name-3.md…).
 pub fn save_text(name: &str, text: &str) -> Result<std::path::PathBuf, String> {
-    let mut clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).take(80).collect();
+    let mut clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect();
     clean = clean.trim_start_matches('.').to_string();
     if clean.is_empty() {
         clean = "transcript.md".into();
@@ -431,7 +532,10 @@ pub fn clipboard_image() -> Option<(Vec<u8>, &'static str, &'static str)> {
     };
     let pick = |list: Vec<u8>| {
         let list = String::from_utf8_lossy(&list).into_owned();
-        TYPES.iter().find(|(mime, _)| list.lines().any(|l| l.trim() == *mime)).copied()
+        TYPES
+            .iter()
+            .find(|(mime, _)| list.lines().any(|l| l.trim() == *mime))
+            .copied()
     };
     if let Some(wl) = crate::backends::find_program("", "wl-paste", &[]) {
         if let Some(list) = run(&wl, &["--list-types"], short) {
@@ -442,7 +546,11 @@ pub fn clipboard_image() -> Option<(Vec<u8>, &'static str, &'static str)> {
         }
     }
     let xc = crate::backends::find_program("", "xclip", &[])?;
-    let (mime, ext) = pick(run(&xc, &["-selection", "clipboard", "-t", "TARGETS", "-o"], short)?)?;
+    let (mime, ext) = pick(run(
+        &xc,
+        &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+        short,
+    )?)?;
     let img = run(&xc, &["-selection", "clipboard", "-t", mime, "-o"], long)?;
     (!img.is_empty()).then_some((img, ext, mime))
 }
@@ -493,20 +601,31 @@ mod tests {
         // Private: also when the file was open to everyone.
         write_atomic_private(&d.join("secret"), b"x").unwrap();
         write_atomic_private(&d.join("plain"), b"x").unwrap();
-        assert_eq!((mode(&d.join("secret")), mode(&d.join("plain"))), (0o600, 0o600));
+        assert_eq!(
+            (mode(&d.join("secret")), mode(&d.join("plain"))),
+            (0o600, 0o600)
+        );
 
         std::fs::create_dir(d.join("real")).unwrap();
         std::os::unix::fs::symlink("real/target", d.join("link")).unwrap();
         for text in ["dangling", "existing"] {
             write_atomic(&d.join("link"), text.as_bytes()).unwrap();
-            assert!(std::fs::symlink_metadata(d.join("link")).unwrap().is_symlink());
-            assert_eq!(std::fs::read_to_string(d.join("real/target")).unwrap(), text);
+            assert!(std::fs::symlink_metadata(d.join("link"))
+                .unwrap()
+                .is_symlink());
+            assert_eq!(
+                std::fs::read_to_string(d.join("real/target")).unwrap(),
+                text
+            );
         }
 
         // The rename fails over a folder: nothing is left behind.
         std::fs::create_dir_all(d.join("dir/full")).unwrap();
         assert!(write_atomic(&d.join("dir"), b"x").is_err());
-        assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        assert!(std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -517,7 +636,12 @@ mod tests {
         for n in ["paste-1.png", "paste-2.png", "new.png"] {
             std::fs::write(d.join(n), "x").unwrap();
             if n != "new.png" {
-                std::fs::File::options().append(true).open(d.join(n)).unwrap().set_modified(old).unwrap();
+                std::fs::File::options()
+                    .append(true)
+                    .open(d.join(n))
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
             }
         }
         prune_old(&d, 14, r#"{"attachments":[{"path":"/c/img/paste-1.png"}]}"#);
@@ -534,17 +658,29 @@ mod tests {
             c
         };
         let t = Instant::now();
-        assert_eq!(output_within(sh("printf hi"), Duration::from_secs(5)), Some(b"hi".to_vec()));
+        assert_eq!(
+            output_within(sh("printf hi"), Duration::from_secs(5)),
+            Some(b"hi".to_vec())
+        );
         assert_eq!(output_within(sh("exit 1"), Duration::from_secs(5)), None);
-        assert_eq!(output_within(sh("exec sleep 20"), Duration::from_millis(100)), None);
+        assert_eq!(
+            output_within(sh("exec sleep 20"), Duration::from_millis(100)),
+            None
+        );
         assert!(t.elapsed() < Duration::from_secs(4));
 
         let mut agent = sh("sleep 0.3").process_group(0).spawn().unwrap();
         let pid = agent.id();
-        assert_eq!(wait_stopped(&[pid], &[], Duration::from_millis(50)), (false, 0));
+        assert_eq!(
+            wait_stopped(&[pid], &[], Duration::from_millis(50)),
+            (false, 0)
+        );
         // Not reaped yet, so it ends as a zombie: that counts as gone.
         assert_eq!(wait_stopped(&[pid], &[], Duration::from_secs(5)), (true, 0));
         agent.wait().unwrap();
-        assert_eq!(wait_stopped(&[pid, 0, 1], &[], Duration::from_millis(50)), (true, 0));
+        assert_eq!(
+            wait_stopped(&[pid, 0, 1], &[], Duration::from_millis(50)),
+            (true, 0)
+        );
     }
 }

@@ -12,7 +12,10 @@ pub fn project_plugins_in(dir: &Path) -> Vec<Plugin> {
         load_into_map(dir, PluginScope::Project, &Value::Null, &mut found);
     }
     // A link to a folder outside the project is not project content.
-    found.into_values().filter(|p| is_inside(dir, &p.root)).collect()
+    found
+        .into_values()
+        .filter(|p| is_inside(dir, &p.root))
+        .collect()
 }
 
 impl PluginRegistry {
@@ -60,7 +63,9 @@ impl PluginRegistry {
         let mut waiting = Vec::new();
         for (id, mut p) in project {
             p.untrusted = !project_trusted;
-            p.hooks.iter_mut().for_each(|h| h.checked = project_files.clone());
+            p.hooks
+                .iter_mut()
+                .for_each(|h| h.checked = project_files.clone());
             p.enabled = is_plugin_enabled(cfg, &id);
             match by_id.get_mut(&id) {
                 Some(own) if own.scope != PluginScope::Builtin => own.warnings.push(format!(
@@ -77,12 +82,19 @@ impl PluginRegistry {
 
         let mut plugins: Vec<Plugin> = by_id.into_values().collect();
         plugins.extend(waiting);
-        Self { plugins, project_trusted, project_files }
+        Self {
+            plugins,
+            project_trusted,
+            project_files,
+        }
     }
 
     /// All enabled plugins that may be used here.
     pub fn enabled_plugins(&self) -> Vec<&Plugin> {
-        self.plugins.iter().filter(|p| p.enabled && !p.untrusted).collect()
+        self.plugins
+            .iter()
+            .filter(|p| p.enabled && !p.untrusted)
+            .collect()
     }
 
     /// All commands from enabled plugins.
@@ -168,10 +180,7 @@ impl PluginRegistry {
         };
 
         // 1. Exact qualified_name match
-        let mut exact: Vec<&AgentDef> = all
-            .iter()
-            .filter(|a| a.qualified_name == target)
-            .collect();
+        let mut exact: Vec<&AgentDef> = all.iter().filter(|a| a.qualified_name == target).collect();
         exact.sort_by_key(|a| rank(a));
         if let Some(a) = exact.first() {
             return Some((*a).clone());
@@ -260,7 +269,12 @@ fn scan_plugins_container(
     let mut dirs: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+        .filter(|p| {
+            p.is_dir()
+                && !p
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+        })
         .collect();
     dirs.sort();
     for dir in dirs {
@@ -270,12 +284,7 @@ fn scan_plugins_container(
     }
 }
 
-fn load_into_map(
-    root: &Path,
-    scope: PluginScope,
-    cfg: &Value,
-    out: &mut BTreeMap<String, Plugin>,
-) {
+fn load_into_map(root: &Path, scope: PluginScope, cfg: &Value, out: &mut BTreeMap<String, Plugin>) {
     // Load with enabled=true first to obtain plugin.id, then apply config enabled state.
     if let Ok(mut plugin) = load_plugin(root, scope, true) {
         plugin.enabled = is_plugin_enabled(cfg, &plugin.id);
@@ -310,7 +319,10 @@ mod tests {
             &proj_dir.join(".feather-code/plugins/shared/.feather-code/plugin.json"),
             r#"{"name": "shared", "version": "3.0.0", "description": "from nearest project"}"#,
         );
-        for (dir, v) in [(base.join("workspace"), "2.0.0"), (proj_dir.clone(), "3.0.0")] {
+        for (dir, v) in [
+            (base.join("workspace"), "2.0.0"),
+            (proj_dir.clone(), "3.0.0"),
+        ] {
             write_file(
                 &dir.join(".feather-code/plugins/proj/.feather-code/plugin.json"),
                 &format!(r#"{{"name": "proj", "version": "{v}"}}"#),
@@ -329,9 +341,13 @@ mod tests {
         let reg = PluginRegistry::discover(proj_dir.to_str().unwrap(), &cfg);
         let of = |reg: &PluginRegistry, id: &str| -> Vec<(PluginScope, String)> {
             let same = reg.plugins.iter().filter(|p| p.id == id);
-            same.map(|p| (p.scope, p.manifest.version.clone())).collect()
+            same.map(|p| (p.scope, p.manifest.version.clone()))
+                .collect()
         };
-        assert_eq!(of(&reg, "proj"), [(PluginScope::Project, "3.0.0".to_string())]);
+        assert_eq!(
+            of(&reg, "proj"),
+            [(PluginScope::Project, "3.0.0".to_string())]
+        );
         // The project's copy of the user's own plugin never replaces it, trusted or not, and says so.
         let trusting = {
             let mut c = crate::trust::trusting(&proj_dir);
@@ -340,7 +356,10 @@ mod tests {
         };
         for c in [&cfg, &trusting] {
             let reg = PluginRegistry::discover(proj_dir.to_str().unwrap(), c);
-            assert_eq!(of(&reg, "shared"), [(PluginScope::Custom, "1.0.0".to_string())]);
+            assert_eq!(
+                of(&reg, "shared"),
+                [(PluginScope::Custom, "1.0.0".to_string())]
+            );
             let own = reg.plugins.iter().find(|p| p.id == "shared").unwrap();
             assert!(!own.untrusted && !own.warnings.is_empty());
         }

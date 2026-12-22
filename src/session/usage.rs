@@ -84,7 +84,11 @@ pub fn effective_budget(
                 .and_then(|s| s.warn_cost_usd)
                 .filter(|v| v.is_finite() && *v > 0.0)
         })
-        .or_else(|| cfg["warn_cost_usd"].as_f64().filter(|v| v.is_finite() && *v > 0.0));
+        .or_else(|| {
+            cfg["warn_cost_usd"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
     let max_cost_usd = session_budget
         .max_cost_usd
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -93,7 +97,11 @@ pub fn effective_budget(
                 .and_then(|s| s.max_cost_usd)
                 .filter(|v| v.is_finite() && *v > 0.0)
         })
-        .or_else(|| cfg["max_cost_usd"].as_f64().filter(|v| v.is_finite() && *v > 0.0));
+        .or_else(|| {
+            cfg["max_cost_usd"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
     let warn_tokens = session_budget
         .warn_tokens
         .filter(|v| *v > 0)
@@ -217,7 +225,11 @@ impl Session {
             return;
         }
         // Less than before means its count started again.
-        let counted = if cost < self.process_cost_usd { 0.0 } else { self.process_cost_usd };
+        let counted = if cost < self.process_cost_usd {
+            0.0
+        } else {
+            self.process_cost_usd
+        };
         self.total_cost_usd += cost - counted;
         self.process_cost_usd = cost;
     }
@@ -233,12 +245,7 @@ impl Session {
             .saturating_add(self.subagent_output_tokens)
     }
 
-    pub fn record_subagent_usage(
-        &mut self,
-        cost_usd: f64,
-        input_tokens: u64,
-        output_tokens: u64,
-    ) {
+    pub fn record_subagent_usage(&mut self, cost_usd: f64, input_tokens: u64, output_tokens: u64) {
         if cost_usd.is_finite() && cost_usd > 0.0 {
             self.subagent_anon_cost_usd += cost_usd;
         }
@@ -270,10 +277,7 @@ impl Session {
     }
 
     pub fn effective_budget(&self, cfg: &Value) -> BudgetConfig {
-        let schema = self
-            .orchestrator
-            .as_ref()
-            .map(|o| o.schema_snapshot().1);
+        let schema = self.orchestrator.as_ref().map(|o| o.schema_snapshot().1);
         effective_budget(&self.budget, schema.as_ref(), cfg)
     }
 
@@ -352,7 +356,6 @@ impl Session {
         self.budget.override_granted = true;
         self.sync_orchestrator_budget();
     }
-
 }
 
 #[cfg(test)]
@@ -433,7 +436,12 @@ mod tests {
         assert!(!tab.is_budget_exceeded());
         assert!(!orch.is_budget_exceeded());
         assert_eq!(
-            emitted.lock().unwrap().iter().filter(|v| v["kind"] == "note").count(),
+            emitted
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v["kind"] == "note")
+                .count(),
             1
         );
 
@@ -518,7 +526,11 @@ mod tests {
             &cfg,
             emit.clone(),
         );
-        tab.event(&json!({"kind": "state", "state": "idle"}), &cfg, emit.clone());
+        tab.event(
+            &json!({"kind": "state", "state": "idle"}),
+            &cfg,
+            emit.clone(),
+        );
         assert!(tab.is_budget_exceeded());
         assert!(orch.is_budget_exceeded());
 
@@ -615,7 +627,11 @@ mod tests {
         let cfg = json!({"max_cost_usd": 1.0});
         let emit: Emit = Arc::new(|_| {});
         let cost = |tab: &mut Session, c: f64| {
-            tab.event(&json!({"kind": "result", "cost": c, "usage": {"input_tokens": 10}}), &cfg, emit.clone())
+            tab.event(
+                &json!({"kind": "result", "cost": c, "usage": {"input_tokens": 10}}),
+                &cfg,
+                emit.clone(),
+            )
         };
         // Claude reports a running total, which starts again with a new process.
         let mut tab = Session::new(&cfg);

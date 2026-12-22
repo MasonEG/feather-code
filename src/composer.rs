@@ -92,7 +92,10 @@ pub fn send_copy(
     cfg: &Value,
     emit: Emit,
 ) -> Result<(), String> {
-    let own = (std::mem::take(&mut s.draft), std::mem::take(&mut s.attachments));
+    let own = (
+        std::mem::take(&mut s.draft),
+        std::mem::take(&mut s.attachments),
+    );
     let queued = s.queue.clone();
     s.draft = text.into();
     s.attachments = files.to_vec();
@@ -136,7 +139,10 @@ pub fn stop_prompt(running: &[String], quitting: bool) -> Option<String> {
             if many.len() > 6 {
                 names.push_str(&format!("\nand {} more", many.len() - 6));
             }
-            format!("Agents are still running in {} tabs:\n{names}\n", many.len())
+            format!(
+                "Agents are still running in {} tabs:\n{names}\n",
+                many.len()
+            )
         }
     };
     let action = if quitting { "Quit" } else { "Close" };
@@ -184,9 +190,18 @@ mod tests {
     fn slash_command_keeps_the_typed_text() {
         let known = |s: &str| s == "/review" || s == "/plan";
         assert_eq!(with_slash_command("/plan", "", &known), "/plan ");
-        assert_eq!(with_slash_command("/plan", "fix it\nnow", &known), "/plan fix it\nnow");
-        assert_eq!(with_slash_command("/plan", "/review src", &known), "/plan src");
-        assert_eq!(with_slash_command("/plan", "/etc/hosts is odd", &known), "/plan /etc/hosts is odd");
+        assert_eq!(
+            with_slash_command("/plan", "fix it\nnow", &known),
+            "/plan fix it\nnow"
+        );
+        assert_eq!(
+            with_slash_command("/plan", "/review src", &known),
+            "/plan src"
+        );
+        assert_eq!(
+            with_slash_command("/plan", "/etc/hosts is odd", &known),
+            "/plan /etc/hosts is odd"
+        );
     }
 
     fn file(name: &str) -> Attachment {
@@ -228,7 +243,10 @@ mod tests {
 
     #[test]
     fn text_fields_pass_on_app_shortcuts_only() {
-        assert!(matches!(field_shortcut('j', false), Some(Action::JumpAttention)));
+        assert!(matches!(
+            field_shortcut('j', false),
+            Some(Action::JumpAttention)
+        ));
         assert!(matches!(field_shortcut('K', false), Some(Action::Palette)));
         assert!(matches!(field_shortcut('k', true), Some(Action::PickTheme)));
         assert!(matches!(field_shortcut('p', true), Some(Action::Palette)));

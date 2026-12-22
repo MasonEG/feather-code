@@ -35,7 +35,10 @@ pub(super) fn format_slot_summary(schema: &MultiAgentSchema) -> String {
         .join("\n")
 }
 
-pub(super) fn resolve_slot<'a>(schema: &'a MultiAgentSchema, slot_id: &str) -> Result<&'a WorkerSlot, String> {
+pub(super) fn resolve_slot<'a>(
+    schema: &'a MultiAgentSchema,
+    slot_id: &str,
+) -> Result<&'a WorkerSlot, String> {
     let requested = slot_id.trim();
     if !requested.is_empty() {
         return schema

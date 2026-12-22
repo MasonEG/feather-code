@@ -1,11 +1,11 @@
 //! Capped diff text for one file or commit, including previews of untracked files.
 
-use crate::git_ops::git_has_head;
-use crate::git_ops::git_cmd;
-use std::{io::Read, path::Path};
 use super::snapshot::worktree_of;
 use super::status::{bounded_stdout, cap_text, lossy_capped};
 use super::types::{ChangeEntry, ChangesSnapshot};
+use crate::git_ops::git_cmd;
+use crate::git_ops::git_has_head;
+use std::{io::Read, path::Path};
 
 pub(super) const MAX_DIFF_BYTES: usize = 256 * 1024;
 pub(super) const MAX_UNTRACKED_BYTES: usize = 64 * 1024;

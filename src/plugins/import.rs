@@ -163,7 +163,10 @@ pub fn scan_importable(backend_filter: Option<&str>) -> Vec<ImportCandidate> {
 }
 
 /// Copy an `ImportCandidate` to a staging folder next to `dest_plugins_dir`.
-pub fn stage_candidate(cand: &ImportCandidate, dest_plugins_dir: &Path) -> Result<StagedPlugin, String> {
+pub fn stage_candidate(
+    cand: &ImportCandidate,
+    dest_plugins_dir: &Path,
+) -> Result<StagedPlugin, String> {
     let id = sanitize_id(&cand.name);
     if id.is_empty() {
         return Err("candidate has empty name".to_string());
@@ -202,7 +205,8 @@ pub fn stage_candidate(cand: &ImportCandidate, dest_plugins_dir: &Path) -> Resul
         if src_mcp.is_file() && !src_mcp.is_symlink() {
             std::fs::copy(&src_mcp, target.join(".mcp.json"))
                 .map_err(|e| format!("failed to copy .mcp.json: {e}"))?;
-        } else if let Ok(raw) = std::fs::read_to_string(cand.source_path.join("gemini-extension.json"))
+        } else if let Ok(raw) =
+            std::fs::read_to_string(cand.source_path.join("gemini-extension.json"))
         {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 if let Some(mcp) = v.get("mcpServers").filter(|m| m.is_object()) {
@@ -432,7 +436,9 @@ fn count_md_files(dir: &Path) -> usize {
             if let Ok(sub) = std::fs::read_dir(&p) {
                 count += sub
                     .flatten()
-                    .filter(|se| se.path().is_file() && se.path().extension().is_some_and(|x| x == "md"))
+                    .filter(|se| {
+                        se.path().is_file() && se.path().extension().is_some_and(|x| x == "md")
+                    })
                     .count();
             }
         }
@@ -520,10 +526,9 @@ fn build_imported_manifest(cand: &ImportCandidate, id: &str) -> Value {
 
 /// Copies regular files only. Symlinks are counted in `links` and left out: they could lead anywhere.
 fn copy_dir_recursive(src: &Path, dst: &Path, links: &mut usize) -> Result<(), String> {
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
-    let rd = std::fs::read_dir(src)
-        .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+    std::fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    let rd =
+        std::fs::read_dir(src).map_err(|e| format!("failed to read {}: {e}", src.display()))?;
     for entry in rd.flatten() {
         let p = entry.path();
         let target = dst.join(entry.file_name());
@@ -535,8 +540,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path, links: &mut usize) -> Result<(), S
         } else if kind.is_dir() {
             copy_dir_recursive(&p, &target, links)?;
         } else if kind.is_file() {
-            std::fs::copy(&p, &target)
-                .map_err(|e| format!("failed to copy {} -> {}: {e}", p.display(), target.display()))?;
+            std::fs::copy(&p, &target).map_err(|e| {
+                format!(
+                    "failed to copy {} -> {}: {e}",
+                    p.display(),
+                    target.display()
+                )
+            })?;
         }
     }
     Ok(())
@@ -587,9 +597,16 @@ mod tests {
         let staged = stage_candidate(&cand, &dest).unwrap();
         assert!(!dest.join("my-claude-ext").exists());
         assert!(staged.review_text().contains("ext-mcp"));
-        assert!(staged.notes.iter().any(|n| n.contains("link")), "{:?}", staged.notes);
+        assert!(
+            staged.notes.iter().any(|n| n.contains("link")),
+            "{:?}",
+            staged.notes
+        );
         let installed = staged.install().unwrap();
-        assert!(installed.join("skills/helper/link").symlink_metadata().is_err());
+        assert!(installed
+            .join("skills/helper/link")
+            .symlink_metadata()
+            .is_err());
         assert!(stage_candidate(&cand, &dest).is_err());
         assert!(installed.join(".feather-code/plugin.json").is_file());
         assert!(installed.join("skills/helper/data.txt").is_file());

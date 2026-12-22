@@ -268,7 +268,11 @@ pub fn serve_stdio<R: BufRead, W: Write + Send>(
             // Notifications never get a response.
             let Some(id) = id_opt else {
                 if method == Some("notifications/cancelled") {
-                    let call = in_flight.lock().unwrap().get(&params["requestId"].to_string()).cloned();
+                    let call = in_flight
+                        .lock()
+                        .unwrap()
+                        .get(&params["requestId"].to_string())
+                        .cloned();
                     if let Some(call) = call {
                         abandon(&call);
                     }
@@ -284,10 +288,16 @@ pub fn serve_stdio<R: BufRead, W: Write + Send>(
             };
 
             let waits = method == "tools/call"
-                && matches!(params["name"].as_str(), Some("wait_subagents" | "ask_user_interview"));
+                && matches!(
+                    params["name"].as_str(),
+                    Some("wait_subagents" | "ask_user_interview")
+                );
             if waits {
                 let call = Arc::new(Mutex::new(InFlight::default()));
-                in_flight.lock().unwrap().insert(id.to_string(), Arc::clone(&call));
+                in_flight
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_string(), Arc::clone(&call));
                 let mut client = OrchClient::new(sock_path.to_path_buf(), token);
                 client.cancel = Some(Arc::clone(&call));
                 let (writer, in_flight) = (&writer, &in_flight);
@@ -357,8 +367,9 @@ fn read_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, Strin
                         content_length = Some(len);
                     }
                 }
-                let len = content_length
-                    .ok_or_else(|| "Missing Content-Length header in framed MCP message".to_string())?;
+                let len = content_length.ok_or_else(|| {
+                    "Missing Content-Length header in framed MCP message".to_string()
+                })?;
                 let mut buf = vec![0u8; len];
                 reader
                     .read_exact(&mut buf)
@@ -388,7 +399,11 @@ fn parse_content_length_header(line: &str) -> Result<Option<usize>, String> {
     Ok(Some(len))
 }
 
-fn write_mcp_message<W: Write>(writer: &mut W, framing: Framing, msg: &Value) -> Result<(), String> {
+fn write_mcp_message<W: Write>(
+    writer: &mut W,
+    framing: Framing,
+    msg: &Value,
+) -> Result<(), String> {
     let encoded =
         serde_json::to_string(msg).map_err(|e| format!("Failed serializing MCP JSON: {e}"))?;
     match framing {
@@ -455,10 +470,7 @@ fn handle_tools_call(params: &Value, client: &mut OrchClient) -> Result<Value, (
         ));
     };
     let Some(name) = params_obj.get("name").and_then(Value::as_str) else {
-        return Err((
-            -32602,
-            "Invalid params: missing string 'name'".to_string(),
-        ));
+        return Err((-32602, "Invalid params: missing string 'name'".to_string()));
     };
     if !TOOL_NAMES.contains(&name) {
         return Err((-32602, format!("Unknown tool: {name}")));
@@ -477,8 +489,8 @@ fn handle_tools_call(params: &Value, client: &mut OrchClient) -> Result<Value, (
 
     match client.call(name, &rpc_args) {
         Ok(Ok(result)) => {
-            let pretty = serde_json::to_string_pretty(&result)
-                .unwrap_or_else(|_| result.to_string());
+            let pretty =
+                serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
             Ok(json!({
                 "content": [{
                     "type": "text",
@@ -492,8 +504,8 @@ fn handle_tools_call(params: &Value, client: &mut OrchClient) -> Result<Value, (
                 "ok": false,
                 "error": err_msg,
             });
-            let pretty = serde_json::to_string_pretty(&err_json)
-                .unwrap_or_else(|_| err_json.to_string());
+            let pretty =
+                serde_json::to_string_pretty(&err_json).unwrap_or_else(|_| err_json.to_string());
             Ok(json!({
                 "content": [{
                     "type": "text",
@@ -734,11 +746,7 @@ fn parse_bool_str(s: &str, flag: &str) -> Result<bool, String> {
     }
 }
 
-fn next_flag_value<'a>(
-    args: &'a [String],
-    idx: &mut usize,
-    flag: &str,
-) -> Result<&'a str, String> {
+fn next_flag_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
     *idx += 1;
     args.get(*idx)
         .map(String::as_str)
@@ -966,8 +974,11 @@ pub fn parse_ctl_args_with_reader<R: std::io::Read>(
             while j < rest.len() {
                 let arg = rest[j].as_str();
                 if arg == "--include-completed" {
-                    include_completed =
-                        Some(parse_optional_bool_flag(rest, &mut j, "--include-completed")?);
+                    include_completed = Some(parse_optional_bool_flag(
+                        rest,
+                        &mut j,
+                        "--include-completed",
+                    )?);
                 } else if let Some(v) = arg.strip_prefix("--include-completed=") {
                     include_completed = Some(parse_bool_str(v, "--include-completed")?);
                 } else {
@@ -1093,9 +1104,7 @@ pub fn parse_ctl_args_with_reader<R: std::io::Read>(
                 val
             } else if let Some(path_str) = file {
                 if question.is_some() {
-                    return Err(
-                        "interview --file cannot be combined with --question".to_string(),
-                    );
+                    return Err("interview --file cannot be combined with --question".to_string());
                 }
                 let raw_json = if path_str == "-" {
                     let mut buf = String::new();
@@ -1218,10 +1227,9 @@ pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool
             }
             ("wait_subagents", p)
         }
-        CtlCommand::Message { id, message } => (
-            "message_subagent",
-            json!({ "id": id, "message": message }),
-        ),
+        CtlCommand::Message { id, message } => {
+            ("message_subagent", json!({ "id": id, "message": message }))
+        }
         CtlCommand::List { include_completed } => {
             let mut p = json!({});
             if let Some(inc) = include_completed {
@@ -1274,8 +1282,8 @@ mod tests {
         BackendSpawner, InterviewAnswer, InterviewHandler, InterviewResponse, Orchestrator,
         OrchestratorOptions, ParentContext,
     };
-    use std::collections::BTreeMap;
     use crate::orchestrator_schema::{default_same_model, WorkerSlot};
+    use std::collections::BTreeMap;
     use std::io::Cursor;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1492,8 +1500,13 @@ mod tests {
         }
 
         let mut output = Vec::new();
-        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path(), &orch.orchestrator_context().token)
-            .expect("serve_stdio should succeed");
+        serve_stdio(
+            Cursor::new(input.as_bytes()),
+            &mut output,
+            orch.sock_path(),
+            &orch.orchestrator_context().token,
+        )
+        .expect("serve_stdio should succeed");
 
         let lines: Vec<String> = String::from_utf8(output)
             .unwrap()
@@ -1527,10 +1540,7 @@ mod tests {
         assert_eq!(resps[2]["id"], 3);
         let tools = resps[2]["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 7);
-        let tool_names: Vec<&str> = tools
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
+        let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             tool_names,
             vec![
@@ -1543,10 +1553,7 @@ mod tests {
                 "ask_user_interview",
             ]
         );
-        assert_eq!(
-            tools[1]["inputSchema"]["required"],
-            json!(["prompt"])
-        );
+        assert_eq!(tools[1]["inputSchema"]["required"], json!(["prompt"]));
         assert_eq!(
             tools[3]["inputSchema"]["required"],
             json!(["id", "message"])
@@ -1574,7 +1581,10 @@ mod tests {
         assert!(!is_err);
         assert_eq!(wait_json["timed_out"], false);
         assert_eq!(wait_json["completed"][0]["id"], "sub-1");
-        assert_eq!(wait_json["completed"][0]["files_touched"], json!(["src/demo.rs"]));
+        assert_eq!(
+            wait_json["completed"][0]["files_touched"],
+            json!(["src/demo.rs"])
+        );
 
         // 7. message_subagent
         assert_eq!(resps[6]["id"], 7);
@@ -1618,8 +1628,7 @@ mod tests {
 
     #[test]
     fn mcp_stdio_content_length_framing_and_error_result() {
-        let (orch, dir, _starts) =
-            start_test_orchestrator("mcp-cl", MockBehavior::HoldRunning);
+        let (orch, dir, _starts) = start_test_orchestrator("mcp-cl", MockBehavior::HoldRunning);
 
         let msgs = [
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
@@ -1633,13 +1642,21 @@ mod tests {
         }
 
         let mut output = Vec::new();
-        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path(), &orch.orchestrator_context().token)
-            .expect("serve_stdio Content-Length should succeed");
+        serve_stdio(
+            Cursor::new(input.as_bytes()),
+            &mut output,
+            orch.sock_path(),
+            &orch.orchestrator_context().token,
+        )
+        .expect("serve_stdio Content-Length should succeed");
 
         let resps = parse_content_length_responses(&output);
         assert_eq!(resps.len(), 3);
         assert_eq!(resps[0]["id"], 1);
-        assert_eq!(resps[0]["result"]["serverInfo"]["name"], "feather-orchestrator");
+        assert_eq!(
+            resps[0]["result"]["serverInfo"]["name"],
+            "feather-orchestrator"
+        );
         assert_eq!(resps[1]["id"], 2);
         assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 7);
         assert_eq!(resps[2]["id"], 3);
@@ -1657,9 +1674,8 @@ mod tests {
 
     #[test]
     fn parse_ctl_args_covers_all_subcommands_and_flags() {
-        let args = |parts: &[&str]| -> Vec<String> {
-            parts.iter().map(|s| (*s).to_string()).collect()
-        };
+        let args =
+            |parts: &[&str]| -> Vec<String> { parts.iter().map(|s| (*s).to_string()).collect() };
 
         let p1 = parse_ctl_args(&args(&["--sock", "/tmp/s.sock", "list-profiles"])).unwrap();
         assert_eq!(p1.sock, Some(PathBuf::from("/tmp/s.sock")));
@@ -1729,14 +1745,8 @@ mod tests {
             }
         );
 
-        let p4 = parse_ctl_args(&args(&[
-            "message",
-            "--id",
-            "sub-1",
-            "--text",
-            "try again",
-        ]))
-        .unwrap();
+        let p4 =
+            parse_ctl_args(&args(&["message", "--id", "sub-1", "--text", "try again"])).unwrap();
         assert_eq!(
             p4.command,
             CtlCommand::Message {
@@ -1873,16 +1883,27 @@ mod tests {
         );
 
         let mut output_cl = Vec::new();
-        serve_stdio(Cursor::new(cl_with_ct.as_bytes()), &mut output_cl, orch.sock_path(), &orch.orchestrator_context().token)
-            .expect("serve_stdio should handle Content-Type + Content-Length");
+        serve_stdio(
+            Cursor::new(cl_with_ct.as_bytes()),
+            &mut output_cl,
+            orch.sock_path(),
+            &orch.orchestrator_context().token,
+        )
+        .expect("serve_stdio should handle Content-Type + Content-Length");
         let resps_cl = parse_content_length_responses(&output_cl);
         assert_eq!(resps_cl.len(), 1);
         assert_eq!(resps_cl[0]["error"]["code"], -32602);
 
-        let ndjson_bad = "{not json\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{}}\n";
+        let ndjson_bad =
+            "{not json\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{}}\n";
         let mut output_nd = Vec::new();
-        serve_stdio(Cursor::new(ndjson_bad.as_bytes()), &mut output_nd, orch.sock_path(), &orch.orchestrator_context().token)
-            .expect("serve_stdio should emit JSON-RPC errors on malformed input");
+        serve_stdio(
+            Cursor::new(ndjson_bad.as_bytes()),
+            &mut output_nd,
+            orch.sock_path(),
+            &orch.orchestrator_context().token,
+        )
+        .expect("serve_stdio should emit JSON-RPC errors on malformed input");
         let lines: Vec<Value> = String::from_utf8(output_nd)
             .unwrap()
             .lines()
@@ -1921,8 +1942,13 @@ mod tests {
         input.push('\n');
 
         let mut output = Vec::new();
-        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path(), &orch.orchestrator_context().token)
-            .expect("mixed framing serve_stdio should succeed");
+        serve_stdio(
+            Cursor::new(input.as_bytes()),
+            &mut output,
+            orch.sock_path(),
+            &orch.orchestrator_context().token,
+        )
+        .expect("mixed framing serve_stdio should succeed");
 
         let mut cursor = Cursor::new(output.as_slice());
         let (f1, p1) = read_mcp_message(&mut cursor).unwrap().unwrap();
@@ -2002,7 +2028,11 @@ mod tests {
 
     fn child_token(starts: &Mutex<Vec<StartOpts>>) -> String {
         let starts = starts.lock().unwrap();
-        let (_, token) = starts[0].env.iter().find(|(k, _)| k == "FEATHER_ORCH_CALLER").unwrap();
+        let (_, token) = starts[0]
+            .env
+            .iter()
+            .find(|(k, _)| k == "FEATHER_ORCH_CALLER")
+            .unwrap();
         token.clone()
     }
 
@@ -2010,10 +2040,15 @@ mod tests {
     fn ping_and_cancel_are_answered_during_a_wait() {
         use std::io::{BufRead, BufReader, Write};
         let (orch, dir, _) = start_test_orchestrator("mcp-ping", MockBehavior::HoldRunning);
-        let id = orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "slow"})).unwrap()["id"].clone();
+        let id = orch
+            .dispatch_rpc("spawn_subagent", &json!({"prompt": "slow"}))
+            .unwrap()["id"]
+            .clone();
         let token = orch.orchestrator_context().token;
         let (client, server) = UnixStream::pair().unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let started = Instant::now();
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -2027,20 +2062,27 @@ mod tests {
                 reader.read_line(&mut line).unwrap();
                 serde_json::from_str::<Value>(&line).unwrap()
             };
-            let wait = |n: u32| json!({"jsonrpc": "2.0", "id": n, "method": "tools/call",
-                "params": {"name": "wait_subagents", "arguments": {"ids": [id], "timeout_ms": 60000}}});
+            let wait = |n: u32| {
+                json!({"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                "params": {"name": "wait_subagents", "arguments": {"ids": [id], "timeout_ms": 60000}}})
+            };
             ask(wait(1));
             ask(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}));
             assert_eq!(answer()["id"], 2);
             // A cancelled wait gets no response; the next one does.
-            ask(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}));
+            ask(
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}),
+            );
             ask(wait(3));
             ask(json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}));
             assert_eq!(answer()["id"], 4);
             orch.stop_subagent(id.as_str().unwrap()).unwrap();
             let done = answer();
             assert_eq!(done["id"], 3);
-            assert_eq!(extract_tool_json(&done).0["completed"][0]["status"], "stopped");
+            assert_eq!(
+                extract_tool_json(&done).0["completed"][0]["status"],
+                "stopped"
+            );
             client.shutdown(std::net::Shutdown::Write).unwrap();
         });
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -2136,15 +2178,23 @@ mod tests {
         input.push('\n');
 
         let mut output = Vec::new();
-        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path(), &child_token(&starts))
-            .expect("serve_stdio should succeed");
+        serve_stdio(
+            Cursor::new(input.as_bytes()),
+            &mut output,
+            orch.sock_path(),
+            &child_token(&starts),
+        )
+        .expect("serve_stdio should succeed");
 
         // Interviews run side by side, so match the responses by id.
         let mut cursor = Cursor::new(output.as_slice());
         let mut by_id = BTreeMap::new();
         while let Some((framing, payload)) = read_mcp_message(&mut cursor).unwrap() {
             let resp: Value = serde_json::from_str(&payload).unwrap();
-            by_id.insert(resp["id"].as_u64().unwrap(), (framing, extract_tool_json(&resp)));
+            by_id.insert(
+                resp["id"].as_u64().unwrap(),
+                (framing, extract_tool_json(&resp)),
+            );
         }
         assert_eq!(by_id.len(), 3);
         let (f1, (v1, err1)) = &by_id[&1];
@@ -2163,7 +2213,10 @@ mod tests {
 
         assert_eq!(
             *seen_callers.lock().unwrap(),
-            vec!["Design Interviewer".to_string(), "Design Interviewer".to_string()]
+            vec![
+                "Design Interviewer".to_string(),
+                "Design Interviewer".to_string()
+            ]
         );
 
         match orig_parent {
@@ -2192,9 +2245,8 @@ mod tests {
         )
         .unwrap();
 
-        let args = |parts: &[&str]| -> Vec<String> {
-            parts.iter().map(|s| (*s).to_string()).collect()
-        };
+        let args =
+            |parts: &[&str]| -> Vec<String> { parts.iter().map(|s| (*s).to_string()).collect() };
 
         // 1. --payload
         let p_payload = parse_ctl_args(&args(&[
@@ -2216,9 +2268,8 @@ mod tests {
         }
 
         // 3. --file - (stdin)
-        let mut stdin_mock = Cursor::new(
-            br#"{"title":"From Stdin","questions":[{"prompt":"Stdin Q"}]}"#.as_slice(),
-        );
+        let mut stdin_mock =
+            Cursor::new(br#"{"title":"From Stdin","questions":[{"prompt":"Stdin Q"}]}"#.as_slice());
         let p_stdin =
             parse_ctl_args_with_reader(&args(&["interview", "--file", "-"]), &mut stdin_mock)
                 .unwrap();
@@ -2250,7 +2301,10 @@ mod tests {
                 assert_eq!(request["title"], "Release");
                 assert_eq!(request["timeout_ms"], 15000);
                 assert_eq!(request["questions"][0]["kind"], "multi_choice");
-                assert_eq!(request["questions"][0]["options"], json!(["staging", "prod"]));
+                assert_eq!(
+                    request["questions"][0]["options"],
+                    json!(["staging", "prod"])
+                );
                 assert_eq!(request["questions"][0]["allow_other"], false);
             }
             other => panic!("unexpected: {other:?}"),
@@ -2289,7 +2343,8 @@ mod tests {
                 summary: String::new(),
             })
         });
-        let (orch, orch_dir, starts) = start_test_orchestrator_with_interview("ctl-interview", handler);
+        let (orch, orch_dir, starts) =
+            start_test_orchestrator_with_interview("ctl-interview", handler);
         let spawned = orch
             .dispatch_rpc(
                 "spawn_subagent",

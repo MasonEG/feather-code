@@ -9,13 +9,7 @@ use fltk::{
     prelude::*,
     window::Window,
 };
-use std::{
-    cell::RefCell,
-    collections::HashSet,
-    fs,
-    path::Path,
-    rc::Rc,
-};
+use std::{cell::RefCell, collections::HashSet, fs, path::Path, rc::Rc};
 
 const DEFAULT_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target"];
 const MAX_WALK_DEPTH: usize = 24;
@@ -38,7 +32,13 @@ pub fn list_workspace_files(cwd: &str, limit: usize) -> Vec<String> {
 
 fn list_git_files(root: &Path, limit: usize) -> Option<Vec<String>> {
     let out = crate::git_ops::git_cmd(root)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -187,7 +187,11 @@ fn glob_match_chars(p: &[char], t: &[char]) -> bool {
     }
     if p.len() >= 2 && p[0] == '*' && p[1] == '*' {
         // `**/` matches zero or more directories
-        let rest_p = if p.get(2) == Some(&'/') { &p[3..] } else { &p[2..] };
+        let rest_p = if p.get(2) == Some(&'/') {
+            &p[3..]
+        } else {
+            &p[2..]
+        };
         if glob_match_chars(rest_p, t) {
             return true;
         }
@@ -448,11 +452,7 @@ pub fn fuzzy_match_files(files: &[String], query: &str, limit: usize) -> Vec<(i3
     }
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return files
-            .iter()
-            .take(limit)
-            .map(|p| (0, p.clone()))
-            .collect();
+        return files.iter().take(limit).map(|p| (0, p.clone())).collect();
     }
     let terms: Vec<&str> = trimmed.split_whitespace().collect();
     let mut scored = Vec::new();
@@ -749,12 +749,12 @@ mod tests {
             extract_at_token("open @hi", 8),
             Some((5, 8, "hi".to_string()))
         );
-        assert_eq!(
-            extract_at_token("hello @", 7),
-            Some((6, 7, String::new()))
-        );
+        assert_eq!(extract_at_token("hello @", 7), Some((6, 7, String::new())));
         assert_eq!(extract_at_token("user@example.com", 16), None);
         assert_eq!(extract_at_token("open @hi there", 14), None);
-        assert_eq!(extract_at_token("café @ma", "café @ma".len()), Some((6, 9, "ma".to_string())));
+        assert_eq!(
+            extract_at_token("café @ma", "café @ma".len()),
+            Some((6, 9, "ma".to_string()))
+        );
     }
 }

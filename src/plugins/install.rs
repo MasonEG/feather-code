@@ -1,6 +1,6 @@
 //! Staged installs, and installing and updating plugins from Git.
-use crate::git_ops::git_cmd;
 use super::*;
+use crate::git_ops::git_cmd;
 
 /// A plugin that is ready to install but still outside the scanned folders, so nothing of it runs yet.
 /// Dropping it discards the files.
@@ -12,15 +12,25 @@ pub struct StagedPlugin {
 }
 
 impl StagedPlugin {
-    pub(super) fn new(dir: TempDirGuard, target: PathBuf, notes: Vec<String>) -> Result<Self, String> {
+    pub(super) fn new(
+        dir: TempDirGuard,
+        target: PathBuf,
+        notes: Vec<String>,
+    ) -> Result<Self, String> {
         let plugin = load_plugin(&dir.path, PluginScope::User, true)?;
-        Ok(Self { dir, target, plugin, notes })
+        Ok(Self {
+            dir,
+            target,
+            plugin,
+            notes,
+        })
     }
 
     /// What the plugin would run, for the user to confirm.
     pub fn review_text(&self) -> String {
         let staged = self.plugin.root.to_string_lossy().into_owned();
-        let mut text = crate::trust::describe_plugin(&self.plugin).replace(&staged, &self.target.to_string_lossy());
+        let mut text = crate::trust::describe_plugin(&self.plugin)
+            .replace(&staged, &self.target.to_string_lossy());
         for n in &self.notes {
             text.push_str(&format!("Note: {}\n", crate::trust::visible(n)));
         }
@@ -31,7 +41,8 @@ impl StagedPlugin {
     pub fn install(self) -> Result<PathBuf, String> {
         refuse_existing(&self.target)?;
         if let Some(parent) = self.target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
         std::fs::rename(&self.dir.path, &self.target)
             .map_err(|e| format!("failed to install plugin to {}: {e}", self.target.display()))?;
@@ -63,11 +74,13 @@ impl TempDirGuard {
         let mut base = plugins_dir.as_os_str().to_owned();
         base.push("-staging");
         let base = PathBuf::from(base);
-        std::fs::create_dir_all(&base).map_err(|e| format!("failed to create {}: {e}", base.display()))?;
+        std::fs::create_dir_all(&base)
+            .map_err(|e| format!("failed to create {}: {e}", base.display()))?;
         let seq = GIT_INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir(&path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+        std::fs::create_dir(&path)
+            .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
         Ok(Self { path })
     }
 }
@@ -162,12 +175,15 @@ pub fn validate_git_url(url: &str) -> Result<String, String> {
 
     let p = Path::new(trimmed);
     if p.is_dir() {
-        let is_git = p.join(".git").exists()
-            || (p.join("HEAD").is_file() && p.join("objects").is_dir());
+        let is_git =
+            p.join(".git").exists() || (p.join("HEAD").is_file() && p.join("objects").is_dir());
         if is_git {
             return Ok(trimmed.to_string());
         }
-        return Err(format!("Directory is not a git repository: {}", p.display()));
+        return Err(format!(
+            "Directory is not a git repository: {}",
+            p.display()
+        ));
     }
 
     Err(
@@ -190,11 +206,7 @@ fn url_repo_fallback_name(url: &str) -> String {
     }
 }
 
-fn synthesize_manifest_from_external(
-    val: &Value,
-    id: &str,
-    repo_url: &str,
-) -> Value {
+fn synthesize_manifest_from_external(val: &Value, id: &str, repo_url: &str) -> Value {
     let mut map = Map::new();
     map.insert("name".into(), json!(id));
     let version = val
@@ -354,7 +366,11 @@ fn git_head_short(repo: &Path) -> Option<String> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 /// A fetched but not yet applied plugin update.
@@ -371,18 +387,27 @@ fn plugin_git(repo: &Path) -> std::process::Command {
 }
 
 fn git_ok(what: &str, cmd: &mut std::process::Command) -> Result<String, String> {
-    let out = cmd.output().map_err(|e| format!("failed to run git: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
     let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
     if out.status.success() {
         return Ok(text(&out.stdout));
     }
-    let detail = if out.stderr.is_empty() { text(&out.stdout) } else { text(&out.stderr) };
+    let detail = if out.stderr.is_empty() {
+        text(&out.stdout)
+    } else {
+        text(&out.stderr)
+    };
     Err(format!("git {what} failed: {detail}"))
 }
 
 /// Fetch the newest version of a git-installed plugin inside `allowed_base` and check it, without changing the
 /// installed one. `None` means it is up to date.
-pub fn fetch_plugin_update(plugin_root: &Path, allowed_base: &Path) -> Result<Option<PluginUpdate>, String> {
+pub fn fetch_plugin_update(
+    plugin_root: &Path,
+    allowed_base: &Path,
+) -> Result<Option<PluginUpdate>, String> {
     let canon_base = allowed_base
         .canonicalize()
         .map_err(|e| format!("invalid plugins directory {}: {e}", allowed_base.display()))?;
@@ -399,7 +424,10 @@ pub fn fetch_plugin_update(plugin_root: &Path, allowed_base: &Path) -> Result<Op
         return Err("Plugin is not a git repository".to_string());
     }
 
-    git_ok("fetch", plugin_git(&root).args(["fetch", "--no-recurse-submodules"]))?;
+    git_ok(
+        "fetch",
+        plugin_git(&root).args(["fetch", "--no-recurse-submodules"]),
+    )?;
     let commit = git_ok("rev-parse", plugin_git(&root).args(["rev-parse", "@{u}"]))?;
     if commit == git_ok("rev-parse", plugin_git(&root).args(["rev-parse", "HEAD"]))? {
         return Ok(None);
@@ -412,10 +440,21 @@ pub fn fetch_plugin_update(plugin_root: &Path, allowed_base: &Path) -> Result<Op
     std::fs::create_dir(&tree).map_err(|e| e.to_string())?;
     let mut prefix = tree.as_os_str().to_owned();
     prefix.push("/");
-    git_ok("read-tree", plugin_git(&root).env("GIT_INDEX_FILE", &index).args(["read-tree", &commit]))?;
+    git_ok(
+        "read-tree",
+        plugin_git(&root)
+            .env("GIT_INDEX_FILE", &index)
+            .args(["read-tree", &commit]),
+    )?;
     let mut opt = std::ffi::OsString::from("--prefix=");
     opt.push(prefix);
-    git_ok("checkout-index", plugin_git(&root).env("GIT_INDEX_FILE", &index).args(["checkout-index", "-a"]).arg(opt))?;
+    git_ok(
+        "checkout-index",
+        plugin_git(&root)
+            .env("GIT_INDEX_FILE", &index)
+            .args(["checkout-index", "-a"])
+            .arg(opt),
+    )?;
     reject_escaping_links(&tree)?;
     // Files this app generated for a Claude or Gemini plugin are not part of its repository.
     for own in [".feather-code/plugin.json", ".mcp.json"] {
@@ -430,17 +469,31 @@ pub fn fetch_plugin_update(plugin_root: &Path, allowed_base: &Path) -> Result<Op
     let new = load_plugin(&tree, PluginScope::User, true)?;
     let old = load_plugin(&root, PluginScope::User, true)?;
     if new.id != old.id {
-        return Err(format!("The update renames the plugin to '{}'. Remove it and install it again.", new.id));
+        return Err(format!(
+            "The update renames the plugin to '{}'. Remove it and install it again.",
+            new.id
+        ));
     }
-    let review = crate::trust::describe_plugin(&new).replace(&*new.root.to_string_lossy(), &root.to_string_lossy());
-    Ok(Some(PluginUpdate { root, commit, review }))
+    let review = crate::trust::describe_plugin(&new)
+        .replace(&*new.root.to_string_lossy(), &root.to_string_lossy());
+    Ok(Some(PluginUpdate {
+        root,
+        commit,
+        review,
+    }))
 }
 
 /// Switch the installed plugin to a version that [`fetch_plugin_update`] fetched.
 pub fn apply_plugin_update(up: &PluginUpdate) -> Result<String, String> {
     let old = git_head_short(&up.root).unwrap_or_default();
-    git_ok("merge", plugin_git(&up.root).args(["merge", "--ff-only", &up.commit]))?;
-    Ok(format!("Updated ({old} -> {})", git_head_short(&up.root).unwrap_or_default()))
+    git_ok(
+        "merge",
+        plugin_git(&up.root).args(["merge", "--ff-only", &up.commit]),
+    )?;
+    Ok(format!(
+        "Updated ({old} -> {})",
+        git_head_short(&up.root).unwrap_or_default()
+    ))
 }
 
 #[cfg(test)]
@@ -520,7 +573,10 @@ mod tests {
         run_git(&work, &["push", "origin", "HEAD"]);
 
         let file_url = format!("file://{}", bare.display());
-        let installed = stage_plugin_from_git(&file_url, &dest).unwrap().install().unwrap();
+        let installed = stage_plugin_from_git(&file_url, &dest)
+            .unwrap()
+            .install()
+            .unwrap();
         assert_eq!(installed.file_name().unwrap(), "git-pack");
         let loaded = load_plugin(&installed, PluginScope::User, true).unwrap();
         assert_eq!(loaded.schemas.len(), 1);
@@ -548,7 +604,13 @@ mod tests {
         let update = fetch_plugin_update(&installed, &dest).unwrap().unwrap();
         assert!(update.review.contains("echo new-hook"), "{}", update.review);
         // Nothing changes before the user agreed.
-        assert_eq!(load_plugin(&installed, PluginScope::User, true).unwrap().manifest.version, "1.0.0");
+        assert_eq!(
+            load_plugin(&installed, PluginScope::User, true)
+                .unwrap()
+                .manifest
+                .version,
+            "1.0.0"
+        );
         let status2 = apply_plugin_update(&update).unwrap();
         assert!(status2.starts_with("Updated ("), "status2: {status2}");
         let reloaded = load_plugin(&installed, PluginScope::User, true).unwrap();
@@ -607,12 +669,17 @@ mod tests {
 
         assert!(stage_plugin_from_git(&format!("file://{}", bad_bare.display()), &dest).is_err());
         // A link out of the repository is refused before anything is written through it.
-        write_file(&bad_work.join(".feather-code/plugin.json"), r#"{"name": "linky"}"#);
+        write_file(
+            &bad_work.join(".feather-code/plugin.json"),
+            r#"{"name": "linky"}"#,
+        );
         std::os::unix::fs::symlink("/etc", bad_work.join("skills")).unwrap();
         run_git(&bad_work, &["add", "."]);
         run_git(&bad_work, &["commit", "-m", "link"]);
         run_git(&bad_work, &["push", "origin", "HEAD"]);
-        let err = stage_plugin_from_git(&format!("file://{}", bad_bare.display()), &dest).err().unwrap();
+        let err = stage_plugin_from_git(&format!("file://{}", bad_bare.display()), &dest)
+            .err()
+            .unwrap();
         assert!(err.contains("skills"), "{err}");
 
         // Staging happens outside the folder that is scanned for plugins, and leaves nothing behind.
@@ -623,10 +690,14 @@ mod tests {
             .filter(|e| {
                 let n = e.file_name().to_string_lossy().into_owned();
                 n.starts_with('.')
-                    || (n.ends_with("-staging") && std::fs::read_dir(e.path()).unwrap().next().is_some())
+                    || (n.ends_with("-staging")
+                        && std::fs::read_dir(e.path()).unwrap().next().is_some())
             })
             .collect();
-        assert!(leftover_tmps.is_empty(), "temp staging dirs leaked: {leftover_tmps:?}");
+        assert!(
+            leftover_tmps.is_empty(),
+            "temp staging dirs leaked: {leftover_tmps:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

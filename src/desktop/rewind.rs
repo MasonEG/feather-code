@@ -3,17 +3,32 @@ use super::*;
 
 impl Desktop {
     /// Asks before files are restored, naming those that change.
-    fn confirm_restore(&self, tab_idx: usize, title: &str, storage: &checkpoint::CheckpointStorage) -> Result<bool, String> {
+    fn confirm_restore(
+        &self,
+        tab_idx: usize,
+        title: &str,
+        storage: &checkpoint::CheckpointStorage,
+    ) -> Result<bool, String> {
         self.check_shared_files(tab_idx, storage)?;
-        let mut text = format!("{title}\n\n{}", checkpoint::preview_restore(storage)?.text());
+        let mut text = format!(
+            "{title}\n\n{}",
+            checkpoint::preview_restore(storage)?.text()
+        );
         if self.tabs[tab_idx].session.busy() {
             text.push_str("\n\nThe agent is still working and will be stopped. It may change more files until then.");
         }
-        Ok(dialog::choice2_default(&theme::safe_dialog_text(&text), "Cancel", "Rewind", "") == Some(1))
+        Ok(
+            dialog::choice2_default(&theme::safe_dialog_text(&text), "Cancel", "Rewind", "")
+                == Some(1),
+        )
     }
 
     /// Fails while another chat works on the files of `storage`.
-    fn check_shared_files(&self, tab_idx: usize, storage: &checkpoint::CheckpointStorage) -> Result<(), String> {
+    fn check_shared_files(
+        &self,
+        tab_idx: usize,
+        storage: &checkpoint::CheckpointStorage,
+    ) -> Result<(), String> {
         match self.tabs.iter().enumerate().find(|(i, t)| {
             *i != tab_idx && t.session.busy() && storage.shares_files(&t.session.cwd)
         }) {
@@ -26,7 +41,11 @@ impl Desktop {
     }
 
     /// Stops the tab's agents and restores files. Returns what happened to them, for the transcript.
-    fn restore_files(&mut self, tab_idx: usize, storage: &checkpoint::CheckpointStorage) -> Result<String, String> {
+    fn restore_files(
+        &mut self,
+        tab_idx: usize,
+        storage: &checkpoint::CheckpointStorage,
+    ) -> Result<String, String> {
         self.check_shared_files(tab_idx, storage)?;
         let result = self.tabs[tab_idx].session.stop_and_wait().and_then(|left| {
             let session = &mut self.tabs[tab_idx].session;
@@ -35,7 +54,9 @@ impl Desktop {
                     session.rewind_undo = report.undo.clone().or(session.rewind_undo.take());
                     let mut note = report.text();
                     if left > 0 {
-                        note.push_str(&format!("\nStill running, started by the agent: {left} background processes."));
+                        note.push_str(&format!(
+                            "\nStill running, started by the agent: {left} background processes."
+                        ));
                     }
                     Ok(note)
                 }
@@ -59,7 +80,8 @@ impl Desktop {
         let Some(storage) = self.tabs[tab_idx].session.rewind_undo.clone() else {
             return Err("There is no rewind to undo.".into());
         };
-        let title = "Put back the files from before the last rewind?\n\nThe conversation stays as it is.";
+        let title =
+            "Put back the files from before the last rewind?\n\nThe conversation stays as it is.";
         if !self.confirm_restore(tab_idx, title, &storage)? {
             return Ok(());
         }

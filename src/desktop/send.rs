@@ -15,7 +15,10 @@ impl Desktop {
         }
     }
 
-    pub(super) fn dispatch_prompt_to_targets(&mut self, target_indices: &[usize]) -> Result<(), String> {
+    pub(super) fn dispatch_prompt_to_targets(
+        &mut self,
+        target_indices: &[usize],
+    ) -> Result<(), String> {
         if target_indices.is_empty() {
             return Ok(());
         }
@@ -99,9 +102,12 @@ impl Desktop {
             tab.session.attachments.clear();
             self.ui.set_edit_mode(false);
         }
-        self.ui.message.set_value(&self.tabs[active_idx].session.draft);
+        self.ui
+            .message
+            .set_value(&self.tabs[active_idx].session.draft);
         self.ui.message.take_focus().ok();
-        self.ui.lock_options(self.tabs[active_idx].session.live.is_some());
+        self.ui
+            .lock_options(self.tabs[active_idx].session.live.is_some());
         Ok(())
     }
 

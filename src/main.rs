@@ -53,8 +53,8 @@ use std::{
 use theme::Theme;
 use ui::Ui;
 
-pub(crate) use desktop::{Action, Desktop, Sender, Tab};
 use desktop::{max_compare_group_seq, scan};
+pub(crate) use desktop::{Action, Desktop, Sender, Tab};
 
 fn config_dir() -> PathBuf {
     if cfg!(test) {
@@ -194,10 +194,18 @@ fn main() {
     std::thread::spawn(|| {
         // Saved drafts may still have old pastes attached, also in a state file that was set aside as damaged. If one
         // cannot be read, delete nothing this time.
-        let Ok(files) = std::fs::read_dir(config_dir()) else { return };
+        let Ok(files) = std::fs::read_dir(config_dir()) else {
+            return;
+        };
         let mut in_use = String::new();
-        for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("native-state.json")) {
-            let Ok(text) = std::fs::read(f.path()) else { return };
+        for f in files.flatten().filter(|f| {
+            f.file_name()
+                .to_string_lossy()
+                .starts_with("native-state.json")
+        }) {
+            let Ok(text) = std::fs::read(f.path()) else {
+                return;
+            };
             in_use.push_str(&String::from_utf8_lossy(&text));
         }
         sys::prune_old(&backends::img_cache_dir(), 14, &in_use);
@@ -345,7 +353,11 @@ fn main() {
     // Everything above only signals; after this process ends nobody could kill an agent that ignored it.
     backends::stop_all_and_wait(Duration::from_millis(1500));
     // SessionEnd hooks started above would end with the process.
-    hooks::wait_idle(Duration::from_millis(if signals::received() { 200 } else { 1000 }));
+    hooks::wait_idle(Duration::from_millis(if signals::received() {
+        200
+    } else {
+        1000
+    }));
     // Logging out: nobody is there to close a dialog. The worktrees stay listed under Kept worktrees.
     if !signals::received() {
         worktrees::announce(&kept);

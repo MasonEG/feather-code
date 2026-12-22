@@ -8,9 +8,9 @@ mod spawn;
 mod worktree;
 
 use super::*;
-use crate::util::temp_dir;
 use crate::backends::Attachment;
 use crate::orchestrator_schema::{default_same_model, PermissionModePolicy};
+use crate::util::temp_dir;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicU64;
@@ -126,7 +126,11 @@ impl Backend for MockBackend {
 }
 
 /// The spawner, the options of each start, and every message sent.
-type MockSpawner = (BackendSpawner, Arc<Mutex<Vec<StartOpts>>>, Arc<Mutex<Vec<String>>>);
+type MockSpawner = (
+    BackendSpawner,
+    Arc<Mutex<Vec<StartOpts>>>,
+    Arc<Mutex<Vec<String>>>,
+);
 
 fn make_mock_spawner(behavior: MockBehavior) -> MockSpawner {
     let starts = Arc::new(Mutex::new(Vec::new()));
@@ -199,7 +203,11 @@ fn start_test_orch(
 
 fn child_token(starts: &Mutex<Vec<StartOpts>>, n: usize) -> String {
     let starts = starts.lock().unwrap();
-    let (_, token) = starts[n].env.iter().find(|(k, _)| k == "FEATHER_ORCH_CALLER").unwrap();
+    let (_, token) = starts[n]
+        .env
+        .iter()
+        .find(|(k, _)| k == "FEATHER_ORCH_CALLER")
+        .unwrap();
     token.clone()
 }
 
@@ -227,7 +235,11 @@ fn init_repo(repo: &Path) {
         &["config", "user.name", "Test User"],
         &["commit", "--allow-empty", "-m", "init"],
     ] {
-        let out = Command::new("git").args(args).current_dir(repo).output().unwrap();
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "git {args:?}");
     }
 }
@@ -244,12 +256,18 @@ fn test_ctx(dir: &Path, cwd: &Path) -> ParentContext {
 }
 
 fn spawn(orch: &Orchestrator, prompt: &str) -> String {
-    let r = orch.dispatch_rpc("spawn_subagent", &json!({"prompt": prompt})).unwrap();
+    let r = orch
+        .dispatch_rpc("spawn_subagent", &json!({"prompt": prompt}))
+        .unwrap();
     r["id"].as_str().unwrap().to_string()
 }
 
 fn status_of(orch: &Orchestrator, id: &str) -> String {
-    orch.subagent_snapshots().into_iter().find(|s| s.id == id).unwrap().status
+    orch.subagent_snapshots()
+        .into_iter()
+        .find(|s| s.id == id)
+        .unwrap()
+        .status
 }
 
 type Emits = Arc<Mutex<Vec<Emit>>>;

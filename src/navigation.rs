@@ -372,7 +372,15 @@ impl State {
                             } else {
                                 fill
                             };
-                            crate::paint::surface(x + 3, top + 1, w - 7, height - 1, fill, line, t.radius);
+                            crate::paint::surface(
+                                x + 3,
+                                top + 1,
+                                w - 7,
+                                height - 1,
+                                fill,
+                                line,
+                                t.radius,
+                            );
                         } else {
                             draw_rect_fill(x, top, w, height, fill);
                             if selected {

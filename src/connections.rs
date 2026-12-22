@@ -98,7 +98,11 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
 }
 
 /// Runs a short command with a timeout and returns `(success, stdout, stderr)`.
-fn run_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<(bool, String, String), String> {
+fn run_timeout(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
     let mut child = Command::new(prog)
         .args(args)
         .stdin(Stdio::null())
@@ -298,12 +302,14 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    let stderr_text = err_rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
+    let stderr_text = err_rx
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default();
 
     let not_logged_in = stderr_text.to_lowercase().contains("not logged in")
-        || rpc_error
-            .as_deref()
-            .is_some_and(|e| e.to_lowercase().contains("login") || e.to_lowercase().contains("auth"));
+        || rpc_error.as_deref().is_some_and(|e| {
+            e.to_lowercase().contains("login") || e.to_lowercase().contains("auth")
+        });
 
     if session_ok {
         let model_note = if models.is_empty() {
@@ -358,7 +364,13 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
 
 /// Tests one backend connection and auto-discovers available models when possible.
 pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
-    let cwd = expand(cfg["cwd"].as_str().filter(|s| !s.is_empty()).unwrap_or("~").trim());
+    let cwd = expand(
+        cfg["cwd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("~")
+            .trim(),
+    );
     match backend {
         "claude" => {
             let explicit = expand(cfg["claude_path"].as_str().unwrap_or("").trim());
@@ -408,7 +420,9 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     backend: "codex".into(),
                     ok: false,
                     status: "Not found".into(),
-                    warning: Some("Install Codex CLI (npm i -g @openai/codex) or set its path.".into()),
+                    warning: Some(
+                        "Install Codex CLI (npm i -g @openai/codex) or set its path.".into(),
+                    ),
                     models: vec![],
                 };
             };
@@ -453,13 +467,16 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                         backend: "antigravity".into(),
                         ok: false,
                         status: "Not found".into(),
-                        warning: Some("Antigravity CLI (agy) not found in PATH or ~/.local/bin/agy.".into()),
+                        warning: Some(
+                            "Antigravity CLI (agy) not found in PATH or ~/.local/bin/agy.".into(),
+                        ),
                         models: vec![],
                     };
                 };
                 vec![prog, "acp".into()]
             } else {
-                let mut parts: Vec<String> = explicit.split_whitespace().map(String::from).collect();
+                let mut parts: Vec<String> =
+                    explicit.split_whitespace().map(String::from).collect();
                 if !parts.iter().any(|a| a == "acp") {
                     parts.push("acp".into());
                 }
@@ -541,7 +558,9 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                         backend: "acp".into(),
                         ok: false,
                         status: "Not configured".into(),
-                        warning: Some("Set an ACP command (e.g. 'openclaw acp') or install OpenClaw.".into()),
+                        warning: Some(
+                            "Set an ACP command (e.g. 'openclaw acp') or install OpenClaw.".into(),
+                        ),
                         models: vec![],
                     };
                 };
@@ -857,12 +876,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
         default_backend.add_choice(spec.title);
     }
     let cur_backend = cfg["backend"].as_str().unwrap_or("claude");
-    default_backend.set_value(
-        CARDS
-            .iter()
-            .position(|s| s.id == cur_backend)
-            .unwrap_or(0) as i32,
-    );
+    default_backend.set_value(CARDS.iter().position(|s| s.id == cur_backend).unwrap_or(0) as i32);
 
     let mut test_all = Button::new(310, 534, 108, 30, "Test all");
     paint::button(&mut test_all, &theme, false);
@@ -963,18 +977,16 @@ pub fn dialog(cfg: &mut Value) -> bool {
                                 for m in &res.models {
                                     card.model.add(m);
                                 }
-                                card.model.set_value(if cur.is_empty() { "Default" } else { &cur });
+                                card.model
+                                    .set_value(if cur.is_empty() { "Default" } else { &cur });
                                 card.discovered_models = res.models;
                             }
                         } else {
                             card.status
                                 .set_label(&format!("✕ {}", res.status).replace('@', "@@"));
                             card.status.set_label_color(theme.color("bad"));
-                            card.warning.set_label(
-                                &res.warning
-                                    .unwrap_or_default()
-                                    .replace('@', "@@"),
-                            );
+                            card.warning
+                                .set_label(&res.warning.unwrap_or_default().replace('@', "@@"));
                         }
                         win.redraw();
                     }
@@ -993,7 +1005,11 @@ pub fn dialog(cfg: &mut Value) -> bool {
                 cfg[k] = json!(a.value().trim());
             }
             let mv = card.model.value().unwrap_or_default();
-            let mv = if mv.trim() == "Default" { "" } else { mv.trim() };
+            let mv = if mv.trim() == "Default" {
+                ""
+            } else {
+                mv.trim()
+            };
             cfg[card.spec.model_key] = json!(mv);
             if let (Some(k), Some(m)) = (card.spec.mode_key, &card.mode) {
                 if let Some((id, _)) = card.spec.modes.get(m.value() as usize) {

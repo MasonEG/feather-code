@@ -76,11 +76,7 @@ impl InspectorScan {
 
     fn read(cwd: &str, backend: &str, cfg: &Value) -> Self {
         let reg = plugins::PluginRegistry::discover(cwd, cfg);
-        let enabled: Vec<String> = reg
-            .enabled_plugins()
-            .iter()
-            .map(|p| p.id.clone())
-            .collect();
+        let enabled: Vec<String> = reg.enabled_plugins().iter().map(|p| p.id.clone()).collect();
         Self {
             cwd: cwd.into(),
             backend: backend.into(),
@@ -433,10 +429,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "feather-m7-schema-{}-{nanos}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("feather-m7-schema-{}-{nanos}", std::process::id()));
         let proj = root.join("proj");
         let cfg_dir = root.join("cfg");
         let plug = proj.join(".feather-code/plugins/myplug");

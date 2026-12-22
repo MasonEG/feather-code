@@ -47,14 +47,31 @@ pub(super) fn load_skills_from(
 
 /// Reads a component file that has to lie inside the plugin, noting why it was skipped otherwise.
 fn read_component(root: &Path, path: &Path, warnings: &mut Vec<String>) -> Option<String> {
-    read_inside(root, path).map_err(|e| warnings.push(format!("skipped {e}"))).ok()
+    read_inside(root, path)
+        .map_err(|e| warnings.push(format!("skipped {e}")))
+        .ok()
 }
 
-fn parse_skill_file(path: &Path, plugin_id: &str, plugin_root: &Path, warnings: &mut Vec<String>) -> Option<SkillDef> {
-    parse_skill_text(&read_component(plugin_root, path, warnings)?, path, plugin_id, plugin_root)
+fn parse_skill_file(
+    path: &Path,
+    plugin_id: &str,
+    plugin_root: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<SkillDef> {
+    parse_skill_text(
+        &read_component(plugin_root, path, warnings)?,
+        path,
+        plugin_id,
+        plugin_root,
+    )
 }
 
-pub(super) fn parse_skill_text(raw: &str, path: &Path, plugin_id: &str, plugin_root: &Path) -> Option<SkillDef> {
+pub(super) fn parse_skill_text(
+    raw: &str,
+    path: &Path,
+    plugin_id: &str,
+    plugin_root: &Path,
+) -> Option<SkillDef> {
     let (fm, body) = parse_frontmatter(raw);
     let dir = path.parent()?.to_path_buf();
     let fallback_name = dir
@@ -140,9 +157,13 @@ pub(super) fn load_commands_from(
                 sub_files.sort();
                 for f in sub_files {
                     if seen.insert(f.clone()) {
-                        if let Some(c) =
-                            parse_command_file(&f, Some(&sub_name), plugin_id, plugin_root, warnings)
-                        {
+                        if let Some(c) = parse_command_file(
+                            &f,
+                            Some(&sub_name),
+                            plugin_id,
+                            plugin_root,
+                            warnings,
+                        ) {
                             out.push(c);
                         }
                     }
@@ -166,7 +187,13 @@ fn parse_command_file(
     plugin_root: &Path,
     warnings: &mut Vec<String>,
 ) -> Option<CommandDef> {
-    parse_command_text(&read_component(plugin_root, path, warnings)?, path, subfolder, plugin_id, plugin_root)
+    parse_command_text(
+        &read_component(plugin_root, path, warnings)?,
+        path,
+        subfolder,
+        plugin_id,
+        plugin_root,
+    )
 }
 
 pub(super) fn parse_command_text(
@@ -237,7 +264,9 @@ pub(super) fn load_agents_from(
     if path.is_file() {
         if path.extension().is_some_and(|e| e == "md") && seen.insert(path.to_path_buf()) {
             let text = read_component(plugin_root, path, warnings);
-            if let Some(mut a) = text.and_then(|t| parse_agent_text(&t, path, &source, Some(plugin_id))) {
+            if let Some(mut a) =
+                text.and_then(|t| parse_agent_text(&t, path, &source, Some(plugin_id)))
+            {
                 a.system_prompt = expand_plugin_vars(&a.system_prompt, plugin_root);
                 out.push(a);
             }
@@ -266,7 +295,9 @@ pub(super) fn load_agents_from(
     for f in files {
         if seen.insert(f.clone()) {
             let text = read_component(plugin_root, &f, warnings);
-            if let Some(mut a) = text.and_then(|t| parse_agent_text(&t, &f, &source, Some(plugin_id))) {
+            if let Some(mut a) =
+                text.and_then(|t| parse_agent_text(&t, &f, &source, Some(plugin_id)))
+            {
                 a.system_prompt = expand_plugin_vars(&a.system_prompt, plugin_root);
                 out.push(a);
             }
@@ -461,10 +492,7 @@ pub(super) fn load_schemas_from(
             }
         };
         if !canon.starts_with(canon_root) {
-            warnings.push(format!(
-                "schema path escapes plugin root: {}",
-                f.display()
-            ));
+            warnings.push(format!("schema path escapes plugin root: {}", f.display()));
             continue;
         }
         if !seen_paths.insert(canon.clone()) {
@@ -500,7 +528,10 @@ pub(super) fn load_schemas_from(
             }
         };
         if slug == crate::orchestrator_schema::DEFAULT_SCHEMA_SLUG {
-            warnings.push(format!("schema {} skipped: the built-in schema's name is reserved", f.display()));
+            warnings.push(format!(
+                "schema {} skipped: the built-in schema's name is reserved",
+                f.display()
+            ));
             continue;
         }
         if seen_slugs.insert(slug.clone()) {
@@ -541,10 +572,7 @@ mod tests {
                 "workers": [{"id": "w1", "inherit_parent": true}]
             }"#,
         );
-        write_file(
-            &root.join("schemas/broken.json"),
-            r#"{ not valid json"#,
-        );
+        write_file(&root.join("schemas/broken.json"), r#"{ not valid json"#);
         write_file(
             &root.join("schemas/bad..slug.json"),
             r#"{"name": "Bad", "workers": [{"id": "w1", "inherit_parent": true}]}"#,

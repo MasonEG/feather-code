@@ -157,7 +157,13 @@ impl Session {
             "gemini" => Arc::new(backends::gemini::Gemini::start(&opts, post)?),
             _ => Arc::new(backends::acp::Acp::start(&opts, post)?),
         };
-        crate::plugin_bridge::fire_session_start(&registry, &self.backend, &self.cwd, trusted, self.tool_names.lapse_note(&notes));
+        crate::plugin_bridge::fire_session_start(
+            &registry,
+            &self.backend,
+            &self.cwd,
+            trusted,
+            self.tool_names.lapse_note(&notes),
+        );
         self.plugin_registry = Some(registry);
         self.trusted_project = trusted;
         self.turns_sent = 0;

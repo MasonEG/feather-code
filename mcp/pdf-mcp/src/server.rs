@@ -16,7 +16,13 @@ static TOOLS_LIST: &str = include_str!("../assets/tools_list.json");
 pub const RESOURCE_URI: &str = "ui://pdf-viewer/mcp-app.html";
 const MIME: &str = "text/html;profile=mcp-app";
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+    "2024-10-07",
+];
 
 const COMMAND_TTL: Duration = Duration::from_millis(60_000);
 const SWEEP_INTERVAL: Duration = Duration::from_millis(30_000);
@@ -173,7 +179,11 @@ fn client_request(method: &str, params: Option<Value>) -> Result<Value, String> 
             let r = g.outgoing.remove(&id).flatten().unwrap_or(Value::Null);
             drop(g);
             if let Some(e) = r.get("error") {
-                return Err(e.get("message").and_then(|m| m.as_str()).unwrap_or("error").to_string());
+                return Err(e
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("error")
+                    .to_string());
             }
             return Ok(r.get("result").cloned().unwrap_or(Value::Null));
         }
@@ -225,7 +235,8 @@ pub fn handle_line(line: &str) {
             if let Some(Value::Number(n)) = &id {
                 if let Some(n) = n.as_u64() {
                     let mut g = st();
-                    if let std::collections::hash_map::Entry::Occupied(mut e) = g.outgoing.entry(n) {
+                    if let std::collections::hash_map::Entry::Occupied(mut e) = g.outgoing.entry(n)
+                    {
                         e.insert(Some(msg.clone()));
                         drop(g);
                         CV.notify_all();
@@ -254,10 +265,12 @@ fn handle_notification(method: &str, params: Option<&Value>) {
 
 fn spawn<F: FnOnce() + Send + 'static>(f: F) {
     ACTIVE.fetch_add(1, Ordering::SeqCst);
-    let r = std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || {
-        f();
-        ACTIVE.fetch_sub(1, Ordering::SeqCst);
-    });
+    let r = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            f();
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        });
     if r.is_err() {
         ACTIVE.fetch_sub(1, Ordering::SeqCst);
     }
@@ -266,7 +279,11 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 fn params_issue(path: &[&str], expected: &str, v: Option<&Value>) -> validate::Issue {
     validate::Issue {
         path: path.iter().map(|s| s.to_string()).collect(),
-        message: format!("Invalid input: expected {}, received {}", expected, validate::parsed_type(v)),
+        message: format!(
+            "Invalid input: expected {}, received {}",
+            expected,
+            validate::parsed_type(v)
+        ),
         code: "invalid_type",
         expected: Some(expected.into()),
     }
@@ -302,7 +319,11 @@ fn handle_request(method: String, id: Value, params: Option<Value>) {
                     }
                     let v = ci.and_then(|c| c.get("version"));
                     if !matches!(v, Some(Value::String(_))) {
-                        issues.push(params_issue(&["params", "clientInfo", "version"], "string", v));
+                        issues.push(params_issue(
+                            &["params", "clientInfo", "version"],
+                            "string",
+                            v,
+                        ));
                     }
                 }
             }
@@ -310,10 +331,16 @@ fn handle_request(method: String, id: Value, params: Option<Value>) {
                 return respond_err(&id, -32603, &validate::issues_json(&issues), None);
             }
             let p = params.unwrap_or(Value::Null);
-            let requested = p.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("");
+            let requested = p
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             st().client_caps = p.get("capabilities").cloned();
-            let version =
-                if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) { requested } else { LATEST_PROTOCOL_VERSION };
+            let version = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                LATEST_PROTOCOL_VERSION
+            };
             respond(
                 &id,
                 obj! {
@@ -332,18 +359,31 @@ fn handle_request(method: String, id: Value, params: Option<Value>) {
                 return;
             }
             let idj = json::to_string(&id);
-            send_raw(&[b"{\"result\":", TOOLS_LIST.as_bytes(), b",\"jsonrpc\":\"2.0\",\"id\":", idj.as_bytes(), b"}"]);
+            send_raw(&[
+                b"{\"result\":",
+                TOOLS_LIST.as_bytes(),
+                b",\"jsonrpc\":\"2.0\",\"id\":",
+                idj.as_bytes(),
+                b"}",
+            ]);
         }
         "resources/list" => respond(
             &id,
             obj! { "resources" => vec![obj! { "uri" => RESOURCE_URI, "name" => RESOURCE_URI, "mimeType" => MIME }] },
         ),
-        "resources/templates/list" => respond(&id, obj! { "resourceTemplates" => Vec::<Value>::new() }),
+        "resources/templates/list" => {
+            respond(&id, obj! { "resourceTemplates" => Vec::<Value>::new() })
+        }
         "resources/read" => {
             let p = params.as_ref();
             let uri = p.and_then(|p| p.get("uri"));
             if !is_record(p) {
-                return respond_err(&id, -32603, &validate::issues_json(&[params_issue(&["params"], "object", p)]), None);
+                return respond_err(
+                    &id,
+                    -32603,
+                    &validate::issues_json(&[params_issue(&["params"], "object", p)]),
+                    None,
+                );
             }
             let uri = match uri {
                 Some(Value::String(u)) => u.clone(),
@@ -351,7 +391,11 @@ fn handle_request(method: String, id: Value, params: Option<Value>) {
                     return respond_err(
                         &id,
                         -32603,
-                        &validate::issues_json(&[params_issue(&["params", "uri"], "string", other)]),
+                        &validate::issues_json(&[params_issue(
+                            &["params", "uri"],
+                            "string",
+                            other,
+                        )]),
                         None,
                     )
                 }
@@ -378,12 +422,19 @@ fn handle_request(method: String, id: Value, params: Option<Value>) {
                 return respond_err(
                     &id,
                     -32602,
-                    &format!("Invalid tools/call request: {}", validate::issues_json(&issues)),
+                    &format!(
+                        "Invalid tools/call request: {}",
+                        validate::issues_json(&issues)
+                    ),
                     None,
                 );
             }
             let p = p.unwrap_or(Value::Null);
-            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = p
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let args = p.get("arguments").cloned();
             if validate::tool_schema(&name).is_none() {
                 return respond_err(&id, -32602, &format!("Tool {} not found", name), None);
@@ -528,7 +579,10 @@ fn refresh_roots() {
         let resolved = path_resolve(&dir);
         if let Ok(md) = std::fs::metadata(&resolved) {
             if md.is_file() {
-                log(&format!("[pdf-server] Root is a file, not a directory (skipped): {}", resolved));
+                log(&format!(
+                    "[pdf-server] Root is a file, not a directory (skipped): {}",
+                    resolved
+                ));
                 if !g.allowed_files.contains(&resolved) {
                     g.allowed_files.push(resolved);
                 }
@@ -536,7 +590,10 @@ fn refresh_roots() {
                 if !g.allowed_dirs.contains(&resolved) {
                     g.allowed_dirs.push(resolved.clone());
                 }
-                log(&format!("[pdf-server] Root directory allowed: {}", resolved));
+                log(&format!(
+                    "[pdf-server] Root directory allowed: {}",
+                    resolved
+                ));
             }
         }
     }
@@ -555,7 +612,10 @@ fn touch_view(s: &mut State, uuid: &str) {
 
 pub fn enqueue_command(uuid: &str, cmd: Value) {
     let mut s = st();
-    s.command_queues.entry(uuid.to_string()).or_default().push(cmd);
+    s.command_queues
+        .entry(uuid.to_string())
+        .or_default()
+        .push(cmd);
     touch_view(&mut s, uuid);
     if let Some(w) = s.poll_waiters.remove(uuid) {
         s.woken.insert(w);
@@ -631,11 +691,18 @@ fn write_checked(resolved: &str, bytes: &[u8]) -> Result<(), String> {
 /// `validateUrl`; `Err(Err(msg))` = thrown (URIError).
 fn validate_url(url: &str) -> Result<Result<(), String>, String> {
     if is_file_url(url) || is_local_path(url) {
-        let file_path = if is_file_url(url) { file_url_to_path(url)? } else { decode_uri_component(url)? };
+        let file_path = if is_file_url(url) {
+            file_url_to_path(url)?
+        } else {
+            decode_uri_component(url)?
+        };
         let resolved = path_resolve(&file_path);
         let (target, dirs) = {
             let s = st();
-            (crate::paths::read_target(&s, &resolved), s.allowed_dirs.clone())
+            (
+                crate::paths::read_target(&s, &resolved),
+                s.allowed_dirs.clone(),
+            )
         };
         if let Some(real) = target {
             if !real.exists() {
@@ -659,7 +726,9 @@ fn validate_url(url: &str) -> Result<Result<(), String>, String> {
             if p.protocol == "https:" {
                 return Ok(Ok(()));
             }
-            if std::env::var("PDF_SERVER_ALLOW_LOOPBACK_HTTP").map(|v| !v.is_empty()).unwrap_or(false)
+            if std::env::var("PDF_SERVER_ALLOW_LOOPBACK_HTTP")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
                 && p.protocol == "http:"
                 && (p.hostname == "127.0.0.1" || p.hostname == "localhost" || p.hostname == "[::1]")
             {
@@ -773,7 +842,9 @@ fn list_pdfs() -> Value {
             let full = path_join(dir, &name);
             match ft {
                 Some(t) if t.is_dir() => walk(&full, depth + 1, local, truncated, add),
-                Some(t) if t.is_file() && name.to_ascii_lowercase().ends_with(".pdf") => add(&full, local),
+                Some(t) if t.is_file() && name.to_ascii_lowercase().ends_with(".pdf") => {
+                    add(&full, local)
+                }
                 _ => {}
             }
         }
@@ -791,7 +862,11 @@ fn list_pdfs() -> Value {
         parts.push(format!(
             "{}\n{}",
             header,
-            local.iter().map(|u| format!("- {}", u)).collect::<Vec<_>>().join("\n")
+            local
+                .iter()
+                .map(|u| format!("- {}", u))
+                .collect::<Vec<_>>()
+                .join("\n")
         ));
     }
     if !dirs.is_empty() {
@@ -815,7 +890,9 @@ fn read_pdf_bytes(a: &Value) -> ToolResult {
     let url = gs(a, "url").unwrap_or("");
     let offset = gf(a, "offset").unwrap_or(0.0);
     let byte_count = gf(a, "byteCount").unwrap_or(validate::MAX_CHUNK_BYTES);
-    if let Err(e) = validate_url(url)? { return Ok(tool_error(e)) }
+    if let Err(e) = validate_url(url)? {
+        return Ok(tool_error(e));
+    }
     let normalized = normalize_if_arxiv(url);
     match read_pdf_range(&normalized, offset, byte_count) {
         Ok((data, total)) => {
@@ -842,17 +919,25 @@ const DISPLAY_TEXT_TAIL: &str = "\n\n→ To annotate, sign, stamp, fill forms, n
 fn display_pdf(a: &Value) -> ToolResult {
     let url = gs(a, "url").unwrap_or(validate::DEFAULT_PDF).to_string();
     let page = a.get("page").cloned().unwrap_or(Value::from(1));
-    let elicit = a.get("elicit_form_inputs").and_then(|v| v.as_bool()).unwrap_or(false);
+    let elicit = a
+        .get("elicit_form_inputs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let normalized = normalize_if_arxiv(&url);
-    if let Err(e) = validate_url(&normalized)? { return Ok(tool_error(e)) }
+    if let Err(e) = validate_url(&normalized)? {
+        return Ok(tool_error(e));
+    }
     let (_, total_bytes) = read_pdf_range(&normalized, 0.0, 1.0)?;
     let uuid = uuid_v4();
     touch_view(&mut st(), &uuid);
     let mut writable = false;
     let mut debug_resolved: Option<String> = None;
     if is_file_url(&normalized) || is_local_path(&normalized) {
-        let local_path =
-            if is_file_url(&normalized) { file_url_to_path(&normalized)? } else { decode_uri_component(&normalized)? };
+        let local_path = if is_file_url(&normalized) {
+            file_url_to_path(&normalized)?
+        } else {
+            decode_uri_component(&normalized)?
+        };
         let resolved = path_resolve(&local_path);
         debug_resolved = Some(resolved.clone());
         let w = {
@@ -867,21 +952,35 @@ fn display_pdf(a: &Value) -> ToolResult {
             crate::watch::start_file_watch(&uuid, &real.to_string_lossy());
         }
     }
-    let probe = crate::forms::probe(Box::new(RangeSource { url: normalized.clone(), total: total_bytes.max(0.0) as u64 }));
+    let probe = crate::forms::probe(Box::new(RangeSource {
+        url: normalized.clone(),
+        total: total_bytes.max(0.0) as u64,
+    }));
     let schema_keys: Vec<String> = probe
         .schema
         .as_ref()
         .and_then(|s| s.get("properties"))
         .and_then(|p| p.as_object())
-        .map(|m| json::js_key_order(m).into_iter().map(|(k, _)| k.clone()).collect())
+        .map(|m| {
+            json::js_key_order(m)
+                .into_iter()
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
         .unwrap_or_default();
     {
         let mut s = st();
         if probe.schema.is_some() {
-            s.view_field_names.insert(uuid.clone(), dedupe(schema_keys.clone()));
+            s.view_field_names
+                .insert(uuid.clone(), dedupe(schema_keys.clone()));
         }
         if !probe.fields.is_empty() && !s.view_field_names.contains_key(&uuid) {
-            let names: Vec<String> = probe.fields.iter().map(|f| f.name.clone()).filter(|n| !n.is_empty()).collect();
+            let names: Vec<String> = probe
+                .fields
+                .iter()
+                .map(|f| f.name.clone())
+                .filter(|n| !n.is_empty())
+                .collect();
             s.view_field_names.insert(uuid.clone(), dedupe(names));
         }
     }
@@ -890,16 +989,26 @@ fn display_pdf(a: &Value) -> ToolResult {
     if elicit {
         if let Some(schema) = &probe.schema {
             let form_cap = truthy(
-                st().client_caps.as_ref().and_then(|c| c.get("elicitation")).and_then(|e| e.get("form")),
+                st().client_caps
+                    .as_ref()
+                    .and_then(|c| c.get("elicitation"))
+                    .and_then(|e| e.get("form")),
             );
             if form_cap {
-                let fname = normalized.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&normalized).to_string();
+                let fname = normalized
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&normalized)
+                    .to_string();
                 let params = obj! {
                     "message" => format!("Please fill in the PDF form fields for \"{}\":", fname),
                     "requestedSchema" => schema.clone(),
                     "mode" => "form",
                 };
-                match client_request("elicitation/create", Some(params)).and_then(|r| check_elicit_result(r, schema)) {
+                match client_request("elicitation/create", Some(params))
+                    .and_then(|r| check_elicit_result(r, schema))
+                {
                     Ok(r) => {
                         let action = gs(&r, "action").unwrap_or("").to_string();
                         if action == "accept" {
@@ -914,7 +1023,10 @@ fn display_pdf(a: &Value) -> ToolResult {
                                     .into_iter()
                                     .map(|(k, v)| obj! { "name" => k.as_str(), "value" => v.clone() })
                                     .collect();
-                                enqueue_command(&uuid, obj! { "type" => "fill_form", "fields" => fields });
+                                enqueue_command(
+                                    &uuid,
+                                    obj! { "type" => "fill_form", "fields" => fields },
+                                );
                                 form_field_values = Some(vals);
                             }
                         }
@@ -925,33 +1037,51 @@ fn display_pdf(a: &Value) -> ToolResult {
             }
         }
     }
-    let mut content = vec![text(format!("PDF opened. viewUUID: {}{}{}", uuid, DISPLAY_TEXT_TAIL, normalized))];
+    let mut content = vec![text(format!(
+        "PDF opened. viewUUID: {}{}{}",
+        uuid, DISPLAY_TEXT_TAIL, normalized
+    ))];
     match &form_field_values {
         Some(v) if !v.is_empty() => {
             let summary: Vec<String> = json::js_key_order(v)
                 .into_iter()
                 .map(|(k, v)| {
                     let s = match v {
-                        Value::Bool(b) => if *b { "checked".to_string() } else { "unchecked".to_string() },
+                        Value::Bool(b) => {
+                            if *b {
+                                "checked".to_string()
+                            } else {
+                                "unchecked".to_string()
+                            }
+                        }
                         other => js_display(other),
                     };
                     format!("  {}: {}", k, s)
                 })
                 .collect();
-            content.push(text(format!("\nUser-provided form field values:\n{}", summary.join("\n"))));
+            content.push(text(format!(
+                "\nUser-provided form field values:\n{}",
+                summary.join("\n")
+            )));
         }
         _ => {
             if elicit {
                 if let Some(act) = &elicit_action {
                     if act != "accept" {
-                        content.push(text(format!("\nForm elicitation was {}d by the user.", act)));
+                        content.push(text(format!(
+                            "\nForm elicitation was {}d by the user.",
+                            act
+                        )));
                     }
                 }
             }
         }
     }
     if !probe.fields.is_empty() {
-        let mut lines = vec![format!("\nForm fields ({}) — use fill_form with {{name, value}}:", probe.fields.len())];
+        let mut lines = vec![format!(
+            "\nForm fields ({}) — use fill_form with {{name, value}}:",
+            probe.fields.len()
+        )];
         let mut pages: Vec<usize> = Vec::new();
         for f in &probe.fields {
             if !pages.contains(&f.page) {
@@ -962,10 +1092,27 @@ fn display_pdf(a: &Value) -> ToolResult {
         for pg in pages {
             lines.push(format!("  Page {}:", pg));
             for f in probe.fields.iter().filter(|f| f.page == pg) {
-                let label = f.label.as_ref().map(|l| format!(" \"{}\"", l)).unwrap_or_default();
-                let name = if f.name.is_empty() { "(unnamed)" } else { &f.name };
-                let exp = f.export_value.as_ref().filter(|e| !e.is_empty()).map(|e| format!("={}", e)).unwrap_or_default();
-                let opts = f.options.as_ref().map(|o| format!(" options:[{}]", o.join(", "))).unwrap_or_default();
+                let label = f
+                    .label
+                    .as_ref()
+                    .map(|l| format!(" \"{}\"", l))
+                    .unwrap_or_default();
+                let name = if f.name.is_empty() {
+                    "(unnamed)"
+                } else {
+                    &f.name
+                };
+                let exp = f
+                    .export_value
+                    .as_ref()
+                    .filter(|e| !e.is_empty())
+                    .map(|e| format!("={}", e))
+                    .unwrap_or_default();
+                let opts = f
+                    .options
+                    .as_ref()
+                    .map(|o| format!(" options:[{}]", o.join(", ")))
+                    .unwrap_or_default();
                 lines.push(format!(
                     "    {}{}{} [{}] at ({},{}) {}×{}{}",
                     name,
@@ -985,7 +1132,10 @@ fn display_pdf(a: &Value) -> ToolResult {
         let names = st().view_field_names.get(&uuid).cloned();
         if let Some(n) = names {
             if !n.is_empty() {
-                content.push(text(format!("\nForm fields available for fill_form: {}", n.join(", "))));
+                content.push(text(format!(
+                    "\nForm fields available for fill_form: {}",
+                    n.join(", ")
+                )));
             }
         }
     }
@@ -998,7 +1148,10 @@ fn display_pdf(a: &Value) -> ToolResult {
         sc.insert("formFieldValues".into(), Value::Object(v.clone()));
     }
     if !probe.fields.is_empty() {
-        sc.insert("formFields".into(), Value::Array(probe.fields.iter().map(|f| f.to_json()).collect()));
+        sc.insert(
+            "formFields".into(),
+            Value::Array(probe.fields.iter().map(|f| f.to_json()).collect()),
+        );
     }
     let mut meta = Map::new();
     meta.insert("viewUUID".into(), Value::String(uuid.clone()));
@@ -1012,7 +1165,10 @@ fn display_pdf(a: &Value) -> ToolResult {
         }
         d.insert("writable".into(), Value::Bool(writable));
         if let Some(r) = &debug_resolved {
-            d.insert("isWritablePath".into(), Value::Bool(is_writable_path(&s, r)));
+            d.insert(
+                "isWritablePath".into(),
+                Value::Bool(is_writable_path(&s, r)),
+            );
         }
         let arr = |v: &Vec<String>| Value::Array(v.iter().cloned().map(Value::String).collect());
         d.insert("cliLocalFiles".into(), arr(&s.cli_files));
@@ -1045,11 +1201,17 @@ fn check_elicit_result(r: Value, schema: &Value) -> Result<Value, String> {
     }
     if action == "accept" {
         if let Some(c) = r.get("content") {
-            let c = c.as_object().ok_or("Invalid result for elicitation/create")?;
+            let c = c
+                .as_object()
+                .ok_or("Invalid result for elicitation/create")?;
             let props = schema.get("properties").and_then(|p| p.as_object());
             for (k, v) in c {
-                let ok_type = v.is_string() || v.is_number() || v.is_boolean()
-                    || v.as_array().map(|a| a.iter().all(|x| x.is_string())).unwrap_or(false);
+                let ok_type = v.is_string()
+                    || v.is_number()
+                    || v.is_boolean()
+                    || v.as_array()
+                        .map(|a| a.iter().all(|x| x.is_string()))
+                        .unwrap_or(false);
                 if !ok_type {
                     return Err("Invalid result for elicitation/create".into());
                 }
@@ -1090,12 +1252,11 @@ fn cmd_err(t: impl Into<String>) -> Result<CmdOut, String> {
 }
 
 fn detect_image_dimensions(b: &[u8]) -> Option<(f64, f64)> {
-    if b.len() >= 4 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71
-        && b.len() >= 24 {
-            let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
-            let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
-            return Some((w as f64, h as f64));
-        }
+    if b.len() >= 4 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 && b.len() >= 24 {
+        let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+        let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+        return Some((w as f64, h as f64));
+    }
     if b.len() >= 2 && b[0] == 255 && b[1] == 216 {
         let mut off: usize = 2;
         while b.len() >= 8 && off < b.len() - 8 {
@@ -1119,10 +1280,16 @@ fn resolve_image_annotation(ann: &mut Map<String, Value>) -> Result<(), String> 
     let has_data = truthy(ann.get("imageData"));
     if !has_data && truthy(ann.get("imageUrl")) {
         let url = js_display(ann.get("imageUrl").unwrap_or(&Value::Null));
-        if let Err(e) = validate_url(&url)? { return Err(format!("imageUrl rejected by validateUrl: {}", e)) }
+        if let Err(e) = validate_url(&url)? {
+            return Err(format!("imageUrl rejected by validateUrl: {}", e));
+        }
         // Anything that is not a local path is fetched: never treat a URL as a file name.
         let bytes = if is_file_url(&url) || is_local_path(&url) {
-            let fp = if is_file_url(&url) { file_url_to_path(&url)? } else { decode_uri_component(&url)? };
+            let fp = if is_file_url(&url) {
+                file_url_to_path(&url)?
+            } else {
+                decode_uri_component(&url)?
+            };
             crate::fetch::read_local_image(&path_resolve(&fp))?
         } else {
             let r = crate::fetch::http_get(&url, None)?;
@@ -1135,8 +1302,15 @@ fn resolve_image_annotation(ann: &mut Map<String, Value>) -> Result<(), String> 
     }
     if truthy(ann.get("imageData")) && !truthy(ann.get("mimeType")) {
         let bytes = b64_decode(gs(&Value::Object(ann.clone()), "imageData").unwrap_or(""));
-        let png = bytes.len() >= 4 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71;
-        ann.insert("mimeType".into(), Value::String(if png { "image/png" } else { "image/jpeg" }.into()));
+        let png = bytes.len() >= 4
+            && bytes[0] == 137
+            && bytes[1] == 80
+            && bytes[2] == 78
+            && bytes[3] == 71;
+        ann.insert(
+            "mimeType".into(),
+            Value::String(if png { "image/png" } else { "image/jpeg" }.into()),
+        );
     }
     let nullish = |m: &Map<String, Value>, k: &str| matches!(m.get(k), None | Some(Value::Null));
     if truthy(ann.get("imageData")) && (nullish(ann, "width") || nullish(ann, "height")) {
@@ -1219,11 +1393,19 @@ fn wait_pending(kind: Pending, request_id: &str, req_key: &str) -> Result<Value,
                 _ => None,
             },
             Pending::Save => match g.pending_saves.get(request_id) {
-                Some(Some(_)) => g.pending_saves.remove(request_id).flatten().map(|r| r.map(Value::String)),
+                Some(Some(_)) => g
+                    .pending_saves
+                    .remove(request_id)
+                    .flatten()
+                    .map(|r| r.map(Value::String)),
                 _ => None,
             },
             Pending::State => match g.pending_states.get(request_id) {
-                Some(Some(_)) => g.pending_states.remove(request_id).flatten().map(|r| r.map(Value::String)),
+                Some(Some(_)) => g
+                    .pending_states
+                    .remove(request_id)
+                    .flatten()
+                    .map(|r| r.map(Value::String)),
                 _ => None,
             },
         };
@@ -1274,14 +1456,21 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
                 None => return cmd_err(format!("{} requires `query`", action)),
             };
             enqueue_command(uuid, obj! { "type" => action, "query" => q.as_str() });
-            description = if action == "search" { format!("search for \"{}\"", q) } else { format!("find \"{}\" (silent)", q) };
+            description = if action == "search" {
+                format!("search for \"{}\"", q)
+            } else {
+                format!("find \"{}\" (silent)", q)
+            };
         }
         "search_navigate" => {
             let mi = match cmd.get("matchIndex").filter(|v| !v.is_null()) {
                 Some(m) => m.clone(),
                 None => return cmd_err("search_navigate requires `matchIndex`"),
             };
-            enqueue_command(uuid, obj! { "type" => "search_navigate", "matchIndex" => mi.clone() });
+            enqueue_command(
+                uuid,
+                obj! { "type" => "search_navigate", "matchIndex" => mi.clone() },
+            );
             description = format!("go to match #{}", js_display(&mi));
         }
         "zoom" => {
@@ -1290,7 +1479,10 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
                 None => return cmd_err("zoom requires `scale`"),
             };
             enqueue_command(uuid, obj! { "type" => "zoom", "scale" => scale.clone() });
-            description = format!("zoom to {}%", js_num(js_round(scale.as_f64().unwrap_or(0.0) * 100.0)));
+            description = format!(
+                "zoom to {}%",
+                js_num(js_round(scale.as_f64().unwrap_or(0.0) * 100.0))
+            );
         }
         "add_annotations" | "update_annotations" => {
             let update = action == "update_annotations";
@@ -1324,7 +1516,11 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
             }
             let n = parsed.len();
             enqueue_command(uuid, obj! { "type" => action, "annotations" => parsed });
-            description = format!("{} {} annotation(s)", if update { "update" } else { "add" }, n);
+            description = format!(
+                "{} {} annotation(s)",
+                if update { "update" } else { "add" },
+                n
+            );
         }
         "remove_annotations" => {
             let ids = match cmd.get("ids").and_then(|a| a.as_array()) {
@@ -1373,14 +1569,21 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
                     _ => valid.push(f),
                 }
             }
-            let valid_names: Vec<String> = valid.iter().map(|f| gs(f, "name").unwrap_or("").to_string()).collect();
+            let valid_names: Vec<String> = valid
+                .iter()
+                .map(|f| gs(f, "name").unwrap_or("").to_string())
+                .collect();
             let nvalid = valid.len();
             if nvalid > 0 {
                 enqueue_command(uuid, obj! { "type" => "fill_form", "fields" => valid });
             }
             let mut parts = Vec::new();
             if nvalid > 0 {
-                parts.push(format!("Filled {} field(s): {}", nvalid, valid_names.join(", ")));
+                parts.push(format!(
+                    "Filled {} field(s): {}",
+                    nvalid,
+                    valid_names.join(", ")
+                ));
             }
             if !unknown.is_empty() {
                 parts.push(format!("Unknown field(s) skipped: {}", unknown.join(", ")));
@@ -1399,7 +1602,9 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
             let intervals = match cmd.get("intervals") {
                 Some(i) if !i.is_null() => i.clone(),
                 _ => match &page {
-                    Some(p) if truthy(Some(p)) => Value::Array(vec![obj! { "start" => p.clone(), "end" => p.clone() }]),
+                    Some(p) if truthy(Some(p)) => {
+                        Value::Array(vec![obj! { "start" => p.clone(), "end" => p.clone() }])
+                    }
                     _ => Value::Array(vec![obj! {}]),
                 },
             };
@@ -1458,7 +1663,11 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
                 Err(e) => return cmd_err(format!("Error: {}", e)),
             };
             let entry = data.as_array().and_then(|a| a.first()).cloned();
-            if let Some(img) = entry.as_ref().and_then(|e| e.get("image")).filter(|i| truthy(Some(i))) {
+            if let Some(img) = entry
+                .as_ref()
+                .and_then(|e| e.get("image"))
+                .filter(|i| truthy(Some(i)))
+            {
                 return Ok(CmdOut::Ok(vec![obj! {
                     "type" => "image",
                     "data" => img.clone(),
@@ -1468,8 +1677,13 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
             return cmd_err("No screenshot returned");
         }
         "save_as" => {
-            let save_path = gs(cmd, "path").filter(|p| !p.is_empty()).map(|s| s.to_string());
-            let overwrite = cmd.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+            let save_path = gs(cmd, "path")
+                .filter(|p| !p.is_empty())
+                .map(|s| s.to_string());
+            let overwrite = cmd
+                .get("overwrite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let resolved: String;
             if let Some(sp) = save_path {
                 let file_path = if is_file_url(&sp) {
@@ -1481,7 +1695,11 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
                 };
                 let fp = match file_path {
                     Some(f) => f,
-                    None => return cmd_err("save_as: path must be an absolute local path or file:// URL"),
+                    None => {
+                        return cmd_err(
+                            "save_as: path must be an absolute local path or file:// URL",
+                        )
+                    }
                 };
                 let r = path_resolve(&fp);
                 if !is_writable_path(&st(), &r) {
@@ -1521,7 +1739,10 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
                 resolved = source;
             }
             let request_id = uuid_v4();
-            enqueue_command(uuid, obj! { "type" => "save_as", "requestId" => request_id.as_str() });
+            enqueue_command(
+                uuid,
+                obj! { "type" => "save_as", "requestId" => request_id.as_str() },
+            );
             let data = match ensure_viewer_is_polling(uuid, req_key)
                 .and_then(|_| wait_pending(Pending::Save, &request_id, req_key))
             {
@@ -1540,14 +1761,19 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
         }
         "get_viewer_state" => {
             let request_id = uuid_v4();
-            enqueue_command(uuid, obj! { "type" => "get_viewer_state", "requestId" => request_id.as_str() });
+            enqueue_command(
+                uuid,
+                obj! { "type" => "get_viewer_state", "requestId" => request_id.as_str() },
+            );
             let data = match ensure_viewer_is_polling(uuid, req_key)
                 .and_then(|_| wait_pending(Pending::State, &request_id, req_key))
             {
                 Ok(d) => d,
                 Err(e) => return cmd_err(format!("Error: {}", e)),
             };
-            return Ok(CmdOut::Ok(vec![text(data.as_str().unwrap_or("").to_string())]));
+            return Ok(CmdOut::Ok(vec![text(
+                data.as_str().unwrap_or("").to_string(),
+            )]));
         }
         other => return cmd_err(format!("Unknown action: {}", other)),
     }
@@ -1557,7 +1783,9 @@ fn process_command(uuid: &str, cmd: &Value, req_key: &str) -> Result<CmdOut, Str
 fn strip_error_prefix(s: &str) -> String {
     let b = s.as_bytes();
     if b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"error:") {
-        s[6..].trim_start_matches(|c: char| c.is_whitespace()).to_string()
+        s[6..]
+            .trim_start_matches(|c: char| c.is_whitespace())
+            .to_string()
     } else {
         s.to_string()
     }
@@ -1571,7 +1799,17 @@ fn interact(a: &Value, req_key: &str) -> ToolResult {
         let mut m = Map::new();
         m.insert("action".into(), action.clone());
         for k in [
-            "page", "query", "matchIndex", "scale", "annotations", "ids", "color", "content", "fields", "intervals", "path",
+            "page",
+            "query",
+            "matchIndex",
+            "scale",
+            "annotations",
+            "ids",
+            "color",
+            "content",
+            "fields",
+            "intervals",
+            "path",
             "overwrite",
         ] {
             if let Some(v) = a.get(k) {
@@ -1594,8 +1832,14 @@ fn interact(a: &Value, req_key: &str) -> ToolResult {
     for (i, cmd) in list.iter().enumerate() {
         match process_command(&uuid, cmd, req_key)? {
             CmdOut::Err(content) => {
-                let t: Vec<String> =
-                    content.iter().filter_map(|c| c.get("text").and_then(|t| t.as_str()).map(|s| s.to_string())).collect();
+                let t: Vec<String> = content
+                    .iter()
+                    .filter_map(|c| {
+                        c.get("text")
+                            .and_then(|t| t.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect();
                 let stripped = strip_error_prefix(&t.join(" — "));
                 let action = gs(cmd, "action").unwrap_or("");
                 all.push(text(if n > 1 {
@@ -1621,7 +1865,11 @@ fn interact(a: &Value, req_key: &str) -> ToolResult {
                 } else {
                     let t: Vec<String> = content
                         .iter()
-                        .filter_map(|c| c.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                        .filter_map(|c| {
+                            c.get("text")
+                                .and_then(|t| t.as_str())
+                                .map(|s| s.to_string())
+                        })
                         .collect();
                     all.push(text(t.join("\n")));
                 }
@@ -1731,7 +1979,9 @@ fn poll_pdf_commands(a: &Value) -> Value {
 fn save_pdf(a: &Value) -> ToolResult {
     let url = gs(a, "url").unwrap_or("").to_string();
     let data = gs(a, "data").unwrap_or("");
-    if let Err(e) = validate_url(&url)? { return Ok(tool_error(e)) }
+    if let Err(e) = validate_url(&url)? {
+        return Ok(tool_error(e));
+    }
     let file_path = if is_file_url(&url) {
         Some(file_url_to_path(&url)?)
     } else if is_local_path(&url) {
@@ -1753,7 +2003,12 @@ fn save_pdf(a: &Value) -> ToolResult {
     }
     let md = match std::fs::metadata(&resolved) {
         Ok(m) => m,
-        Err(e) => return Ok(tool_error(format!("Failed to save: {}", node_err(&e, "stat", Some(&resolved))))),
+        Err(e) => {
+            return Ok(tool_error(format!(
+                "Failed to save: {}",
+                node_err(&e, "stat", Some(&resolved))
+            )))
+        }
     };
     Ok(obj! {
         "content" => vec![text(format!("Saved to {}", file_path))],

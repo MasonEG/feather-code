@@ -56,7 +56,8 @@ mod tests {
     #[test]
     fn a_request_is_gone_from_its_cancellation_until_that_is_handled() {
         let w = Withdrawn(Mutex::new(vec![]));
-        let ask = |id: &str, g: u64| json!({"kind": "permission", "request_id": id, "generation": g});
+        let ask =
+            |id: &str, g: u64| json!({"kind": "permission", "request_id": id, "generation": g});
         let cancel = json!({"kind": "permission_cancelled", "request_id": "r1", "generation": 2});
         w.sent(1, &ask("r1", 2));
         assert!(!w.contains(1, &ask("r1", 2)));
@@ -74,10 +75,19 @@ mod tests {
     fn an_exit_withdraws_every_request_of_that_run() {
         let w = Withdrawn(Mutex::new(vec![]));
         let ask = json!({"kind": "permission", "request_id": "r1", "generation": 2});
-        w.sent(1, &json!({"kind": "state", "state": "idle", "generation": 2}));
-        w.sent(1, &json!({"kind": "state", "state": "exited", "generation": 1}));
+        w.sent(
+            1,
+            &json!({"kind": "state", "state": "idle", "generation": 2}),
+        );
+        w.sent(
+            1,
+            &json!({"kind": "state", "state": "exited", "generation": 1}),
+        );
         assert!(!w.contains(1, &ask));
-        w.sent(1, &json!({"kind": "state", "state": "exited", "generation": 2}));
+        w.sent(
+            1,
+            &json!({"kind": "state", "state": "exited", "generation": 2}),
+        );
         assert!(w.contains(1, &ask));
     }
 }

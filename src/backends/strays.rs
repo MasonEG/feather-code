@@ -18,7 +18,11 @@ const LAUNCHED: &str = "GIO_LAUNCHED_DESKTOP_FILE_PID";
 pub fn new_mark() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
-    format!("{}-{now}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "{}-{now}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub struct Stray {
@@ -57,12 +61,19 @@ fn stat(pid: u32) -> Option<Proc> {
         return None;
     }
     let (ppid, pgid) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
-    Some(Proc { pid, ppid, pgid, start: f.nth(16)?.parse().ok()? })
+    Some(Proc {
+        pid,
+        ppid,
+        pgid,
+        start: f.nth(16)?.parse().ok()?,
+    })
 }
 
 fn env_of(pid: u32, var: &str) -> Option<Vec<u8>> {
     let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let found = env.split(|b| *b == 0).find_map(|e| e.strip_prefix(var.as_bytes())?.strip_prefix(b"="))?;
+    let found = env
+        .split(|b| *b == 0)
+        .find_map(|e| e.strip_prefix(var.as_bytes())?.strip_prefix(b"="))?;
     Some(found.to_vec())
 }
 
@@ -78,7 +89,10 @@ fn on_desktop(pid: u32, our_cgroup: &Option<Vec<u8>>) -> bool {
 /// Everything running that the agent `leader` started. `leader` must not be reaped yet, so that its pid is its own.
 pub fn find(leader: u32, mark: &str) -> Found {
     let me = std::process::id();
-    let all: Vec<Proc> = std::fs::read_dir("/proc").into_iter().flatten().flatten()
+    let all: Vec<Proc> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse().ok())
         .filter(|pid| *pid != leader && *pid != me)
         .filter_map(stat)
@@ -104,7 +118,11 @@ pub fn find(leader: u32, mark: &str) -> Found {
                     skipped.insert(p.pid);
                     continue;
                 }
-                found.strays.push(Stray { pid: p.pid, start: p.start, pgid: p.pgid });
+                found.strays.push(Stray {
+                    pid: p.pid,
+                    start: p.start,
+                    pgid: p.pgid,
+                });
             } else {
                 continue;
             }
@@ -133,7 +151,13 @@ impl Stray {
             }
             let fd = OwnedFd::from_raw_fd(fd as i32);
             if stat(self.pid).is_some_and(|p| p.start == self.start) {
-                syscall(PIDFD_SEND_SIGNAL, fd.as_raw_fd(), sig, std::ptr::null::<u8>(), 0u32);
+                syscall(
+                    PIDFD_SEND_SIGNAL,
+                    fd.as_raw_fd(),
+                    sig,
+                    std::ptr::null::<u8>(),
+                    0u32,
+                );
             }
         }
     }

@@ -104,10 +104,7 @@ pub fn append_local_record(dir: &Path, record: &Value) -> Result<(), String> {
     let target = if dir.extension().is_some_and(|e| e == "jsonl") {
         dir.to_path_buf()
     } else {
-        let backend = sanitize_segment(
-            record["backend"].as_str().unwrap_or("unknown"),
-            "unknown",
-        );
+        let backend = sanitize_segment(record["backend"].as_str().unwrap_or("unknown"), "unknown");
         let key = sanitize_segment(
             record["session_key"]
                 .as_str()
@@ -139,7 +136,11 @@ fn lines_lossy(mut r: impl BufRead) -> impl Iterator<Item = String> {
         buf.clear();
         match r.read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => None,
-            Ok(_) => Some(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string()),
+            Ok(_) => Some(
+                String::from_utf8_lossy(&buf)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_string(),
+            ),
         }
     })
 }
@@ -423,9 +424,7 @@ fn peek(path: &Path) -> (String, String, bool) {
             Some("summary") if summary.is_empty() => {
                 summary = v["summary"].as_str().unwrap_or("").to_string()
             }
-            Some("custom-title") => {
-                summary = v["customTitle"].as_str().unwrap_or("").to_string()
-            }
+            Some("custom-title") => summary = v["customTitle"].as_str().unwrap_or("").to_string(),
             Some("user") if title.is_empty() && v["isMeta"].as_bool() != Some(true) => {
                 if cwd.is_empty() {
                     cwd = v["cwd"].as_str().unwrap_or("").to_string();
@@ -535,7 +534,10 @@ fn extract_codex_text_parts(content: &Value, filter_injected: bool) -> String {
     let mut parts = Vec::new();
     for item in arr {
         let ty = item["type"].as_str().unwrap_or("");
-        if matches!(ty, "input_text" | "output_text" | "text" | "summary_text" | "") {
+        if matches!(
+            ty,
+            "input_text" | "output_text" | "text" | "summary_text" | ""
+        ) {
             if let Some(t) = item["text"].as_str() {
                 let trimmed = t.trim();
                 if !trimmed.is_empty() && (!filter_injected || !is_codex_injected_text(trimmed)) {
@@ -673,9 +675,14 @@ fn replay_codex(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
                             .map(String::from)
                             .unwrap_or_else(|| format!("codex-call-{line_idx}"));
                         let name = p["name"].as_str().unwrap_or("tool");
-                        let raw_args = p.get("arguments").or_else(|| p.get("input")).unwrap_or(&Value::Null);
+                        let raw_args = p
+                            .get("arguments")
+                            .or_else(|| p.get("input"))
+                            .unwrap_or(&Value::Null);
                         let input = match raw_args.as_str() {
-                            Some(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!(s)),
+                            Some(s) => {
+                                serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!(s))
+                            }
                             None => raw_args.clone(),
                         };
                         emit(json!({"kind": "tool", "id": id, "name": name, "input": input}));
@@ -687,7 +694,10 @@ fn replay_codex(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
                             .filter(|s| !s.is_empty())
                             .map(String::from)
                             .unwrap_or_else(|| format!("codex-call-{line_idx}"));
-                        let raw_out = p.get("output").or_else(|| p.get("content")).unwrap_or(&Value::Null);
+                        let raw_out = p
+                            .get("output")
+                            .or_else(|| p.get("content"))
+                            .unwrap_or(&Value::Null);
                         let content = flatten_text(raw_out);
                         let is_error = p["is_error"].as_bool().unwrap_or(false)
                             || p["status"].as_str() == Some("error");
@@ -732,7 +742,10 @@ fn load_gemini_projects_map(gemini_home: &Path) -> HashMap<String, String> {
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
         return map;
     };
-    let obj = v.get("projects").and_then(Value::as_object).or_else(|| v.as_object());
+    let obj = v
+        .get("projects")
+        .and_then(Value::as_object)
+        .or_else(|| v.as_object());
     let Some(obj) = obj else {
         return map;
     };
@@ -983,7 +996,10 @@ fn emit_gemini_message(m: &Value, idx: usize, emit: &dyn Fn(Value)) {
                         .cloned()
                         .unwrap_or(Value::Null);
                     emit(json!({"kind": "tool", "id": id, "name": name, "input": input}));
-                    if !tc["result"].is_null() || !tc["resultDisplay"].is_null() || !tc["status"].is_null() {
+                    if !tc["result"].is_null()
+                        || !tc["resultDisplay"].is_null()
+                        || !tc["status"].is_null()
+                    {
                         let is_error = tc["status"].as_str() == Some("error")
                             || tc["isError"] == true
                             || tc["result"]["error"].is_object();
@@ -1051,21 +1067,35 @@ fn replay_gemini(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
                     } else if matches!(role, "assistant" | "model") {
                         let t = gemini_message_text(&v["content"]);
                         if !t.is_empty() {
-                            emit(json!({"kind": "block", "key": format!("gemini:{idx}"), "block": "text", "text": t}));
+                            emit(
+                                json!({"kind": "block", "key": format!("gemini:{idx}"), "block": "text", "text": t}),
+                            );
                         }
                     }
                 }
                 Some("tool_use") => {
                     let id = v["tool_id"].as_str().unwrap_or("");
-                    let name = v["tool_name"].as_str().or(v["name"].as_str()).unwrap_or("tool");
-                    let input = v.get("parameters").or_else(|| v.get("input")).cloned().unwrap_or(Value::Null);
+                    let name = v["tool_name"]
+                        .as_str()
+                        .or(v["name"].as_str())
+                        .unwrap_or("tool");
+                    let input = v
+                        .get("parameters")
+                        .or_else(|| v.get("input"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     emit(json!({"kind": "tool", "id": id, "name": name, "input": input}));
                 }
                 Some("tool_result") => {
                     let id = v["tool_id"].as_str().unwrap_or("");
                     let is_error = v["status"].as_str() == Some("error") || v["is_error"] == true;
-                    let raw = v.get("output").or_else(|| v.get("content")).unwrap_or(&Value::Null);
-                    emit(json!({"kind": "tool_result", "id": id, "content": flatten_text(raw), "is_error": is_error}));
+                    let raw = v
+                        .get("output")
+                        .or_else(|| v.get("content"))
+                        .unwrap_or(&Value::Null);
+                    emit(
+                        json!({"kind": "tool_result", "id": id, "content": flatten_text(raw), "is_error": is_error}),
+                    );
                 }
                 _ => emit_gemini_message(&v, idx, emit),
             }
@@ -1274,7 +1304,9 @@ fn replay_acp(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
                                             .or_else(|| part.get("input"))
                                             .cloned()
                                             .unwrap_or(Value::Null);
-                                        emit(json!({"kind": "tool", "id": id, "name": name, "input": input}));
+                                        emit(
+                                            json!({"kind": "tool", "id": id, "name": name, "input": input}),
+                                        );
                                     }
                                     _ => {}
                                 }
@@ -1402,7 +1434,11 @@ fn replay_antigravity(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String>
     if p.extension().is_some_and(|e| e == "jsonl") {
         return replay_local(path, emit);
     }
-    let dir = if p.is_file() { p.parent().unwrap_or(p) } else { p };
+    let dir = if p.is_file() {
+        p.parent().unwrap_or(p)
+    } else {
+        p
+    };
     let task_path = dir.join("task.md");
     let mut lines = 0usize;
     emit(json!({
@@ -1539,7 +1575,15 @@ fn is_local_archive_file(path: &Path) -> bool {
         if v.get("kind").and_then(Value::as_str).is_some_and(|k| {
             matches!(
                 k,
-                "user" | "block" | "delta" | "tool" | "tool_result" | "plan" | "result" | "error" | "note"
+                "user"
+                    | "block"
+                    | "delta"
+                    | "tool"
+                    | "tool_result"
+                    | "plan"
+                    | "result"
+                    | "error"
+                    | "note"
             )
         }) {
             return true;
@@ -1590,7 +1634,11 @@ fn replay_claude(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
 }
 
 /// Backend-aware replay routing for Claude, Codex, Gemini, OpenClaw/ACP, Antigravity, and local archive files.
-pub fn replay_for_backend(backend: &str, path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
+pub fn replay_for_backend(
+    backend: &str,
+    path: &str,
+    emit: &dyn Fn(Value),
+) -> Result<usize, String> {
     if path.trim().is_empty() {
         return Err("No transcript path available".into());
     }
@@ -1610,14 +1658,23 @@ pub fn replay_for_backend(backend: &str, path: &str, emit: &dyn Fn(Value)) -> Re
 /// Replays the subagent transcripts of a session (`<session>/subagents/agent-*.jsonl`) as events whose `parent`
 /// is the Agent tool call that started each one, so the UI can fill that agent's lane. With `tool_use_id`, only
 /// the subagent that call started. Asked for lazily, when a lane is opened. Returns the number of lines read.
-pub fn replay_subagents(path: &str, tool_use_id: Option<&str>, emit: &dyn Fn(Value)) -> Result<usize, String> {
+pub fn replay_subagents(
+    path: &str,
+    tool_use_id: Option<&str>,
+    emit: &dyn Fn(Value),
+) -> Result<usize, String> {
     let dir = Path::new(path).with_extension("").join("subagents");
-    let Ok(rd) = fs::read_dir(&dir) else { return Ok(0) };
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Ok(0);
+    };
     let mut files: Vec<_> = rd
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("agent-")))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("agent-"))
+        })
         .collect();
     files.sort();
     let mut n = 0;
@@ -1626,14 +1683,20 @@ pub fn replay_subagents(path: &str, tool_use_id: Option<&str>, emit: &dyn Fn(Val
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
-        let Some(tu) = meta["toolUseId"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let Some(tu) = meta["toolUseId"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
         if tool_use_id.is_some_and(|want| want != tu) {
             continue;
         }
-        let Ok(file) = fs::File::open(&f) else { continue };
+        let Ok(file) = fs::File::open(&f) else {
+            continue;
+        };
         let mut m = Mapper::default();
         for line in lines_lossy(BufReader::new(file)) {
-            let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
             // Lines of the subagent itself have no parent; nested agents' lines already name theirs.
             if v.get("parent_tool_use_id").is_none_or(Value::is_null) {
                 v["parent_tool_use_id"] = json!(tu);
@@ -1646,7 +1709,11 @@ pub fn replay_subagents(path: &str, tool_use_id: Option<&str>, emit: &dyn Fn(Val
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..") && !id.contains('\0')
+    !id.is_empty()
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+        && !id.contains('\0')
 }
 
 /// Finds a session transcript by backend and native id, checking native roots first and then local archive.
@@ -1796,7 +1863,13 @@ pub fn summarize_for_fork(backend: &str, path: &str, max_chars: usize) -> String
     if body.is_empty() {
         let (role, text) = &list[0];
         let avail = max_chars.saturating_sub(header.chars().count() + role.len() + 3);
-        let clipped: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(avail).collect();
+        let clipped: String = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(avail)
+            .collect();
         if clipped.is_empty() {
             return String::new();
         }
@@ -1811,7 +1884,12 @@ pub fn session_copies(backend: &str, id: &str, primary: &Path) -> Vec<PathBuf> {
     session_copies_in(backend, id, primary, &HistoryDirs::real())
 }
 
-pub fn session_copies_in(backend: &str, id: &str, primary: &Path, dirs: &HistoryDirs) -> Vec<PathBuf> {
+pub fn session_copies_in(
+    backend: &str,
+    id: &str,
+    primary: &Path,
+    dirs: &HistoryDirs,
+) -> Vec<PathBuf> {
     let mut entries = Vec::new();
     if !id.is_empty() {
         match backend {
@@ -1824,7 +1902,12 @@ pub fn session_copies_in(backend: &str, id: &str, primary: &Path, dirs: &History
         collect_local_archive(dirs, &mut entries);
     }
     let mut out = vec![primary.to_path_buf()];
-    out.extend(entries.into_iter().filter(|e| e.backend == backend && e.native_id == id).map(|e| e.path));
+    out.extend(
+        entries
+            .into_iter()
+            .filter(|e| e.backend == backend && e.native_id == id)
+            .map(|e| e.path),
+    );
     out.retain(|p| is_allowed_session_path_in(p, dirs));
     out.sort();
     out.dedup();
@@ -1873,13 +1956,26 @@ mod tests {
     fn replay_goes_on_after_a_damaged_line() {
         let root = temp_dir("damaged");
         let path = root.join("s.jsonl");
-        let user = |t: &str| json!({"type": "user", "message": {"role": "user", "content": t}}).to_string();
-        let text = [user("one"), "@ not json".into(), "{\"type\":".into(), user("two"), user("caf@")].join("\n");
-        let bytes: Vec<u8> = text.bytes().map(|b| if b == b'@' { 0xe9 } else { b }).collect();
+        let user = |t: &str| {
+            json!({"type": "user", "message": {"role": "user", "content": t}}).to_string()
+        };
+        let text = [
+            user("one"),
+            "@ not json".into(),
+            "{\"type\":".into(),
+            user("two"),
+            user("caf@"),
+        ]
+        .join("\n");
+        let bytes: Vec<u8> = text
+            .bytes()
+            .map(|b| if b == b'@' { 0xe9 } else { b })
+            .collect();
         fs::write(&path, bytes).unwrap();
         let seen = std::cell::RefCell::new(Vec::new());
         let n = replay_for_backend("claude", &path.to_string_lossy(), &|ev| {
-            seen.borrow_mut().push(ev["text"].as_str().unwrap_or("").to_string());
+            seen.borrow_mut()
+                .push(ev["text"].as_str().unwrap_or("").to_string());
         });
         assert_eq!(n, Ok(3));
         assert_eq!(seen.into_inner(), ["one", "two", "caf\u{fffd}"]);
@@ -1916,7 +2012,10 @@ mod tests {
             fs::remove_file(p).unwrap();
         }
         let left = list_with_dirs(10, &dirs);
-        assert!(left.len() == 1 && left[0]["native_id"] == "id-2", "{left:?}");
+        assert!(
+            left.len() == 1 && left[0]["native_id"] == "id-2",
+            "{left:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2032,9 +2131,17 @@ mod tests {
         // 6. Antigravity brain fallback (for agy-2 without local archive, plus agy-1 which should be deduped by local archive)
         let brain = root.join("brain");
         fs::create_dir_all(brain.join("agy-1")).unwrap();
-        fs::write(brain.join("agy-1/task.md"), "# Brain fallback should not overwrite local\n").unwrap();
+        fs::write(
+            brain.join("agy-1/task.md"),
+            "# Brain fallback should not overwrite local\n",
+        )
+        .unwrap();
         fs::create_dir_all(brain.join("agy-2")).unwrap();
-        fs::write(brain.join("agy-2/task.md"), "# Brain task title\n- step 1\n").unwrap();
+        fs::write(
+            brain.join("agy-2/task.md"),
+            "# Brain task title\n- step 1\n",
+        )
+        .unwrap();
 
         let dirs = HistoryDirs {
             claude_projects: Some(root.join("claude_projects")),
@@ -2074,9 +2181,15 @@ mod tests {
         })
         .unwrap();
         let codex_evs = codex_evs.into_inner();
-        assert!(codex_evs.iter().any(|e| e["kind"] == "user" && e["text"] == "Codex task"));
-        assert!(codex_evs.iter().any(|e| e["kind"] == "tool" && e["name"] == "shell"));
-        assert!(codex_evs.iter().any(|e| e["kind"] == "tool_result" && e["content"] == "Cargo.toml"));
+        assert!(codex_evs
+            .iter()
+            .any(|e| e["kind"] == "user" && e["text"] == "Codex task"));
+        assert!(codex_evs
+            .iter()
+            .any(|e| e["kind"] == "tool" && e["name"] == "shell"));
+        assert!(codex_evs
+            .iter()
+            .any(|e| e["kind"] == "tool_result" && e["content"] == "Cargo.toml"));
 
         let gem_evs = std::cell::RefCell::new(Vec::new());
         replay_for_backend("gemini", gem1["path"].as_str().unwrap(), &|ev| {
@@ -2084,9 +2197,15 @@ mod tests {
         })
         .unwrap();
         let gem_evs = gem_evs.into_inner();
-        assert!(gem_evs.iter().any(|e| e["kind"] == "user" && e["text"] == "Gemini question"));
-        assert!(gem_evs.iter().any(|e| e["kind"] == "tool" && e["name"] == "read_file"));
-        assert!(gem_evs.iter().any(|e| e["kind"] == "tool_result" && e["content"] == "fn main() {}"));
+        assert!(gem_evs
+            .iter()
+            .any(|e| e["kind"] == "user" && e["text"] == "Gemini question"));
+        assert!(gem_evs
+            .iter()
+            .any(|e| e["kind"] == "tool" && e["name"] == "read_file"));
+        assert!(gem_evs
+            .iter()
+            .any(|e| e["kind"] == "tool_result" && e["content"] == "fn main() {}"));
 
         let oc_evs = std::cell::RefCell::new(Vec::new());
         let oc = items.iter().find(|v| v["native_id"] == "oc-1").unwrap();
@@ -2095,8 +2214,12 @@ mod tests {
         })
         .unwrap();
         let oc_evs = oc_evs.into_inner();
-        assert!(oc_evs.iter().any(|e| e["kind"] == "user" && e["text"] == "OpenClaw prompt"));
-        assert!(oc_evs.iter().any(|e| e["kind"] == "block" && e["text"] == "OpenClaw reply"));
+        assert!(oc_evs
+            .iter()
+            .any(|e| e["kind"] == "user" && e["text"] == "OpenClaw prompt"));
+        assert!(oc_evs
+            .iter()
+            .any(|e| e["kind"] == "block" && e["text"] == "OpenClaw reply"));
 
         let agy1 = items.iter().find(|v| v["native_id"] == "agy-1").unwrap();
         assert_eq!(agy1["source"], "local");
@@ -2108,7 +2231,9 @@ mod tests {
         .unwrap();
         let agy_evs = agy_evs.into_inner();
         assert!(agy_evs.iter().all(|e| e["replay"] == true));
-        assert!(agy_evs.iter().any(|e| e["kind"] == "user" && e["text"] == "Hello Agy"));
+        assert!(agy_evs
+            .iter()
+            .any(|e| e["kind"] == "user" && e["text"] == "Hello Agy"));
 
         // summarize_for_fork
         let summary = summarize_for_fork("antigravity", agy1["path"].as_str().unwrap(), 200);
@@ -2122,8 +2247,14 @@ mod tests {
         assert!(find_for_backend_in("claude", "../etc/passwd", &dirs).is_none());
 
         // Trash safety check
-        assert!(is_allowed_session_path_in(Path::new(cx["path"].as_str().unwrap()), &dirs));
-        assert!(is_allowed_session_path_in(Path::new(agy1["path"].as_str().unwrap()), &dirs));
+        assert!(is_allowed_session_path_in(
+            Path::new(cx["path"].as_str().unwrap()),
+            &dirs
+        ));
+        assert!(is_allowed_session_path_in(
+            Path::new(agy1["path"].as_str().unwrap()),
+            &dirs
+        ));
         assert!(!is_allowed_session_path_in(&work_dir, &dirs));
         let outside = root.join("outside.jsonl");
         fs::write(&outside, "{}").unwrap();

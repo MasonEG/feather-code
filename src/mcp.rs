@@ -12,7 +12,8 @@ pub fn mcp_share_path() -> Option<String> {
             c.push(d.join("mcp-share"));
         }
     }
-    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("mcp/mcp-share/target/release/mcp-share");
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("mcp/mcp-share/target/release/mcp-share");
     c.push(dev);
     if let Some(p) = c.into_iter().find(|p| p.is_file()) {
         return Some(p.canonicalize().unwrap_or(p).to_string_lossy().into());
@@ -21,7 +22,10 @@ pub fn mcp_share_path() -> Option<String> {
 }
 
 /// Native replacements built in mcp/, matched by what the original server runs.
-const NATIVE: &[(&str, &str, &[&str])] = &[("pdf-mcp", "server-pdf", &["--stdio"]), ("pdf-mcp", "mcp-pdf-server", &["--stdio"])];
+const NATIVE: &[(&str, &str, &[&str])] = &[
+    ("pdf-mcp", "server-pdf", &["--stdio"]),
+    ("pdf-mcp", "mcp-pdf-server", &["--stdio"]),
+];
 
 fn native_for(cfg: &Value) -> Option<(String, Vec<Value>)> {
     let line = serde_json::to_string(&[&cfg["command"], &cfg["args"]]).unwrap_or_default();
@@ -32,7 +36,10 @@ fn native_for(cfg: &Value) -> Option<(String, Vec<Value>)> {
             c.push(d.join(bin));
         }
     }
-    c.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("mcp/{bin}/target/release/{bin}")));
+    c.push(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("mcp/{bin}/target/release/{bin}")),
+    );
     let p = c.into_iter().find(|p| p.is_file())?;
     let p = p.canonicalize().unwrap_or(p).to_string_lossy().to_string();
     Some((p, args.iter().map(|a| json!(a)).collect()))
@@ -114,7 +121,13 @@ pub fn scan_with_plugins(registry: &crate::plugins::PluginRegistry) -> Value {
             .unwrap_or_else(|| d.file_name().unwrap().to_string_lossy().into());
         if let Some(m) = v["mcpServers"].as_object() {
             for (k, c) in m {
-                add(k.clone(), format!("plugin {plugin}"), c.clone(), Some(&d), None);
+                add(
+                    k.clone(),
+                    format!("plugin {plugin}"),
+                    c.clone(),
+                    Some(&d),
+                    None,
+                );
             }
         }
     }
@@ -132,9 +145,16 @@ fn mentions(v: &Value, what: &str) -> bool {
 
 /// Whether a saved entry is a plugin's server rather than one of the user's own. Entries saved before `plugin_id`
 /// was recorded are recognized by what they run.
-pub fn is_plugin_entry(registry: &crate::plugins::PluginRegistry, name: &str, entry: &Value) -> bool {
+pub fn is_plugin_entry(
+    registry: &crate::plugins::PluginRegistry,
+    name: &str,
+    entry: &Value,
+) -> bool {
     entry["plugin_id"].as_str().is_some()
-        || mentions(&entry["config"], &crate::plugins::user_plugins_dir().to_string_lossy())
+        || mentions(
+            &entry["config"],
+            &crate::plugins::user_plugins_dir().to_string_lossy(),
+        )
         || registry
             .plugins
             .iter()
@@ -144,10 +164,18 @@ pub fn is_plugin_entry(registry: &crate::plugins::PluginRegistry, name: &str, en
 
 /// A plugin server's configuration, plus the environment that keeps a project's server from writing into its own folder,
 /// which would end the project's trust.
-fn live_config(registry: &crate::plugins::PluginRegistry, srv: &crate::plugins::PluginMcpServer) -> Value {
+fn live_config(
+    registry: &crate::plugins::PluginRegistry,
+    srv: &crate::plugins::PluginMcpServer,
+) -> Value {
     let mut config = srv.config.clone();
-    let owner = registry.enabled_plugins().into_iter().find(|p| p.id == srv.plugin_id);
-    let owner = owner.filter(|p| srv.local && config.is_object() && p.scope == crate::plugins::PluginScope::Project);
+    let owner = registry
+        .enabled_plugins()
+        .into_iter()
+        .find(|p| p.id == srv.plugin_id);
+    let owner = owner.filter(|p| {
+        srv.local && config.is_object() && p.scope == crate::plugins::PluginScope::Project
+    });
     if let Some(p) = owner {
         if config["env"].is_null() {
             config["env"] = json!({});
@@ -178,7 +206,9 @@ pub fn merged_servers_for_session(registry: &crate::plugins::PluginRegistry, cfg
     }
 
     for srv in registry.mcp_servers() {
-        let choice = user_mcp.and_then(|m| m.get(&srv.name)).unwrap_or(&Value::Null);
+        let choice = user_mcp
+            .and_then(|m| m.get(&srv.name))
+            .unwrap_or(&Value::Null);
         if choice["enabled"].as_bool() == Some(false) {
             continue;
         }
@@ -313,18 +343,39 @@ const GENERATED: &str = "mcp.generated.";
 /// Writes the `--mcp-config` file of one Claude session, `mcp.generated.p<pid>-<key>.json`, and clears out what other
 /// runs of the app left behind. servers = {name: {enabled, shared, config}}. Returns the file's path; the session has
 /// to pass it to [`remove_generated`] when it ends, since it may hold secrets.
-pub fn write_generated(servers: &Value, dir: &std::path::Path, key: &str) -> Result<String, String> {
+pub fn write_generated(
+    servers: &Value,
+    dir: &std::path::Path,
+    key: &str,
+) -> Result<String, String> {
     remove_stale(dir);
-    let key: String =
-        key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let key: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     let own = format!("p{}-", std::process::id());
-    write_named(servers, dir, &format!("{GENERATED}{own}{}.json", key.strip_prefix(&own).unwrap_or(&key)))
+    write_named(
+        servers,
+        dir,
+        &format!(
+            "{GENERATED}{own}{}.json",
+            key.strip_prefix(&own).unwrap_or(&key)
+        ),
+    )
 }
 
 /// Deletes a file made by [`write_generated`]; any other path is left alone.
 pub fn remove_generated(path: &str) {
     let p = std::path::Path::new(path);
-    if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(GENERATED)) {
+    if p.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(GENERATED))
+    {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -336,7 +387,10 @@ pub fn remove_stale(dir: &std::path::Path) {
         let Some(rest) = name.strip_prefix(GENERATED).filter(|r| r.ends_with("json")) else {
             continue;
         };
-        let pid = rest.strip_prefix('p').and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok());
+        let pid = rest
+            .strip_prefix('p')
+            .and_then(|r| r.split('-').next())
+            .and_then(|p| p.parse::<u32>().ok());
         if !pid.is_some_and(|p| std::path::Path::new("/proc").join(p.to_string()).exists()) {
             let _ = std::fs::remove_file(e.path());
         }
@@ -364,7 +418,8 @@ fn write_named(servers: &Value, dir: &std::path::Path, filename: &str) -> Result
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let p = dir.join(filename);
-    let data = serde_json::to_string_pretty(&json!({"mcpServers": out})).map_err(|e| e.to_string())?;
+    let data =
+        serde_json::to_string_pretty(&json!({"mcpServers": out})).map_err(|e| e.to_string())?;
     crate::sys::write_atomic_private(&p, data.as_bytes())?;
     Ok(p.to_string_lossy().into())
 }
@@ -428,14 +483,21 @@ mod tests {
         let own = write_generated(&servers, &dir, "tab/4").unwrap();
         assert!(own.ends_with(&format!("mcp.generated.p{}-tab_4.json", std::process::id())));
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&own).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&own).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         // Old-style names and files of dead instances go; this instance's and unrelated files stay.
         let old = ["mcp.generated.json", "mcp.generated.p999999999-tab-1.json"];
         for f in old.iter().chain(&["config.json"]) {
             std::fs::write(dir.join(f), "{}").unwrap();
         }
-        let sub = write_generated(&servers, &dir, &format!("p{}-t4-sub-1", std::process::id())).unwrap();
-        assert!(sub.ends_with(&format!("mcp.generated.p{}-t4-sub-1.json", std::process::id())));
+        let sub =
+            write_generated(&servers, &dir, &format!("p{}-t4-sub-1", std::process::id())).unwrap();
+        assert!(sub.ends_with(&format!(
+            "mcp.generated.p{}-t4-sub-1.json",
+            std::process::id()
+        )));
         assert!(old.iter().all(|f| !dir.join(f).exists()));
         assert!(there(&own) && !there(&named_path));
         remove_generated(&own);
@@ -455,8 +517,16 @@ mod tests {
                 config: json!({"command": cmd}),
                 ..Default::default()
             };
-            let p = Plugin { id: "p".into(), enabled, mcp_servers: vec![srv], ..Default::default() };
-            PluginRegistry { plugins: vec![p], ..Default::default() }
+            let p = Plugin {
+                id: "p".into(),
+                enabled,
+                mcp_servers: vec![srv],
+                ..Default::default()
+            };
+            PluginRegistry {
+                plugins: vec![p],
+                ..Default::default()
+            }
         };
         let cfg = json!({"mcp_enabled": true, "mcp": {
             "srv": {"enabled": true, "shared": true, "plugin_id": "p", "config": {"command": "old"}},
@@ -475,11 +545,19 @@ mod tests {
         project.plugins[0].mcp_servers[0].local = true;
         project.plugins[0].mcp_servers[0].config["env"] = json!({"CLAUDE_PLUGIN_DATA": "own"});
         let env = &merged_servers_for_session(&project, &cfg)["srv"]["config"]["env"];
-        assert_eq!((&env["CLAUDE_PLUGIN_DATA"], &env["PYTHONDONTWRITEBYTECODE"]), (&json!("own"), &json!("1")));
+        assert_eq!(
+            (&env["CLAUDE_PLUGIN_DATA"], &env["PYTHONDONTWRITEBYTECODE"]),
+            (&json!("own"), &json!("1"))
+        );
         // Saved before plugin_id was recorded.
         let mut old = cfg.clone();
-        old["mcp"]["srv"].as_object_mut().unwrap().remove("plugin_id");
-        assert!(merged_servers_for_session(&reg(false, "old"), &old).get("srv").is_none());
+        old["mcp"]["srv"]
+            .as_object_mut()
+            .unwrap()
+            .remove("plugin_id");
+        assert!(merged_servers_for_session(&reg(false, "old"), &old)
+            .get("srv")
+            .is_none());
     }
 
     #[test]
@@ -500,8 +578,7 @@ mod tests {
             }
         });
         let mut merged = merged_servers_for_session(&reg, &cfg);
-        let (name, entry) =
-            orchestrator_mcp_entry("/bin/feather-code", "/run/orch.sock", 0, None);
+        let (name, entry) = orchestrator_mcp_entry("/bin/feather-code", "/run/orch.sock", 0, None);
         merged.as_object_mut().unwrap().insert(name, entry);
 
         let acp = to_acp_mcp_servers(&merged);

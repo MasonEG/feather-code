@@ -144,7 +144,10 @@ pub fn format_orchestrator_instructions(backend: &str, ctx: &OrchestratorContext
         }
     }
     if !ctx.slot_summary.trim().is_empty() {
-        parts.push(format!("Available worker slots:\n{}", ctx.slot_summary.trim()));
+        parts.push(format!(
+            "Available worker slots:\n{}",
+            ctx.slot_summary.trim()
+        ));
     }
     if !ctx.instructions.trim().is_empty() {
         parts.push(format!("Schema instructions:\n{}", ctx.instructions.trim()));
@@ -273,7 +276,10 @@ pub fn prepare_start_opts(
         BackendHandler::Claude => {
             if has_merged || cfg["mcp_enabled"].as_bool() == Some(true) {
                 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let key = format!("s{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                let key = format!(
+                    "s{}",
+                    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
                 opts.mcp_config = crate::mcp::write_generated(&merged, config_dir, &key)?;
                 if cfg["mcp_enabled"].as_bool() == Some(true) {
                     opts.strict_mcp = cfg["mcp_strict"] != false;
@@ -332,7 +338,8 @@ fn run_prompt_hooks(
         match rx.recv_timeout(wait) {
             Err(Timeout) if win.is_none() && app::first_window().is_some() => {
                 let mut w = Window::new(0, 0, 280, 60, "Plugin hooks").center_screen();
-                Frame::new(10, 10, 260, 40, "Running plugin hooks…").set_align(Align::Inside | Align::Center);
+                Frame::new(10, 10, 260, 40, "Running plugin hooks…")
+                    .set_align(Align::Inside | Align::Center);
                 w.end();
                 w.make_modal(true);
                 w.set_callback(|_| {}); // the hooks decide when it closes
@@ -360,14 +367,20 @@ fn run_prompt_hooks(
 /// Which tool each running tool call uses. Backends name the tool only when it starts, but hooks match on it when it
 /// ends. Keeps the newest calls only, in case results never arrive.
 #[derive(Default)]
-pub struct ToolNames(std::collections::VecDeque<(String, String)>, std::sync::Arc<std::sync::Mutex<String>>);
+pub struct ToolNames(
+    std::collections::VecDeque<(String, String)>,
+    std::sync::Arc<std::sync::Mutex<String>>,
+);
 
 impl ToolNames {
     const MAX: usize = 256;
 
     /// For telling the user, once per change and session, that project hooks stopped running.
     pub fn lapse_note(&self, emit: &crate::backends::Emit) -> crate::hooks::LapseNote {
-        crate::hooks::LapseNote { emit: emit.clone(), said: self.1.clone() }
+        crate::hooks::LapseNote {
+            emit: emit.clone(),
+            said: self.1.clone(),
+        }
     }
 
     fn started(&mut self, ev: &Value) {
@@ -536,7 +549,9 @@ pub fn on_session_event(
             let names = matcher_names(target);
             let mut entries = registry.hooks_for(event);
             entries.retain_mut(|e| {
-                let hit = names.iter().any(|n| crate::hooks::matcher_matches(&e.matcher, n));
+                let hit = names
+                    .iter()
+                    .any(|n| crate::hooks::matcher_matches(&e.matcher, n));
                 e.matcher.clear(); // decided here
                 hit
             });
@@ -658,8 +673,16 @@ mod tests {
     #[test]
     fn transform_prompt_expands_slash_command() {
         let reg = sample_registry();
-        let prep = transform_prompt("claude", "/review src/main.rs", false, &reg, None, "/tmp", true)
-            .expect("should succeed");
+        let prep = transform_prompt(
+            "claude",
+            "/review src/main.rs",
+            false,
+            &reg,
+            None,
+            "/tmp",
+            true,
+        )
+        .expect("should succeed");
         assert_eq!(prep.display_note.as_deref(), Some("/demo:review"));
         assert_eq!(prep.text, "Please review: src/main.rs");
     }
@@ -681,15 +704,21 @@ mod tests {
             .contains("<agent_instructions name=\"qa:reviewer\">\nBe strict and concise.\n</agent_instructions>"));
         assert!(acp_t1.text.ends_with("Check this"));
 
-        let claude_t1 =
-            transform_prompt("claude", "Check this", true, &reg, Some(&agent), "/tmp", true)
-                .expect("claude turn 1");
+        let claude_t1 = transform_prompt(
+            "claude",
+            "Check this",
+            true,
+            &reg,
+            Some(&agent),
+            "/tmp",
+            true,
+        )
+        .expect("claude turn 1");
         assert!(!claude_t1.text.contains("<agent_instructions"));
         assert_eq!(claude_t1.text, "Check this");
 
-        let acp_t2 =
-            transform_prompt("acp", "Follow up", false, &reg, Some(&agent), "/tmp", true)
-                .expect("acp turn 2");
+        let acp_t2 = transform_prompt("acp", "Follow up", false, &reg, Some(&agent), "/tmp", true)
+            .expect("acp turn 2");
         assert!(!acp_t2.text.contains("<agent_instructions"));
         assert_eq!(acp_t2.text, "Follow up");
     }
@@ -697,8 +726,8 @@ mod tests {
     #[test]
     fn transform_prompt_injects_skill_catalog_on_turn_one_only() {
         let reg = sample_registry();
-        let t1 = transform_prompt("codex", "Hello", true, &reg, None, "/tmp", true)
-            .expect("turn 1");
+        let t1 =
+            transform_prompt("codex", "Hello", true, &reg, None, "/tmp", true).expect("turn 1");
         assert!(t1.text.contains("<available_skills>"));
         assert!(t1.text.contains("demo:audit"));
         assert!(t1.text.ends_with("Hello"));
@@ -761,7 +790,10 @@ mod tests {
         let mut tools = ToolNames::default();
         let emit: crate::backends::Emit = std::sync::Arc::new(|_| {});
         for (id, name) in [("1", "Bash"), ("2", "mcp:gh:list"), ("3", "Read")] {
-            for ev in [json!({"kind":"tool","id":id,"name":name}), json!({"kind":"tool_result","id":id,"content":""})] {
+            for ev in [
+                json!({"kind":"tool","id":id,"name":name}),
+                json!({"kind":"tool_result","id":id,"content":""}),
+            ] {
                 on_session_event(&ev, &reg, "claude", "/tmp", false, &mut tools, &emit);
             }
         }
@@ -840,10 +872,8 @@ mod tests {
 
     #[test]
     fn inject_orchestrator_opts_for_claude_and_codex() {
-        let dir = std::env::temp_dir().join(format!(
-            "feather-bridge-orch-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("feather-bridge-orch-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let extra_servers = json!({
@@ -872,10 +902,19 @@ mod tests {
             cwd: "/tmp".to_string(),
             ..Default::default()
         };
-        inject_orchestrator_opts("claude", &mut claude_opts, &ctx, "tab-7", &extra_servers, &dir)
-            .unwrap();
+        inject_orchestrator_opts(
+            "claude",
+            &mut claude_opts,
+            &ctx,
+            "tab-7",
+            &extra_servers,
+            &dir,
+        )
+        .unwrap();
         assert!(!claude_opts.strict_mcp);
-        assert!(claude_opts.mcp_config.ends_with(&format!("mcp.generated.p{}-tab-7.json", std::process::id())));
+        assert!(claude_opts
+            .mcp_config
+            .ends_with(&format!("mcp.generated.p{}-tab-7.json", std::process::id())));
         let mcp_json: Value =
             serde_json::from_str(&std::fs::read_to_string(&claude_opts.mcp_config).unwrap())
                 .unwrap();
@@ -886,14 +925,20 @@ mod tests {
             "secret"
         );
         let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(&claude_opts.mcp_config).unwrap().permissions(),
+            &std::fs::metadata(&claude_opts.mcp_config)
+                .unwrap()
+                .permissions(),
         );
         assert_eq!(mode & 0o777, 0o600);
-        assert!(claude_opts.system_prompt.contains("<orchestrator_instructions>"));
+        assert!(claude_opts
+            .system_prompt
+            .contains("<orchestrator_instructions>"));
         assert!(claude_opts.system_prompt.contains("spawn_subagent"));
         assert!(claude_opts.system_prompt.contains("--orch-ctl"));
         assert!(claude_opts.system_prompt.contains("Delegate code reviews."));
-        assert!(claude_opts.system_prompt.contains("- worker: General purpose"));
+        assert!(claude_opts
+            .system_prompt
+            .contains("- worker: General purpose"));
         assert!(claude_opts
             .env
             .iter()
@@ -903,7 +948,10 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "FEATHER_ORCH_DEPTH" && v == "0"));
         assert!(claude_opts.env.iter().any(|(k, _)| k == "FEATHER_ORCH_BIN"));
-        assert!(!claude_opts.env.iter().any(|(k, _)| k == "FEATHER_ORCH_PARENT_ID"));
+        assert!(!claude_opts
+            .env
+            .iter()
+            .any(|(k, _)| k == "FEATHER_ORCH_PARENT_ID"));
 
         let mut codex_opts = StartOpts {
             backend: "codex".to_string(),
@@ -916,13 +964,23 @@ mod tests {
             max_depth: 2,
             ..ctx.clone()
         };
-        inject_orchestrator_opts("codex", &mut codex_opts, &sub_ctx, "sub-1", &extra_servers, &dir)
-            .unwrap();
+        inject_orchestrator_opts(
+            "codex",
+            &mut codex_opts,
+            &sub_ctx,
+            "sub-1",
+            &extra_servers,
+            &dir,
+        )
+        .unwrap();
         assert!(codex_opts
             .mcp_servers
             .iter()
             .any(|v| v["name"] == "feather-orchestrator"));
-        assert!(codex_opts.mcp_servers.iter().any(|v| v["name"] == "user-fs"));
+        assert!(codex_opts
+            .mcp_servers
+            .iter()
+            .any(|v| v["name"] == "user-fs"));
         assert!(codex_opts
             .env
             .iter()

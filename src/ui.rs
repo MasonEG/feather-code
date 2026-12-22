@@ -369,7 +369,11 @@ impl Ui {
                 if app::is_event_ctrl() && !app::is_event_alt() {
                     let key = app::event_key();
                     let text = app::event_text();
-                    if key == Key::from_char('=') || key == Key::from_char('+') || text == "+" || text == "=" {
+                    if key == Key::from_char('=')
+                        || key == Key::from_char('+')
+                        || text == "+"
+                        || text == "="
+                    {
                         tx.send(Action::ZoomIn);
                         return true;
                     }
@@ -415,7 +419,11 @@ impl Ui {
             ("Session/Previous tab", shift | Key::Tab, Action::Previous),
             ("Session/Rename tab", Shortcut::None, Action::Rename),
             ("Session/Attach files", shift | 'a', Action::Attach),
-            ("Session/Paste image from clipboard", Shortcut::None, Action::PasteImage),
+            (
+                "Session/Paste image from clipboard",
+                Shortcut::None,
+                Action::PasteImage,
+            ),
             ("Session/Clear attachments", Shortcut::None, Action::Clear),
             ("Session/Copy transcript", Shortcut::None, Action::Copy),
             ("Session/Save transcript", ctrl | 's', Action::Save),
@@ -433,13 +441,25 @@ impl Ui {
                 Action::TabMenu,
             ),
             ("View/Toggle sidebar", ctrl | 'b', Action::Sidebar),
-            ("View/Toggle inspector", shift | 'b', Action::ToggleInspector),
+            (
+                "View/Toggle inspector",
+                shift | 'b',
+                Action::ToggleInspector,
+            ),
             ("View/Jump to attention", ctrl | 'j', Action::JumpAttention),
             ("View/Compare in parallel…", Shortcut::None, Action::Compare),
             ("View/Filter sessions", ctrl | 'f', Action::FocusFilter),
             ("View/Find in transcript", shift | 'f', Action::Find),
-            ("View/Find next", Shortcut::None | Key::F3, Action::FindAgain(true)),
-            ("View/Find previous", Shortcut::Shift | Key::F3, Action::FindAgain(false)),
+            (
+                "View/Find next",
+                Shortcut::None | Key::F3,
+                Action::FindAgain(true),
+            ),
+            (
+                "View/Find previous",
+                Shortcut::Shift | Key::F3,
+                Action::FindAgain(false),
+            ),
             (
                 "View/Switch light and dark",
                 shift | 'l',
@@ -450,11 +470,23 @@ impl Ui {
             ("View/Zoom out", ctrl | '-', Action::ZoomOut),
             ("View/Reset zoom", ctrl | '0', Action::ZoomReset),
             ("Agent/Interrupt", Shortcut::None, Action::Stop),
-            ("Agent/Send work to background", Shortcut::None, Action::BackgroundWork),
+            (
+                "Agent/Send work to background",
+                Shortcut::None,
+                Action::BackgroundWork,
+            ),
             ("Agent/Restart", Shortcut::None, Action::Restart),
-            ("Agent/Multi-agent schemas…", Shortcut::None, Action::OpenSchemas),
+            (
+                "Agent/Multi-agent schemas…",
+                Shortcut::None,
+                Action::OpenSchemas,
+            ),
             ("Agent/Connections…", Shortcut::None, Action::Connections),
-            ("Agent/Test current connection", Shortcut::None, Action::TestConnection),
+            (
+                "Agent/Test current connection",
+                Shortcut::None,
+                Action::TestConnection,
+            ),
             ("Agent/Plugins…", Shortcut::None, Action::Plugins),
             ("Agent/MCP servers…", Shortcut::None, Action::McpSettings),
             ("Agent/Settings and themes", ctrl | ',', Action::Settings),
@@ -653,7 +685,9 @@ impl Ui {
                     tx.send(Action::Palette);
                     return true;
                 }
-                if app::is_event_ctrl() && !app::is_event_shift() && key == Key::from_char('v')
+                if app::is_event_ctrl()
+                    && !app::is_event_shift()
+                    && key == Key::from_char('v')
                     && crate::sys::clipboard_image().is_some()
                 {
                     tx.send(Action::PasteImage);
@@ -681,7 +715,12 @@ impl Ui {
         let mut mode = Choice::default();
         mode.set_tooltip("Permission / approval mode");
         mode.emit(tx, Action::Mode);
-        let chat_menu = button("≡", "Chat menu (attach files & chat tools)", tx, Action::ChatMenu);
+        let chat_menu = button(
+            "≡",
+            "Chat menu (attach files & chat tools)",
+            tx,
+            Action::ChatMenu,
+        );
         let compare_toggle = button(
             "⇄ All",
             "Toggle broadcast to compare group",
@@ -840,7 +879,8 @@ impl Ui {
             frame.set_label_size(t.size - 2);
         }
         self.filter_label.set_frame(FrameType::NoBox);
-        self.filter_label.set_align(Align::Left | Align::Inside | Align::Clip);
+        self.filter_label
+            .set_align(Align::Left | Align::Inside | Align::Clip);
         self.filter_label.set_label_color(t.color("dim"));
         self.filter_label.set_label_size(t.size - 1);
         self.filter_label.set_label("Filter");
@@ -1050,11 +1090,7 @@ impl Ui {
     }
 
     pub fn set_mode_value(&mut self, val: &str) {
-        let idx = self
-            .mode_values
-            .iter()
-            .position(|v| v == val)
-            .unwrap_or(0);
+        let idx = self.mode_values.iter().position(|v| v == val).unwrap_or(0);
         self.mode.set_value(idx as i32);
     }
 
@@ -1184,7 +1220,13 @@ impl Ui {
             .max(expand_btn_size(t) + 6)
     }
 
-    fn target_compose_height(&self, compose_bottom: i32, log_top: i32, text_w: i32, t: &Theme) -> i32 {
+    fn target_compose_height(
+        &self,
+        compose_bottom: i32,
+        log_top: i32,
+        text_w: i32,
+        t: &Theme,
+    ) -> i32 {
         let row = t.size + 12;
         let line_h = compose_line_height(t);
         let min_h = (line_h + 12).max(row + 4).max(expand_btn_size(t) + 6);
@@ -1300,7 +1342,10 @@ impl Ui {
         }
         self.send
             .set_label(if s.running { "Queue" } else { "Send" });
-        let subagents_running = s.orchestrator.as_ref().is_some_and(|o| o.session_active_count() > 0);
+        let subagents_running = s
+            .orchestrator
+            .as_ref()
+            .is_some_and(|o| o.session_active_count() > 0);
         if s.running || subagents_running {
             self.stop.activate()
         } else {
@@ -1348,7 +1393,8 @@ impl Ui {
         self.menu.resize(9 + icon_w, 4, menu_w, row);
         self.folder.resize(13 + icon_w + menu_w, 4, icon_w, row);
         let cwd_x = 17 + 2 * icon_w + menu_w;
-        self.cwd.resize(cwd_x, 4, (w - cwd_x - icon_w - 10).max(80), row);
+        self.cwd
+            .resize(cwd_x, 4, (w - cwd_x - icon_w - 10).max(80), row);
         self.toggle_inspector.resize(w - icon_w - 5, 4, icon_w, row);
         let status_h = t.size + 7;
         let show_insp = self.inspector_open && (w - x) >= 640;
@@ -1361,8 +1407,13 @@ impl Ui {
             0
         };
         let main_right = w - iw;
-        self.nav
-            .layout(tabs, active, peer, (x, top, main_right, h - top - status_h), t);
+        self.nav.layout(
+            tabs,
+            active,
+            peer,
+            (x, top, main_right, h - top - status_h),
+            t,
+        );
         if iw > 0 {
             self.inspector
                 .layout(main_right, top, iw, h - top - status_h);
@@ -1457,7 +1508,8 @@ impl Ui {
             }
             log.display.show();
         }
-        self.compose_drag.resize(left, drag_y, space, COMPOSE_DRAG_H);
+        self.compose_drag
+            .resize(left, drag_y, space, COMPOSE_DRAG_H);
         self.compose_box.resize(left, compose, space, compose_h);
         self.message
             .resize(left + 6, compose + 4, text_w, (compose_h - 8).max(16));
@@ -1478,12 +1530,11 @@ impl Ui {
             let cmp_w = (t.size * 5 + 4).max(56);
             end -= cmp_w;
             self.compare_toggle.resize(end, options, cmp_w, row);
-            self.compare_toggle
-                .set_label(if tab.session.broadcast {
-                    "⇄ All"
-                } else {
-                    "⇄ This"
-                });
+            self.compare_toggle.set_label(if tab.session.broadcast {
+                "⇄ All"
+            } else {
+                "⇄ This"
+            });
             self.compare_toggle.show();
             end -= gap;
         } else {
@@ -1552,6 +1603,9 @@ mod tests {
         // "hello world again" -> "hello" (50) + " " (10) + "world" (50) = 110 > 100 -> wraps!
         assert_eq!(count_wrapped_lines("hello world again", 100.0, mono), 3);
         // Single long word breaks across lines
-        assert_eq!(count_wrapped_lines("abcdefghijklmnopqrstuvwxy", 100.0, mono), 3);
+        assert_eq!(
+            count_wrapped_lines("abcdefghijklmnopqrstuvwxy", 100.0, mono),
+            3
+        );
     }
 }

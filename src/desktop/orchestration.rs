@@ -38,7 +38,8 @@ impl Desktop {
         };
         // Keep the choice of a schema that only waits for the user's trust; the default stands in until then.
         let session = &self.tabs[tab_idx].session;
-        let waiting = orchestrator_schema::is_untrusted_schema(&session.schema, &session.cwd, &self.cfg);
+        let waiting =
+            orchestrator_schema::is_untrusted_schema(&session.schema, &session.cwd, &self.cfg);
         let tab = &mut self.tabs[tab_idx];
         if !waiting {
             tab.session.schema = schema_slug.clone();
@@ -138,7 +139,10 @@ impl Desktop {
                     tab.session.orchestrator = Some(Arc::new(orch));
                 }
                 Err(err) => {
-                    eprintln!("warning: failed to start orchestrator for tab {}: {err}", tab.id);
+                    eprintln!(
+                        "warning: failed to start orchestrator for tab {}: {err}",
+                        tab.id
+                    );
                 }
             }
         }
@@ -147,25 +151,23 @@ impl Desktop {
     pub(super) fn select_schema(&mut self, slug: &str) {
         let cfg_dir = config_dir();
         let tab_cwd = self.tabs[self.active].session.cwd.clone();
-        let (resolved_slug, loaded_schema) = match orchestrator_schema::load_schema_with_cfg(
-            slug,
-            &tab_cwd,
-            &cfg_dir,
-            &self.cfg,
-        ) {
-            Some(loaded) => (loaded.slug, loaded.schema),
-            None => (
-                orchestrator_schema::DEFAULT_SCHEMA_SLUG.to_string(),
-                orchestrator_schema::default_same_model(),
-            ),
-        };
+        let (resolved_slug, loaded_schema) =
+            match orchestrator_schema::load_schema_with_cfg(slug, &tab_cwd, &cfg_dir, &self.cfg) {
+                Some(loaded) => (loaded.slug, loaded.schema),
+                None => (
+                    orchestrator_schema::DEFAULT_SCHEMA_SLUG.to_string(),
+                    orchestrator_schema::default_same_model(),
+                ),
+            };
         let tab = &mut self.tabs[self.active];
         tab.session.schema = resolved_slug.clone();
         self.ui.last_schema_slug = resolved_slug.clone();
         if let Some(orch) = &tab.session.orchestrator {
             orch.update_schema(resolved_slug, loaded_schema);
             let tab_id = tab.id;
-            let _ = tab.session.evaluate_budget(&self.cfg, &emitter(self.tx, tab_id));
+            let _ = tab
+                .session
+                .evaluate_budget(&self.cfg, &emitter(self.tx, tab_id));
         } else {
             self.ensure_orchestrator(self.active);
         }

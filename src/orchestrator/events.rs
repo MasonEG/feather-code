@@ -31,7 +31,10 @@ pub(super) fn run_stop_hook(p: StopHookPayload, emit: &Emit) {
         payload,
         p.parent_cwd,
         p.trusted_project,
-        Some(hooks::LapseNote { emit: emit.clone(), said: Default::default() }),
+        Some(hooks::LapseNote {
+            emit: emit.clone(),
+            said: Default::default(),
+        }),
     );
 }
 
@@ -53,14 +56,28 @@ fn extract_modified_files(tool_name: &str, input: &Value) -> Vec<String> {
         return Vec::new();
     }
     let mut paths = Vec::new();
-    for key in ["file_path", "path", "notebook_path", "target_file", "TargetFile"] {
-        if let Some(s) = input.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+    for key in [
+        "file_path",
+        "path",
+        "notebook_path",
+        "target_file",
+        "TargetFile",
+    ] {
+        if let Some(s) = input
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             paths.push(s.trim().to_string());
         }
     }
     if let Some(changes) = input.get("changes").and_then(Value::as_array) {
         for c in changes {
-            if let Some(s) = c.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            if let Some(s) = c
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
                 paths.push(s.trim().to_string());
             }
         }
@@ -127,7 +144,10 @@ impl OrchestratorInner {
                         }
                     }
                     "tasks" => {
-                        rec.bg_tasks = ev.get("tasks").and_then(Value::as_array).map_or(0, Vec::len);
+                        rec.bg_tasks = ev
+                            .get("tasks")
+                            .and_then(Value::as_array)
+                            .map_or(0, Vec::len);
                     }
                     "delta" => {
                         let block = ev.get("block").and_then(Value::as_str).unwrap_or("text");
@@ -173,7 +193,13 @@ impl OrchestratorInner {
                     "tool_result" => {
                         let is_err = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         let content = ev.get("content").and_then(Value::as_str).unwrap_or("");
-                        let snippet: String = content.lines().next().unwrap_or("").chars().take(120).collect();
+                        let snippet: String = content
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(120)
+                            .collect();
                         let prefix = if is_err { "[tool error]" } else { "[tool ok]" };
                         rec.push_live_line(if snippet.is_empty() {
                             prefix.to_string()
@@ -235,7 +261,10 @@ impl OrchestratorInner {
                         perm_to_push = Some(perm);
                     }
                     "permission_cancelled" => {
-                        cancelled_perm = ev.get("request_id").and_then(Value::as_str).map(String::from);
+                        cancelled_perm = ev
+                            .get("request_id")
+                            .and_then(Value::as_str)
+                            .map(String::from);
                     }
                     "result" => {
                         rec.streaming_delta = false;
@@ -276,10 +305,8 @@ impl OrchestratorInner {
                                     && rec.status == "running"
                                     && ev.get("program").is_none()
                                 {
-                                    let failed = ev
-                                        .get("failed")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
+                                    let failed =
+                                        ev.get("failed").and_then(Value::as_bool).unwrap_or(false);
                                     if failed {
                                         if rec.error.is_none() {
                                             rec.error = Some("Subagent turn failed".to_string());
@@ -304,8 +331,13 @@ impl OrchestratorInner {
                                     if code != Some(0) || rec.error.is_some() {
                                         if rec.error.is_none() {
                                             rec.error = Some(match code {
-                                                Some(c) => format!("Subagent process exited with code {c}"),
-                                                None => "Subagent process was killed before it finished".to_string(),
+                                                Some(c) => {
+                                                    format!("Subagent process exited with code {c}")
+                                                }
+                                                None => {
+                                                    "Subagent process was killed before it finished"
+                                                        .to_string()
+                                                }
                                             });
                                         }
                                         rec.status = "failed".to_string();
@@ -357,9 +389,13 @@ impl OrchestratorInner {
                 }
             }
             if kind == "state" && ev.get("state").and_then(Value::as_str) == Some("exited") {
-                st.pending_permissions.retain(|p| p.subagent_id != subagent_id);
+                st.pending_permissions
+                    .retain(|p| p.subagent_id != subagent_id);
             }
-            if !stale && (became_inactive || matches!(kind, "tool" | "tool_result" | "error" | "state" | "result")) {
+            if !stale
+                && (became_inactive
+                    || matches!(kind, "tool" | "tool_result" | "error" | "state" | "result"))
+            {
                 sub_snapshot = Some(st.subagents[idx].snapshot());
             }
         }

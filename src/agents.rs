@@ -59,11 +59,21 @@ pub fn scan_standalone_defs(cwd: &str) -> Vec<AgentDef> {
 
 /// Parse a single Markdown agent file with optional YAML frontmatter.
 pub fn parse_agent_file(path: &Path, source: &str, plugin_id: Option<&str>) -> Option<AgentDef> {
-    parse_agent_text(&std::fs::read_to_string(path).ok()?, path, source, plugin_id)
+    parse_agent_text(
+        &std::fs::read_to_string(path).ok()?,
+        path,
+        source,
+        plugin_id,
+    )
 }
 
 /// Same, for text already read.
-pub fn parse_agent_text(text: &str, path: &Path, source: &str, plugin_id: Option<&str>) -> Option<AgentDef> {
+pub fn parse_agent_text(
+    text: &str,
+    path: &Path,
+    source: &str,
+    plugin_id: Option<&str>,
+) -> Option<AgentDef> {
     let (fm, body) = parse_frontmatter(text);
     if fm.is_empty() && body.trim().is_empty() {
         return None;
@@ -307,7 +317,11 @@ pub fn claude_agents_arg(agents: &[AgentDef], selected: &str) -> (Option<String>
     let mut size = 2;
     let mut left_out = Vec::new();
     let key_of = |a: &AgentDef| {
-        if a.qualified_name.is_empty() { a.name.clone() } else { a.qualified_name.clone() }
+        if a.qualified_name.is_empty() {
+            a.name.clone()
+        } else {
+            a.qualified_name.clone()
+        }
     };
     let mut order: Vec<&AgentDef> = agents.iter().collect();
     order.sort_by_key(|a| key_of(a) != selected);
@@ -334,7 +348,10 @@ pub fn claude_agents_arg(agents: &[AgentDef], selected: &str) -> (Option<String>
         size += len;
         map.insert(key, entry);
     }
-    ((!map.is_empty()).then(|| Value::Object(map).to_string()), left_out)
+    (
+        (!map.is_empty()).then(|| Value::Object(map).to_string()),
+        left_out,
+    )
 }
 
 /// Parse an inline YAML list (`[a, b]`) or comma-separated string (`a, b`) into items.
@@ -533,7 +550,12 @@ Focus on correctness first.
             system_prompt: "\"\n".repeat(len / 4),
             ..Default::default()
         };
-        let all = [agent("a", 70_000), agent("b", 70_000), agent("c", 1000), agent("z", 60_000)];
+        let all = [
+            agent("a", 70_000),
+            agent("b", 70_000),
+            agent("c", 1000),
+            agent("z", 60_000),
+        ];
         let (json, left) = claude_agents_arg(&all, "z");
         let json = json.unwrap();
         assert!(json.len() < 128 << 10, "{}", json.len());
@@ -563,10 +585,7 @@ Focus on correctness first.
 
     #[test]
     fn parse_agent_file_and_claude_json() {
-        let dir = std::env::temp_dir().join(format!(
-            "feather-agents-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("feather-agents-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("reviewer.md");
         std::fs::write(

@@ -1,11 +1,18 @@
 //! Small widget constructors, styling, choice syncing and custom choice drawing.
 
+use super::format::unique_labels;
+use super::ChoiceState;
 use crate::util::escape_menu_label;
 use crate::{paint, Theme};
-use fltk::{browser::HoldBrowser, draw, enums::{Align, Font, FrameType}, frame::Frame, menu::Choice, text::TextDisplay};
 use fltk::prelude::*;
-use super::ChoiceState;
-use super::format::{unique_labels};
+use fltk::{
+    browser::HoldBrowser,
+    draw,
+    enums::{Align, Font, FrameType},
+    frame::Frame,
+    menu::Choice,
+    text::TextDisplay,
+};
 
 pub(super) fn make_row_label(text: &str) -> Frame {
     let mut f = Frame::default().with_label(text);

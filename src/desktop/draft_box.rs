@@ -125,7 +125,10 @@ mod tests {
         let mut shown = DraftBox::default();
         shown.shows(&tabs[0]);
         tabs[0].session.draft = "queued".into();
-        assert_eq!(shown.sync(&mut tabs, "typed".into()).as_deref(), Some("queued\n\ntyped"));
+        assert_eq!(
+            shown.sync(&mut tabs, "typed".into()).as_deref(),
+            Some("queued\n\ntyped")
+        );
         // Cleared by a send that already emptied the draft.
         tabs[0].session.draft.clear();
         assert_eq!(shown.sync(&mut tabs, String::new()), None);

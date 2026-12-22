@@ -169,7 +169,11 @@ mod tests {
         assert!(tab.pending_checkpoints.is_empty());
 
         // Dispatch queued turn 2 on idle
-        tab.event(&json!({"kind": "state", "state": "idle"}), &cfg, emit.clone());
+        tab.event(
+            &json!({"kind": "state", "state": "idle"}),
+            &cfg,
+            emit.clone(),
+        );
         {
             let evs = events.lock().unwrap();
             let users: Vec<_> = evs.iter().filter(|v| v["kind"] == "user").collect();

@@ -30,10 +30,10 @@ mod tests_support;
 mod traces;
 mod usage;
 
+use crate::util::expand;
 use archive::{next_archive_session_key, ArchiveDelta};
 use permissions::PendingMainPermission;
 use send::SentTurn;
-use crate::util::expand;
 use traces::{BgTask, NativeSubagentTrace};
 pub use usage::TurnSummary;
 use usage::{format_rate_limits, BudgetConfig, BudgetStatus, UsageTotals};
@@ -407,7 +407,11 @@ mod tests {
 
         // Gemini, ACP, Antigravity paths with stem == resume MUST NOT clear resume.
         for (backend, path, id) in [
-            ("gemini", "/home/u/.gemini/tmp/hash/chats/session-g1.json", "session-g1"),
+            (
+                "gemini",
+                "/home/u/.gemini/tmp/hash/chats/session-g1.json",
+                "session-g1",
+            ),
             ("acp", "/home/u/.openclaw/sessions/acp-42.jsonl", "acp-42"),
             (
                 "antigravity",

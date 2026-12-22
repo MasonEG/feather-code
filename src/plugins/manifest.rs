@@ -41,7 +41,9 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
         return Err(format!("plugin at {} has empty id", root.display()));
     }
 
-    let canon_root = root.canonicalize().unwrap_or_else(|_| normalize_for_containment(root));
+    let canon_root = root
+        .canonicalize()
+        .unwrap_or_else(|_| normalize_for_containment(root));
     let mut plugin = Plugin {
         id: id.clone(),
         manifest: manifest.clone(),
@@ -72,7 +74,14 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     }
     let mut seen_skills = BTreeSet::new();
     for sp in skill_roots {
-        load_skills_from(&sp, &id, &canon_root, &mut seen_skills, &mut plugin.skills, &mut plugin.warnings);
+        load_skills_from(
+            &sp,
+            &id,
+            &canon_root,
+            &mut seen_skills,
+            &mut plugin.skills,
+            &mut plugin.warnings,
+        );
     }
 
     // 2. Commands
@@ -89,7 +98,14 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     }
     let mut seen_cmds = BTreeSet::new();
     for cp in cmd_roots {
-        load_commands_from(&cp, &id, &canon_root, &mut seen_cmds, &mut plugin.commands, &mut plugin.warnings);
+        load_commands_from(
+            &cp,
+            &id,
+            &canon_root,
+            &mut seen_cmds,
+            &mut plugin.commands,
+            &mut plugin.warnings,
+        );
     }
 
     // 3. Agents
@@ -106,7 +122,14 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     }
     let mut seen_agents = BTreeSet::new();
     for ap in agent_roots {
-        load_agents_from(&ap, &id, &canon_root, &mut seen_agents, &mut plugin.agents, &mut plugin.warnings);
+        load_agents_from(
+            &ap,
+            &id,
+            &canon_root,
+            &mut seen_agents,
+            &mut plugin.agents,
+            &mut plugin.warnings,
+        );
     }
 
     // 4. Hooks
@@ -176,7 +199,9 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
                         &mut plugin.mcp_servers,
                         &mut plugin.warnings,
                     ),
-                    Err(w) => plugin.warnings.push(format!("mcpServers path skipped: {w}")),
+                    Err(w) => plugin
+                        .warnings
+                        .push(format!("mcpServers path skipped: {w}")),
                 }
             }
         }
@@ -211,11 +236,16 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     for h in &plugin.hooks {
         for c in &h.hooks {
             if !crate::hooks::is_supported(&h.event, &c.kind) {
-                plugin.warnings.push(format!("{} {} hook is not supported here and never runs", h.event, c.kind));
+                plugin.warnings.push(format!(
+                    "{} {} hook is not supported here and never runs",
+                    h.event, c.kind
+                ));
             }
         }
         if let Some(why) = crate::hooks::matcher_problem(&h.matcher) {
-            plugin.warnings.push(format!("{} hook matcher '{}': {why}", h.event, h.matcher));
+            plugin
+                .warnings
+                .push(format!("{} hook matcher '{}': {why}", h.event, h.matcher));
         }
     }
     if matches!(scope, PluginScope::User | PluginScope::Custom) {
@@ -223,7 +253,10 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
         for a in &mut plugin.agents {
             a.permission_mode = crate::orchestrator_schema::capped(&a.permission_mode);
         }
-        plugin.schemas.iter_mut().for_each(|s| cap_modes(&mut s.schema));
+        plugin
+            .schemas
+            .iter_mut()
+            .for_each(|s| cap_modes(&mut s.schema));
     }
     Ok(plugin)
 }
@@ -294,7 +327,10 @@ pub(super) fn sanitize_id(raw: &str) -> String {
     for c in raw.trim().chars() {
         if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
             out.push(c.to_ascii_lowercase());
-        } else if (c.is_whitespace() || c == '/' || c == ':') && !out.ends_with('-') && !out.is_empty() {
+        } else if (c.is_whitespace() || c == '/' || c == ':')
+            && !out.ends_with('-')
+            && !out.is_empty()
+        {
             out.push('-');
         }
     }
@@ -395,7 +431,10 @@ mod tests {
         assert_eq!(p.hooks[0].event, "PreToolUse");
         assert_eq!(p.hooks[0].hooks[0].timeout_secs, 15);
         // Left to the shell and the hook's environment: a path pasted into shell text is code.
-        assert_eq!(p.hooks[0].hooks[0].command, "${FEATHER_PLUGIN_ROOT}/hooks/check.sh");
+        assert_eq!(
+            p.hooks[0].hooks[0].command,
+            "${FEATHER_PLUGIN_ROOT}/hooks/check.sh"
+        );
 
         assert_eq!(p.mcp_servers.len(), 1);
         assert!(p.mcp_servers[0].local);
@@ -403,10 +442,7 @@ mod tests {
             p.mcp_servers[0].config["command"],
             json!(format!("{canon_str}/bin/srv"))
         );
-        assert_eq!(
-            p.mcp_servers[0].config["args"][1],
-            json!(canon_str)
-        );
+        assert_eq!(p.mcp_servers[0].config["args"][1], json!(canon_str));
 
         let _ = std::fs::remove_dir_all(&root);
     }

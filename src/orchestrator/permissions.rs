@@ -1,7 +1,7 @@
 //! Permission modes across backends, and relaying children's permission requests.
 
-use crate::backends::NOT_WAITING;
 use super::*;
+use crate::backends::NOT_WAITING;
 
 /// How much a mode lets an agent do without asking, comparable across backends.
 fn permission_rank(backend: &str, mode: &str) -> Option<u8> {
@@ -17,7 +17,12 @@ fn permission_rank(backend: &str, mode: &str) -> Option<u8> {
 }
 
 /// `mode` for `backend`, lowered to the broadest one that is no broader than what the calling subagent has.
-pub(super) fn cap_permission_mode(backend: &str, mode: String, caller_backend: &str, caller_mode: &str) -> String {
+pub(super) fn cap_permission_mode(
+    backend: &str,
+    mode: String,
+    caller_backend: &str,
+    caller_mode: &str,
+) -> String {
     let limit = permission_rank(caller_backend, caller_mode).unwrap_or(0);
     if permission_rank(backend, &mode).is_some_and(|r| r <= limit) {
         return mode;
@@ -25,7 +30,14 @@ pub(super) fn cap_permission_mode(backend: &str, mode: String, caller_backend: &
     let broadest_first: &[&str] = match backend {
         "codex" => &["danger-full-access", "workspace-write", "read-only"],
         "gemini" => &["yolo", "auto_edit", "default", "plan"],
-        "claude" => &["bypassPermissions", "auto", "acceptEdits", "default", "dontAsk", "plan"],
+        "claude" => &[
+            "bypassPermissions",
+            "auto",
+            "acceptEdits",
+            "default",
+            "dontAsk",
+            "plan",
+        ],
         _ => &["auto", "accept-edits", "default", "plan"],
     };
     broadest_first

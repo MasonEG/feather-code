@@ -115,11 +115,7 @@ impl Desktop {
             options.push("Fork conversation");
             if self.saved_item(&pin_key).is_some() {
                 let is_pinned = pins.iter().any(|p| p == &pin_key || p == &session_id);
-                options.push(if is_pinned {
-                    "Unpin"
-                } else {
-                    "Pin to top"
-                });
+                options.push(if is_pinned { "Unpin" } else { "Pin to top" });
             }
             options.push("Copy session ID");
             if backend != "acp" {
@@ -204,16 +200,11 @@ impl Desktop {
                 self.reorder(self.tabs.len() - 1, Some(self.tabs[idx].id), true);
             }
             "Open latest session" => {
-                if let Some(key) = self
-                    .history
-                    .iter()
-                    .find(|v| v["cwd"] == cwd)
-                    .and_then(|v| {
-                        let id = v["native_id"].as_str()?;
-                        let b = v["backend"].as_str().unwrap_or("claude");
-                        Some(encode_saved_key(b, id))
-                    })
-                {
+                if let Some(key) = self.history.iter().find(|v| v["cwd"] == cwd).and_then(|v| {
+                    let id = v["native_id"].as_str()?;
+                    let b = v["backend"].as_str().unwrap_or("claude");
+                    Some(encode_saved_key(b, id))
+                }) {
                     self.activate(&Saved(key), false, false);
                 }
             }
@@ -306,10 +297,14 @@ impl Desktop {
                 }
                 let path = PathBuf::from(&transcript);
                 if !history::is_allowed_session_path(&path) {
-                    return Err("Expected a saved session transcript inside a known session root".into());
+                    return Err(
+                        "Expected a saved session transcript inside a known session root".into(),
+                    );
                 }
                 if dialog::choice2_default(
-                    &crate::theme::safe_dialog_text(&format!("Move this chat to Trash?\n{transcript}")),
+                    &crate::theme::safe_dialog_text(&format!(
+                        "Move this chat to Trash?\n{transcript}"
+                    )),
                     "Cancel",
                     "Move to Trash",
                     "",

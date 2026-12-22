@@ -1,9 +1,12 @@
 //! Pure text, label and diff-buffer formatting for the inspector widgets.
 
+use super::types::{
+    BudgetInputValues, CheckpointListItem, InspectorStatusData, PendingPermissionItem,
+    SubagentListItem,
+};
 use crate::util::escape_menu_label;
 use crate::{git_ops::ContextEntry, markdown};
 use std::collections::HashSet;
-use super::types::{BudgetInputValues, CheckpointListItem, InspectorStatusData, PendingPermissionItem, SubagentListItem};
 
 // ---------------------------------------------------------------------------
 // Formatting Helpers
@@ -148,9 +151,7 @@ pub fn parse_budget_inputs(
         if t.is_empty() {
             return Ok(None);
         }
-        let v: f64 = t
-            .parse()
-            .map_err(|_| format!("Invalid {label}: '{raw}'"))?;
+        let v: f64 = t.parse().map_err(|_| format!("Invalid {label}: '{raw}'"))?;
         if !v.is_finite() || v <= 0.0 {
             return Err(format!("{label} must be a positive number"));
         }
@@ -221,7 +222,10 @@ pub fn format_budget_status_line(data: &InspectorStatusData) -> (String, &'stati
         caps.join(" / ")
     };
     if data.budget_max_cost.is_some() && !data.budget_unpriced.is_empty() {
-        cap_part.push_str(&format!("; $ cap not enforced for {}", data.budget_unpriced.join(", ")));
+        cap_part.push_str(&format!(
+            "; $ cap not enforced for {}",
+            data.budget_unpriced.join(", ")
+        ));
     }
 
     if data.budget_exceeded {
@@ -250,7 +254,11 @@ pub fn format_checkpoint_row(cp: &CheckpointListItem) -> String {
 }
 
 pub fn format_context_row(entry: &ContextEntry) -> String {
-    let marker = if entry.active_for_backend { "●" } else { "○" };
+    let marker = if entry.active_for_backend {
+        "●"
+    } else {
+        "○"
+    };
     format!(
         "{marker} [{}] {} ({})",
         entry.kind.as_str(),
@@ -279,7 +287,10 @@ pub(super) fn format_subagent_detail_text(item: &SubagentListItem) -> String {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str(&format!("\nFiles touched: {}", item.files_touched.join(", ")));
+        out.push_str(&format!(
+            "\nFiles touched: {}",
+            item.files_touched.join(", ")
+        ));
     }
     out
 }
@@ -393,7 +404,10 @@ mod tests {
             timestamp_label: "12:04".into(),
             has_storage: true,
         };
-        assert_eq!(format_checkpoint_row(&cp), "Turn 3 · Refactor parser · 12:04");
+        assert_eq!(
+            format_checkpoint_row(&cp),
+            "Turn 3 · Refactor parser · 12:04"
+        );
 
         let cp_no_fs = CheckpointListItem {
             turn_index: 1,
@@ -411,7 +425,10 @@ mod tests {
             active_for_backend: true,
             size_bytes: 128,
         };
-        assert_eq!(format_context_row(&ctx_active), "● [rules] CLAUDE.md (project)");
+        assert_eq!(
+            format_context_row(&ctx_active),
+            "● [rules] CLAUDE.md (project)"
+        );
 
         let ctx_inactive = ContextEntry {
             label: "AGENTS.md".into(),
@@ -464,7 +481,10 @@ mod tests {
             Some(1)
         );
         // The selected request resolved: nothing is selected, now or later.
-        assert_eq!(next_permission_selection(Some(&a), false, false, &only_b), None);
+        assert_eq!(
+            next_permission_selection(Some(&a), false, false, &only_b),
+            None
+        );
         assert_eq!(next_permission_selection(None, false, false, &only_b), None);
         // A new request right after the list emptied needs a click too.
         assert_eq!(next_permission_selection(None, true, true, &only_b), None);
@@ -473,7 +493,10 @@ mod tests {
             tool_name: "Write".into(),
             ..a.clone()
         };
-        assert_eq!(next_permission_selection(Some(&a), false, false, &[other]), None);
+        assert_eq!(
+            next_permission_selection(Some(&a), false, false, &[other]),
+            None
+        );
         assert_eq!(permission_row(&a), "[] Bash — run a…");
         assert!(permission_detail(&a).ends_with("run a\nsecond line"));
     }

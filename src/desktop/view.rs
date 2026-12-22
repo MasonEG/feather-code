@@ -207,7 +207,8 @@ impl Desktop {
             &self.theme,
         );
         self.filter(false);
-        self.ui.status(&self.tabs[self.active], &self.memory, &self.cfg);
+        self.ui
+            .status(&self.tabs[self.active], &self.memory, &self.cfg);
         self.sync_inspector();
     }
 }

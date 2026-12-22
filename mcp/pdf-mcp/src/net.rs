@@ -49,19 +49,32 @@ fn parse_target(url: &str) -> Option<Target> {
     let (host, port) = if let Some(r) = auth.strip_prefix('[') {
         let (h, tail) = r.split_once(']')?;
         h.parse::<Ipv6Addr>().ok()?;
-        (h.to_ascii_lowercase(), if tail.is_empty() { None } else { Some(tail.strip_prefix(':')?) })
+        (
+            h.to_ascii_lowercase(),
+            if tail.is_empty() {
+                None
+            } else {
+                Some(tail.strip_prefix(':')?)
+            },
+        )
     } else {
         let (h, p) = match auth.split_once(':') {
             Some((h, p)) => (h, Some(p)),
             None => (auth, None),
         };
         let h = h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase();
-        if h.is_empty() || !h.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')) {
+        if h.is_empty()
+            || !h
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
             return None;
         }
         // Reject the short, octal and hex spellings of IPv4 addresses.
         let last = h.rsplit('.').next().unwrap_or("");
-        if h.parse::<Ipv4Addr>().is_err() && (last.starts_with("0x") || last.bytes().all(|c| c.is_ascii_digit())) {
+        if h.parse::<Ipv4Addr>().is_err()
+            && (last.starts_with("0x") || last.bytes().all(|c| c.is_ascii_digit()))
+        {
             return None;
         }
         (h, p)
@@ -88,7 +101,12 @@ fn parse_target(url: &str) -> Option<Target> {
             rest.push(b as char);
         }
     }
-    Some(Target { https, host, port, rest })
+    Some(Target {
+        https,
+        host,
+        port,
+        rest,
+    })
 }
 
 fn public_v4(a: Ipv4Addr) -> bool {
@@ -143,20 +161,42 @@ fn check_hop(t: &Target, may_loopback: bool) -> Result<Hop, String> {
     let addrs: Vec<IpAddr> = match (t.host.as_str(), t.port).to_socket_addrs() {
         Ok(a) => a.map(|a| a.ip()).collect(),
         // Behind a proxy, names may only resolve there.
-        Err(_) if t.https && proxy_configured() => return Ok(Hop { addrs: Vec::new(), loopback: false }),
+        Err(_) if t.https && proxy_configured() => {
+            return Ok(Hop {
+                addrs: Vec::new(),
+                loopback: false,
+            })
+        }
         Err(_) => return Err("fetch failed".into()),
     };
     let local_name = matches!(t.host.as_str(), "localhost" | "127.0.0.1" | "::1");
-    if may_loopback && !t.https && local_name && !addrs.is_empty() && addrs.iter().all(|a| a.is_loopback()) {
-        return Ok(Hop { addrs, loopback: true });
+    if may_loopback
+        && !t.https
+        && local_name
+        && !addrs.is_empty()
+        && addrs.iter().all(|a| a.is_loopback())
+    {
+        return Ok(Hop {
+            addrs,
+            loopback: true,
+        });
     }
     if !t.https {
-        return Err(format!("URL blocked: only HTTPS is allowed, not http://{}", t.host));
+        return Err(format!(
+            "URL blocked: only HTTPS is allowed, not http://{}",
+            t.host
+        ));
     }
     if addrs.is_empty() || !addrs.iter().all(|a| is_public(*a)) {
-        return Err(format!("URL blocked: {} is a private or local address", t.host));
+        return Err(format!(
+            "URL blocked: {} is a private or local address",
+            t.host
+        ));
     }
-    Ok(Hop { addrs, loopback: false })
+    Ok(Hop {
+        addrs,
+        loopback: false,
+    })
 }
 
 /// The absolute URL a `Location` header points to.
@@ -191,15 +231,32 @@ impl Drop for Kill {
 fn curl(t: &Target, hop: &Hop, range: Option<&str>, time_left: Duration) -> Command {
     let mut cmd = Command::new("curl");
     // -q must come first: no ~/.curlrc. --globoff: `{}[]` in a URL mean nothing.
-    cmd.args(["-q", "-sS", "--globoff", "--http1.1", "--compressed", "-A", "node", "--proto", "=http,https"])
-        .args(["-H", "Accept: */*", "-H", "Accept-Language: *", "-H", "Sec-Fetch-Mode: cors"])
-        .args(["--suppress-connect-headers", "-D", "-", "-o", "-"])
-        .arg("--connect-timeout")
-        .arg(CONNECT_TIMEOUT_SECS.to_string())
-        .arg("--max-time")
-        .arg(time_left.as_secs().max(1).to_string())
-        .arg("--max-filesize")
-        .arg(CACHE_MAX_PDF_SIZE.to_string());
+    cmd.args([
+        "-q",
+        "-sS",
+        "--globoff",
+        "--http1.1",
+        "--compressed",
+        "-A",
+        "node",
+        "--proto",
+        "=http,https",
+    ])
+    .args([
+        "-H",
+        "Accept: */*",
+        "-H",
+        "Accept-Language: *",
+        "-H",
+        "Sec-Fetch-Mode: cors",
+    ])
+    .args(["--suppress-connect-headers", "-D", "-", "-o", "-"])
+    .arg("--connect-timeout")
+    .arg(CONNECT_TIMEOUT_SECS.to_string())
+    .arg("--max-time")
+    .arg(time_left.as_secs().max(1).to_string())
+    .arg("--max-filesize")
+    .arg(CACHE_MAX_PDF_SIZE.to_string());
     if hop.loopback {
         cmd.args(["--noproxy", "*"]);
     }
@@ -212,13 +269,16 @@ fn curl(t: &Target, hop: &Hop, range: Option<&str>, time_left: Duration) -> Comm
                 IpAddr::V6(a) => format!("[{}]", a),
             })
             .collect();
-        cmd.arg("--resolve").arg(format!("{}:{}:{}", t.host, t.port, list.join(",")));
+        cmd.arg("--resolve")
+            .arg(format!("{}:{}:{}", t.host, t.port, list.join(",")));
     }
     if let Some(r) = range {
         cmd.arg("-H").arg(format!("Range: {}", r));
     }
     cmd.arg("--").arg(format!("{}{}", t.origin(), t.rest));
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     cmd
 }
 
@@ -229,12 +289,18 @@ fn read_headers(out: &mut BufReader<ChildStdout>) -> Option<HttpResp> {
         let mut lines = Vec::new();
         loop {
             let mut line = Vec::new();
-            let n = out.by_ref().take(budget as u64).read_until(b'\n', &mut line).ok()?;
+            let n = out
+                .by_ref()
+                .take(budget as u64)
+                .read_until(b'\n', &mut line)
+                .ok()?;
             if n == 0 || !line.ends_with(b"\n") {
                 return None;
             }
             budget -= n;
-            let line = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string();
+            let line = String::from_utf8_lossy(&line)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
             if line.is_empty() {
                 break;
             }
@@ -249,14 +315,25 @@ fn read_headers(out: &mut BufReader<ChildStdout>) -> Option<HttpResp> {
         let status_text = parts.next().unwrap_or("").to_string();
         let headers = lines[1..]
             .iter()
-            .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())))
+            .filter_map(|l| {
+                l.split_once(':')
+                    .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            })
             .collect();
-        return Some(HttpResp { status, status_text, headers, body: Vec::new() });
+        return Some(HttpResp {
+            status,
+            status_text,
+            headers,
+            body: Vec::new(),
+        });
     }
 }
 
 fn too_large() -> String {
-    format!("PDF too large to cache: the response exceeds {} byte limit", CACHE_MAX_PDF_SIZE)
+    format!(
+        "PDF too large to cache: the response exceeds {} byte limit",
+        CACHE_MAX_PDF_SIZE
+    )
 }
 
 /// GET `url` (optionally with a Range header). Network errors mirror Node's
@@ -268,15 +345,26 @@ pub fn http_get(url: &str, range: Option<String>) -> Result<HttpResp, String> {
     let mut url = url.to_string();
     let mut may_loopback = opt_in;
     for _ in 0..=MAX_REDIRECTS {
-        let t = parse_target(&url).ok_or_else(|| format!("URL blocked: unsupported URL {}", url))?;
+        let t =
+            parse_target(&url).ok_or_else(|| format!("URL blocked: unsupported URL {}", url))?;
         let hop = check_hop(&t, may_loopback)?;
         may_loopback = opt_in && hop.loopback;
-        let left = deadline.checked_duration_since(Instant::now()).ok_or_else(fail)?;
-        let mut child = Kill(curl(&t, &hop, range.as_deref(), left).spawn().map_err(|_| fail())?);
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(fail)?;
+        let mut child = Kill(
+            curl(&t, &hop, range.as_deref(), left)
+                .spawn()
+                .map_err(|_| fail())?,
+        );
         let mut out = BufReader::new(child.0.stdout.take().ok_or_else(fail)?);
         let Some(mut resp) = read_headers(&mut out) else {
             let code = child.0.wait().ok().and_then(|s| s.code());
-            return Err(if code == Some(63) { too_large() } else { fail() });
+            return Err(if code == Some(63) {
+                too_large()
+            } else {
+                fail()
+            });
         };
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
@@ -284,13 +372,19 @@ pub fn http_get(url: &str, range: Option<String>) -> Result<HttpResp, String> {
                 continue;
             }
         }
-        out.take(CACHE_MAX_PDF_SIZE as u64 + 1).read_to_end(&mut resp.body).map_err(|_| fail())?;
+        out.take(CACHE_MAX_PDF_SIZE as u64 + 1)
+            .read_to_end(&mut resp.body)
+            .map_err(|_| fail())?;
         if resp.body.len() > CACHE_MAX_PDF_SIZE {
             return Err(too_large());
         }
         let status = child.0.wait().map_err(|_| fail())?;
         if !status.success() {
-            return Err(if status.code() == Some(63) { too_large() } else { fail() });
+            return Err(if status.code() == Some(63) {
+                too_large()
+            } else {
+                fail()
+            });
         }
         return Ok(resp);
     }
@@ -308,13 +402,37 @@ mod tests {
     #[test]
     fn private_addresses_are_not_public() {
         for a in [
-            "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1",
-            "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fc00::1", "fd12::1", "ff02::1",
-            "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:c0a8:1::1", "::127.0.0.1",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:c0a8:1::1",
+            "::127.0.0.1",
         ] {
             assert!(!is_public(a.parse().unwrap()), "{a}");
         }
-        for a in ["1.1.1.1", "8.8.8.8", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8"] {
+        for a in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "172.32.0.1",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+        ] {
             assert!(is_public(a.parse().unwrap()), "{a}");
         }
     }
@@ -337,13 +455,27 @@ mod tests {
         ] {
             assert_eq!(parse_target(u), None, "{u}");
         }
-        assert_eq!(t("HTTPS://Example.COM./a b?q=1#frag"), Target { https: true, host: "example.com".into(), port: 443, rest: "/a%20b?q=1".into() });
+        assert_eq!(
+            t("HTTPS://Example.COM./a b?q=1#frag"),
+            Target {
+                https: true,
+                host: "example.com".into(),
+                port: 443,
+                rest: "/a%20b?q=1".into()
+            }
+        );
         assert_eq!(t("http://[::1]:8080?x").rest, "/?x");
     }
 
     #[test]
     fn every_hop_is_checked() {
-        for u in ["http://1.1.1.1/", "https://127.0.0.1/", "https://10.0.0.1/", "https://[::1]/", "https://localhost/"] {
+        for u in [
+            "http://1.1.1.1/",
+            "https://127.0.0.1/",
+            "https://10.0.0.1/",
+            "https://[::1]/",
+            "https://localhost/",
+        ] {
             assert!(check_hop(&t(u), false).is_err(), "{u}");
         }
         assert!(!check_hop(&t("https://1.1.1.1/"), false).unwrap().loopback);

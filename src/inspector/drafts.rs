@@ -99,7 +99,10 @@ mod tests {
         // Another repository is shown by the time the commit ends.
         drafts.switch(Some(b.clone()), "msg");
         assert!(!drafts.used(&a, "other", "for b"));
-        assert_eq!(drafts.switch(Some(a.clone()), "for b").as_deref(), Some("msg"));
+        assert_eq!(
+            drafts.switch(Some(a.clone()), "for b").as_deref(),
+            Some("msg")
+        );
         drafts.switch(Some(b), "msg");
         assert!(!drafts.used(&a, "msg", "msg"));
         assert_eq!(drafts.switch(Some(a), "").as_deref(), Some(""));

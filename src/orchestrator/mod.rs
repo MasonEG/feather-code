@@ -40,35 +40,35 @@ mod profiles;
 mod record;
 mod server;
 mod spawn;
+#[cfg(test)]
+mod tests;
 mod types;
 mod waiting;
 mod worktree;
-#[cfg(test)]
-mod tests;
 
-pub use interview::{
-    DEFAULT_INTERVIEW_TIMEOUT_MS, InterviewAnswer, InterviewHandler, InterviewOption,
-    InterviewQuestion, InterviewRequest, InterviewResponse, QuestionKind, build_interview_summary,
-};
+use events::run_stop_hook;
+use identity::new_token;
 #[cfg(test)]
 pub use interview::parse_interview_request;
+pub use interview::{
+    build_interview_summary, InterviewAnswer, InterviewHandler, InterviewOption, InterviewQuestion,
+    InterviewRequest, InterviewResponse, QuestionKind, DEFAULT_INTERVIEW_TIMEOUT_MS,
+};
+use permissions::cap_permission_mode;
 pub use profiles::reports_cost;
+use profiles::{format_slot_summary, resolve_slot};
+use record::subtree;
+#[cfg(test)]
+use server::effective_uid;
+use server::handle_connection;
 pub use server::socket_path;
+use spawn::reserve_global_slot;
 pub use spawn::spawn_real_backend;
 pub use types::{
     BackendSpawner, OrchestratorOptions, ParentContext, PendingPermission, SlotUsageSnapshot,
     SubagentSnapshot, WorktreeRecord,
 };
-use events::run_stop_hook;
-use identity::new_token;
-use permissions::cap_permission_mode;
-use profiles::{format_slot_summary, resolve_slot};
-use record::subtree;
-use server::handle_connection;
-#[cfg(test)]
-use server::effective_uid;
-use spawn::reserve_global_slot;
-use worktree::{WorktreeGuard, create_git_worktree};
+use worktree::{create_git_worktree, WorktreeGuard};
 
 const MAX_LIVE_LINES: usize = 500;
 
@@ -231,8 +231,12 @@ impl Orchestrator {
             let _ = std::fs::remove_file(&sock_path);
         }
 
-        let listener = UnixListener::bind(&sock_path)
-            .map_err(|e| format!("Failed to bind orchestrator socket {}: {e}", sock_path.display()))?;
+        let listener = UnixListener::bind(&sock_path).map_err(|e| {
+            format!(
+                "Failed to bind orchestrator socket {}: {e}",
+                sock_path.display()
+            )
+        })?;
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("Failed to chmod 0600 {}: {e}", sock_path.display()))?;
 
@@ -242,9 +246,7 @@ impl Orchestrator {
         let global_active = opts
             .global_active
             .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
-        let spawner = opts
-            .spawner
-            .unwrap_or_else(|| Arc::new(spawn_real_backend));
+        let spawner = opts.spawner.unwrap_or_else(|| Arc::new(spawn_real_backend));
 
         if !opts.parent_ctx.config_dir.as_os_str().is_empty() {
             crate::mcp::remove_stale(&opts.parent_ctx.config_dir);

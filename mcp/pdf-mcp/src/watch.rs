@@ -41,9 +41,16 @@ fn watches() -> &'static Mutex<Watches> {
         }
         let _ = WAKE.set((p[0], p[1]));
         if fd >= 0 {
-            std::thread::Builder::new().name("watch".into()).stack_size(128 * 1024).spawn(run).ok();
+            std::thread::Builder::new()
+                .name("watch".into())
+                .stack_size(128 * 1024)
+                .spawn(run)
+                .ok();
         }
-        Mutex::new(Watches { fd, entries: HashMap::new() })
+        Mutex::new(Watches {
+            fd,
+            entries: HashMap::new(),
+        })
     })
 }
 
@@ -92,7 +99,12 @@ pub fn start_file_watch(uuid: &str, file_path: &str) {
     };
     w.entries.insert(
         uuid.to_string(),
-        WatchEntry { path: resolved, wd: Some(wd), last_mtime: mtime_ms(&md), debounce: None },
+        WatchEntry {
+            path: resolved,
+            wd: Some(wd),
+            last_mtime: mtime_ms(&md),
+            debounce: None,
+        },
     );
 }
 
@@ -117,8 +129,16 @@ fn run() {
         };
         let wake_fd = WAKE.get().map(|x| x.0).unwrap_or(-1);
         let mut pfd = [
-            libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         unsafe {
             libc::poll(pfd.as_mut_ptr(), 2, timeout);
@@ -140,8 +160,9 @@ fn run() {
             let mut off = 0;
             let hdr = std::mem::size_of::<libc::inotify_event>();
             while off + hdr <= n {
-                let ev: libc::inotify_event =
-                    unsafe { std::ptr::read_unaligned(buf[off..].as_ptr() as *const libc::inotify_event) };
+                let ev: libc::inotify_event = unsafe {
+                    std::ptr::read_unaligned(buf[off..].as_ptr() as *const libc::inotify_event)
+                };
                 events.push((ev.wd, ev.mask));
                 off += hdr + ev.len as usize;
             }
@@ -152,8 +173,12 @@ fn run() {
             let now = Instant::now();
             for (wd, mask) in events {
                 let rename = mask & !(libc::IN_ATTRIB | libc::IN_MODIFY) != 0;
-                let uuids: Vec<String> =
-                    w.entries.iter().filter(|(_, e)| e.wd == Some(wd)).map(|(k, _)| k.clone()).collect();
+                let uuids: Vec<String> = w
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| e.wd == Some(wd))
+                    .map(|(k, _)| k.clone())
+                    .collect();
                 for u in uuids {
                     let fdw = w.fd;
                     if let Some(e) = w.entries.get_mut(&u) {
@@ -193,7 +218,10 @@ fn run() {
             }
         }
         for (u, m) in fire {
-            crate::server::enqueue_command(&u, crate::obj! { "type" => "file_changed", "mtimeMs" => m });
+            crate::server::enqueue_command(
+                &u,
+                crate::obj! { "type" => "file_changed", "mtimeMs" => m },
+            );
         }
         let _ = wake;
     }

@@ -130,9 +130,12 @@ pub fn validate_path_inside_root(root: &Path, rel_or_abs: &Path) -> Result<PathB
 
     if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
         if meta.file_type().is_symlink() {
-            let canon_target = candidate
-                .canonicalize()
-                .map_err(|e| format!("Refusing broken or escaping symlink {}: {e}", candidate.display()))?;
+            let canon_target = candidate.canonicalize().map_err(|e| {
+                format!(
+                    "Refusing broken or escaping symlink {}: {e}",
+                    candidate.display()
+                )
+            })?;
             if !canon_target.starts_with(&canon_root) {
                 return Err(format!(
                     "Refusing symlink pointing outside {}: {}",
@@ -155,11 +158,24 @@ pub fn validate_path_inside_root(root: &Path, rel_or_abs: &Path) -> Result<PathB
 /// take the index lock, and an inherited GIT_DIR or GIT_INDEX_FILE cannot point it at another repository.
 pub fn git_cmd(root: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(["--literal-pathspecs", "--no-optional-locks", "-c", "core.quotePath=false", "-C"])
-        .arg(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null());
-    for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+    cmd.args([
+        "--literal-pathspecs",
+        "--no-optional-locks",
+        "-c",
+        "core.quotePath=false",
+        "-C",
+    ])
+    .arg(root)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .stdin(Stdio::null());
+    for v in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
         cmd.env_remove(v);
     }
     cmd
@@ -184,7 +200,9 @@ pub(crate) fn run_git(mut cmd: Command, stdin: Option<&[u8]>) -> Result<Vec<u8>,
         cmd.stdin(Stdio::piped());
     }
     let name = cmd_name(&cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("Failed to run {name}: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to run {name}: {e}"))?;
     let pipe = child.stdin.take();
     let out = std::thread::scope(|s| {
         if let (Some(mut pipe), Some(input)) = (pipe, stdin) {
@@ -216,7 +234,11 @@ fn cmd_name(cmd: &Command) -> String {
     format!("git {}", sub.unwrap_or_default().to_string_lossy())
 }
 
-fn run_git_bytes(root: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Vec<u8>, String> {
+fn run_git_bytes(
+    root: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     let mut cmd = git_cmd(root);
     cmd.args(args);
     run_git(cmd, stdin_bytes)
@@ -251,7 +273,10 @@ fn validate_git_ref_arg(value: &str, label: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err(format!("Empty {label}"));
     }
-    if trimmed.starts_with('-') || trimmed.contains('\0') || trimmed.chars().any(char::is_whitespace) {
+    if trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_whitespace)
+    {
         return Err(format!("Invalid {label}: {trimmed}"));
     }
     Ok(trimmed.to_string())
@@ -352,8 +377,24 @@ fn collect_worktree_diff(
         }
     };
 
-    let tracked_patch = run_git_bytes(&canon_wt, &[&["diff"], PATCH_FLAGS, &[&base_ref, "--"]].concat(), None)?;
-    let name_status_bytes = run_git_bytes(&canon_wt, &["diff", "--name-status", "--no-ext-diff", "--no-relative", "-z", &base_ref, "--"], None)?;
+    let tracked_patch = run_git_bytes(
+        &canon_wt,
+        &[&["diff"], PATCH_FLAGS, &[&base_ref, "--"]].concat(),
+        None,
+    )?;
+    let name_status_bytes = run_git_bytes(
+        &canon_wt,
+        &[
+            "diff",
+            "--name-status",
+            "--no-ext-diff",
+            "--no-relative",
+            "-z",
+            &base_ref,
+            "--",
+        ],
+        None,
+    )?;
     let (tracked_files, deleted_files, tracked_count) = parse_name_status_z(&name_status_bytes);
 
     let untracked_bytes = run_git_bytes(
@@ -373,7 +414,9 @@ fn collect_worktree_diff(
         let meta = std::fs::symlink_metadata(&abs)
             .map_err(|e| format!("Failed to inspect untracked file {rel}: {e}"))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!("Unsupported non-regular untracked file in worktree: {rel}"));
+            return Err(format!(
+                "Unsupported non-regular untracked file in worktree: {rel}"
+            ));
         }
         let out = git_cmd(&canon_wt)
             .args(["diff", "--no-index"])
@@ -445,7 +488,11 @@ pub fn apply_worktree_changes(
     }
 
     // 1. Validate containment of every touched path in both worktree_path and repo_root.
-    for rel in parts.tracked_files.iter().chain(parts.untracked_files.iter()) {
+    for rel in parts
+        .tracked_files
+        .iter()
+        .chain(parts.untracked_files.iter())
+    {
         validate_path_inside_root(&canon_wt, Path::new(rel))?;
         validate_path_inside_root(&canon_repo, Path::new(rel))?;
     }
@@ -454,7 +501,14 @@ pub fn apply_worktree_changes(
     if !parts.tracked_patch.is_empty() {
         run_git_bytes(
             &canon_repo,
-            &["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn", "--check", "-"],
+            &[
+                "-c",
+                "apply.ignoreWhitespace=no",
+                "apply",
+                "--whitespace=nowarn",
+                "--check",
+                "-",
+            ],
             Some(&parts.tracked_patch),
         )
         .map_err(|e| format!("Worktree patch conflict check failed: {e}"))?;
@@ -470,8 +524,7 @@ pub fn apply_worktree_changes(
         if src_meta.file_type().is_symlink() || !src_meta.is_file() {
             return Err(format!("Refusing non-regular untracked file {rel}"));
         }
-        let src_bytes =
-            std::fs::read(&src).map_err(|e| format!("Failed reading {rel}: {e}"))?;
+        let src_bytes = std::fs::read(&src).map_err(|e| format!("Failed reading {rel}: {e}"))?;
 
         if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
             if dst_meta.file_type().is_symlink() || !dst_meta.is_file() {
@@ -512,7 +565,13 @@ pub fn apply_worktree_changes(
     if !parts.tracked_patch.is_empty() {
         run_git_bytes(
             &canon_repo,
-            &["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn", "-"],
+            &[
+                "-c",
+                "apply.ignoreWhitespace=no",
+                "apply",
+                "--whitespace=nowarn",
+                "-",
+            ],
             Some(&parts.tracked_patch),
         )
         .map_err(|e| format!("Failed to apply worktree patch: {e}"))?;
@@ -553,7 +612,10 @@ pub fn discard_worktree(repo_root: &Path, worktree_path: &Path) -> Result<(), St
         ));
     }
     if canon_wt == Path::new("/") || canon_wt == home() {
-        return Err(format!("Refusing to discard protected path: {}", canon_wt.display()));
+        return Err(format!(
+            "Refusing to discard protected path: {}",
+            canon_wt.display()
+        ));
     }
 
     let wt_str = worktree_path.to_string_lossy();
@@ -566,8 +628,9 @@ pub fn discard_worktree(repo_root: &Path, worktree_path: &Path) -> Result<(), St
             .map(|mut rd| rd.next().is_none())
             .unwrap_or(false);
         if rm_res.is_ok() || is_git_worktree_dir || is_empty_dir {
-            std::fs::remove_dir_all(worktree_path)
-                .map_err(|e| format!("Failed to remove worktree {}: {e}", worktree_path.display()))?;
+            std::fs::remove_dir_all(worktree_path).map_err(|e| {
+                format!("Failed to remove worktree {}: {e}", worktree_path.display())
+            })?;
             let _ = run_git_string(&canon_repo, &["worktree", "prune"]);
         } else {
             rm_res?;
@@ -637,12 +700,7 @@ pub fn recent_commits(root: &Path, limit: usize) -> Result<Vec<CommitSummary>, S
     let lim = limit.to_string();
     let raw = run_git_string(
         &canon_root,
-        &[
-            "log",
-            "-n",
-            &lim,
-            "--format=%H%x09%h%x09%s%x09%an%x09%cr",
-        ],
+        &["log", "-n", &lim, "--format=%H%x09%h%x09%s%x09%an%x09%cr"],
     )?;
     let mut commits = Vec::new();
     for line in raw.lines() {
@@ -748,15 +806,16 @@ pub fn draft_commit_message(entries: &[ChangeEntry], diff_text: &str) -> String 
         .collect();
     let added_lower = added_lines.join("\n").to_ascii_lowercase();
 
-    let has_new_file = entries.iter().any(|e| {
-        e.is_untracked
-            || e.status_code.starts_with('A')
-            || e.status_code == "??"
-    }) || diff_text.contains("new file mode");
-
-    let has_fix_signal = ["fix", "bug", "error", "panic", "crash", "prevent", "guard", "validate"]
+    let has_new_file = entries
         .iter()
-        .any(|kw| added_lower.contains(kw));
+        .any(|e| e.is_untracked || e.status_code.starts_with('A') || e.status_code == "??")
+        || diff_text.contains("new file mode");
+
+    let has_fix_signal = [
+        "fix", "bug", "error", "panic", "crash", "prevent", "guard", "validate",
+    ]
+    .iter()
+    .any(|kw| added_lower.contains(kw));
 
     let kind = if all_docs {
         "docs"
@@ -792,7 +851,12 @@ pub fn draft_commit_message(entries: &[ChangeEntry], diff_text: &str) -> String 
             parents
                 .into_iter()
                 .next()
-                .and_then(|d| Path::new(&d).file_name().and_then(|s| s.to_str()).map(str::to_string))
+                .and_then(|d| {
+                    Path::new(&d)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string)
+                })
                 .filter(|s| !s.is_empty() && s.len() <= 24)
         } else {
             None
@@ -803,7 +867,11 @@ pub fn draft_commit_message(entries: &[ChangeEntry], diff_text: &str) -> String 
         "update documentation"
     } else if all_tests {
         "add or update tests"
-    } else if has_new_file && entries.iter().all(|e| e.is_untracked || e.status_code.starts_with('A') || e.status_code == "??") {
+    } else if has_new_file
+        && entries
+            .iter()
+            .all(|e| e.is_untracked || e.status_code.starts_with('A') || e.status_code == "??")
+    {
         "add"
     } else if kind == "fix" {
         "fix"
@@ -826,7 +894,10 @@ pub fn draft_commit_message(entries: &[ChangeEntry], diff_text: &str) -> String 
     };
 
     let mut subject = match scope {
-        Some(sc) if !(paths.len() == 1 && (verb == "update documentation" || verb == "add or update tests")) => {
+        Some(sc)
+            if !(paths.len() == 1
+                && (verb == "update documentation" || verb == "add or update tests")) =>
+        {
             format!("{kind}({sc}): {verb} {target}")
         }
         _ if verb == "update documentation" || verb == "add or update tests" => {
@@ -884,7 +955,9 @@ pub fn git_commit(root: &Path, message: &str) -> Result<String, String> {
         Some(0) => return Err("No staged changes to commit".to_string()),
         Some(1) => {} // staged changes exist
         _ => {
-            let stderr = String::from_utf8_lossy(&staged_check.stderr).trim().to_string();
+            let stderr = String::from_utf8_lossy(&staged_check.stderr)
+                .trim()
+                .to_string();
             return Err(if stderr.is_empty() {
                 "Failed to check staged changes".to_string()
             } else {
@@ -1004,10 +1077,7 @@ pub fn discover_active_context_with_home(
             let prefix = if is_cwd {
                 String::new()
             } else {
-                let name = dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("parent");
+                let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("parent");
                 format!("{name}/")
             };
 
@@ -1042,10 +1112,7 @@ pub fn discover_active_context_with_home(
                     }
                 }
                 for p in rule_files {
-                    let fname = p
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("rule.md");
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md");
                     push_context_file(
                         &mut out,
                         &mut seen,
@@ -1065,9 +1132,21 @@ pub fn discover_active_context_with_home(
 
     // 2. User home rule files.
     let home_candidates = [
-        ("~/.claude/CLAUDE.md", home_dir.join(".claude/CLAUDE.md"), is_claude),
-        ("~/.codex/AGENTS.md", home_dir.join(".codex/AGENTS.md"), is_agents_md),
-        ("~/.gemini/GEMINI.md", home_dir.join(".gemini/GEMINI.md"), is_gemini),
+        (
+            "~/.claude/CLAUDE.md",
+            home_dir.join(".claude/CLAUDE.md"),
+            is_claude,
+        ),
+        (
+            "~/.codex/AGENTS.md",
+            home_dir.join(".codex/AGENTS.md"),
+            is_agents_md,
+        ),
+        (
+            "~/.gemini/GEMINI.md",
+            home_dir.join(".gemini/GEMINI.md"),
+            is_gemini,
+        ),
     ];
     for (label, path, active) in home_candidates {
         push_context_file(
@@ -1086,7 +1165,11 @@ pub fn discover_active_context_with_home(
         let scope = format!("plugin:{}", plugin.id);
         for skill in &plugin.skills {
             let path = if skill.path.as_os_str().is_empty() {
-                plugin.root.join("skills").join(&skill.name).join("SKILL.md")
+                plugin
+                    .root
+                    .join("skills")
+                    .join(&skill.name)
+                    .join("SKILL.md")
             } else {
                 skill.path.clone()
             };
@@ -1102,7 +1185,10 @@ pub fn discover_active_context_with_home(
         }
         for cmd in &plugin.commands {
             let path = if cmd.path.as_os_str().is_empty() {
-                plugin.root.join("commands").join(format!("{}.md", cmd.name))
+                plugin
+                    .root
+                    .join("commands")
+                    .join(format!("{}.md", cmd.name))
             } else {
                 cmd.path.clone()
             };
@@ -1118,7 +1204,10 @@ pub fn discover_active_context_with_home(
         }
         for agent in &plugin.agents {
             let path = if agent.path.as_os_str().is_empty() {
-                plugin.root.join("agents").join(format!("{}.md", agent.name))
+                plugin
+                    .root
+                    .join("agents")
+                    .join(format!("{}.md", agent.name))
             } else {
                 agent.path.clone()
             };
@@ -1221,7 +1310,13 @@ mod tests {
 
         run_git(
             &repo,
-            &["worktree", "add", "--detach", &wt.to_string_lossy(), &base_oid],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &wt.to_string_lossy(),
+                &base_oid,
+            ],
         );
 
         // Make a committed change + deletion in the worktree (testing base_oid diff!)
@@ -1241,9 +1336,15 @@ mod tests {
         assert!(patch_text.contains("line2 committed"));
         assert!(patch_text.contains("new_untracked.txt"));
         assert!(patch_text.contains("GIT binary patch"));
-        assert!(patch_res.untracked_files.contains(&"new_untracked.txt".to_string()));
-        assert!(patch_res.untracked_files.contains(&"new_untracked.bin".to_string()));
-        assert!(patch_res.deleted_files.contains(&"to_delete.txt".to_string()));
+        assert!(patch_res
+            .untracked_files
+            .contains(&"new_untracked.txt".to_string()));
+        assert!(patch_res
+            .untracked_files
+            .contains(&"new_untracked.bin".to_string()));
+        assert!(patch_res
+            .deleted_files
+            .contains(&"to_delete.txt".to_string()));
         assert_eq!(patch_res.file_count, 5);
 
         // Apply to repo_root
@@ -1288,7 +1389,13 @@ mod tests {
 
         run_git(
             &repo,
-            &["worktree", "add", "--detach", &wt.to_string_lossy(), &base_oid],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &wt.to_string_lossy(),
+                &base_oid,
+            ],
         );
         std::fs::write(wt.join("a.txt"), "from worktree\n").unwrap();
         std::fs::write(wt.join("collide.txt"), "wt version\n").unwrap();
@@ -1297,7 +1404,10 @@ mod tests {
         std::fs::write(repo.join("collide.txt"), "repo dirty version\n").unwrap();
         let err = apply_worktree_changes(&repo, &wt, Some(&base_oid)).unwrap_err();
         assert!(err.contains("collision"), "unexpected err: {err}");
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "base\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "base\n"
+        );
 
         // Now make collide.txt identical, but conflict on a.txt -> git apply --check must catch it!
         std::fs::write(repo.join("collide.txt"), "wt version\n").unwrap();
@@ -1341,7 +1451,10 @@ mod tests {
         std::fs::write(repo.join("latin1.txt"), b"caf\xe9\n").unwrap();
         run_git(&repo, &["add", "-A"]);
         run_git(&repo, &["commit", "-m", "base"]);
-        run_git(&repo, &["worktree", "add", "--detach", &wt.to_string_lossy()]);
+        run_git(
+            &repo,
+            &["worktree", "add", "--detach", &wt.to_string_lossy()],
+        );
         for (k, v) in [
             ("diff.noprefix", "true"),
             ("color.diff", "always"),
@@ -1501,16 +1614,36 @@ mod tests {
             &registry,
             &home_dir,
         );
-        assert!(claude_entries.iter().any(|e| e.label == "CLAUDE.md" && e.active_for_backend));
-        assert!(claude_entries.iter().any(|e| e.label == ".claude/CLAUDE.md" && e.active_for_backend));
-        assert!(claude_entries.iter().any(|e| e.label == ".feather-code/rules/rust.md" && e.active_for_backend));
-        assert!(claude_entries.iter().any(|e| e.label == "~/.claude/CLAUDE.md" && e.active_for_backend));
-        assert!(claude_entries.iter().any(|e| e.label == "~/.codex/AGENTS.md" && !e.active_for_backend));
-        assert!(claude_entries.iter().any(|e| e.label == "work/AGENTS.md" && e.scope == "ancestor" && !e.active_for_backend));
-        assert!(claude_entries.iter().any(|e| e.kind == ContextKind::Skill && e.label == "demo:s1"));
-        assert!(claude_entries.iter().any(|e| e.kind == ContextKind::Command && e.label == "/demo:c1"));
-        assert!(claude_entries.iter().any(|e| e.kind == ContextKind::Agent && e.label == "demo:a1"));
-        assert!(!claude_entries.iter().any(|e| e.label == "disabled-plug:skip"));
+        assert!(claude_entries
+            .iter()
+            .any(|e| e.label == "CLAUDE.md" && e.active_for_backend));
+        assert!(claude_entries
+            .iter()
+            .any(|e| e.label == ".claude/CLAUDE.md" && e.active_for_backend));
+        assert!(claude_entries
+            .iter()
+            .any(|e| e.label == ".feather-code/rules/rust.md" && e.active_for_backend));
+        assert!(claude_entries
+            .iter()
+            .any(|e| e.label == "~/.claude/CLAUDE.md" && e.active_for_backend));
+        assert!(claude_entries
+            .iter()
+            .any(|e| e.label == "~/.codex/AGENTS.md" && !e.active_for_backend));
+        assert!(claude_entries.iter().any(|e| e.label == "work/AGENTS.md"
+            && e.scope == "ancestor"
+            && !e.active_for_backend));
+        assert!(claude_entries
+            .iter()
+            .any(|e| e.kind == ContextKind::Skill && e.label == "demo:s1"));
+        assert!(claude_entries
+            .iter()
+            .any(|e| e.kind == ContextKind::Command && e.label == "/demo:c1"));
+        assert!(claude_entries
+            .iter()
+            .any(|e| e.kind == ContextKind::Agent && e.label == "demo:a1"));
+        assert!(!claude_entries
+            .iter()
+            .any(|e| e.label == "disabled-plug:skip"));
 
         let codex_entries = discover_active_context_with_home(
             &proj_dir.to_string_lossy(),
@@ -1518,8 +1651,12 @@ mod tests {
             &registry,
             &home_dir,
         );
-        assert!(codex_entries.iter().any(|e| e.label == "~/.codex/AGENTS.md" && e.active_for_backend));
-        assert!(codex_entries.iter().any(|e| e.label == "CLAUDE.md" && !e.active_for_backend));
+        assert!(codex_entries
+            .iter()
+            .any(|e| e.label == "~/.codex/AGENTS.md" && e.active_for_backend));
+        assert!(codex_entries
+            .iter()
+            .any(|e| e.label == "CLAUDE.md" && !e.active_for_backend));
 
         let _ = std::fs::remove_dir_all(&home_dir);
     }

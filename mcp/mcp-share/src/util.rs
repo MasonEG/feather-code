@@ -19,7 +19,10 @@ pub fn runtime_dir() -> PathBuf {
             let uid = unsafe { libc::getuid() };
             let dir = PathBuf::from(format!("/tmp/mcp-share-{uid}"));
             if let Err(e) = private_dir(&dir, uid) {
-                eprintln!("mcp-share: {} {e}. Remove it or set XDG_RUNTIME_DIR.", dir.display());
+                eprintln!(
+                    "mcp-share: {} {e}. Remove it or set XDG_RUNTIME_DIR.",
+                    dir.display()
+                );
                 std::process::exit(1);
             }
             dir
@@ -31,7 +34,8 @@ pub fn runtime_dir() -> PathBuf {
 fn private_dir(dir: &Path, uid: u32) -> Result<(), String> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)); // odd umask
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            // odd umask
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(format!("cannot be created: {e}")),
@@ -51,12 +55,37 @@ fn private_dir(dir: &Path, uid: u32) -> Result<(), String> {
 
 fn secret_name(n: &str) -> bool {
     let n = n.to_ascii_lowercase();
-    ["key", "token", "secret", "passw", "pwd", "auth", "credential", "cookie"].iter().any(|w| n.contains(w))
+    [
+        "key",
+        "token",
+        "secret",
+        "passw",
+        "pwd",
+        "auth",
+        "credential",
+        "cookie",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
 }
 
 fn secret_value(v: &str) -> bool {
-    let prefixes = ["sk-", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "hf_", "AKIA", "AIza", "eyJ"];
-    v.to_ascii_lowercase().starts_with("bearer ") || (v.len() >= 16 && prefixes.iter().any(|p| v.starts_with(p)))
+    let prefixes = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "hf_",
+        "AKIA",
+        "AIza",
+        "eyJ",
+    ];
+    v.to_ascii_lowercase().starts_with("bearer ")
+        || (v.len() >= 16 && prefixes.iter().any(|p| v.starts_with(p)))
 }
 
 fn redact_url(u: &str) -> String {
@@ -107,7 +136,10 @@ pub fn redact(cmd: &[String]) -> Vec<String> {
                 }
             }
             if let Some((k, v)) = a.split_once('=') {
-                if !k.contains(['/', '?', ' ']) && !v.is_empty() && (secret_name(k) || secret_value(v)) {
+                if !k.contains(['/', '?', ' '])
+                    && !v.is_empty()
+                    && (secret_name(k) || secret_value(v))
+                {
                     return format!("{k}=***");
                 }
             }
@@ -140,7 +172,8 @@ pub fn open_log(key: &str) -> fs::File {
     } else {
         o.append(true);
     }
-    o.open(&p).unwrap_or_else(|_| fs::File::create("/dev/null").unwrap())
+    o.open(&p)
+        .unwrap_or_else(|_| fs::File::create("/dev/null").unwrap())
 }
 
 pub fn fnv64(data: &[u8]) -> u64 {
@@ -155,7 +188,13 @@ pub fn fnv64(data: &[u8]) -> u64 {
 fn sanitize(s: &str) -> String {
     let mut out: String = s
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     out.truncate(40);
     if out.is_empty() {
@@ -167,7 +206,12 @@ fn sanitize(s: &str) -> String {
 /// Daemon identity: `<name>-<hash>` where the hash covers the command line plus any
 /// environment variables / cwd the user declared relevant. Two configs that differ in
 /// those never share a process, even under the same --name.
-pub fn compute_key(name: Option<&str>, cmd: &[String], key_env: &[String], key_cwd: bool) -> String {
+pub fn compute_key(
+    name: Option<&str>,
+    cmd: &[String],
+    key_env: &[String],
+    key_cwd: bool,
+) -> String {
     let mut h = Vec::new();
     for a in cmd {
         h.extend_from_slice(a.as_bytes());
@@ -192,8 +236,18 @@ pub fn compute_key(name: Option<&str>, cmd: &[String], key_env: &[String], key_c
         None => {
             // most descriptive word of the command: basename of the last non-flag argument
             let shown = redact(cmd); // the label is visible: never take it from a secret
-            let word = shown.iter().rev().find(|a| !a.starts_with('-') && !a.contains("***")).map(String::as_str).unwrap_or("mcp");
-            sanitize(Path::new(word).file_name().and_then(|s| s.to_str()).unwrap_or("mcp"))
+            let word = shown
+                .iter()
+                .rev()
+                .find(|a| !a.starts_with('-') && !a.contains("***"))
+                .map(String::as_str)
+                .unwrap_or("mcp");
+            sanitize(
+                Path::new(word)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mcp"),
+            )
         }
     };
     format!("{label}-{}", &hash[..10])
@@ -214,11 +268,15 @@ pub fn rss_kb(pid: i32) -> u64 {
 }
 
 pub fn ppid(pid: i32) -> i32 {
-    proc_status_field(pid, "PPid:").and_then(|v| v.parse().ok()).unwrap_or(0)
+    proc_status_field(pid, "PPid:")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 pub fn comm(pid: i32) -> String {
-    fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim().to_string()).unwrap_or_default()
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// pid plus all of its descendants.
@@ -246,12 +304,26 @@ pub fn process_tree(root: i32) -> Vec<i32> {
 }
 
 pub fn peer_pid(fd: i32) -> i32 {
-    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let r = unsafe {
-        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len)
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
     };
-    if r == 0 { cred.pid } else { 0 }
+    if r == 0 {
+        cred.pid
+    } else {
+        0
+    }
 }
 
 pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -277,10 +349,18 @@ mod tests {
         let me = unsafe { libc::getuid() };
         let d = base.join("d");
         assert_eq!(private_dir(&d, me), Ok(()));
-        assert_eq!(private_dir(&d, me), Ok(()), "an existing good directory is accepted");
-        assert!(private_dir(&d, me + 1).unwrap_err().contains("another user"));
+        assert_eq!(
+            private_dir(&d, me),
+            Ok(()),
+            "an existing good directory is accepted"
+        );
+        assert!(private_dir(&d, me + 1)
+            .unwrap_err()
+            .contains("another user"));
         std::os::unix::fs::symlink(&d, base.join("link")).unwrap();
-        assert!(private_dir(&base.join("link"), me).unwrap_err().contains("real directory"));
+        assert!(private_dir(&base.join("link"), me)
+            .unwrap_err()
+            .contains("real directory"));
         fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(private_dir(&d, me).unwrap_err().contains("755"));
         let _ = fs::remove_dir_all(&base);
@@ -289,8 +369,19 @@ mod tests {
     #[test]
     fn secrets_are_redacted() {
         let cmd: Vec<String> = [
-            "node", "server.js", "--api-key", "abc123", "--token=xyz", "API_KEY=zzz", "-H", "Authorization: Bearer t0k",
-            "https://user:pw@host/x?access_token=q&page=2", "ghp_0123456789abcdefghij", "--port", "8080", "MODE=fast",
+            "node",
+            "server.js",
+            "--api-key",
+            "abc123",
+            "--token=xyz",
+            "API_KEY=zzz",
+            "-H",
+            "Authorization: Bearer t0k",
+            "https://user:pw@host/x?access_token=q&page=2",
+            "ghp_0123456789abcdefghij",
+            "--port",
+            "8080",
+            "MODE=fast",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -298,11 +389,27 @@ mod tests {
         assert_eq!(
             redact(&cmd),
             [
-                "node", "server.js", "--api-key", "***", "--token=***", "API_KEY=***", "-H", "Authorization: ***",
-                "https://***@host/x?access_token=***&page=2", "***", "--port", "8080", "MODE=fast",
+                "node",
+                "server.js",
+                "--api-key",
+                "***",
+                "--token=***",
+                "API_KEY=***",
+                "-H",
+                "Authorization: ***",
+                "https://***@host/x?access_token=***&page=2",
+                "***",
+                "--port",
+                "8080",
+                "MODE=fast",
             ]
         );
-        let key = compute_key(None, &["srv".into(), "--password".into(), "hunter2".into()], &[], false);
+        let key = compute_key(
+            None,
+            &["srv".into(), "--password".into(), "hunter2".into()],
+            &[],
+            false,
+        );
         assert!(key.starts_with("srv-"), "{key}");
     }
 }

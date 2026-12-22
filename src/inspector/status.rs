@@ -45,13 +45,13 @@ fn unquote_git_c_string(s: &str) -> String {
                     out.push(b'"');
                     i += 2;
                 }
-                b'0'..=b'7' if i + 3 < bytes.len()
-                    && (b'0'..=b'7').contains(&bytes[i + 2])
-                    && (b'0'..=b'7').contains(&bytes[i + 3]) =>
+                b'0'..=b'7'
+                    if i + 3 < bytes.len()
+                        && (b'0'..=b'7').contains(&bytes[i + 2])
+                        && (b'0'..=b'7').contains(&bytes[i + 3]) =>
                 {
-                    let val = ((next - b'0') << 6)
-                        | ((bytes[i + 2] - b'0') << 3)
-                        | (bytes[i + 3] - b'0');
+                    let val =
+                        ((next - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
                     out.push(val);
                     i += 4;
                 }
@@ -84,10 +84,7 @@ pub fn parse_git_status_porcelain(output: &str) -> Vec<ParsedStatusLine> {
         let rest = &line[3..];
         let (rel_path, old_path) = if status_code.starts_with('R') || status_code.starts_with('C') {
             if let Some((old, new)) = rest.rsplit_once(" -> ") {
-                (
-                    unquote_git_c_string(new),
-                    Some(unquote_git_c_string(old)),
-                )
+                (unquote_git_c_string(new), Some(unquote_git_c_string(old)))
             } else {
                 (unquote_git_c_string(rest), None)
             }
@@ -123,7 +120,10 @@ pub(super) fn cap_text(mut s: String, max_bytes: usize) -> String {
 
 /// Run `cmd` keeping at most `max` bytes of stdout; a child that writes more is killed.
 /// Returns the output, its exit code (`None` when cut off) and whether it was cut off.
-pub(super) fn bounded_stdout(mut cmd: Command, max: usize) -> std::io::Result<(Vec<u8>, Option<i32>, bool)> {
+pub(super) fn bounded_stdout(
+    mut cmd: Command,
+    max: usize,
+) -> std::io::Result<(Vec<u8>, Option<i32>, bool)> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let mut out = Vec::new();
     let read = match child.stdout.take() {
@@ -181,10 +181,7 @@ mod tests {
         assert_eq!(parsed[3].rel_path, "src/café.txt");
 
         assert_eq!(parsed[4].status_code, "??");
-        assert_eq!(
-            parsed[4].rel_path,
-            "untracked/with spaces & unicode — α.rs"
-        );
+        assert_eq!(parsed[4].rel_path, "untracked/with spaces & unicode — α.rs");
         assert!(parsed[4].is_untracked);
 
         assert_eq!(parsed[5].status_code, "R ");

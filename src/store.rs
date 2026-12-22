@@ -106,9 +106,11 @@ impl Store {
             }
         }
         let warnings = if second {
-            vec!["feather-code is already running. Tabs in this window will not be \
+            vec![
+                "feather-code is already running. Tabs in this window will not be \
                   remembered after you quit. Settings are still saved."
-                .into()]
+                    .into(),
+            ]
         } else {
             Vec::new()
         };
@@ -173,9 +175,8 @@ impl Store {
         let path = self.dir.join(CONFIG);
         let merged = match read(&path) {
             Read::Missing => cfg.clone(),
-            Read::Object(disk) => {
-                merge(Some(&self.config_base), Some(cfg), Some(&disk)).unwrap_or_else(|| cfg.clone())
-            }
+            Read::Object(disk) => merge(Some(&self.config_base), Some(cfg), Some(&disk))
+                .unwrap_or_else(|| cfg.clone()),
             Read::Bad(e) => {
                 set_aside(&path).map_err(|e2| {
                     format!(
@@ -266,7 +267,11 @@ mod tests {
     #[test]
     fn second_copy_warns_leaves_tabs_alone_and_merges_settings() {
         let dir = temp_dir("store");
-        std::fs::write(dir.join(CONFIG), r#"{"theme":"a","drop":1,"titles":{"x":"1"}}"#).unwrap();
+        std::fs::write(
+            dir.join(CONFIG),
+            r#"{"theme":"a","drop":1,"titles":{"x":"1"}}"#,
+        )
+        .unwrap();
         let mut first = Store::open(dir.clone());
         let mut second = Store::open(dir.clone());
         assert!(first.warnings.is_empty());

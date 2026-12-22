@@ -40,26 +40,57 @@ fn die(msg: &str) -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut o = Opts { name: None, idle: 300, key_env: vec![], key_cwd: false, no_reconnect: false, cmd: vec![] };
+    let mut o = Opts {
+        name: None,
+        idle: 300,
+        key_env: vec![],
+        key_cwd: false,
+        no_reconnect: false,
+        cmd: vec![],
+    };
     let mut daemon_key: Option<String> = None;
     let mut i = 0;
-    let need = |i: usize| -> String { args.get(i + 1).cloned().unwrap_or_else(|| die(&format!("{} needs a value", args[i]))) };
+    let need = |i: usize| -> String {
+        args.get(i + 1)
+            .cloned()
+            .unwrap_or_else(|| die(&format!("{} needs a value", args[i])))
+    };
     while i < args.len() {
         match args[i].as_str() {
             "--" => {
                 o.cmd = args[i + 1..].to_vec();
                 break;
             }
-            "--name" => { o.name = Some(need(i)); i += 1; }
-            "--idle" => { o.idle = need(i).parse().unwrap_or_else(|_| die("--idle wants seconds")); i += 1; }
-            "--key-env" => { o.key_env.push(need(i)); i += 1; }
+            "--name" => {
+                o.name = Some(need(i));
+                i += 1;
+            }
+            "--idle" => {
+                o.idle = need(i)
+                    .parse()
+                    .unwrap_or_else(|_| die("--idle wants seconds"));
+                i += 1;
+            }
+            "--key-env" => {
+                o.key_env.push(need(i));
+                i += 1;
+            }
             "--key-cwd" => o.key_cwd = true,
             "--no-reconnect" => o.no_reconnect = true,
-            "--daemon" => { daemon_key = Some(need(i)); i += 1; }
+            "--daemon" => {
+                daemon_key = Some(need(i));
+                i += 1;
+            }
             "--status" => std::process::exit(status::status(args.iter().any(|a| a == "--json"))),
             "--stop" => std::process::exit(status::stop(&need(i))),
-            "-h" | "--help" => { print!("{USAGE}"); return; }
-            "-V" | "--version" => { println!("mcp-share {}", env!("CARGO_PKG_VERSION")); return; }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return;
+            }
+            "-V" | "--version" => {
+                println!("mcp-share {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             other => die(&format!("unknown option {other}")),
         }
         i += 1;

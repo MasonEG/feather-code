@@ -6,13 +6,23 @@ use super::*;
 fn late_results_and_killed_children_get_the_right_status() {
     let dir = temp_dir("late");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, events) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, events) = start_test_orch(
+        &dir,
+        default_same_model(),
+        test_ctx(&dir, &dir),
+        None,
+        spawner,
+    );
     let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     orch.stop_subagent(&a).unwrap();
     finish(&emits, 0, "too late");
     assert_eq!(status_of(&orch, &a), "stopped");
     // What it spent still reaches the session's total.
-    assert!(events.lock().unwrap().iter().any(|e| e["kind"] == "orch_event" && e["cost"] == 1.0));
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "orch_event" && e["cost"] == 1.0));
 
     emits.lock().unwrap()[1].clone()(json!({"kind": "state", "state": "exited", "code": null}));
     assert_eq!(status_of(&orch, &b), "failed");
@@ -24,7 +34,13 @@ fn late_results_and_killed_children_get_the_right_status() {
 fn a_cancelled_permission_request_is_dropped_and_reported() {
     let dir = temp_dir("perm-cancel");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, events) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, events) = start_test_orch(
+        &dir,
+        default_same_model(),
+        test_ctx(&dir, &dir),
+        None,
+        spawner,
+    );
     spawn(&orch, "a");
     let emit = emits.lock().unwrap()[0].clone();
     for id in ["r1", "r2"] {
@@ -32,10 +48,17 @@ fn a_cancelled_permission_request_is_dropped_and_reported() {
     }
     emit(json!({"kind": "permission_cancelled", "request_id": "r1"}));
     emit(json!({"kind": "permission_cancelled", "request_id": "unknown"}));
-    let left: Vec<String> = orch.pending_permissions().into_iter().map(|p| p.request_id).collect();
+    let left: Vec<String> = orch
+        .pending_permissions()
+        .into_iter()
+        .map(|p| p.request_id)
+        .collect();
     assert_eq!(left, ["r2"]);
     let events = events.lock().unwrap();
-    let resolved: Vec<_> = events.iter().filter(|e| e["kind"] == "orch_permission_resolved").collect();
+    let resolved: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "orch_permission_resolved")
+        .collect();
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0]["request_id"], "r1");
     drop(events);
@@ -67,14 +90,27 @@ fn a_permission_answer_that_did_not_get_through_can_be_given_again() {
     let spawner: BackendSpawner = Arc::new(move |_, emit| {
         e2.lock().unwrap().push(emit);
         let gone = crate::backends::NOT_WAITING.to_string();
-        Ok(Arc::new(Answers(Mutex::new(vec![Err("write failed".into()), Ok(()), Err(gone)]))))
+        Ok(Arc::new(Answers(Mutex::new(vec![
+            Err("write failed".into()),
+            Ok(()),
+            Err(gone),
+        ]))))
     });
-    let (orch, events) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, events) = start_test_orch(
+        &dir,
+        default_same_model(),
+        test_ctx(&dir, &dir),
+        None,
+        spawner,
+    );
     let id = spawn(&orch, "a");
     let emit = emits.lock().unwrap()[0].clone();
     let resolved = || {
         let events = events.lock().unwrap();
-        events.iter().filter(|e| e["kind"] == "orch_permission_resolved").count()
+        events
+            .iter()
+            .filter(|e| e["kind"] == "orch_permission_resolved")
+            .count()
     };
     for r in ["r1", "r2"] {
         emit(json!({"kind": "permission", "request_id": r, "tool": "Bash"}));
@@ -204,9 +240,8 @@ fn subagent_start_and_stop_hooks_dispatch() {
         )
         .unwrap();
         assert!(prompts.lock().unwrap()[0].contains("HOOK_CTX_LINE"));
-        let stop_payload: Value = eventually(|| {
-            serde_json::from_str(&std::fs::read_to_string(&stop_marker).ok()?).ok()
-        });
+        let stop_payload: Value =
+            eventually(|| serde_json::from_str(&std::fs::read_to_string(&stop_marker).ok()?).ok());
         assert_eq!(stop_payload["event"], "SubagentStop");
         assert_eq!(stop_payload["slot_id"], "ctx-slot");
         assert_eq!(stop_payload["status"], "completed");
@@ -234,7 +269,10 @@ fn codex_gemini_state_idle_and_exited_failure_mapping() {
             .dispatch_rpc("spawn_subagent", &json!({"prompt": "fail turn"}))
             .unwrap();
         let w = orch
-            .dispatch_rpc("wait_subagents", &json!({"ids": [r["id"]], "wait_all": true}))
+            .dispatch_rpc(
+                "wait_subagents",
+                &json!({"ids": [r["id"]], "wait_all": true}),
+            )
             .unwrap();
         assert_eq!(w["completed"][0]["status"], "failed");
         assert_eq!(orch.global_active_count(), 0);
@@ -249,7 +287,10 @@ fn codex_gemini_state_idle_and_exited_failure_mapping() {
             .dispatch_rpc("spawn_subagent", &json!({"prompt": "ok turn"}))
             .unwrap();
         let w = orch
-            .dispatch_rpc("wait_subagents", &json!({"ids": [r["id"]], "wait_all": true}))
+            .dispatch_rpc(
+                "wait_subagents",
+                &json!({"ids": [r["id"]], "wait_all": true}),
+            )
             .unwrap();
         assert_eq!(w["completed"][0]["status"], "completed");
         assert_eq!(w["completed"][0]["output"], "codex ok");
@@ -264,7 +305,10 @@ fn codex_gemini_state_idle_and_exited_failure_mapping() {
             .dispatch_rpc("spawn_subagent", &json!({"prompt": "crash"}))
             .unwrap();
         let w = orch
-            .dispatch_rpc("wait_subagents", &json!({"ids": [r["id"]], "wait_all": true}))
+            .dispatch_rpc(
+                "wait_subagents",
+                &json!({"ids": [r["id"]], "wait_all": true}),
+            )
             .unwrap();
         assert_eq!(w["completed"][0]["status"], "failed");
         assert_eq!(orch.global_active_count(), 0);
@@ -404,7 +448,10 @@ fn telemetry_permissions_wait_partial_and_snapshots() {
     assert_eq!(slots[0].active, 1);
     assert_eq!(slots[0].limit, 10);
     assert_eq!(orch.subagent_snapshots().len(), 2);
-    assert_eq!(orch.orchestrator_context().sock_path, orch.socket_path_str());
+    assert_eq!(
+        orch.orchestrator_context().sock_path,
+        orch.socket_path_str()
+    );
     let (slug, mut next_schema) = orch.schema_snapshot();
     assert_eq!(slug, "test-schema");
     next_schema.session_limit = 7;
@@ -499,7 +546,10 @@ fn subagent_stop_matches_agent_def_when_slot_id_differs() {
         &json!({"slot_id": "custom-slot", "prompt": "review"}),
     )
     .unwrap();
-    assert!(start_marker.is_file(), "SubagentStart should match agent_def");
+    assert!(
+        start_marker.is_file(),
+        "SubagentStart should match agent_def"
+    );
     // SubagentStop should match agent_def too; it runs in the background.
     eventually(|| stop_marker.is_file().then_some(()));
 

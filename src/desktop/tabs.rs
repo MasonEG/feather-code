@@ -236,7 +236,12 @@ impl Desktop {
         self.select(dest);
     }
 
-    pub(super) fn drop_item(&mut self, from: Target, to: Target, after: bool) -> Result<(), String> {
+    pub(super) fn drop_item(
+        &mut self,
+        from: Target,
+        to: Target,
+        after: bool,
+    ) -> Result<(), String> {
         match (&from, &to) {
             (Folder(dir), Folder(anchor)) => {
                 let mut order = self.dirs();

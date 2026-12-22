@@ -5,14 +5,21 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
 }
 
 pub fn random_bytes(buf: &mut [u8]) {
     let mut filled = 0;
     while filled < buf.len() {
         let r = unsafe {
-            libc::getrandom(buf[filled..].as_mut_ptr() as *mut libc::c_void, buf.len() - filled, 0)
+            libc::getrandom(
+                buf[filled..].as_mut_ptr() as *mut libc::c_void,
+                buf.len() - filled,
+                0,
+            )
         };
         if r <= 0 {
             // Extremely unlikely; fall back to time-based mixing.
@@ -35,14 +42,23 @@ pub fn uuid_v4() -> String {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{:02x}", x)).collect();
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 /// `Math.random().toString(36).slice(2, 8)`
 pub fn random_base36_6() -> String {
     let mut b = [0u8; 6];
     random_bytes(&mut b);
-    b.iter().map(|x| char::from_digit((*x as u32) % 36, 36).unwrap_or('0')).collect()
+    b.iter()
+        .map(|x| char::from_digit((*x as u32) % 36, 36).unwrap_or('0'))
+        .collect()
 }
 
 // ---------------------------------------------------------------- URI coding
@@ -51,7 +67,10 @@ pub fn encode_uri_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         let keep = b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')');
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
         if keep {
             out.push(b as char);
         } else {
@@ -121,7 +140,9 @@ pub fn decode_uri_component(s: &str) -> Result<String, String> {
 // ---------------------------------------------------------------- paths
 
 fn cwd() -> String {
-    std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into())
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "/".into())
 }
 
 fn normalize_abs(p: &str) -> String {
@@ -193,7 +214,10 @@ pub fn is_local_path(u: &str) -> bool {
     let b = u.as_bytes();
     u.starts_with('/')
         || u.starts_with('~')
-        || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\'))
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'/' || b[2] == b'\\'))
 }
 
 pub fn file_url_to_path(u: &str) -> Result<String, String> {
@@ -222,17 +246,25 @@ pub struct ParsedUrl {
 /// this server sees.
 pub fn parse_url(input: &str) -> Option<ParsedUrl> {
     let trimmed = input.trim_matches(|c: char| (c as u32) <= 0x20);
-    let s: String = trimmed.chars().filter(|&c| c != '\t' && c != '\n' && c != '\r').collect();
+    let s: String = trimmed
+        .chars()
+        .filter(|&c| c != '\t' && c != '\n' && c != '\r')
+        .collect();
     let colon = s.find(':')?;
     let scheme = &s[..colon];
     let mut chars = scheme.chars();
     let first = chars.next()?;
-    if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
         return None;
     }
     let scheme = scheme.to_ascii_lowercase();
     let rest = &s[colon + 1..];
-    let special = matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp" | "file");
+    let special = matches!(
+        scheme.as_str(),
+        "http" | "https" | "ws" | "wss" | "ftp" | "file"
+    );
     if scheme == "file" {
         let r = rest.trim_start_matches(['/', '\\']);
         let host = if rest.starts_with("//") || rest.starts_with("\\\\") {
@@ -240,7 +272,10 @@ pub fn parse_url(input: &str) -> Option<ParsedUrl> {
         } else {
             ""
         };
-        return Some(ParsedUrl { protocol: "file:".into(), hostname: host.to_ascii_lowercase() });
+        return Some(ParsedUrl {
+            protocol: "file:".into(),
+            hostname: host.to_ascii_lowercase(),
+        });
     }
     if special {
         let r = rest.trim_start_matches(['/', '\\']);
@@ -253,11 +288,19 @@ pub fn parse_url(input: &str) -> Option<ParsedUrl> {
             let close = auth.find(']')?;
             let h = &auth[..=close];
             let inner = &h[1..h.len() - 1];
-            if inner.is_empty() || !inner.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+            if inner.is_empty()
+                || !inner
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+            {
                 return None;
             }
             let after = &auth[close + 1..];
-            let port = if after.is_empty() { None } else { Some(after.strip_prefix(':')?) };
+            let port = if after.is_empty() {
+                None
+            } else {
+                Some(after.strip_prefix(':')?)
+            };
             (h.to_ascii_lowercase(), port)
         } else {
             match auth.rfind(':') {
@@ -266,7 +309,10 @@ pub fn parse_url(input: &str) -> Option<ParsedUrl> {
             }
         };
         if let Some(p) = port {
-            if !p.is_empty() && (!p.chars().all(|c| c.is_ascii_digit()) || p.parse::<u64>().map(|n| n > 65535).unwrap_or(true)) {
+            if !p.is_empty()
+                && (!p.chars().all(|c| c.is_ascii_digit())
+                    || p.parse::<u64>().map(|n| n > 65535).unwrap_or(true))
+            {
                 return None;
             }
         }
@@ -281,14 +327,31 @@ pub fn parse_url(input: &str) -> Option<ParsedUrl> {
                 let cu = c as u32;
                 if cu <= 0x20
                     || cu == 0x7f
-                    || matches!(c, '#' | '%' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|')
+                    || matches!(
+                        c,
+                        '#' | '%'
+                            | '/'
+                            | ':'
+                            | '<'
+                            | '>'
+                            | '?'
+                            | '@'
+                            | '['
+                            | '\\'
+                            | ']'
+                            | '^'
+                            | '|'
+                    )
                 {
                     return None;
                 }
             }
             decoded.to_lowercase()
         };
-        return Some(ParsedUrl { protocol: format!("{}:", scheme), hostname: host });
+        return Some(ParsedUrl {
+            protocol: format!("{}:", scheme),
+            hostname: host,
+        });
     }
     // Non-special scheme: opaque or authority-based.
     let hostname = if let Some(r) = rest.strip_prefix("//") {
@@ -304,7 +367,10 @@ pub fn parse_url(input: &str) -> Option<ParsedUrl> {
     } else {
         String::new()
     };
-    Some(ParsedUrl { protocol: format!("{}:", scheme), hostname })
+    Some(ParsedUrl {
+        protocol: format!("{}:", scheme),
+        hostname,
+    })
 }
 
 fn percent_decode_lossy(s: &str) -> String {
@@ -313,7 +379,10 @@ fn percent_decode_lossy(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) {
+            if let (Some(h), Some(l)) = (
+                (b[i + 1] as char).to_digit(16),
+                (b[i + 2] as char).to_digit(16),
+            ) {
                 out.push((h * 16 + l) as u8);
                 i += 3;
                 continue;
@@ -396,8 +465,16 @@ pub fn b64_encode(data: &[u8]) -> String {
         };
         out.push(B64[(n >> 18) as usize & 63] as char);
         out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }

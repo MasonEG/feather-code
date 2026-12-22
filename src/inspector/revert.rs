@@ -1,13 +1,16 @@
 //! Path containment, safe revert, and the stage/unstage choice for a status code.
 
-use crate::{git_ops::git_cmd, sys};
-use std::path::{Component, Path, PathBuf};
-use crate::git_ops::git_has_head;
 use super::snapshot::worktree_of;
 use super::types::{ChangeEntry, WorktreeInfo};
+use crate::git_ops::git_has_head;
+use crate::{git_ops::git_cmd, sys};
+use std::path::{Component, Path, PathBuf};
 
 /// Validate that `rel_path` is strictly relative and resolves inside canonical `root`.
-pub fn validate_path_inside_root(root: &Path, rel_path: &str) -> Result<(PathBuf, PathBuf), String> {
+pub fn validate_path_inside_root(
+    root: &Path,
+    rel_path: &str,
+) -> Result<(PathBuf, PathBuf), String> {
     if rel_path.is_empty() || rel_path.trim().is_empty() {
         return Err("Refusing empty file path".to_string());
     }
@@ -75,10 +78,7 @@ pub fn validate_path_inside_root(root: &Path, rel_path: &str) -> Result<(PathBuf
 
 /// Status codes git uses for unmerged (conflicted) paths.
 pub(super) fn is_unmerged(status_code: &str) -> bool {
-    matches!(
-        status_code,
-        "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU"
-    )
+    matches!(status_code, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
 }
 
 pub(super) fn conflict_message(rel_path: &str) -> String {
@@ -186,9 +186,17 @@ pub fn revert_changed_file(
 
     if is_new_staged {
         if has_head {
-            run_git_write(&canon_root, &["reset", "-q", "HEAD", "--", rel_path], "unstage")?;
+            run_git_write(
+                &canon_root,
+                &["reset", "-q", "HEAD", "--", rel_path],
+                "unstage",
+            )?;
         } else {
-            run_git_write(&canon_root, &["rm", "--cached", "-f", "--", rel_path], "unstage")?;
+            run_git_write(
+                &canon_root,
+                &["rm", "--cached", "-f", "--", rel_path],
+                "unstage",
+            )?;
         }
         if let Some(old) = &old_path {
             // Resets the index and the file for the old path together.
@@ -201,7 +209,11 @@ pub fn revert_changed_file(
     }
 
     if has_head {
-        run_git_write(&canon_root, &["checkout", "HEAD", "--", rel_path], "checkout")
+        run_git_write(
+            &canon_root,
+            &["checkout", "HEAD", "--", rel_path],
+            "checkout",
+        )
     } else {
         run_git_write(&canon_root, &["checkout", "--", rel_path], "checkout")
     }
@@ -278,7 +290,14 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "nope").unwrap();
 
-        for bad in ["", "   ", "../outside/secret.txt", "a/../../outside/secret.txt", "/etc/passwd", "a\0b"] {
+        for bad in [
+            "",
+            "   ",
+            "../outside/secret.txt",
+            "a/../../outside/secret.txt",
+            "/etc/passwd",
+            "a\0b",
+        ] {
             assert!(
                 validate_path_inside_root(&repo, bad).is_err(),
                 "expected containment failure for {bad:?}"
@@ -306,8 +325,7 @@ mod tests {
         for name in ["[id].js", "i.js", "d.js"] {
             std::fs::write(repo.join(name), format!("changed {name}\n")).unwrap();
         }
-        let snap =
-            collect_changes_snapshot(repo.to_str().unwrap(), &[], &AgentAttribution::new());
+        let snap = collect_changes_snapshot(repo.to_str().unwrap(), &[], &AgentAttribution::new());
         let diff = &entry(&snap, "[id].js").diff_text;
         assert!(diff.contains("+changed [id].js"));
         assert!(!diff.contains("changed i.js"), "{diff}");

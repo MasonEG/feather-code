@@ -21,11 +21,9 @@ impl Desktop {
                 return self.handle(Action::Backend);
             }
             InspectorCommand::SetModel(val) => {
-                self.ui.model.set_value(if val.is_empty() {
-                    "Default"
-                } else {
-                    &val
-                });
+                self.ui
+                    .model
+                    .set_value(if val.is_empty() { "Default" } else { &val });
                 return self.handle(Action::Model);
             }
             InspectorCommand::SetEffort(val) => {
@@ -60,9 +58,7 @@ impl Desktop {
                 behavior,
             } => {
                 if let Some(sub_id) = subagent_id {
-                    if let Some(orch) =
-                        self.tabs[self.active].session.orchestrator.clone()
-                    {
+                    if let Some(orch) = self.tabs[self.active].session.orchestrator.clone() {
                         orch.respond_permission(&sub_id, &request_id, &behavior)?;
                     }
                 } else {
@@ -94,9 +90,7 @@ impl Desktop {
                         trace.status = "stopped".to_string();
                     }
                     self.sync_inspector_subagents();
-                } else if let Some(orch) =
-                    self.tabs[self.active].session.orchestrator.clone()
-                {
+                } else if let Some(orch) = self.tabs[self.active].session.orchestrator.clone() {
                     orch.stop_subagent(&id)?;
                     self.sync_inspector_subagents();
                     self.schedule_changes_refresh(self.active, true);
@@ -109,9 +103,7 @@ impl Desktop {
                 text,
             } => {
                 if !is_native {
-                    if let Some(orch) =
-                        self.tabs[self.active].session.orchestrator.clone()
-                    {
+                    if let Some(orch) = self.tabs[self.active].session.orchestrator.clone() {
                         orch.message_subagent(&id, &text)?;
                         self.sync_inspector_subagents();
                     }
@@ -154,14 +146,8 @@ impl Desktop {
                                 let cwd = sn.worktree_path.unwrap_or(sn.cwd);
                                 let transcript = sn.live_lines.join("\n");
                                 (
-                                    label,
-                                    cwd,
-                                    sn.backend,
-                                    sn.model,
-                                    sn.effort,
-                                    transcript,
-                                    sn.output,
-                                    sn.error,
+                                    label, cwd, sn.backend, sn.model, sn.effort, transcript,
+                                    sn.output, sn.error,
                                 )
                             })
                     })
@@ -232,12 +218,7 @@ impl Desktop {
                 status_code,
                 is_untracked,
             } => {
-                inspector::revert_changed_file(
-                    &root,
-                    &rel_path,
-                    &status_code,
-                    is_untracked,
-                )?;
+                inspector::revert_changed_file(&root, &rel_path, &status_code, is_untracked)?;
                 self.schedule_changes_refresh(self.active, true);
                 self.drain_changes_due();
             }
@@ -328,8 +309,7 @@ impl Desktop {
                     "",
                 ) == Some(1)
                 {
-                    if let Some(orch) = self.tabs[self.active].session.orchestrator.clone()
-                    {
+                    if let Some(orch) = self.tabs[self.active].session.orchestrator.clone() {
                         orch.discard_worktree(&id)?;
                     }
                     self.sync_inspector_subagents();
@@ -490,8 +470,7 @@ impl Desktop {
                 self.refresh();
             }
             InspectorCommand::TabChanged(tab) => {
-                if tab == InspectorTab::Changes
-                    && self.tabs[self.active].changes_snapshot.is_none()
+                if tab == InspectorTab::Changes && self.tabs[self.active].changes_snapshot.is_none()
                 {
                     self.schedule_changes_refresh(self.active, true);
                     self.drain_changes_due();

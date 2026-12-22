@@ -106,7 +106,11 @@ impl Desktop {
                 return Ok(());
             }
             Action::TabNumber(n) => {
-                if let Some(id) = n.checked_sub(1).and_then(|i| self.tabs.get(i)).map(|t| t.id) {
+                if let Some(id) = n
+                    .checked_sub(1)
+                    .and_then(|i| self.tabs.get(i))
+                    .map(|t| t.id)
+                {
                     return self.handle(Action::Tab(id));
                 }
                 return Ok(());
@@ -273,11 +277,9 @@ impl Desktop {
             }
         }
         if let Action::ModelEffort(model, effort) = a {
-            self.ui.model.set_value(if model.is_empty() {
-                "Default"
-            } else {
-                &model
-            });
+            self.ui
+                .model
+                .set_value(if model.is_empty() { "Default" } else { &model });
             let s = &mut self.tabs[self.active].session;
             let model_res = s.set_model(&model);
             let effort_res = if model_res.is_ok() {
@@ -649,7 +651,11 @@ impl Desktop {
                 self.refresh();
                 self.ui.filter.take_focus().ok();
             }
-            Action::Settings | Action::ToggleTheme | Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
+            Action::Settings
+            | Action::ToggleTheme
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::ZoomReset => {
                 match a {
                     Action::Settings => {
                         let cwd = self.tabs[self.active].session.cwd.clone();

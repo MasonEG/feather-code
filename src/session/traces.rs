@@ -70,13 +70,18 @@ impl Session {
     }
 
     pub fn find_native_subagent(&self, id: &str) -> Option<&NativeSubagentTrace> {
-        self.native_subagents
-            .get(id)
-            .or_else(|| self.native_subagents.values().find(|t| t.task_id == id || t.id == id))
+        self.native_subagents.get(id).or_else(|| {
+            self.native_subagents
+                .values()
+                .find(|t| t.task_id == id || t.id == id)
+        })
     }
 
     pub fn running_bg(&self) -> usize {
-        self.bg_tasks.iter().filter(|t| t.status == "running").count()
+        self.bg_tasks
+            .iter()
+            .filter(|t| t.status == "running")
+            .count()
     }
 
     pub fn task_action(&self, action: &str, task_id: &str) -> Result<(), String> {
@@ -199,12 +204,24 @@ mod tests {
         let cfg = json!({});
         let mut tab = Session::new(&cfg);
         let emit: Emit = Arc::new(|_| {});
-        tab.event(&json!({"kind": "tool", "id": "a", "name": "Agent", "input": {}}), &cfg, emit.clone());
+        tab.event(
+            &json!({"kind": "tool", "id": "a", "name": "Agent", "input": {}}),
+            &cfg,
+            emit.clone(),
+        );
         let chunk = "é".repeat(50_000);
         for _ in 0..20 {
-            tab.event(&json!({"kind": "delta", "parent": "a", "block": "text", "text": chunk}), &cfg, emit.clone());
+            tab.event(
+                &json!({"kind": "delta", "parent": "a", "block": "text", "text": chunk}),
+                &cfg,
+                emit.clone(),
+            );
         }
-        tab.event(&json!({"kind": "delta", "parent": "a", "block": "text", "text": "the end"}), &cfg, emit);
+        tab.event(
+            &json!({"kind": "delta", "parent": "a", "block": "text", "text": "the end"}),
+            &cfg,
+            emit,
+        );
         let t = &tab.native_subagents["a"];
         for s in [&t.transcript, &t.output] {
             assert!(s.len() <= MAX_TRACE_TEXT, "{}", s.len());

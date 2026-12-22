@@ -86,12 +86,7 @@ pub(super) fn reserve_global_slot(
             if cur >= cap {
                 return Err(format!("Concurrent max cap reached ({cur}/{cap})"));
             }
-            match counter.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
             }
@@ -103,7 +98,11 @@ pub(super) fn reserve_global_slot(
 }
 
 impl OrchestratorInner {
-    pub(super) fn spawn_subagent(self: &Arc<Self>, caller: &Caller, params: &Value) -> Result<Value, String> {
+    pub(super) fn spawn_subagent(
+        self: &Arc<Self>,
+        caller: &Caller,
+        params: &Value,
+    ) -> Result<Value, String> {
         if self.budget_exceeded.load(Ordering::Acquire) {
             return Err("Session cost/token budget cap exceeded".to_string());
         }
@@ -201,8 +200,7 @@ impl OrchestratorInner {
                 .iter()
                 .filter(|r| r.active_counted && r.status == "running" && r.slot_id == slot.id)
                 .count()
-                + st
-                    .pending_spawns
+                + st.pending_spawns
                     .values()
                     .filter(|sid| *sid == &slot.id)
                     .count();
@@ -324,10 +322,18 @@ impl OrchestratorInner {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or(parent_ctx.mode.as_str());
-        let permission_mode =
-            crate::orchestrator_schema::resolve_permission_mode(&backend, raw_mode, &parent_ctx.mode);
+        let permission_mode = crate::orchestrator_schema::resolve_permission_mode(
+            &backend,
+            raw_mode,
+            &parent_ctx.mode,
+        );
         let permission_mode = if parent_id.is_some() {
-            cap_permission_mode(&backend, permission_mode, &parent_ctx.backend, &parent_ctx.mode)
+            cap_permission_mode(
+                &backend,
+                permission_mode,
+                &parent_ctx.backend,
+                &parent_ctx.mode,
+            )
         } else {
             permission_mode
         };
@@ -389,11 +395,15 @@ impl OrchestratorInner {
                 self.tab_id,
                 &subagent_id,
             )?;
-            let record = worktrees::register(&self.worktree_base, &wt, oid.clone(), &label).map_err(|e| {
-                let unused = worktrees::Record { path: wt.clone(), ..Default::default() };
-                let _ = worktrees::discard(&self.worktree_base, &unused);
-                format!("Failed to record worktree {wt}: {e}")
-            })?;
+            let record = worktrees::register(&self.worktree_base, &wt, oid.clone(), &label)
+                .map_err(|e| {
+                    let unused = worktrees::Record {
+                        path: wt.clone(),
+                        ..Default::default()
+                    };
+                    let _ = worktrees::discard(&self.worktree_base, &unused);
+                    format!("Failed to record worktree {wt}: {e}")
+                })?;
             wt_guard.record = Some(record);
             (wt.clone(), Some(repo), Some(wt), oid)
         } else {
@@ -435,8 +445,13 @@ impl OrchestratorInner {
         // Attach AgentDef + all discovered agents for Claude, or prompt instructions for non-Claude
         if backend == "claude" {
             let all_agents = registry.all_agents(&session_ctx.cwd);
-            let selected = agent_def.as_ref().map(|a| a.qualified_name.as_str()).unwrap_or("");
-            start_opts.agents_json = claude_agents_arg(&all_agents, selected).0.unwrap_or_default();
+            let selected = agent_def
+                .as_ref()
+                .map(|a| a.qualified_name.as_str())
+                .unwrap_or("");
+            start_opts.agents_json = claude_agents_arg(&all_agents, selected)
+                .0
+                .unwrap_or_default();
             if let Some(def) = &agent_def {
                 let qname = if def.qualified_name.is_empty() {
                     def.name.clone()
@@ -487,8 +502,10 @@ impl OrchestratorInner {
         if !extra_ctx.is_empty() {
             initial_prompt = format!("{}\n\n{}", extra_ctx.join("\n\n"), initial_prompt);
         }
-        initial_prompt = prepend_agent_instructions(&backend, &initial_prompt, true, agent_def.as_ref());
-        initial_prompt = prepend_orchestrator_instructions(&backend, &initial_prompt, true, &orch_ctx);
+        initial_prompt =
+            prepend_agent_instructions(&backend, &initial_prompt, true, agent_def.as_ref());
+        initial_prompt =
+            prepend_orchestrator_instructions(&backend, &initial_prompt, true, &orch_ctx);
 
         let backend_handle = (self.spawner)(&start_opts, self.child_emit(&subagent_id, 0))?;
 
@@ -502,9 +519,9 @@ impl OrchestratorInner {
             } else if self.budget_exceeded.load(Ordering::Acquire) {
                 Some("Session cost/token budget cap exceeded")
             } else if st.stop_epoch != stop_epoch
-                || parent_id.as_ref().is_some_and(|id| {
-                    !st.subagents.iter().any(|r| &r.id == id && r.live.is_some())
-                })
+                || parent_id
+                    .as_ref()
+                    .is_some_and(|id| !st.subagents.iter().any(|r| &r.id == id && r.live.is_some()))
             {
                 Some("Stopped while the subagent was starting")
             } else {

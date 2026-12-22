@@ -17,32 +17,56 @@ pub fn locate(explicit: &str) -> Option<String> {
         "codex" => "",
         _ => explicit,
     };
-    super::find_program(explicit, "codex", &[h.join(".local/bin/codex").to_string_lossy().into(),
-        h.join(".npm-global/bin/codex").to_string_lossy().into()])
+    super::find_program(
+        explicit,
+        "codex",
+        &[
+            h.join(".local/bin/codex").to_string_lossy().into(),
+            h.join(".npm-global/bin/codex").to_string_lossy().into(),
+        ],
+    )
 }
 
 /// Use only public picker entries from the CLI's local catalog.
 fn catalog() -> Vec<Value> {
-    let dir = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| home().join(".codex"));
-    let Some(cache) = std::fs::read(dir.join("models_cache.json")).ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Vec::new() };
-    cache["models"].as_array().into_iter().flatten()
+    let dir = std::env::var_os("CODEX_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home().join(".codex"));
+    let Some(cache) = std::fs::read(dir.join("models_cache.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return Vec::new();
+    };
+    cache["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|m| m["visibility"] == "list")
         .cloned()
         .collect()
 }
 
 pub fn models() -> Vec<String> {
-    catalog().iter().filter_map(|m| m["slug"].as_str().map(String::from)).collect()
+    catalog()
+        .iter()
+        .filter_map(|m| m["slug"].as_str().map(String::from))
+        .collect()
 }
 
 pub fn model_efforts() -> std::collections::BTreeMap<String, Vec<String>> {
-    catalog().iter().filter_map(|m| {
-        let slug = m["slug"].as_str()?;
-        let levels = m["supported_reasoning_levels"].as_array()?.iter()
-            .filter_map(|level| level["effort"].as_str().map(String::from)).collect();
-        Some((slug.into(), levels))
-    }).collect()
+    catalog()
+        .iter()
+        .filter_map(|m| {
+            let slug = m["slug"].as_str()?;
+            let levels = m["supported_reasoning_levels"]
+                .as_array()?
+                .iter()
+                .filter_map(|level| level["effort"].as_str().map(String::from))
+                .collect();
+            Some((slug.into(), levels))
+        })
+        .collect()
 }
 
 pub struct Codex {
@@ -60,12 +84,23 @@ pub struct Codex {
 
 impl Codex {
     pub fn start(o: &StartOpts, emit: Emit) -> Result<Codex, String> {
-        let prog = locate(&o.program).ok_or("Codex CLI not found: install it (npm i -g @openai/codex) or set its path in Settings")?;
+        let prog = locate(&o.program).ok_or(
+            "Codex CLI not found: install it (npm i -g @openai/codex) or set its path in Settings",
+        )?;
         emit(json!({"kind": "state", "state": "idle", "program": prog}));
         if !o.resume.is_empty() {
             emit(json!({"kind": "init", "native_id": o.resume, "model": o.model, "cwd": o.cwd}));
         }
-        Ok(Codex { opts: Mutex::new(o.clone()), prog, thread: Arc::new(Mutex::new(o.resume.clone())), cur: Arc::new(Mutex::new(None)), leftovers: Default::default(), ended: Default::default(), turn: Default::default(), emit })
+        Ok(Codex {
+            opts: Mutex::new(o.clone()),
+            prog,
+            thread: Arc::new(Mutex::new(o.resume.clone())),
+            cur: Arc::new(Mutex::new(None)),
+            leftovers: Default::default(),
+            ended: Default::default(),
+            turn: Default::default(),
+            emit,
+        })
     }
 }
 
@@ -82,24 +117,47 @@ fn map(v: &Value, emit: &dyn Fn(Value), thread: &Mutex<String>, model: &str, cwd
         "item.started" | "item.updated" | "item.completed" => {
             let done = v["type"] == "item.completed";
             match item["type"].as_str().unwrap_or("") {
-                "agent_message" if done => emit(json!({"kind": "block", "key": id, "block": "text", "text": item["text"]})),
-                "reasoning" if done => emit(json!({"kind": "block", "key": id, "block": "thinking", "text": item["text"]})),
+                "agent_message" if done => {
+                    emit(json!({"kind": "block", "key": id, "block": "text", "text": item["text"]}))
+                }
+                "reasoning" if done => emit(
+                    json!({"kind": "block", "key": id, "block": "thinking", "text": item["text"]}),
+                ),
                 "command_execution" => {
                     if v["type"] == "item.started" {
-                        emit(json!({"kind": "tool", "id": id, "name": "shell", "input": {"command": item["command"]}}));
+                        emit(
+                            json!({"kind": "tool", "id": id, "name": "shell", "input": {"command": item["command"]}}),
+                        );
                     } else if done {
                         let code = item["exit_code"].as_i64().unwrap_or(0);
-                        emit(json!({"kind": "tool_result", "id": id, "content": item["aggregated_output"],
-                                    "is_error": code != 0 || item["status"] == "failed"}));
+                        emit(
+                            json!({"kind": "tool_result", "id": id, "content": item["aggregated_output"],
+                                    "is_error": code != 0 || item["status"] == "failed"}),
+                        );
                     }
                 }
                 "file_change" if done => {
-                    emit(json!({"kind": "tool", "id": id, "name": "apply_patch", "input": {"changes": item["changes"]}}));
-                    let files: Vec<String> = item["changes"].as_array().map(|a| a.iter()
-                        .map(|c| format!("{} {}", c["kind"].as_str().unwrap_or("?"), c["path"].as_str().unwrap_or("")))
-                        .collect()).unwrap_or_default();
-                    emit(json!({"kind": "tool_result", "id": id, "content": files.join("\n"),
-                                "is_error": item["status"] == "failed"}));
+                    emit(
+                        json!({"kind": "tool", "id": id, "name": "apply_patch", "input": {"changes": item["changes"]}}),
+                    );
+                    let files: Vec<String> = item["changes"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|c| {
+                                    format!(
+                                        "{} {}",
+                                        c["kind"].as_str().unwrap_or("?"),
+                                        c["path"].as_str().unwrap_or("")
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    emit(
+                        json!({"kind": "tool_result", "id": id, "content": files.join("\n"),
+                                "is_error": item["status"] == "failed"}),
+                    );
                 }
                 "mcp_tool_call" => {
                     if v["type"] == "item.started" {
@@ -108,7 +166,11 @@ fn map(v: &Value, emit: &dyn Fn(Value), thread: &Mutex<String>, model: &str, cwd
                                     "input": item["arguments"]}));
                     } else if done {
                         let err = !item["error"].is_null();
-                        let content = if err { item["error"].clone() } else { item["result"].clone() };
+                        let content = if err {
+                            item["error"].clone()
+                        } else {
+                            item["result"].clone()
+                        };
                         let mut ev = json!({"kind": "tool_result", "id": id, "content": super::flatten_text(&content), "is_error": err});
                         let imgs = extract_images(&item["result"]["content"]);
                         if !imgs.is_empty() {
@@ -118,12 +180,18 @@ fn map(v: &Value, emit: &dyn Fn(Value), thread: &Mutex<String>, model: &str, cwd
                     }
                 }
                 "web_search" if done => {
-                    emit(json!({"kind": "tool", "id": id, "name": "web_search", "input": {"query": item["query"]}}));
-                    emit(json!({"kind": "tool_result", "id": id, "content": "", "is_error": false}));
+                    emit(
+                        json!({"kind": "tool", "id": id, "name": "web_search", "input": {"query": item["query"]}}),
+                    );
+                    emit(
+                        json!({"kind": "tool_result", "id": id, "content": "", "is_error": false}),
+                    );
                 }
-                "todo_list" => emit(json!({"kind": "plan", "entries": item["items"].as_array().map(|a| a.iter()
+                "todo_list" => emit(
+                    json!({"kind": "plan", "entries": item["items"].as_array().map(|a| a.iter()
                     .map(|t| json!({"content": t["text"], "status": if t["completed"] == true {"completed"} else {"pending"}}))
-                    .collect::<Vec<_>>()).unwrap_or_default()})),
+                    .collect::<Vec<_>>()).unwrap_or_default()}),
+                ),
                 "error" => emit(json!({"kind": "error", "text": item["message"]})),
                 _ => {}
             }
@@ -148,7 +216,9 @@ impl Backend for Codex {
         // Images go as `--image=a,b` (one argument: the option takes several values split on commas, and
         // separate arguments would swallow `resume <id>` and `-`). Not yet checked against a real codex.
         // Other files, and images whose path has a comma, are listed in the prompt.
-        let (images, files): (Vec<&Attachment>, Vec<&Attachment>) = atts.iter().partition(|a| a.is_api_image() && !a.path.contains(','));
+        let (images, files): (Vec<&Attachment>, Vec<&Attachment>) = atts
+            .iter()
+            .partition(|a| a.is_api_image() && !a.path.contains(','));
         let prompt = if files.is_empty() {
             text.to_string()
         } else {
@@ -156,17 +226,30 @@ impl Backend for Codex {
             format!("Attached files:\n{}\n\n{text}", list.join("\n"))
         };
         let mut cmd = Command::new(&self.prog);
-        cmd.current_dir(&o.cwd).arg("exec").args(["--json", "--skip-git-repo-check", "-C", &o.cwd]);
+        cmd.current_dir(&o.cwd)
+            .arg("exec")
+            .args(["--json", "--skip-git-repo-check", "-C", &o.cwd]);
         if !o.model.is_empty() {
             cmd.args(["-m", &o.model]);
         }
-        cmd.args(["--sandbox", if o.sandbox.is_empty() { "workspace-write" } else { &o.sandbox }]);
+        cmd.args([
+            "--sandbox",
+            if o.sandbox.is_empty() {
+                "workspace-write"
+            } else {
+                &o.sandbox
+            },
+        ]);
         if !images.is_empty() {
             let list: Vec<&str> = images.iter().map(|a| a.path.as_str()).collect();
             cmd.arg(format!("--image={}", list.join(",")));
         }
         cmd.args(&o.extra_args);
-        if !o.effort.is_empty() && model_efforts().get(&o.model).is_none_or(|levels| levels.contains(&o.effort)) {
+        if !o.effort.is_empty()
+            && model_efforts()
+                .get(&o.model)
+                .is_none_or(|levels| levels.contains(&o.effort))
+        {
             cmd.args(["-c", &format!("model_reasoning_effort={}", o.effort)]);
         }
         for c_arg in mcp_config_overrides(&o.mcp_servers) {
@@ -202,12 +285,17 @@ impl Backend for Codex {
             move |code| {
                 cur.lock().unwrap().take();
                 if !ended.load(Ordering::Acquire)
-                    && opening.lock().unwrap().report_unopened(&e3, "Codex", resuming, true, code)
+                    && opening
+                        .lock()
+                        .unwrap()
+                        .report_unopened(&e3, "Codex", resuming, true, code)
                 {
                     return;
                 }
                 if code.unwrap_or(0) != 0 {
-                    e3(json!({"kind": "error", "text": format!("codex exited with status {}", code.unwrap_or(-1))}));
+                    e3(
+                        json!({"kind": "error", "text": format!("codex exited with status {}", code.unwrap_or(-1))}),
+                    );
                 }
                 e3(json!({"kind": "state", "state": "idle", "failed": code != Some(0)}));
             },
@@ -216,7 +304,8 @@ impl Backend for Codex {
         // its exit callback uses, so even a fast exit clears the correct turn.
         *current = Some(proc.clone());
         drop(current);
-        proc.write_and_close(prompt).map_err(|e| format!("cannot send prompt to Codex: {e}"))
+        proc.write_and_close(prompt)
+            .map_err(|e| format!("cannot send prompt to Codex: {e}"))
     }
 
     fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
@@ -252,11 +341,22 @@ impl Backend for Codex {
     }
 
     fn pids(&self) -> Vec<u32> {
-        self.cur.lock().unwrap().as_ref().map(|p| vec![p.pid]).unwrap_or_default()
+        self.cur
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| vec![p.pid])
+            .unwrap_or_default()
     }
 
     fn stop_groups(&self) -> Vec<u32> {
-        let mut ids = self.cur.lock().unwrap().as_ref().map(|p| p.groups()).unwrap_or_default();
+        let mut ids = self
+            .cur
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.groups())
+            .unwrap_or_default();
         ids.extend(self.leftovers.ids());
         ids
     }
@@ -287,14 +387,25 @@ fn toml_string(s: &str) -> String {
 pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
     for srv in servers {
-        let Some(name) = srv.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(name) = srv
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        let Some(command) = srv.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(command) = srv
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let qname = toml_string(name);
-        out.push(format!("mcp_servers.{qname}.command={}", toml_string(command)));
+        out.push(format!(
+            "mcp_servers.{qname}.command={}",
+            toml_string(command)
+        ));
 
         let args: Vec<String> = srv
             .get("args")
@@ -319,7 +430,11 @@ pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
         match srv.get("env") {
             Some(Value::Array(arr)) => {
                 for item in arr {
-                    if let Some(k) = item.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Some(k) = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
                         if k == "FEATHER_ORCH_CALLER" {
                             // Already in Codex's own environment; its command line is readable by other users.
                             forwarded.push(toml_string(k));
@@ -327,7 +442,11 @@ pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
                         }
                         let v = item
                             .get("value")
-                            .map(|val| val.as_str().map(String::from).unwrap_or_else(|| val.to_string()))
+                            .map(|val| {
+                                val.as_str()
+                                    .map(String::from)
+                                    .unwrap_or_else(|| val.to_string())
+                            })
                             .unwrap_or_default();
                         env_pairs.push(format!("{} = {}", toml_string(k), toml_string(&v)));
                     }
@@ -338,17 +457,26 @@ pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
                     if k.is_empty() {
                         continue;
                     }
-                    let v = val.as_str().map(String::from).unwrap_or_else(|| val.to_string());
+                    let v = val
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| val.to_string());
                     env_pairs.push(format!("{} = {}", toml_string(k), toml_string(&v)));
                 }
             }
             _ => {}
         }
         if !forwarded.is_empty() {
-            out.push(format!("mcp_servers.{qname}.env_vars=[{}]", forwarded.join(", ")));
+            out.push(format!(
+                "mcp_servers.{qname}.env_vars=[{}]",
+                forwarded.join(", ")
+            ));
         }
         if !env_pairs.is_empty() {
-            out.push(format!("mcp_servers.{qname}.env={{{}}}", env_pairs.join(", ")));
+            out.push(format!(
+                "mcp_servers.{qname}.env={{{}}}",
+                env_pairs.join(", ")
+            ));
         }
     }
     out
@@ -409,13 +537,28 @@ mod tests {
         let pid_file = dir.0.join("pid");
         let ev = Events::default();
         // `sh exec …` runs the file "exec" in the working folder, so no new file has to be executable.
-        std::fs::write(dir.0.join("exec"), format!("sleep 60 &\necho $! > '{}'\n", pid_file.display())).unwrap();
-        let opts = StartOpts { program: "/bin/sh".into(), cwd: dir.0.display().to_string(), ..Default::default() };
+        std::fs::write(
+            dir.0.join("exec"),
+            format!("sleep 60 &\necho $! > '{}'\n", pid_file.display()),
+        )
+        .unwrap();
+        let opts = StartOpts {
+            program: "/bin/sh".into(),
+            cwd: dir.0.display().to_string(),
+            ..Default::default()
+        };
         let codex = Codex::start(&opts, ev.emit()).unwrap();
         codex.send("hi", &[]).unwrap();
-        ev.wait("end of turn", |v| v["state"] == "idle" && v.get("program").is_none());
-        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
-        let running = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z"));
+        ev.wait("end of turn", |v| {
+            v["state"] == "idle" && v.get("program").is_none()
+        });
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        let running = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z"))
+        };
         assert!(running());
         codex.stop();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -446,15 +589,27 @@ mod tests {
             (codex, ev, end)
         };
         let (_c, ev, end) = start("echo 'no rollout found for thread id gone' >&2; exit 1");
-        assert_eq!((&end["state"], &end["unsent"], &end["resume_lost"]), (&json!("exited"), &json!(true), &json!(true)));
-        assert!(ev.wait("error", |v| v["kind"] == "error")["text"].as_str().unwrap().contains("not sent"));
+        assert_eq!(
+            (&end["state"], &end["unsent"], &end["resume_lost"]),
+            (&json!("exited"), &json!(true), &json!(true))
+        );
+        assert!(ev.wait("error", |v| v["kind"] == "error")["text"]
+            .as_str()
+            .unwrap()
+            .contains("not sent"));
         // Not the thread's fault: the message comes back, the thread stays.
         let (_c, _, end) = start("echo 'not logged in' >&2; exit 1");
-        assert_eq!((&end["state"], &end["unsent"]), (&json!("idle"), &json!(true)));
+        assert_eq!(
+            (&end["state"], &end["unsent"]),
+            (&json!("idle"), &json!(true))
+        );
         assert_ne!(end["resume_lost"], true);
         // It started, so the message arrived.
         let (_c, _, end) = start(r#"echo '{"type":"thread.started","thread_id":"gone"}'; exit 1"#);
-        assert_eq!((&end["state"], &end["failed"]), (&json!("idle"), &json!(true)));
+        assert_eq!(
+            (&end["state"], &end["failed"]),
+            (&json!("idle"), &json!(true))
+        );
         assert_ne!(end["unsent"], true);
     }
 
@@ -462,7 +617,11 @@ mod tests {
     fn a_stopped_turn_is_not_reported_as_unsent_and_leftovers_can_be_waited_for() {
         use super::super::testing::{Events, TempDir};
         let dir = TempDir::new();
-        std::fs::write(dir.0.join("exec"), "[ -e second ] && exec sleep 60\ntouch second\nsleep 60 &\n").unwrap();
+        std::fs::write(
+            dir.0.join("exec"),
+            "[ -e second ] && exec sleep 60\ntouch second\nsleep 60 &\n",
+        )
+        .unwrap();
         let ev = Events::default();
         let opts = StartOpts {
             program: "/bin/sh".into(),
@@ -474,14 +633,25 @@ mod tests {
         codex.thread.lock().unwrap().clear();
         codex.send("one", &[]).unwrap();
         let first = codex.pids();
-        ev.wait("end of turn", |v| v["state"] == "idle" && v.get("program").is_none());
+        ev.wait("end of turn", |v| {
+            v["state"] == "idle" && v.get("program").is_none()
+        });
         assert!(codex.pids().is_empty());
-        assert_eq!(codex.stop_groups(), first, "the server's group must be waited for");
+        assert_eq!(
+            codex.stop_groups(),
+            first,
+            "the server's group must be waited for"
+        );
         codex.thread.lock().unwrap().push('t');
         codex.send("two", &[]).unwrap();
         assert_eq!(codex.stop_groups().len(), 2);
         codex.stop();
-        ev.wait("end of the stopped turn", |v| v["state"] == "idle" && v["failed"] == true);
-        assert_eq!(ev.count(|v| v["unsent"] == true || v["resume_lost"] == true), 0);
+        ev.wait("end of the stopped turn", |v| {
+            v["state"] == "idle" && v["failed"] == true
+        });
+        assert_eq!(
+            ev.count(|v| v["unsent"] == true || v["resume_lost"] == true),
+            0
+        );
     }
 }

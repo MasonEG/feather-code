@@ -30,12 +30,14 @@ fn on_signals(signals: &[i32], then: impl FnOnce() + Send + 'static) -> std::io:
     let (mut rx, tx) = UnixStream::pair()?;
     tx.set_nonblocking(true)?;
     WAKE.store(tx.into_raw_fd(), Ordering::Relaxed);
-    std::thread::Builder::new().name("signals".into()).spawn(move || {
-        if rx.read_exact(&mut [0]).is_ok() {
-            then();
-        }
-        std::mem::forget(rx); // keep the socket open for later signals
-    })?;
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            if rx.read_exact(&mut [0]).is_ok() {
+                then();
+            }
+            std::mem::forget(rx); // keep the socket open for later signals
+        })?;
     for &sig in signals {
         unsafe {
             // Started with nohup: stay ignored.

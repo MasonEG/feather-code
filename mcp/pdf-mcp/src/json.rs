@@ -8,7 +8,9 @@ pub fn num(f: f64) -> Value {
     if f.is_finite() && f == f.trunc() && f.abs() < 9.007_199_254_740_992e15 {
         Value::from(f as i64)
     } else {
-        serde_json::Number::from_f64(f).map(Value::Number).unwrap_or(Value::Null)
+        serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -18,7 +20,11 @@ pub fn js_num(f: f64) -> String {
         return "NaN".into();
     }
     if f.is_infinite() {
-        return if f > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+        return if f > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
     }
     if f == 0.0 {
         return "0".into();
@@ -265,10 +271,14 @@ pub fn js_display(v: &Value) -> String {
         Value::Number(n) => js_num(n.as_f64().unwrap_or(0.0)),
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".into(),
-        Value::Array(a) => a.iter().map(|x| match x {
-            Value::Null => String::new(),
-            other => js_display(other),
-        }).collect::<Vec<_>>().join(","),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| match x {
+                Value::Null => String::new(),
+                other => js_display(other),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
         Value::Object(_) => "[object Object]".into(),
     }
 }
@@ -280,5 +290,9 @@ pub fn js_round(f: f64) -> f64 {
     }
     let fl = f.floor();
     let r = if f - fl >= 0.5 { fl + 1.0 } else { fl };
-    if r == 0.0 { 0.0 } else { r }
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
 }

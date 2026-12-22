@@ -1,12 +1,16 @@
 //! Status tab: shows new `InspectorStatusData`.
 
+use super::format::{
+    esc, format_budget_status_line, format_checkpoint_row, format_commas, format_context_row,
+    format_duration_ms, format_rss_kb, next_permission_selection, permission_detail,
+    permission_row,
+};
+use super::types::{BudgetInputValues, InspectorStatusData};
+use super::widgets::sync_choice_items;
+use super::Inspector;
 use crate::util::escape_menu_label;
 use fltk::prelude::*;
 use std::time::{Duration, Instant};
-use super::Inspector;
-use super::format::{esc, format_budget_status_line, format_checkpoint_row, format_commas, format_context_row, format_duration_ms, format_rss_kb, next_permission_selection, permission_detail, permission_row};
-use super::types::{BudgetInputValues, InspectorStatusData};
-use super::widgets::sync_choice_items;
 
 impl Inspector {
     pub fn set_status(&mut self, data: &InspectorStatusData) {
@@ -64,12 +68,7 @@ impl Inspector {
             let mut st = self.state.borrow_mut();
             if data.effort_choices.is_empty() {
                 let fallback = [(String::new(), "Default".to_string())];
-                sync_choice_items(
-                    &mut self.choice_effort,
-                    &mut st.effort_state,
-                    &fallback,
-                    "",
-                );
+                sync_choice_items(&mut self.choice_effort, &mut st.effort_state, &fallback, "");
                 if self.choice_effort.active() {
                     self.choice_effort.deactivate();
                 }
@@ -99,7 +98,8 @@ impl Inspector {
 
         // Agent choices
         {
-            let mut agent_items: Vec<(String, String)> = Vec::with_capacity(data.agent_choices.len() + 2);
+            let mut agent_items: Vec<(String, String)> =
+                Vec::with_capacity(data.agent_choices.len() + 2);
             agent_items.push((String::new(), "Default agent".to_string()));
             for a in &data.agent_choices {
                 agent_items.push((a.clone(), a.clone()));
@@ -221,7 +221,8 @@ impl Inspector {
         let (budget_txt, budget_color_key) = format_budget_status_line(data);
         self.lbl_budget.set_label(&esc(&budget_txt));
         if let Some(theme) = self.state.borrow().theme.clone() {
-            self.lbl_budget.set_label_color(theme.color(budget_color_key));
+            self.lbl_budget
+                .set_label_color(theme.color(budget_color_key));
         }
         let has_any_budget = data.budget_exceeded
             || data.budget_warned
@@ -311,11 +312,12 @@ impl Inspector {
             let mut st = self.state.borrow_mut();
             st.checkpoints = data.checkpoints.clone();
         }
-        self.hdr_checkpoints.set_label(&if data.checkpoints.is_empty() {
-            "Turn Checkpoints".to_string()
-        } else {
-            format!("Turn Checkpoints ({})", data.checkpoints.len())
-        });
+        self.hdr_checkpoints
+            .set_label(&if data.checkpoints.is_empty() {
+                "Turn Checkpoints".to_string()
+            } else {
+                format!("Turn Checkpoints ({})", data.checkpoints.len())
+            });
         self.list_checkpoints.clear();
         for cp in &data.checkpoints {
             self.list_checkpoints.add(&esc(&format_checkpoint_row(cp)));
@@ -339,11 +341,12 @@ impl Inspector {
             let mut st = self.state.borrow_mut();
             st.context_entries = data.context_entries.clone();
         }
-        self.hdr_context.set_label(&if data.context_entries.is_empty() {
-            "Active Context & Rules".to_string()
-        } else {
-            format!("Active Context & Rules ({})", data.context_entries.len())
-        });
+        self.hdr_context
+            .set_label(&if data.context_entries.is_empty() {
+                "Active Context & Rules".to_string()
+            } else {
+                format!("Active Context & Rules ({})", data.context_entries.len())
+            });
         self.list_context.clear();
         for entry in &data.context_entries {
             self.list_context.add(&esc(&format_context_row(entry)));

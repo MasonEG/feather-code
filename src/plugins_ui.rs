@@ -1,13 +1,13 @@
 //! Plugins Manager FLTK dialog, external backend plugin importer UI,
 //! and project trust prompt.
 
-use crate::util::shorten_home;
 use crate::modal::{self, EmitTo};
 use crate::paint;
 use crate::plugins::{
     self, ImportCandidate, Plugin, PluginRegistry, PluginScope, PluginUpdate, StagedPlugin,
 };
 use crate::theme::{self, Theme};
+use crate::util::shorten_home;
 use fltk::{
     app,
     browser::HoldBrowser,
@@ -30,14 +30,22 @@ fn esc(s: &str) -> String {
 }
 
 fn format_list_row(p: &Plugin) -> String {
-    let marker = if p.enabled && !p.untrusted { "●" } else { "○" };
+    let marker = if p.enabled && !p.untrusted {
+        "●"
+    } else {
+        "○"
+    };
     let name = if p.manifest.name.trim().is_empty() {
         p.id.as_str()
     } else {
         p.manifest.name.trim()
     };
     let ver = p.manifest.version.trim();
-    let scope = if p.untrusted { "project, untrusted" } else { p.scope.as_str() };
+    let scope = if p.untrusted {
+        "project, untrusted"
+    } else {
+        p.scope.as_str()
+    };
     let row = if ver.is_empty() {
         format!("{marker} {name}  [{scope}]")
     } else {
@@ -101,7 +109,11 @@ fn format_plugin_details(p: &Plugin) -> String {
         out.push_str(&format!("\nSkills ({}):\n", p.skills.len()));
         for s in &p.skills {
             let desc = s.description.lines().next().unwrap_or("").trim();
-            let note = if !s.user_invocable { " [model-only]" } else { "" };
+            let note = if !s.user_invocable {
+                " [model-only]"
+            } else {
+                ""
+            };
             if desc.is_empty() {
                 out.push_str(&format!("  /{}{}\n", s.qualified_name, note));
             } else {
@@ -152,12 +164,23 @@ fn format_plugin_details(p: &Plugin) -> String {
         for h in &p.hooks {
             let n = h.hooks.len();
             let unit = if n == 1 { "command" } else { "commands" };
-            let runs = h.hooks.iter().any(|c| crate::hooks::is_supported(&h.event, &c.kind));
-            let unit = if runs { unit.to_string() } else { format!("{unit} (never runs: not supported)") };
+            let runs = h
+                .hooks
+                .iter()
+                .any(|c| crate::hooks::is_supported(&h.event, &c.kind));
+            let unit = if runs {
+                unit.to_string()
+            } else {
+                format!("{unit} (never runs: not supported)")
+            };
             if h.matcher.trim().is_empty() {
                 out.push_str(&format!("  {} — {n} {unit}\n", h.event));
             } else {
-                out.push_str(&format!("  {} ({}) — {n} {unit}\n", h.event, h.matcher.trim()));
+                out.push_str(&format!(
+                    "  {} ({}) — {n} {unit}\n",
+                    h.event,
+                    h.matcher.trim()
+                ));
             }
         }
     }
@@ -220,7 +243,14 @@ fn empty_plugins_message(cwd: &str) -> String {
 }
 
 /// Shows what plugins or a project would run and asks for a decision. Closing the window or Escape means no.
-fn review_dialog(theme: &Theme, title: &str, intro: &str, body: &str, accept: &str, reject: &str) -> bool {
+fn review_dialog(
+    theme: &Theme,
+    title: &str,
+    intro: &str,
+    body: &str,
+    accept: &str,
+    reject: &str,
+) -> bool {
     let mut win = Window::new(0, 0, 680, 460, None).center_screen();
     win.set_label(title);
     win.make_modal(true);
@@ -244,7 +274,13 @@ fn review_dialog(theme: &Theme, title: &str, intro: &str, body: &str, accept: &s
     view.set_text_size((theme.size - 1).max(11));
     view.set_scrollbar_size(12);
 
-    let mut no = Button::new(if accept.is_empty() { 526 } else { 378 }, 418, 140, 30, None);
+    let mut no = Button::new(
+        if accept.is_empty() { 526 } else { 378 },
+        418,
+        140,
+        30,
+        None,
+    );
     no.set_label(reject);
     paint::button(&mut no, theme, false);
     let mut yes = Button::new(526, 418, 140, 30, None);
@@ -291,7 +327,11 @@ fn confirm_plugin(theme: &Theme, verb: &str, id: &str, review: &str) -> bool {
 
 /// Asks once per run and folder about the project's plugins, schemas and agents, if they are not trusted as they are
 /// now. Until the user agrees, sessions work without them. Returns whether `cfg` changed and must be saved.
-pub fn ask_project_trust(cwd: &str, cfg: &mut Value, declined: &mut std::collections::HashSet<String>) -> bool {
+pub fn ask_project_trust(
+    cwd: &str,
+    cfg: &mut Value,
+    declined: &mut std::collections::HashSet<String>,
+) -> bool {
     // Content that was trusted before is asked about again even so.
     if declined.contains(cwd) && !crate::trust::lapsed(cfg, cwd) {
         return false;
@@ -354,7 +394,13 @@ fn prompt_git_url(theme: &Theme) -> Option<String> {
     win.make_modal(true);
     win.set_color(theme.color("bg"));
 
-    let mut lbl = Frame::new(14, 12, 492, 22, "Git repository URL (https://, ssh://, git@host:path, file://):");
+    let mut lbl = Frame::new(
+        14,
+        12,
+        492,
+        22,
+        "Git repository URL (https://, ssh://, git@host:path, file://):",
+    );
     lbl.set_align(Align::Left | Align::Inside | Align::Clip);
     lbl.set_label_size((theme.size - 1).max(12));
     lbl.set_label_color(theme.color("text"));
@@ -412,7 +458,11 @@ fn prompt_git_url(theme: &Theme) -> Option<String> {
     }
     let val = if accepted.get() {
         let s = inp.value().trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     } else {
         None
     };
@@ -563,8 +613,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                 remove_btn.activate();
                 open_btn.activate();
             }
-            let can_update =
-                !busy && p.scope == PluginScope::User && p.root.join(".git").exists();
+            let can_update = !busy && p.scope == PluginScope::User && p.root.join(".git").exists();
             if can_update {
                 update_btn.activate();
             } else {
@@ -747,10 +796,13 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                     git_busy = false;
                     hint.set_label(&esc(&hint_text));
                     let res = match take(&res) {
-                        Some(Ok(staged)) => {
-                            confirm_plugin(&theme, "Install", &staged.plugin.id, &staged.review_text())
-                                .then(|| staged.install())
-                        }
+                        Some(Ok(staged)) => confirm_plugin(
+                            &theme,
+                            "Install",
+                            &staged.plugin.id,
+                            &staged.review_text(),
+                        )
+                        .then(|| staged.install()),
                         Some(Err(e)) => Some(Err(e)),
                         None => None,
                     };
@@ -832,7 +884,10 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                         let bg_tx = tx.clone();
                         std::thread::spawn(move || {
                             let res = plugins::fetch_plugin_update(&p.root, &allowed_base);
-                            bg_tx.send(Msg::GitUpdateDone { id: p.id, res: hand(res) });
+                            bg_tx.send(Msg::GitUpdateDone {
+                                id: p.id,
+                                res: hand(res),
+                            });
                             app::awake();
                         });
                     }
@@ -841,9 +896,8 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                     git_busy = false;
                     hint.set_label(&esc(&hint_text));
                     let res = match take(&res) {
-                        Some(Ok(Some(up))) => {
-                            confirm_plugin(&theme, "Update", &id, &up.review).then(|| plugins::apply_plugin_update(&up))
-                        }
+                        Some(Ok(Some(up))) => confirm_plugin(&theme, "Update", &id, &up.review)
+                            .then(|| plugins::apply_plugin_update(&up)),
                         Some(Ok(None)) => Some(Ok("Already up to date.".to_string())),
                         Some(Err(e)) => Some(Err(e)),
                         None => None,
@@ -891,8 +945,8 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                     }
                 }
                 Msg::Import => {
-                    let cur_id = selected_idx(&list, &registry)
-                        .map(|i| registry.plugins[i].id.clone());
+                    let cur_id =
+                        selected_idx(&list, &registry).map(|i| registry.plugins[i].id.clone());
                     if import_dialog(cfg, None) {
                         changed = true;
                         registry = PluginRegistry::discover(cwd, cfg);
@@ -931,7 +985,12 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                          the list? No files are deleted.",
                                         p.id
                                     ));
-                                    match dialog::choice2_default(&prompt, "Cancel", "Disable plugin", "Remove folder") {
+                                    match dialog::choice2_default(
+                                        &prompt,
+                                        "Cancel",
+                                        "Disable plugin",
+                                        "Remove folder",
+                                    ) {
                                         Some(1) => plugins::set_plugin_enabled(cfg, &p.id, false),
                                         Some(2) => {
                                             plugins::remove_plugin_dir(cfg, &dir);
@@ -968,10 +1027,8 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                     let canon_user = user_dir
                                         .canonicalize()
                                         .unwrap_or_else(|_| user_dir.clone());
-                                    let canon_root = p
-                                        .root
-                                        .canonicalize()
-                                        .unwrap_or_else(|_| p.root.clone());
+                                    let canon_root =
+                                        p.root.canonicalize().unwrap_or_else(|_| p.root.clone());
                                     if canon_root.starts_with(&canon_user)
                                         && canon_root != canon_user
                                     {
@@ -1028,8 +1085,8 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                     }
                 }
                 Msg::Reload => {
-                    let cur_id = selected_idx(&list, &registry)
-                        .map(|i| registry.plugins[i].id.clone());
+                    let cur_id =
+                        selected_idx(&list, &registry).map(|i| registry.plugins[i].id.clone());
                     registry = PluginRegistry::discover(cwd, cfg);
                     repopulate(&mut list, &registry, cur_id.as_deref(), None);
                     refresh_detail(
@@ -1223,9 +1280,12 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
                         }
                     }
                     if !staged.is_empty() {
-                        let review: Vec<String> = staged.iter().map(|(_, s)| s.review_text()).collect();
-                        let ids: Vec<&str> = staged.iter().map(|(_, s)| s.plugin.id.as_str()).collect();
-                        if !confirm_plugin(&theme, "Import", &ids.join("', '"), &review.join("\n")) {
+                        let review: Vec<String> =
+                            staged.iter().map(|(_, s)| s.review_text()).collect();
+                        let ids: Vec<&str> =
+                            staged.iter().map(|(_, s)| s.plugin.id.as_str()).collect();
+                        if !confirm_plugin(&theme, "Import", &ids.join("', '"), &review.join("\n"))
+                        {
                             continue;
                         }
                     }

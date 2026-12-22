@@ -59,8 +59,15 @@ fn strictly_under(dir: &Path, file: &Path) -> bool {
 /// The real file behind `resolved` (absolute, `.`/`..` removed), if it may be read.
 pub fn read_target(s: &State, resolved: &str) -> Option<PathBuf> {
     let real = resolve_links(resolved)?;
-    let listed = s.allowed_files.iter().any(|f| f == resolved || resolve_links(f).as_ref() == Some(&real));
-    let under = || s.allowed_dirs.iter().any(|d| resolve_links(d).is_some_and(|d| strictly_under(&d, &real)));
+    let listed = s
+        .allowed_files
+        .iter()
+        .any(|f| f == resolved || resolve_links(f).as_ref() == Some(&real));
+    let under = || {
+        s.allowed_dirs
+            .iter()
+            .any(|d| resolve_links(d).is_some_and(|d| strictly_under(&d, &real)))
+    };
     (listed || under()).then_some(real)
 }
 
@@ -76,10 +83,13 @@ pub fn write_target(s: &State, resolved: &str) -> Option<PathBuf> {
         return None;
     }
     let ok = s.allowed_dirs.iter().any(|dir| {
-        let Some(real_dir) = resolve_links(dir) else { return false };
+        let Some(real_dir) = resolve_links(dir) else {
+            return false;
+        };
         let named_under = strictly_under(Path::new(dir), Path::new(resolved))
             || strictly_under(&real_dir, Path::new(resolved));
-        let uploads = basename(dir) == "uploads" || real_dir.file_name().is_some_and(|n| n == "uploads");
+        let uploads =
+            basename(dir) == "uploads" || real_dir.file_name().is_some_and(|n| n == "uploads");
         named_under && strictly_under(&real_dir, &real) && (s.allow_uploads_root || !uploads)
     });
     ok.then_some(real)
@@ -96,11 +106,18 @@ fn verify_fd(f: &File, expected: &Path) -> io::Result<()> {
 
 /// Open a path returned by `read_target`. Only regular files.
 pub fn open_real(real: &Path) -> io::Result<File> {
-    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(real)?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(real)?;
     verify_fd(&f, real)?;
     let md = f.metadata()?;
     if !md.is_file() {
-        let code = if md.is_dir() { libc::EISDIR } else { libc::EINVAL };
+        let code = if md.is_dir() {
+            libc::EISDIR
+        } else {
+            libc::EINVAL
+        };
         return Err(io::Error::from_raw_os_error(code));
     }
     Ok(f)
@@ -113,26 +130,40 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(err(libc::EISDIR));
     };
-    let dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(parent)?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)?;
     verify_fd(&dir, parent)?;
     let base = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     let dest = base.join(name);
     let old = fs::symlink_metadata(&dest).ok().filter(|m| m.is_file());
     if old.is_some() {
         // A rename would replace a read-only file; refuse as a plain write would.
-        let c = std::ffi::CString::new(dest.as_os_str().as_encoded_bytes()).map_err(|_| err(libc::EINVAL))?;
+        let c = std::ffi::CString::new(dest.as_os_str().as_encoded_bytes())
+            .map_err(|_| err(libc::EINVAL))?;
         if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
             return Err(io::Error::last_os_error());
         }
     } else if dest.is_dir() {
         return Err(err(libc::EISDIR));
     }
-    let tmp = base.join(format!(".pdf-mcp-{}{}.tmp", random_base36_6(), random_base36_6()));
-    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o666).open(&tmp)?;
+    let tmp = base.join(format!(
+        ".pdf-mcp-{}{}.tmp",
+        random_base36_6(),
+        random_base36_6()
+    ));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o666)
+        .open(&tmp)?;
     let done = f
         .write_all(bytes)
         .and_then(|_| match &old {
-            Some(m) => f.set_permissions(fs::Permissions::from_mode(m.permissions().mode() & 0o7777)),
+            Some(m) => {
+                f.set_permissions(fs::Permissions::from_mode(m.permissions().mode() & 0o7777))
+            }
             None => Ok(()),
         })
         .and_then(|_| f.sync_all())
@@ -186,14 +217,29 @@ pub mod tests {
     #[test]
     fn links_cannot_leave_a_root() {
         let (t, s) = setup("escape");
-        for bad in ["root/escape.pdf", "root/dangling.pdf", "root/outdir/secret", "root/outdir/x.pdf", "outside/secret", "root"] {
+        for bad in [
+            "root/escape.pdf",
+            "root/dangling.pdf",
+            "root/outdir/secret",
+            "root/outdir/x.pdf",
+            "outside/secret",
+            "root",
+        ] {
             assert_eq!(read_target(&s, &t.p(bad)), None, "read {bad}");
             assert_eq!(write_target(&s, &t.p(bad)), None, "write {bad}");
         }
-        for good in ["root/a.pdf", "root/alias.pdf", "root/sub/new.pdf", "linkroot/a.pdf"] {
+        for good in [
+            "root/a.pdf",
+            "root/alias.pdf",
+            "root/sub/new.pdf",
+            "linkroot/a.pdf",
+        ] {
             assert!(read_target(&s, &t.p(good)).is_some(), "read {good}");
         }
-        assert_eq!(write_target(&s, &t.p("root/alias.pdf")), Some(t.0.join("root/a.pdf")));
+        assert_eq!(
+            write_target(&s, &t.p("root/alias.pdf")),
+            Some(t.0.join("root/a.pdf"))
+        );
     }
 
     #[test]
@@ -213,7 +259,10 @@ pub mod tests {
         // a link named on the command line is the user's own choice
         s.allowed_files = vec![t.p("root/escape.pdf")];
         s.cli_files = s.allowed_files.clone();
-        assert_eq!(write_target(&s, &t.p("root/escape.pdf")), Some(t.0.join("outside/secret")));
+        assert_eq!(
+            write_target(&s, &t.p("root/escape.pdf")),
+            Some(t.0.join("outside/secret"))
+        );
         // a file given as a client root is read-only, also via another name
         s.cli_files.clear();
         s.allowed_files = vec![t.p("root/a.pdf")];
@@ -233,7 +282,10 @@ pub mod tests {
         fs::set_permissions(&a, fs::Permissions::from_mode(0o640)).unwrap();
         atomic_write(&a, b"new").unwrap();
         assert_eq!(fs::read(&a).unwrap(), b"new");
-        assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(
+            fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
         // a link that appears after the check is replaced, not written through
         atomic_write(&t.0.join("root/escape.pdf"), b"x").unwrap();
         assert_eq!(fs::read(t.p("outside/secret")).unwrap(), b"s");
@@ -242,7 +294,11 @@ pub mod tests {
         assert!(open_real(&t.0.join("root/outdir/secret")).is_err());
         assert!(atomic_write(&t.0.join("root/sub"), b"x").is_err());
         assert_eq!(fs::read_dir(t.p("root/sub")).unwrap().count(), 0);
-        assert!(fs::read_dir(t.p("root")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+        assert!(fs::read_dir(t.p("root")).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
         if unsafe { libc::geteuid() } != 0 {
             fs::set_permissions(&a, fs::Permissions::from_mode(0o400)).unwrap();
             assert!(atomic_write(&a, b"z").is_err());

@@ -1,11 +1,19 @@
 //! Subagents tab: callbacks, layout and the selected subagent's details.
 
-use fltk::{app, button::Button, dialog, enums::{Event, Key}, frame::Frame, input::Input, text::{TextBuffer, TextDisplay}};
-use fltk::prelude::*;
-use super::Inspector;
 use super::drafts::swap_input_draft;
 use super::format::{esc, format_duration_ms, format_subagent_detail_text};
 use super::types::{InspectorCommand, SubagentListItem, SubagentsViewData};
+use super::Inspector;
+use fltk::prelude::*;
+use fltk::{
+    app,
+    button::Button,
+    dialog,
+    enums::{Event, Key},
+    frame::Frame,
+    input::Input,
+    text::{TextBuffer, TextDisplay},
+};
 
 impl Inspector {
     pub(super) fn wire_subagent_callbacks(&mut self) {
@@ -189,7 +197,14 @@ impl Inspector {
         }
     }
 
-    pub(super) fn layout_subagents_tab(&mut self, cx: i32, body_y: i32, cw: i32, body_h: i32, t_size: i32) {
+    pub(super) fn layout_subagents_tab(
+        &mut self,
+        cx: i32,
+        body_y: i32,
+        cw: i32,
+        body_h: i32,
+        t_size: i32,
+    ) {
         self.subagents_group.resize(cx, body_y, cw, body_h);
         let row_h = (t_size + 11).max(24);
         let line_h = (t_size + 5).max(17);
@@ -253,11 +268,7 @@ impl Inspector {
         };
         self.lbl_sub_slots.set_label(&esc(&slots_txt));
 
-        let running_count = data
-            .items
-            .iter()
-            .filter(|i| i.status == "running")
-            .count();
+        let running_count = data.items.iter().filter(|i| i.status == "running").count();
         self.tab_subagents.set_label(&if running_count == 0 {
             "Subagents".to_string()
         } else {

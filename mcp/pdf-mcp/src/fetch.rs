@@ -28,8 +28,12 @@ impl HttpResp {
         (200..300).contains(&self.status)
     }
     pub fn header(&self, name: &str) -> Option<String> {
-        let vals: Vec<&str> =
-            self.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect();
+        let vals: Vec<&str> = self
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect();
         if vals.is_empty() {
             None
         } else {
@@ -54,8 +58,13 @@ fn total(c: &[Entry]) -> usize {
 pub fn expire_cache() -> Option<Instant> {
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    c.retain(|e| now.duration_since(e.last) < CACHE_INACTIVITY && now.duration_since(e.created) < CACHE_MAX_LIFETIME);
-    c.iter().map(|e| (e.last + CACHE_INACTIVITY).min(e.created + CACHE_MAX_LIFETIME)).min()
+    c.retain(|e| {
+        now.duration_since(e.last) < CACHE_INACTIVITY
+            && now.duration_since(e.created) < CACHE_MAX_LIFETIME
+    });
+    c.iter()
+        .map(|e| (e.last + CACHE_INACTIVITY).min(e.created + CACHE_MAX_LIFETIME))
+        .min()
 }
 
 fn cache_get(url: &str) -> Option<Arc<Vec<u8>>> {
@@ -76,7 +85,12 @@ fn cache_set(url: &str, data: Arc<Vec<u8>>) {
         c.remove(0);
     }
     let now = Instant::now();
-    c.push(Entry { url: url.to_string(), data, last: now, created: now });
+    c.push(Entry {
+        url: url.to_string(),
+        data,
+        last: now,
+        created: now,
+    });
     crate::server::wake_timer();
 }
 
@@ -104,7 +118,10 @@ pub fn read_local_image(resolved: &str) -> Result<Vec<u8>, String> {
         .read_to_end(&mut data)
         .map_err(|e| node_err(&e, "read", None))?;
     if data.len() > CACHE_MAX_PDF_SIZE {
-        return Err(format!("Image too large: {} exceeds {} byte limit", resolved, CACHE_MAX_PDF_SIZE));
+        return Err(format!(
+            "Image too large: {} exceeds {} byte limit",
+            resolved, CACHE_MAX_PDF_SIZE
+        ));
     }
     Ok(data)
 }
@@ -114,10 +131,15 @@ pub fn read_pdf_range(url: &str, offset: f64, byte_count: f64) -> Result<(Vec<u8
     let normalized = normalize_if_arxiv(url);
     let clamped = byte_count.min(MAX_CHUNK_BYTES);
     if is_file_url(&normalized) || is_local_path(&normalized) {
-        let file_path =
-            if is_file_url(&normalized) { file_url_to_path(&normalized)? } else { decode_uri_component(&normalized)? };
+        let file_path = if is_file_url(&normalized) {
+            file_url_to_path(&normalized)?
+        } else {
+            decode_uri_component(&normalized)?
+        };
         let f = open_allowed(&path_resolve(&file_path), &file_path, "stat")?;
-        let md = f.metadata().map_err(|e| node_err(&e, "stat", Some(&file_path)))?;
+        let md = f
+            .metadata()
+            .map_err(|e| node_err(&e, "stat", Some(&file_path)))?;
         let total = md.len() as f64;
         let start = offset.min(total);
         let end = (start + clamped).min(total);
@@ -148,17 +170,28 @@ pub fn read_pdf_range(url: &str, offset: f64, byte_count: f64) -> Result<(Vec<u8
     if let Some(c) = cache_get(&normalized) {
         return Ok(slice_to_chunk(&c, offset, clamped));
     }
-    let range = format!("bytes={}-{}", js_num(offset), js_num(offset + clamped - 1.0));
+    let range = format!(
+        "bytes={}-{}",
+        js_num(offset),
+        js_num(offset + clamped - 1.0)
+    );
     let mut resp = http_get(&normalized, Some(range))?;
     if !resp.ok() && resp.status != 206 {
         resp = http_get(&normalized, None)?;
         if !resp.ok() {
-            return Err(format!("Failed to fetch PDF: {} {}", resp.status, resp.status_text));
+            return Err(format!(
+                "Failed to fetch PDF: {} {}",
+                resp.status, resp.status_text
+            ));
         }
     }
     if resp.status == 200 {
         if let Some(cl) = resp.header("content-length") {
-            let digits: String = cl.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String = cl
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
             if let Ok(declared) = digits.parse::<u64>() {
                 if declared > CACHE_MAX_PDF_SIZE as u64 {
                     return Err(format!(
@@ -189,7 +222,10 @@ pub fn read_pdf_range(url: &str, offset: f64, byte_count: f64) -> Result<(Vec<u8
             let range = it.next().unwrap_or("");
             let tot = it.next().unwrap_or("");
             let ok_range = range.split_once('-').map(|(a, b)| {
-                !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()) && !b.is_empty() && b.chars().all(|c| c.is_ascii_digit())
+                !a.is_empty()
+                    && a.chars().all(|c| c.is_ascii_digit())
+                    && !b.is_empty()
+                    && b.chars().all(|c| c.is_ascii_digit())
             });
             let digits: String = tot.chars().take_while(|c| c.is_ascii_digit()).collect();
             if ok_range == Some(true) && !digits.is_empty() {
@@ -221,9 +257,14 @@ impl crate::pdf::ReadAt for RangeSource {
                 return Err(format!("short ranges at {} for {}", off, self.url));
             }
             let want = (len - out.len()).min(MAX_CHUNK_BYTES as usize);
-            let (data, _) = read_pdf_range(&self.url, (off + out.len() as u64) as f64, want as f64)?;
+            let (data, _) =
+                read_pdf_range(&self.url, (off + out.len() as u64) as f64, want as f64)?;
             if data.is_empty() {
-                return Err(format!("empty range at {} for {}", off + out.len() as u64, self.url));
+                return Err(format!(
+                    "empty range at {} for {}",
+                    off + out.len() as u64,
+                    self.url
+                ));
             }
             let take = data.len().min(len - out.len());
             out.extend_from_slice(&data[..take]);

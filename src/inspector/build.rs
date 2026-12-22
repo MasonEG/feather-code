@@ -1,19 +1,28 @@
 //! Creates the inspector's widgets.
 
-use fltk::{browser::HoldBrowser, button::Button, enums::CallbackTrigger, frame::Frame, group::{Group, Scroll, ScrollType}, input::Input, menu::Choice, misc::InputChoice, text::{TextBuffer, TextDisplay, WrapMode}};
-use fltk::prelude::*;
-use std::{cell::RefCell, rc::Rc};
-use super::{Inspector, SharedState};
 use super::types::InspectorCommand;
 use super::widgets::{make_card, make_card_header, make_info_line, make_row_label};
+use super::{Inspector, SharedState};
+use fltk::prelude::*;
+use fltk::{
+    browser::HoldBrowser,
+    button::Button,
+    enums::CallbackTrigger,
+    frame::Frame,
+    group::{Group, Scroll, ScrollType},
+    input::Input,
+    menu::Choice,
+    misc::InputChoice,
+    text::{TextBuffer, TextDisplay, WrapMode},
+};
+use std::{cell::RefCell, rc::Rc};
 
 impl Inspector {
     pub fn new<F>(on_command: F) -> Self
     where
         F: FnMut(InspectorCommand) + 'static,
     {
-        let on_cmd: super::CommandSink =
-            Rc::new(RefCell::new(Box::new(on_command)));
+        let on_cmd: super::CommandSink = Rc::new(RefCell::new(Box::new(on_command)));
         let state = Rc::new(RefCell::new(SharedState::default()));
 
         let root = Group::default();

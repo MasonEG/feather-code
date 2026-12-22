@@ -105,7 +105,10 @@ mod tests {
         a_tx.clone().0.send(2).unwrap();
         assert_eq!(b_rx.recv(), Some("x"));
         assert_eq!(b_rx.recv(), None);
-        assert_eq!((a_rx.recv(), a_rx.recv(), a_rx.recv()), (Some(1), Some(2), None));
+        assert_eq!(
+            (a_rx.recv(), a_rx.recv(), a_rx.recv()),
+            (Some(1), Some(2), None)
+        );
         drop(a_rx);
         a_tx.send(3);
     }

@@ -1,7 +1,5 @@
 //! Modal FLTK Schema Manager & Editor dialog for multi-agent orchestration schemas.
 
-use crate::util::escape_menu_label;
-use crate::util::shorten_home;
 use crate::agents::AgentDef;
 use crate::connections;
 use crate::modal::{self, EmitTo};
@@ -13,6 +11,8 @@ use crate::orchestrator_schema::{
 use crate::paint;
 use crate::plugins::PluginRegistry;
 use crate::theme::{self, Theme};
+use crate::util::escape_menu_label;
+use crate::util::shorten_home;
 use fltk::{
     app,
     browser::HoldBrowser,
@@ -373,9 +373,8 @@ pub fn normalize_schema_for_save(schema: &MultiAgentSchema) -> MultiAgentSchema 
     out.max_depth = out.max_depth.clamp(1, 8);
     out.concurrent_cap = out.concurrent_cap.clamp(1, 100);
     out.session_limit = out.session_limit.clamp(1, 100);
-    out.permission_mode = PermissionModePolicy::from_raw(
-        out.permission_mode.as_opt_str().unwrap_or("inherit"),
-    );
+    out.permission_mode =
+        PermissionModePolicy::from_raw(out.permission_mode.as_opt_str().unwrap_or("inherit"));
 
     for w in &mut out.workers {
         w.id = w.id.trim().to_string();
@@ -391,9 +390,8 @@ pub fn normalize_schema_for_save(schema: &MultiAgentSchema) -> MultiAgentSchema 
         w.purpose = w.purpose.trim().to_string();
         w.session_limit = w.session_limit.map(|v| v.clamp(1, 100));
         w.concurrent_limit = w.concurrent_limit.map(|v| v.clamp(1, 100));
-        w.permission_mode = PermissionModePolicy::from_raw(
-            w.permission_mode.as_opt_str().unwrap_or("inherit"),
-        );
+        w.permission_mode =
+            PermissionModePolicy::from_raw(w.permission_mode.as_opt_str().unwrap_or("inherit"));
         w.agent_def = w
             .agent_def
             .as_deref()
@@ -459,9 +457,7 @@ pub fn validate_schema(schema: &MultiAgentSchema) -> Result<(), String> {
             return Err(format!("Worker slot #{} ID cannot be empty.", idx + 1));
         }
         if id.contains(char::is_whitespace) {
-            return Err(format!(
-                "Worker slot ID '{id}' cannot contain whitespace."
-            ));
+            return Err(format!("Worker slot ID '{id}' cannot contain whitespace."));
         }
         if !seen_ids.insert(id.to_string()) {
             return Err(format!("Duplicate worker slot ID '{id}'."));
@@ -513,9 +509,10 @@ pub fn resolve_save_plan(
         Some(SchemaScope::User) => SchemaScope::User,
         None => match entry.scope {
             SchemaScope::Project if !cwd.trim().is_empty() => SchemaScope::Project,
-            SchemaScope::Project | SchemaScope::User | SchemaScope::Builtin | SchemaScope::Plugin => {
-                SchemaScope::User
-            }
+            SchemaScope::Project
+            | SchemaScope::User
+            | SchemaScope::Builtin
+            | SchemaScope::Plugin => SchemaScope::User,
         },
     };
 
@@ -625,7 +622,10 @@ pub fn permission_mode_choices(policy: &PermissionModePolicy) -> Vec<(String, St
     out
 }
 
-pub fn agent_def_choices(agents: &[AgentDef], current: Option<&str>) -> Vec<(Option<String>, String)> {
+pub fn agent_def_choices(
+    agents: &[AgentDef],
+    current: Option<&str>,
+) -> Vec<(Option<String>, String)> {
     let mut out = vec![(None, "None".to_string())];
     let mut seen = HashSet::new();
     for a in agents {
@@ -789,7 +789,11 @@ struct DialogWidgets {
     status_frame: Frame,
 }
 
-fn populate_choice(choice: &mut Choice, options: &[(String, String)], selected: &str) -> Vec<String> {
+fn populate_choice(
+    choice: &mut Choice,
+    options: &[(String, String)],
+    selected: &str,
+) -> Vec<String> {
     choice.clear();
     let mut values = Vec::with_capacity(options.len());
     for (val, label) in options {
@@ -1051,8 +1055,12 @@ fn load_slot_to_ui(
         w.backend_choice.set_value(b_idx as i32);
 
         populate_models_widget(&mut w.model_choice, cfg, &snap.backend, &slot.model);
-        w.effort_values =
-            populate_efforts_widget(&mut w.effort_choice, &snap.backend, &slot.model, &snap.effort);
+        w.effort_values = populate_efforts_widget(
+            &mut w.effort_choice,
+            &snap.backend,
+            &slot.model,
+            &snap.effort,
+        );
 
         w.slot_limit_cb.set_value(snap.override_session_limit);
         w.slot_limit_spin.set_value(snap.session_limit as f64);
@@ -1061,8 +1069,11 @@ fn load_slot_to_ui(
         w.slot_cap_spin.set_value(snap.concurrent_limit as f64);
 
         let slot_perm_opts = permission_mode_choices(&slot.permission_mode);
-        w.slot_perm_values =
-            populate_choice(&mut w.slot_perm_choice, &slot_perm_opts, &snap.permission_mode);
+        w.slot_perm_values = populate_choice(
+            &mut w.slot_perm_choice,
+            &slot_perm_opts,
+            &snap.permission_mode,
+        );
 
         w.worktree_cb.set_value(snap.worktree_isolation);
         w.agent_values = populate_agents_widget(
@@ -1151,12 +1162,12 @@ fn load_state_to_ui(
 
         let perm_opts = permission_mode_choices(&s.permission_mode);
         let perm_cur = s.permission_mode.as_opt_str().unwrap_or("inherit");
-        w.schema_perm_values =
-            populate_choice(&mut w.schema_perm_choice, &perm_opts, perm_cur);
+        w.schema_perm_values = populate_choice(&mut w.schema_perm_choice, &perm_opts, perm_cur);
 
         w.warn_cost_inp.set_value(&format_opt_cost(s.warn_cost_usd));
         w.max_cost_inp.set_value(&format_opt_cost(s.max_cost_usd));
-        w.warn_tokens_inp.set_value(&format_opt_tokens(s.warn_tokens));
+        w.warn_tokens_inp
+            .set_value(&format_opt_tokens(s.warn_tokens));
         w.max_tokens_inp.set_value(&format_opt_tokens(s.max_tokens));
 
         w.instr_buf.set_text(&s.orchestrator_instructions);
@@ -1164,12 +1175,8 @@ fn load_state_to_ui(
         load_slot_to_ui(w, state, cfg, discovered_agents);
 
         let status = match entry.scope {
-            SchemaScope::Builtin => {
-                "Built-in schema (edits save as User/Project override)"
-            }
-            SchemaScope::Plugin => {
-                "Plugin schema (edits save as User/Project override)"
-            }
+            SchemaScope::Builtin => "Built-in schema (edits save as User/Project override)",
+            SchemaScope::Plugin => "Plugin schema (edits save as User/Project override)",
             SchemaScope::User if !entry.persisted => "Unsaved draft (will save to User)",
             SchemaScope::Project if !entry.persisted => "Unsaved draft (will save to Project)",
             SchemaScope::User => "User schema",
@@ -1347,12 +1354,7 @@ pub fn dialog_with_cfg(
 /// Modal FLTK Schema Manager & Editor dialog.
 /// Returns `Some(selected_slug)` when the user clicks **Use Schema** (saving dirty/unsaved edits
 /// to disk first so the session loads the edited configuration), or `None` on Cancel/Close.
-pub fn dialog(
-    cfg: &Value,
-    cwd: &str,
-    active_slug: &str,
-    config_dir: &Path,
-) -> Option<String> {
+pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> Option<String> {
     let theme = Theme::from_config(cfg);
     let discovered_agents = PluginRegistry::discover(cwd, cfg).all_agents(cwd);
 
@@ -1878,7 +1880,8 @@ pub fn dialog(
                         continue;
                     };
                     if entry.is_dirty() {
-                        match persist_current_entry_with_cfg(&mut state, None, cwd, config_dir, cfg) {
+                        match persist_current_entry_with_cfg(&mut state, None, cwd, config_dir, cfg)
+                        {
                             Ok(saved) => {
                                 chosen_slug = Some(saved.slug);
                                 win.hide();
@@ -2059,8 +2062,13 @@ mod tests {
         let cwd = proj_dir.to_str().unwrap();
 
         // 1. Editing Built-in directly and clicking Use Schema saves to User scope
-        let mut state = EditorState::from_discovered(discover_schemas(cwd, &cfg_dir), DEFAULT_SCHEMA_SLUG);
-        state.current_entry_mut().unwrap().schema.concurrent_cap_enabled = false;
+        let mut state =
+            EditorState::from_discovered(discover_schemas(cwd, &cfg_dir), DEFAULT_SCHEMA_SLUG);
+        state
+            .current_entry_mut()
+            .unwrap()
+            .schema
+            .concurrent_cap_enabled = false;
         state.current_entry_mut().unwrap().schema.session_limit = 16;
         assert!(state.current_entry().unwrap().is_dirty());
 
@@ -2080,19 +2088,37 @@ mod tests {
         let saved_new = persist_current_entry(&mut state, None, cwd, &cfg_dir).unwrap();
         assert_eq!(saved_new.slug, "review-squad");
         assert_eq!(saved_new.scope, SchemaScope::User);
-        assert!(load_schema("review-squad", cwd, &cfg_dir).unwrap().schema.workers[0].worktree_isolation);
+        assert!(
+            load_schema("review-squad", cwd, &cfg_dir)
+                .unwrap()
+                .schema
+                .workers[0]
+                .worktree_isolation
+        );
 
         // 3. Saving to Project and later editing in-place keeps Project scope
-        let saved_proj = persist_current_entry(&mut state, Some(SchemaScope::Project), cwd, &cfg_dir).unwrap();
+        let saved_proj =
+            persist_current_entry(&mut state, Some(SchemaScope::Project), cwd, &cfg_dir).unwrap();
         assert_eq!(saved_proj.scope, SchemaScope::Project);
         state.current_entry_mut().unwrap().schema.max_depth = 4;
         assert!(state.current_entry().unwrap().is_dirty());
         let saved_proj_again = persist_current_entry(&mut state, None, cwd, &cfg_dir).unwrap();
         assert_eq!(saved_proj_again.scope, SchemaScope::Project);
-        assert_eq!(load_schema("review-squad", cwd, &cfg_dir).unwrap().schema.max_depth, 4);
+        assert_eq!(
+            load_schema("review-squad", cwd, &cfg_dir)
+                .unwrap()
+                .schema
+                .max_depth,
+            4
+        );
 
         // 4. Empty cwd rejects Project save cleanly
-        assert!(resolve_save_plan(state.current_entry().unwrap(), Some(SchemaScope::Project), "").is_err());
+        assert!(resolve_save_plan(
+            state.current_entry().unwrap(),
+            Some(SchemaScope::Project),
+            ""
+        )
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2107,7 +2133,8 @@ mod tests {
             state.current_entry_mut().unwrap().schema.name = name.into();
             persist_current_entry(&mut state, None, "", &cfg_dir).unwrap();
         }
-        let at = |st: &EditorState, slug: &str| st.entries.iter().position(|e| e.slug == slug).unwrap();
+        let at =
+            |st: &EditorState, slug: &str| st.entries.iter().position(|e| e.slug == slug).unwrap();
         // Edit Alpha, then save Beta.
         let alpha = at(&state, "alpha");
         state.entries[alpha].schema.description = "unsaved".into();
@@ -2149,8 +2176,14 @@ mod tests {
         state.current_entry_mut().unwrap().schema.name = "Other".into();
         let saved = persist_current_entry(&mut state, None, "", &cfg_dir).unwrap();
         assert_eq!(saved.slug, "other-2");
-        assert_eq!(std::fs::read(cfg_dir.join("schemas/other.json")).unwrap(), b"{}");
-        assert_eq!(std::fs::read(cfg_dir.join("schemas/team.json")).unwrap(), first);
+        assert_eq!(
+            std::fs::read(cfg_dir.join("schemas/other.json")).unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            std::fs::read(cfg_dir.join("schemas/team.json")).unwrap(),
+            first
+        );
 
         // Saving again goes to its own file.
         state.current_entry_mut().unwrap().schema.max_depth = 4;
@@ -2199,10 +2232,16 @@ mod tests {
         }];
         let choices = agent_def_choices(&agents, Some("missing:agent"));
         assert_eq!(choices[0], (None, "None".to_string()));
-        assert_eq!(choices[1], (Some("qa:reviewer".into()), "qa:reviewer".into()));
+        assert_eq!(
+            choices[1],
+            (Some("qa:reviewer".into()), "qa:reviewer".into())
+        );
         assert_eq!(
             choices[2],
-            (Some("missing:agent".into()), "missing:agent (missing)".into())
+            (
+                Some("missing:agent".into()),
+                "missing:agent (missing)".into()
+            )
         );
     }
 
@@ -2215,10 +2254,8 @@ mod tests {
         std::fs::create_dir_all(&proj_dir).unwrap();
         let cwd = proj_dir.to_str().unwrap();
 
-        let mut state = EditorState::from_discovered(
-            discover_schemas(cwd, &cfg_dir),
-            DEFAULT_SCHEMA_SLUG,
-        );
+        let mut state =
+            EditorState::from_discovered(discover_schemas(cwd, &cfg_dir), DEFAULT_SCHEMA_SLUG);
         assert!(!state.current_entry().unwrap().is_dirty());
         assert_eq!(state.current_entry().unwrap().schema.workers[0].backend, "");
 
@@ -2247,9 +2284,18 @@ mod tests {
         custom_snap.model = "gpt-5.4".into();
         custom_snap.effort = "high".into();
         apply_slot_form_snapshot(state.current_slot_mut().unwrap(), &custom_snap);
-        assert_eq!(state.current_entry().unwrap().schema.workers[0].backend, "codex");
-        assert_eq!(state.current_entry().unwrap().schema.workers[0].model, "gpt-5.4");
-        assert_eq!(state.current_entry().unwrap().schema.workers[0].effort, "high");
+        assert_eq!(
+            state.current_entry().unwrap().schema.workers[0].backend,
+            "codex"
+        );
+        assert_eq!(
+            state.current_entry().unwrap().schema.workers[0].model,
+            "gpt-5.4"
+        );
+        assert_eq!(
+            state.current_entry().unwrap().schema.workers[0].effort,
+            "high"
+        );
         assert!(state.current_entry().unwrap().is_dirty());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -2300,7 +2346,11 @@ mod tests {
         assert!(state.can_delete_current());
 
         // Editing Plugin schema directly saves as User override preserving slug
-        state.selected_schema = state.entries.iter().position(|e| e.slug == "squad").unwrap();
+        state.selected_schema = state
+            .entries
+            .iter()
+            .position(|e| e.slug == "squad")
+            .unwrap();
         state.current_entry_mut().unwrap().schema.session_limit = 20;
         assert!(state.current_entry().unwrap().is_dirty());
         let saved = persist_current_entry_with_cfg(&mut state, None, cwd, &cfg_dir, &cfg).unwrap();

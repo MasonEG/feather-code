@@ -3,7 +3,10 @@ use super::*;
 
 macro_rules! teamwork {
     ($file:literal) => {
-        ($file, include_str!(concat!("../../.feather-code/plugins/teamwork/", $file)))
+        (
+            $file,
+            include_str!(concat!("../../.feather-code/plugins/teamwork/", $file)),
+        )
     };
 }
 
@@ -29,8 +32,12 @@ pub(super) fn builtin_plugins() -> Vec<Plugin> {
         manifest,
         scope: PluginScope::Builtin,
         enabled: true,
-        skills: parse_skill_text(skill.1, &skill.0, id, &root).into_iter().collect(),
-        commands: parse_command_text(command.1, &command.0, None, id, &root).into_iter().collect(),
+        skills: parse_skill_text(skill.1, &skill.0, id, &root)
+            .into_iter()
+            .collect(),
+        commands: parse_command_text(command.1, &command.0, None, id, &root)
+            .into_iter()
+            .collect(),
         agents: agents
             .into_iter()
             .map(at)
@@ -38,7 +45,12 @@ pub(super) fn builtin_plugins() -> Vec<Plugin> {
             .collect(),
         schemas: serde_json::from_str(schema.1)
             .into_iter()
-            .map(|s| PluginSchemaDef { plugin_id: id.to_string(), slug: id.to_string(), path: schema.0.clone(), schema: s })
+            .map(|s| PluginSchemaDef {
+                plugin_id: id.to_string(),
+                slug: id.to_string(),
+                path: schema.0.clone(),
+                schema: s,
+            })
             .collect(),
         root,
         ..Default::default()
@@ -75,8 +87,7 @@ mod tests {
             "teamwork:teamwork-workflow"
         );
 
-        let agent_names: BTreeSet<&str> =
-            plugin.agents.iter().map(|a| a.name.as_str()).collect();
+        let agent_names: BTreeSet<&str> = plugin.agents.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(
             agent_names,
             BTreeSet::from(["challenger", "implementer", "interviewer", "reviewer"])
@@ -113,7 +124,10 @@ mod tests {
         assert!(impl_slot.worktree_isolation);
         assert_eq!(impl_slot.agent_def.as_deref(), Some("teamwork:implementer"));
 
-        assert!(interviewer.tools.iter().any(|t| t == "mcp__feather-orchestrator__ask_user_interview"));
+        assert!(interviewer
+            .tools
+            .iter()
+            .any(|t| t == "mcp__feather-orchestrator__ask_user_interview"));
 
         // It is compiled in, so it works in any folder, and can be turned off.
         let elsewhere = temp_dir("elsewhere");
@@ -125,10 +139,18 @@ mod tests {
         assert_eq!(built_in.agents.len(), plugin.agents.len());
         assert_eq!(built_in.commands[0].body, plugin.commands[0].body);
         assert!(reg.schemas().iter().any(|s| s.slug == "teamwork"));
-        assert!(reg.expand_slash_prompt("/teamwork do it").unwrap().text.contains("do it"));
+        assert!(reg
+            .expand_slash_prompt("/teamwork do it")
+            .unwrap()
+            .text
+            .contains("do it"));
         // It costs no prompt text in sessions that do not use it.
-        assert!(!reg.model_invocable_skills().iter().any(|s| s.plugin_id == "teamwork"));
-        let off = PluginRegistry::discover(cwd, &json!({"plugins": {"enabled": {"teamwork": false}}}));
+        assert!(!reg
+            .model_invocable_skills()
+            .iter()
+            .any(|s| s.plugin_id == "teamwork"));
+        let off =
+            PluginRegistry::discover(cwd, &json!({"plugins": {"enabled": {"teamwork": false}}}));
         assert!(!off.schemas().iter().any(|s| s.slug == "teamwork"));
         let _ = std::fs::remove_dir_all(&elsewhere);
     }

@@ -33,7 +33,10 @@ fn main() {
             "--split-app-tools" => split = true,
             "--writeable-uploads-root" => uploads_root = true,
             a if !a.starts_with('-') => {
-                let u = if !a.starts_with("http://") && !a.starts_with("https://") && !a.starts_with("file://") {
+                let u = if !a.starts_with("http://")
+                    && !a.starts_with("https://")
+                    && !a.starts_with("file://")
+                {
                     path_to_file_url(a)
                 } else if is_arxiv_url(a) {
                     normalize_arxiv_url(a)
@@ -90,7 +93,10 @@ fn main() {
         eprintln!("[pdf-mcp] Only the stdio transport is implemented in this port; pass --stdio.");
         std::process::exit(2);
     }
-    let _ = std::thread::Builder::new().name("timer".into()).stack_size(128 * 1024).spawn(server::timer_thread);
+    let _ = std::thread::Builder::new()
+        .name("timer".into())
+        .stack_size(128 * 1024)
+        .spawn(server::timer_thread);
 
     let stdin = std::io::stdin();
     let mut lock = stdin.lock();

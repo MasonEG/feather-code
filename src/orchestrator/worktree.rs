@@ -1,7 +1,7 @@
 //! Glue between subagents and `crate::worktrees`: creation, rollback, discard and cleanup.
 
-use crate::git_ops::git_cmd;
 use super::*;
+use crate::git_ops::git_cmd;
 
 /// RAII guard cleaning up a newly created `git worktree` if spawn fails before commit.
 pub(super) struct WorktreeGuard {
@@ -51,7 +51,9 @@ pub(super) fn create_git_worktree(
     }
     let repo_root = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
     if repo_root.is_empty() {
-        return Err(format!("Could not determine git repository root for {parent_cwd}"));
+        return Err(format!(
+            "Could not determine git repository root for {parent_cwd}"
+        ));
     }
 
     let base_oid = git_cmd(Path::new(&repo_root))
@@ -96,13 +98,7 @@ impl Orchestrator {
         let st = lock.lock().unwrap();
         st.subagents
             .iter()
-            .filter_map(|r| {
-                Some((
-                    r.id.clone(),
-                    r.repo_root.clone()?,
-                    r.worktree_path.clone()?,
-                ))
-            })
+            .filter_map(|r| Some((r.id.clone(), r.repo_root.clone()?, r.worktree_path.clone()?)))
             .collect()
     }
 
@@ -146,7 +142,10 @@ impl Orchestrator {
             let _ = self.stop_subagent(subagent_id);
         }
         // An agent that is still exiting could write the folder back.
-        worktrees::wait_for_exit(&self.inner.exiting_pids(subagent_id), Instant::now() + EXIT_WAIT);
+        worktrees::wait_for_exit(
+            &self.inner.exiting_pids(subagent_id),
+            Instant::now() + EXIT_WAIT,
+        );
         worktrees::discard(&self.inner.worktree_base, &record)?;
 
         let snap = {

@@ -76,7 +76,10 @@ impl Desktop {
         }
         if kind == "orch_subagent" {
             let sub_id = ev["subagent"]["id"].as_str().unwrap_or("").to_string();
-            let sub_label = ev["subagent"]["label"].as_str().unwrap_or(&sub_id).to_string();
+            let sub_label = ev["subagent"]["label"]
+                .as_str()
+                .unwrap_or(&sub_id)
+                .to_string();
             let sub_status = ev["subagent"]["status"].as_str().unwrap_or("");
             if matches!(sub_status, "completed" | "failed" | "stopped" | "exited") {
                 self.schedule_changes_refresh(i, false);
@@ -88,10 +91,8 @@ impl Desktop {
                 let fg_active = self.ui.window_focused && i == self.active;
                 if should_notify_attention_event(&self.cfg, fg_active) {
                     let title = self.tabs[i].title();
-                    let _ = sys::desktop_notify(
-                        &format!("Subagent {sub_status}: {title}"),
-                        &sub_label,
-                    );
+                    let _ =
+                        sys::desktop_notify(&format!("Subagent {sub_status}: {title}"), &sub_label);
                 }
             }
             if i == self.active {
@@ -197,14 +198,10 @@ impl Desktop {
                 };
                 let _ = sys::desktop_notify(&format!("Permission needed: {title}"), &body);
             }
-            let decision = theme::permission_dialog(
-                &title,
-                tool,
-                reason,
-                &ev["input"],
-                &self.theme,
-                &|| WITHDRAWN.contains(id, &ev),
-            );
+            let decision =
+                theme::permission_dialog(&title, tool, reason, &ev["input"], &self.theme, &|| {
+                    WITHDRAWN.contains(id, &ev)
+                });
             let Some(decision) = decision else {
                 self.note_withdrawn(i, tool);
                 return;

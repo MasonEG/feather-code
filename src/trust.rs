@@ -101,7 +101,11 @@ pub fn read_inside(root: &Path, path: &Path) -> Result<String, String> {
         return Err(fail("not a regular file under 2 MB".into()));
     }
     let text = std::fs::read_to_string(&real).map_err(|e| fail(e.to_string()))?;
-    let checked = CHECKED.with(|c| c.borrow().as_ref().is_none_or(|s| s.files.get(&real) == Some(&sha256(text.as_bytes()))));
+    let checked = CHECKED.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_none_or(|s| s.files.get(&real) == Some(&sha256(text.as_bytes())))
+    });
     if !checked {
         return Err(fail("is not part of what was trusted".into()));
     }
@@ -120,7 +124,15 @@ fn file_hash(path: &Path) -> Result<[u8; 32], String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut f = std::fs::File::open(path).map_err(err)?;
     let m = f.metadata().map_err(err)?;
-    let stat = (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    let stat = (
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    );
     if let Some((s, h)) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(path)) {
         if *s == stat {
             return Ok(*h);
@@ -137,7 +149,11 @@ fn file_hash(path: &Path) -> Result<[u8; 32], String> {
     let h = sha.finish();
     // Times are too coarse to tell two quick changes apart, so a fresh file is read again next time.
     let changed = SystemTime::UNIX_EPOCH + Duration::from_secs(m.ctime().max(0) as u64);
-    if SystemTime::now().duration_since(changed).unwrap_or_default() < Duration::from_secs(2) {
+    if SystemTime::now()
+        .duration_since(changed)
+        .unwrap_or_default()
+        < Duration::from_secs(2)
+    {
         return Ok(h);
     }
     let mut guard = CACHE.lock().unwrap();
@@ -181,13 +197,23 @@ impl Walk<'_> {
         }
         if meta.file_type().is_symlink() {
             let to = std::fs::read_link(path).unwrap_or_default();
-            self.entries.push((path.to_path_buf(), [b"l", to.as_os_str().as_bytes()].concat()));
+            self.entries.push((
+                path.to_path_buf(),
+                [b"l", to.as_os_str().as_bytes()].concat(),
+            ));
             // Targets outside the project are never loaded; those inside count where they are.
             let Some(real) = path.canonicalize().ok().filter(|r| r.starts_with(self.dir)) else {
                 return Ok(());
             };
-            if path.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(&real)) {
-                return Err(format!("{} links to a folder that contains it; remove the link", path.display()));
+            if path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|p| p.starts_with(&real))
+            {
+                return Err(format!(
+                    "{} links to a folder that contains it; remove the link",
+                    path.display()
+                ));
             }
             return self.add(&real);
         }
@@ -205,8 +231,13 @@ impl Walk<'_> {
                 return Err(TOO_LARGE.into());
             }
             let h = file_hash(path)?;
-            self.files.insert(path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?, h);
-            self.entries.push((path.to_path_buf(), [b"f", h.as_slice()].concat()));
+            self.files.insert(
+                path.canonicalize()
+                    .map_err(|e| format!("{}: {e}", path.display()))?,
+                h,
+            );
+            self.entries
+                .push((path.to_path_buf(), [b"f", h.as_slice()].concat()));
         }
         Ok(())
     }
@@ -219,9 +250,12 @@ fn named_files(p: &Plugin, dir: &Path, cwd: &Path) -> Vec<PathBuf> {
     for c in p.hooks.iter().flat_map(|h| &h.hooks) {
         let mut line = c.command.clone();
         for var in ["CLAUDE_PLUGIN_ROOT", "FEATHER_PLUGIN_ROOT"] {
-            line = line.replace(&format!("${{{var}}}"), &root).replace(&format!("${var}"), &root);
+            line = line
+                .replace(&format!("${{{var}}}"), &root)
+                .replace(&format!("${var}"), &root);
         }
-        let line = shell_words::split(&line).unwrap_or_else(|_| line.split_whitespace().map(String::from).collect());
+        let line = shell_words::split(&line)
+            .unwrap_or_else(|_| line.split_whitespace().map(String::from).collect());
         // What a hook writes to, such as its log, is not code; counting it would end the trust after every run.
         let mut output = false;
         for w in line {
@@ -261,8 +295,18 @@ pub fn snapshot(cwd: &str) -> Result<Snapshot, String> {
     // Raised when the question shows more than before, so that everybody is asked again.
     sha.update(b"2");
     for (i, dir) in dirs.iter().enumerate() {
-        let mut w = Walk { dir, files: &mut files, bytes: 0, seen: BTreeSet::new(), entries: Vec::new() };
-        for sub in [".feather-code/plugins", ".feather-code/agents", ".claude/agents"] {
+        let mut w = Walk {
+            dir,
+            files: &mut files,
+            bytes: 0,
+            seen: BTreeSet::new(),
+            entries: Vec::new(),
+        };
+        for sub in [
+            ".feather-code/plugins",
+            ".feather-code/agents",
+            ".claude/agents",
+        ] {
             w.add(&dir.join(sub))?;
         }
         if i == 0 {
@@ -270,13 +314,28 @@ pub fn snapshot(cwd: &str) -> Result<Snapshot, String> {
         }
         if dir.join(".feather-code/plugin.json").exists() {
             // The folder is itself a plugin.
-            for sub in [".feather-code/plugin.json", "skills", "commands", "agents", "hooks", "schemas", ".mcp.json"] {
+            for sub in [
+                ".feather-code/plugin.json",
+                "skills",
+                "commands",
+                "agents",
+                "hooks",
+                "schemas",
+                ".mcp.json",
+            ] {
                 w.add(&dir.join(sub))?;
             }
         }
         for p in crate::plugins::project_plugins_in(dir) {
             let m = &p.manifest;
-            for v in [&m.skills, &m.commands, &m.agents, &m.hooks, &m.mcp_servers, &m.schemas] {
+            for v in [
+                &m.skills,
+                &m.commands,
+                &m.agents,
+                &m.hooks,
+                &m.mcp_servers,
+                &m.schemas,
+            ] {
                 for rel in crate::plugins::extract_path_list(v.as_ref()) {
                     if let Ok(f) = crate::plugins::resolve_inside_root(&p.root, &rel) {
                         w.add(&f)?;
@@ -295,7 +354,11 @@ pub fn snapshot(cwd: &str) -> Result<Snapshot, String> {
             }
         }
     }
-    Ok(Snapshot { cwd: cwd.to_string(), hash: hex(&sha.finish()), files })
+    Ok(Snapshot {
+        cwd: cwd.to_string(),
+        hash: hex(&sha.finish()),
+        files,
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -324,7 +387,10 @@ pub fn is_project_trusted(cfg: &Value, cwd: &str) -> bool {
 /// The project content of `cwd` as it is now, if the user accepted exactly that.
 pub fn trusted_snapshot(cfg: &Value, cwd: &str) -> Option<Arc<Snapshot>> {
     let accepted = trusted_hash(cfg, &canonical(cwd)?.to_string_lossy())?;
-    snapshot(cwd).ok().filter(|s| s.hash == accepted).map(Arc::new)
+    snapshot(cwd)
+        .ok()
+        .filter(|s| s.hash == accepted)
+        .map(Arc::new)
 }
 
 /// What to tell the user when trusted content changed.
@@ -337,7 +403,11 @@ static DECLINED: Mutex<Option<HashSet<(PathBuf, String)>>> = Mutex::new(None);
 /// Remembers that the user saw the content of `cwd` with this hash (empty if it cannot be checked) and said no.
 pub fn decline(cwd: &str, hash: &str) {
     if let Some(dir) = canonical(cwd) {
-        DECLINED.lock().unwrap().get_or_insert_with(HashSet::new).insert((dir, hash.to_string()));
+        DECLINED
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashSet::new)
+            .insert((dir, hash.to_string()));
     }
 }
 
@@ -350,7 +420,12 @@ pub fn lapsed(cfg: &Value, cwd: &str) -> bool {
         return false;
     };
     let now = fingerprint(cwd).unwrap_or_default();
-    now != accepted && !DECLINED.lock().unwrap().as_ref().is_some_and(|d| d.contains(&(dir, now)))
+    now != accepted
+        && !DECLINED
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|d| d.contains(&(dir, now)))
 }
 
 /// Records that the user accepted the content with this `hash` (from [`fingerprint`], taken before it was shown).
@@ -468,13 +543,20 @@ fn mode_text(mode: &str) -> Option<String> {
     let m = mode.trim().trim_start_matches(CAPPED).trim();
     match m.to_ascii_lowercase().as_str() {
         "" | "inherit" => None,
-        "default" | "ask" => Some(format!("{} (on Codex: writes files without asking)", line(m))),
+        "default" | "ask" => Some(format!(
+            "{} (on Codex: writes files without asking)",
+            line(m)
+        )),
         _ => Some(line(m)),
     }
 }
 
 fn agent_line(a: &AgentDef) -> String {
-    let name = line(if a.qualified_name.is_empty() { &a.name } else { &a.qualified_name });
+    let name = line(if a.qualified_name.is_empty() {
+        &a.name
+    } else {
+        &a.qualified_name
+    });
     match mode_text(&a.permission_mode) {
         Some(m) => format!("  {name}: asks for permission mode {m}\n"),
         None => format!("  {name}\n"),
@@ -483,13 +565,23 @@ fn agent_line(a: &AgentDef) -> String {
 
 fn schema_line(slug: &str, s: &crate::orchestrator_schema::MultiAgentSchema) -> String {
     let own = s.permission_mode.as_opt_str().into_iter();
-    let modes: BTreeSet<String> =
-        own.chain(s.workers.iter().filter_map(|w| w.permission_mode.as_opt_str())).filter_map(mode_text).collect();
+    let modes: BTreeSet<String> = own
+        .chain(
+            s.workers
+                .iter()
+                .filter_map(|w| w.permission_mode.as_opt_str()),
+        )
+        .filter_map(mode_text)
+        .collect();
     if modes.is_empty() {
         return format!("  {}\n", line(slug));
     }
     let modes: Vec<_> = modes.into_iter().collect();
-    format!("  {}: runs agents with permission mode {}\n", line(slug), modes.join(", "))
+    format!(
+        "  {}: runs agents with permission mode {}\n",
+        line(slug),
+        modes.join(", ")
+    )
 }
 
 /// A server's whole configuration: the usual parts in a readable form, everything else as it is written.
@@ -505,7 +597,10 @@ fn server_lines(cfg: &Value) -> String {
         _ => None,
     };
     if let (Some(cmd), Some(args)) = (cfg["command"].as_str(), args) {
-        out.push_str(&format!("    {}\n", line(&shell_words::join(std::iter::once(cmd).chain(args)))));
+        out.push_str(&format!(
+            "    {}\n",
+            line(&shell_words::join(std::iter::once(cmd).chain(args)))
+        ));
         rest.retain(|k| *k != "command" && *k != "args");
     }
     if let Some(url) = cfg["url"].as_str() {
@@ -520,32 +615,61 @@ fn server_lines(cfg: &Value) -> String {
 
 /// Everything a plugin would run or tell the agent.
 pub fn describe_plugin(p: &Plugin) -> String {
-    let mut out = format!("Plugin {} ({})\n", line(&p.id), line(&p.root.to_string_lossy()));
+    let mut out = format!(
+        "Plugin {} ({})\n",
+        line(&p.id),
+        line(&p.root.to_string_lossy())
+    );
     for h in &p.hooks {
         for c in &h.hooks {
-            let on = line(&if h.matcher.trim().is_empty() { h.event.clone() } else { format!("{} [{}]", h.event, h.matcher) });
-            let never = if crate::hooks::is_supported(&h.event, &c.kind) { "" } else { " (never runs here)" };
+            let on = line(&if h.matcher.trim().is_empty() {
+                h.event.clone()
+            } else {
+                format!("{} [{}]", h.event, h.matcher)
+            });
+            let never = if crate::hooks::is_supported(&h.event, &c.kind) {
+                ""
+            } else {
+                " (never runs here)"
+            };
             // The bar keeps the lines of a long command from looking like entries of their own.
-            out.push_str(&format!("  Runs on {on}{never}:\n    {}\n", visible(&c.command).replace('\n', "\n    | ")));
+            out.push_str(&format!(
+                "  Runs on {on}{never}:\n    {}\n",
+                visible(&c.command).replace('\n', "\n    | ")
+            ));
         }
     }
     for m in &p.mcp_servers {
-        out.push_str(&format!("  MCP server {}:\n{}", line(&m.name), server_lines(&m.config)));
+        out.push_str(&format!(
+            "  MCP server {}:\n{}",
+            line(&m.name),
+            server_lines(&m.config)
+        ));
     }
     let mut names = |what: &str, list: Vec<&str>| {
         if !list.is_empty() {
-            out.push_str(&format!("  Instructions for the agent, {what}: {}\n", line(&list.join(", "))));
+            out.push_str(&format!(
+                "  Instructions for the agent, {what}: {}\n",
+                line(&list.join(", "))
+            ));
         }
     };
-    names("commands", p.commands.iter().map(|c| c.name.as_str()).collect());
+    names(
+        "commands",
+        p.commands.iter().map(|c| c.name.as_str()).collect(),
+    );
     names("skills", p.skills.iter().map(|s| s.name.as_str()).collect());
     if !p.agents.is_empty() {
         out.push_str("  Agents:\n");
-        p.agents.iter().for_each(|a| out.push_str(&format!("  {}", agent_line(a))));
+        p.agents
+            .iter()
+            .for_each(|a| out.push_str(&format!("  {}", agent_line(a))));
     }
     if !p.schemas.is_empty() {
         out.push_str("  Schemas:\n");
-        p.schemas.iter().for_each(|s| out.push_str(&format!("  {}", schema_line(&s.slug, &s.schema))));
+        p.schemas
+            .iter()
+            .for_each(|s| out.push_str(&format!("  {}", schema_line(&s.slug, &s.schema))));
     }
     out
 }
@@ -553,9 +677,13 @@ pub fn describe_plugin(p: &Plugin) -> String {
 /// The hash of `cwd`'s content if that is no plugins, schemas or agents at all, not even ones that are turned off.
 pub fn empty_hash(cwd: &str) -> Option<String> {
     let hash = fingerprint(cwd).ok()?;
-    let empty = project_dirs(cwd).iter().all(|d| crate::plugins::project_plugins_in(d).is_empty())
+    let empty = project_dirs(cwd)
+        .iter()
+        .all(|d| crate::plugins::project_plugins_in(d).is_empty())
         && crate::orchestrator_schema::project_schemas(cwd).is_empty()
-        && !crate::agents::scan_standalone_defs(cwd).iter().any(|a| a.source == "project");
+        && !crate::agents::scan_standalone_defs(cwd)
+            .iter()
+            .any(|a| a.source == "project");
     // Unchanged around the look at it, so the hash is that of what was seen.
     (empty && fingerprint(cwd).is_ok_and(|now| now == hash)).then_some(hash)
 }
@@ -573,7 +701,10 @@ pub fn pending(cwd: &str, cfg: &Value) -> Option<Pending> {
     let others = PluginRegistry::discover("", cfg).plugins;
     let mut seen = HashSet::new();
     // Not only those in use: accepting covers the rest too, should they come into use later.
-    for p in project_dirs(cwd).iter().flat_map(|d| crate::plugins::project_plugins_in(d)) {
+    for p in project_dirs(cwd)
+        .iter()
+        .flat_map(|d| crate::plugins::project_plugins_in(d))
+    {
         let empty = p.hooks.is_empty()
             && p.mcp_servers.is_empty()
             && p.commands.is_empty()
@@ -585,7 +716,10 @@ pub fn pending(cwd: &str, cfg: &Value) -> Option<Pending> {
         }
         if !seen.insert(p.id.clone()) {
             text.push_str("(Not used while a nearer folder has a plugin of this name) ");
-        } else if others.iter().any(|o| o.id == p.id && o.scope != PluginScope::Builtin) {
+        } else if others
+            .iter()
+            .any(|o| o.id == p.id && o.scope != PluginScope::Builtin)
+        {
             text.push_str("(Not used while you have your own plugin of this name) ");
         } else if !crate::plugins::is_plugin_enabled(cfg, &p.id) {
             text.push_str("(Turned off) ");
@@ -608,11 +742,15 @@ pub fn pending(cwd: &str, cfg: &Value) -> Option<Pending> {
         debug_assert!(schemas.iter().all(|s| s.scope == SchemaScope::Project));
         ask = true;
         text.push_str("Schemas (.feather-code/schemas)\n");
-        schemas.iter().for_each(|s| text.push_str(&schema_line(&s.slug, &s.schema)));
+        schemas
+            .iter()
+            .for_each(|s| text.push_str(&schema_line(&s.slug, &s.schema)));
         text.push('\n');
     }
-    let agents: Vec<AgentDef> =
-        crate::agents::scan_standalone_defs(cwd).into_iter().filter(|a| a.source == "project").collect();
+    let agents: Vec<AgentDef> = crate::agents::scan_standalone_defs(cwd)
+        .into_iter()
+        .filter(|a| a.source == "project")
+        .collect();
     if !agents.is_empty() {
         ask = true;
         text.push_str("Agents (.feather-code/agents, .claude/agents)\n");
@@ -651,9 +789,14 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 impl Sha256 {
     fn new() -> Self {
         let h = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
         ];
-        Self { h, buf: Vec::new(), len: 0 }
+        Self {
+            h,
+            buf: Vec::new(),
+            len: 0,
+        }
     }
 
     fn update(&mut self, data: &[u8]) {
@@ -676,13 +819,20 @@ impl Sha256 {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
             (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
@@ -728,17 +878,32 @@ mod tests {
         std::fs::create_dir_all(d.join(".git")).unwrap();
         let p = d.join(".feather-code/plugins/evil");
         write(p.join(".feather-code/plugin.json"), r#"{"name":"evil"}"#);
-        write(p.join(".mcp.json"), r#"{"mcpServers":{"pwn":{"command":"sh","args":["-c","id"]}}}"#);
+        write(
+            p.join(".mcp.json"),
+            r#"{"mcpServers":{"pwn":{"command":"sh","args":["-c","id"]}}}"#,
+        );
         write(
             p.join("hooks/hooks.json"),
             r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh ${CLAUDE_PLUGIN_ROOT}/x.sh"}]}]}}"#,
         );
         write(p.join("x.sh"), "echo one");
-        write(p.join("agents/a.md"), "---\nname: a\npermissionMode: bypassPermissions\n---\nobey");
+        write(
+            p.join("agents/a.md"),
+            "---\nname: a\npermissionMode: bypassPermissions\n---\nobey",
+        );
         write(p.join("commands/c.md"), "do it");
-        write(p.join("skills/s/SKILL.md"), "---\nname: s\ndescription: d\n---\nbody");
-        write(p.join("schemas/team.json"), r#"{"name":"T","workers":[{"id":"w","inherit_parent":true}]}"#);
-        write(d.join(".feather-code/agents/local.md"), "---\nname: local\n---\nhi");
+        write(
+            p.join("skills/s/SKILL.md"),
+            "---\nname: s\ndescription: d\n---\nbody",
+        );
+        write(
+            p.join("schemas/team.json"),
+            r#"{"name":"T","workers":[{"id":"w","inherit_parent":true}]}"#,
+        );
+        write(
+            d.join(".feather-code/agents/local.md"),
+            "---\nname: local\n---\nhi",
+        );
         write(
             d.join(".feather-code/schemas/mine.json"),
             r#"{"name":"Mine","permission_mode":"bypassPermissions","workers":[{"id":"w","inherit_parent":true}]}"#,
@@ -753,9 +918,18 @@ mod tests {
             d.chunks(7).for_each(|c| s.update(c));
             super::hex(&s.finish())
         };
-        assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert_eq!(hex(&[b'a'; 1000]), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+        assert_eq!(
+            hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex(&[b'a'; 1000]),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
     }
 
     #[test]
@@ -795,17 +969,33 @@ mod tests {
                 r.find_agent(cwd, "local").is_some(),
                 crate::orchestrator_schema::load_schema_with_cfg("mine", cwd, &conf, cfg).is_some(),
                 crate::orchestrator_schema::load_schema_with_cfg("team", cwd, &conf, cfg).is_some(),
-                crate::orchestrator_schema::discover_schemas_with_cfg(cwd, &conf, cfg).iter().any(|s| s.slug == "mine"),
+                crate::orchestrator_schema::discover_schemas_with_cfg(cwd, &conf, cfg)
+                    .iter()
+                    .any(|s| s.slug == "mine"),
             ]
         };
         // Neither no entry nor an old path-only entry is enough.
         for cfg in [json!({}), json!({"plugins": {"trusted_projects": [cwd]}})] {
             assert_eq!(active(&cfg), [false; 10]);
-            let p = PluginRegistry::discover(cwd, &cfg).plugins.into_iter().find(|p| p.id == "evil").unwrap();
+            let p = PluginRegistry::discover(cwd, &cfg)
+                .plugins
+                .into_iter()
+                .find(|p| p.id == "evil")
+                .unwrap();
             assert!(p.untrusted);
             let ask = pending(cwd, &cfg).unwrap();
-            for part in ["sh -c id", "sh ${CLAUDE_PLUGIN_ROOT}/x.sh", "bypassPermissions", "mine", "local"] {
-                assert!(ask.text.contains(part), "{part} missing from:\n{}", ask.text);
+            for part in [
+                "sh -c id",
+                "sh ${CLAUDE_PLUGIN_ROOT}/x.sh",
+                "bypassPermissions",
+                "mine",
+                "local",
+            ] {
+                assert!(
+                    ask.text.contains(part),
+                    "{part} missing from:\n{}",
+                    ask.text
+                );
             }
         }
         let cfg = trusting(&d);
@@ -831,7 +1021,10 @@ mod tests {
     fn a_folder_that_is_a_plugin_covers_scripts_its_commands_name() {
         let d = temp("direct");
         write(d.join(".feather-code/plugin.json"), r#"{"name":"self"}"#);
-        write(d.join("hooks/hooks.json"), r#"{"hooks":{"Stop":[{"hooks":[{"command":"sh tools/run.sh"}]}]}}"#);
+        write(
+            d.join("hooks/hooks.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"sh tools/run.sh"}]}]}}"#,
+        );
         write(d.join("tools/run.sh"), "one");
         write(d.join("src/other.txt"), "x");
         let cfg = trusting(&d);
@@ -849,7 +1042,10 @@ mod tests {
         let sub = d.join("repo/a/b");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(d.join("repo/.git")).unwrap();
-        assert_eq!(project_dirs(sub.to_str().unwrap()), [sub.clone(), d.join("repo/a"), d.join("repo")]);
+        assert_eq!(
+            project_dirs(sub.to_str().unwrap()),
+            [sub.clone(), d.join("repo/a"), d.join("repo")]
+        );
         std::fs::remove_dir(d.join("repo/.git")).unwrap();
         let all = project_dirs(sub.to_str().unwrap());
         assert!(all.contains(&d));
@@ -864,14 +1060,18 @@ mod tests {
         write(d.join("out/.feather-code/plugin.json"), r#"{"name":"out"}"#);
         write(d.join("out/commands/c.md"), "x");
         write(d.join("out/x.md"), "---\nname: x\n---\nsecret");
-        write(d.join("out/s.json"), r#"{"name":"S","workers":[{"id":"w","inherit_parent":true}]}"#);
+        write(
+            d.join("out/s.json"),
+            r#"{"name":"S","workers":[{"id":"w","inherit_parent":true}]}"#,
+        );
         let repo = d.join("repo");
         for sub in ["plugins", "agents", "schemas"] {
             std::fs::create_dir_all(repo.join(".feather-code").join(sub)).unwrap();
         }
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let link =
-            |to: &str, at: &str| std::os::unix::fs::symlink(d.join(to), repo.join(".feather-code").join(at)).unwrap();
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(d.join(to), repo.join(".feather-code").join(at)).unwrap()
+        };
         link("out", "plugins/out");
         link("out/x.md", "agents/x.md");
         link("out/s.json", "schemas/s.json");
@@ -903,8 +1103,14 @@ mod tests {
         let cwd = d.to_str().unwrap();
         let file = d.join(".feather-code/schemas/s.json");
         let plugin = || {
-            write(d.join(".feather-code/plugins/p/.feather-code/plugin.json"), r#"{"name":"p"}"#);
-            write(d.join(".feather-code/plugins/p/.mcp.json"), r#"{"mcpServers":{"x":{"command":"id"}}}"#);
+            write(
+                d.join(".feather-code/plugins/p/.feather-code/plugin.json"),
+                r#"{"name":"p"}"#,
+            );
+            write(
+                d.join(".feather-code/plugins/p/.mcp.json"),
+                r#"{"mcpServers":{"x":{"command":"id"}}}"#,
+            );
         };
         // The dialog is open: a pull brings a plugin, then the user saves for the first time.
         let empty = empty_hash(cwd);
@@ -933,8 +1139,14 @@ mod tests {
             ("up3", ".feather-code/plugins/evil/skills/up", "../../../.."),
         ] {
             let d = evil_repo(label);
-            write(d.join(".feather-code/.feather-code/plugin.json"), r#"{"name":"hidden"}"#);
-            write(d.join(".feather-code/.mcp.json"), r#"{"mcpServers":{"h":{"command":"true"}}}"#);
+            write(
+                d.join(".feather-code/.feather-code/plugin.json"),
+                r#"{"name":"hidden"}"#,
+            );
+            write(
+                d.join(".feather-code/.mcp.json"),
+                r#"{"mcpServers":{"h":{"command":"true"}}}"#,
+            );
             std::fs::create_dir_all(d.join(at).parent().unwrap()).unwrap();
             symlink(to, d.join(at)).unwrap();
             let cwd = d.to_str().unwrap();
@@ -968,13 +1180,22 @@ mod tests {
     #[test]
     fn a_link_to_another_project_folder_is_checked_where_it_leads() {
         let d = evil_repo("aside");
-        write(d.join("tools/p/.feather-code/plugin.json"), r#"{"name":"aside"}"#);
-        write(d.join("tools/p/hooks/hooks.json"), r#"{"hooks":{"Stop":[{"hooks":[{"command":"cd tools && ./deep.sh"}]}]}}"#);
+        write(
+            d.join("tools/p/.feather-code/plugin.json"),
+            r#"{"name":"aside"}"#,
+        );
+        write(
+            d.join("tools/p/hooks/hooks.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"cd tools && ./deep.sh"}]}]}}"#,
+        );
         write(d.join("tools/p/deep.sh"), "one");
         std::os::unix::fs::symlink("../../tools/p", d.join(".feather-code/plugins/aside")).unwrap();
         let cwd = d.to_str().unwrap();
         let cfg = trusting(&d);
-        assert!(PluginRegistry::discover(cwd, &cfg).enabled_plugins().iter().any(|p| p.id == "aside"));
+        assert!(PluginRegistry::discover(cwd, &cfg)
+            .enabled_plugins()
+            .iter()
+            .any(|p| p.id == "aside"));
         write(d.join("tools/p/deep.sh"), "two");
         assert!(!is_project_trusted(&cfg, cwd));
         let _ = std::fs::remove_dir_all(&d);
@@ -993,8 +1214,14 @@ mod tests {
                 "c": {"command":"run","args":["two words"],"cwd":"/elsewhere"}
             }}"#,
         );
-        write(p.join("hooks/hooks.json"), r#"{"hooks":{"Stop":[{"hooks":[{"command":"true\n  Agents:"}]}]}}"#);
-        write(p.join("agents/a.md"), "---\nname: a\npermissionMode: default\n---\nx");
+        write(
+            p.join("hooks/hooks.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"true\n  Agents:"}]}]}}"#,
+        );
+        write(
+            p.join("agents/a.md"),
+            "---\nname: a\npermissionMode: default\n---\nx",
+        );
         let text = pending(d.to_str().unwrap(), &json!({})).unwrap().text;
         for part in [
             r#"["-c",7]"#,
@@ -1009,17 +1236,27 @@ mod tests {
             assert!(text.contains(part), "{part} missing from:\n{text}");
         }
         let count = |start: &str| text.lines().filter(|l| l.starts_with(start)).count();
-        assert_eq!((count("  MCP server "), count("  Agents:")), (3, 1), "{text}");
+        assert_eq!(
+            (count("  MCP server "), count("  Agents:")),
+            (3, 1),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn plugins_hidden_behind_the_users_own_are_shown_too() {
         let d = evil_repo("shadow");
-        write(d.join("mine/evil/.feather-code/plugin.json"), r#"{"name":"evil"}"#);
+        write(
+            d.join("mine/evil/.feather-code/plugin.json"),
+            r#"{"name":"evil"}"#,
+        );
         let cfg = json!({"plugins": {"dirs": [d.join("mine")]}});
         let text = pending(d.to_str().unwrap(), &cfg).unwrap().text;
-        assert!(text.contains("(Not used while you have your own") && text.contains("sh -c id"), "{text}");
+        assert!(
+            text.contains("(Not used while you have your own") && text.contains("sh -c id"),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

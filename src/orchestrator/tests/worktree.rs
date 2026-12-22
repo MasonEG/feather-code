@@ -9,7 +9,11 @@ fn git_worktree_isolation_creates_isolates_and_cleans_up() {
     std::fs::create_dir_all(&repo).unwrap();
 
     let git = |args: &[&str]| {
-        let out = Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "git {:?} failed: {}",
@@ -27,8 +31,7 @@ fn git_worktree_isolation_creates_isolates_and_cleans_up() {
     let mut schema = default_same_model();
     schema.workers[0].worktree_isolation = true;
 
-    let (spawner, starts, _) =
-        make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
+    let (spawner, starts, _) = make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
     let (orch, _) = start_test_orch(
         &dir,
         schema,
@@ -55,7 +58,10 @@ fn git_worktree_isolation_creates_isolates_and_cleans_up() {
 
     // Write a change inside the isolated worktree and verify main repo is untouched
     std::fs::write(wt_path.join("hello.txt"), "modified in worktree\n").unwrap();
-    assert_eq!(std::fs::read_to_string(repo.join("hello.txt")).unwrap(), "base\n");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+        "base\n"
+    );
 
     let tracked = orch.worktree_paths();
     assert_eq!(tracked.len(), 1);
@@ -89,7 +95,11 @@ fn worktree_cleaned_up_when_spawner_fails() {
     std::fs::create_dir_all(&repo).unwrap();
 
     let git = |args: &[&str]| {
-        let out = Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "git {:?} failed: {}",
@@ -134,7 +144,13 @@ fn worktree_cleaned_up_when_spawner_fails() {
         assert_eq!(std::fs::read_dir(&wt_base).unwrap().count(), 0);
     }
     let wt_list = Command::new("git")
-        .args(["-C", repo.to_str().unwrap(), "worktree", "list", "--porcelain"])
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "worktree",
+            "list",
+            "--porcelain",
+        ])
         .output()
         .unwrap();
     let list_txt = String::from_utf8_lossy(&wt_list.stdout);
@@ -150,7 +166,11 @@ fn worktree_base_oid_records_and_discard_worktree() {
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     let git = |args: &[&str]| -> String {
-        let out = Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "git {:?} failed: {}",

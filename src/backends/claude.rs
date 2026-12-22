@@ -2,7 +2,10 @@
 //! Permission prompts arrive as `control_request` / `can_use_tool` on stdout (with `--permission-prompt-tool stdio`)
 //! and are answered with a `control_response` on stdin.
 
-use super::{at_mentions, b64, extract_images, flatten_text, home, version_key, Attachment, Backend, Emit, Proc, StartOpts};
+use super::{
+    at_mentions, b64, extract_images, flatten_text, home, version_key, Attachment, Backend, Emit,
+    Proc, StartOpts,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
@@ -49,12 +52,27 @@ pub struct Mapper {
 /// Agent tool result summary from `tool_use_result` (live) or `toolUseResult` (transcripts); never the
 /// prompt or content, which are large.
 fn agent_meta(o: &Value) -> Value {
-    let Some(r) = o.get("tool_use_result").or(o.get("toolUseResult")).filter(|r| r.is_object()) else { return Value::Null };
+    let Some(r) = o
+        .get("tool_use_result")
+        .or(o.get("toolUseResult"))
+        .filter(|r| r.is_object())
+    else {
+        return Value::Null;
+    };
     if r.get("agentId").is_none() && r["status"] != "async_launched" {
         return Value::Null;
     }
     let mut m = serde_json::Map::new();
-    for k in ["agentId", "agentType", "status", "totalTokens", "totalToolUseCount", "totalDurationMs", "resolvedModel", "outputFile"] {
+    for k in [
+        "agentId",
+        "agentType",
+        "status",
+        "totalTokens",
+        "totalToolUseCount",
+        "totalDurationMs",
+        "resolvedModel",
+        "outputFile",
+    ] {
         if let Some(v) = r.get(k).filter(|v| !v.is_null()) {
             m.insert(k.into(), v.clone());
         }
@@ -86,7 +104,9 @@ impl Mapper {
                     "mcp": o["mcp_servers"],
                     "permission_mode": o["permissionMode"],
                 })),
-                Some("compact_boundary") => emit(json!({"kind": "note", "text": "Context compacted"})),
+                Some("compact_boundary") => {
+                    emit(json!({"kind": "note", "text": "Context compacted"}))
+                }
                 Some("task_started") => emit(json!({
                     "kind": "task", "op": "start", "task_id": o["task_id"], "tool_use_id": o["tool_use_id"],
                     "description": o["description"], "subagent_type": o["subagent_type"], "task_type": o["task_type"],
@@ -131,7 +151,8 @@ impl Mapper {
                 let e = &o["event"];
                 match e.get("type").and_then(|t| t.as_str()).unwrap_or("") {
                     "message_start" => {
-                        self.cur_msg.insert(pkey, e["message"]["id"].as_str().unwrap_or("").to_string());
+                        self.cur_msg
+                            .insert(pkey, e["message"]["id"].as_str().unwrap_or("").to_string());
                     }
                     "content_block_delta" => {
                         let idx = e["index"].as_u64().unwrap_or(0);
@@ -160,10 +181,16 @@ impl Mapper {
                         match b["type"].as_str() {
                             Some("text") | Some("thinking") if !was_streamed => {
                                 let block = b["type"].as_str().unwrap();
-                                let text = b.get("text").or(b.get("thinking")).and_then(|t| t.as_str()).unwrap_or("");
+                                let text = b
+                                    .get("text")
+                                    .or(b.get("thinking"))
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("");
                                 if !text.is_empty() {
-                                    emit(json!({"kind": "block", "key": format!("{id}:{i}:{}", o["uuid"]),
-                                                "block": block, "text": text, "parent": parent}));
+                                    emit(
+                                        json!({"kind": "block", "key": format!("{id}:{i}:{}", o["uuid"]),
+                                                "block": block, "text": text, "parent": parent}),
+                                    );
                                 }
                             }
                             Some("tool_use") | Some("server_tool_use") => emit(json!({
@@ -249,7 +276,10 @@ impl Mapper {
                 let rid = o["request_id"].as_str().unwrap_or("").to_string();
                 let r = &o["request"];
                 if r["subtype"].as_str() == Some("can_use_tool") {
-                    self.pending.insert(rid.clone(), (r["input"].clone(), r["permission_suggestions"].clone()));
+                    self.pending.insert(
+                        rid.clone(),
+                        (r["input"].clone(), r["permission_suggestions"].clone()),
+                    );
                     emit(json!({
                         "kind": "permission", "request_id": rid, "tool": r["tool_name"], "input": r["input"],
                         "reason": r["decision_reason"], "options": ["allow", "always", "deny"],
@@ -265,7 +295,10 @@ impl Mapper {
             }
             // Interrupted, or answered some other way (a hook, a classifier): stop asking the person.
             "control_cancel_request" => {
-                if let Some(rid) = o["request_id"].as_str().filter(|r| self.pending.remove(*r).is_some()) {
+                if let Some(rid) = o["request_id"]
+                    .as_str()
+                    .filter(|r| self.pending.remove(*r).is_some())
+                {
                     emit(json!({"kind": "permission_cancelled", "request_id": rid}));
                 }
             }
@@ -276,18 +309,28 @@ impl Mapper {
                 if init && r["subtype"].as_str() != Some("error") {
                     let cmds: Vec<Value> = r["response"]["commands"]
                         .as_array()
-                        .map(|a| a.iter().map(|c| json!({"name": c["name"], "description": c["description"]})).collect())
+                        .map(|a| {
+                            a.iter()
+                                .map(
+                                    |c| json!({"name": c["name"], "description": c["description"]}),
+                                )
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let agents: Vec<Value> = r["response"]["agents"]
                         .as_array()
                         .map(|a| a.iter().map(|x| json!({"name": x["name"], "description": x["description"], "model": x["model"]})).collect())
                         .unwrap_or_default();
                     let models = &r["response"]["models"];
-                    emit(json!({"kind": "commands", "commands": cmds, "models": models,
-                                "efforts": model_efforts(models), "agents": agents}));
+                    emit(
+                        json!({"kind": "commands", "commands": cmds, "models": models,
+                                "efforts": model_efforts(models), "agents": agents}),
+                    );
                 } else if rid == "fc-init" {
                     // An older CLI may refuse the newer initialize fields: ask again without them.
-                    return Some(json!({"type": "control_request", "request_id": "fc-init2", "request": {"subtype": "initialize"}}));
+                    return Some(
+                        json!({"type": "control_request", "request_id": "fc-init2", "request": {"subtype": "initialize"}}),
+                    );
                 } else if r["subtype"].as_str() == Some("error") {
                     emit(json!({"kind": "error", "text": r["error"]}));
                 }
@@ -301,8 +344,11 @@ impl Mapper {
 /// Lines Claude Code stores in the transcript that are not things the person typed.
 fn is_meta_text(s: &str) -> bool {
     let s = s.trim_start();
-    s.starts_with("<command-") || s.starts_with("<local-command") || s.starts_with("<system-reminder")
-        || s.starts_with("Caveat: The messages below") || s.starts_with("[Request interrupted")
+    s.starts_with("<command-")
+        || s.starts_with("<local-command")
+        || s.starts_with("<system-reminder")
+        || s.starts_with("Caveat: The messages below")
+        || s.starts_with("[Request interrupted")
 }
 
 /// Largest image sent inline: 3.75 MB raw is 5 MB as base64, the API's limit per image.
@@ -315,7 +361,9 @@ fn content_blocks(text: &str, atts: &[Attachment]) -> Result<Vec<Value>, String>
     let mut mention: Vec<&str> = Vec::new();
     for a in atts {
         let inline = a.is_api_image()
-            && std::fs::metadata(&a.path).map(|m| m.is_file() && m.len() <= MAX_INLINE_IMAGE).unwrap_or(false);
+            && std::fs::metadata(&a.path)
+                .map(|m| m.is_file() && m.len() <= MAX_INLINE_IMAGE)
+                .unwrap_or(false);
         if inline {
             let bytes = std::fs::read(&a.path).map_err(|e| format!("{}: {e}", a.path))?;
             blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": a.mime, "data": b64(&bytes)}}));
@@ -332,24 +380,36 @@ fn content_blocks(text: &str, atts: &[Attachment]) -> Result<Vec<Value>, String>
     }
     // Claude refuses an empty text block; leave it out when an image carries the message.
     if !body.is_empty() || blocks.is_empty() {
-        blocks.push(json!({"type": "text", "text": if body.is_empty() { "(see attached)" } else { &body }}));
+        blocks.push(
+            json!({"type": "text", "text": if body.is_empty() { "(see attached)" } else { &body }}),
+        );
     }
     Ok(blocks)
 }
 
 fn model_efforts(models: &Value) -> serde_json::Map<String, Value> {
-    let Some(models) = models.as_array() else { return Default::default() };
+    let Some(models) = models.as_array() else {
+        return Default::default();
+    };
     let reports_support = models.iter().any(|m| m["supportsEffort"].is_boolean());
-    models.iter().filter_map(|m| {
-        let name = m["value"].as_str()?.to_string();
-        if let Some(levels) = m["supportedEffortLevels"].as_array() {
-            Some((name, json!(levels.iter().filter_map(Value::as_str).collect::<Vec<_>>())))
-        } else if m["supportsEffort"] == false || (reports_support && m["supportsEffort"].is_null()) {
-            Some((name, json!([])))
-        } else {
-            None
-        }
-    }).collect()
+    models
+        .iter()
+        .filter_map(|m| {
+            let name = m["value"].as_str()?.to_string();
+            if let Some(levels) = m["supportedEffortLevels"].as_array() {
+                Some((
+                    name,
+                    json!(levels.iter().filter_map(Value::as_str).collect::<Vec<_>>()),
+                ))
+            } else if m["supportsEffort"] == false
+                || (reports_support && m["supportsEffort"].is_null())
+            {
+                Some((name, json!([])))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 pub struct Claude {
@@ -363,11 +423,19 @@ pub struct Claude {
 
 impl Claude {
     pub fn start(o: &StartOpts, emit: Emit) -> Result<Claude, String> {
-        let prog = locate(&o.program).ok_or("Claude Code CLI not found: install it or set its path in Settings")?;
+        let prog = locate(&o.program)
+            .ok_or("Claude Code CLI not found: install it or set its path in Settings")?;
         let mut cmd = Command::new(&prog);
         cmd.current_dir(&o.cwd).args([
-            "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--include-partial-messages", "--permission-prompt-tool", "stdio",
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
         ]);
         if !o.model.is_empty() {
             cmd.args(["--model", &o.model]);
@@ -428,7 +496,10 @@ impl Claude {
             },
             move |code| {
                 let reported = waiting2.load(Ordering::Acquire)
-                    && opening.lock().unwrap().report_unopened(&e3, "Claude", resuming, false, code);
+                    && opening
+                        .lock()
+                        .unwrap()
+                        .report_unopened(&e3, "Claude", resuming, false, code);
                 if !reported {
                     e3(json!({"kind": "state", "state": "exited", "code": code}));
                 }
@@ -437,17 +508,27 @@ impl Claude {
         *slot.lock().unwrap() = Some(proc.clone());
         // Subagent text and progress summaries through initialize, not flags: an unknown flag makes older CLIs
         // exit, an unknown field only gets an error reply, and the mapper then retries without them.
-        proc.write_line(&json!({"type": "control_request", "request_id": "fc-init", "request": {
-            "subtype": "initialize", "forwardSubagentText": true, "agentProgressSummaries": true}}))?;
+        proc.write_line(
+            &json!({"type": "control_request", "request_id": "fc-init", "request": {
+            "subtype": "initialize", "forwardSubagentText": true, "agentProgressSummaries": true}}),
+        )?;
         mapper.lock().unwrap().state = "idle";
         emit(json!({"kind": "state", "state": "idle", "program": prog}));
-        Ok(Claude { proc, mapper, seq: Mutex::new(0), emit, waiting })
+        Ok(Claude {
+            proc,
+            mapper,
+            seq: Mutex::new(0),
+            emit,
+            waiting,
+        })
     }
 
     fn control(&self, req: Value) -> Result<(), String> {
         let mut s = self.seq.lock().unwrap();
         *s += 1;
-        self.proc.write_line(&json!({"type": "control_request", "request_id": format!("fc-{}", *s), "request": req}))
+        self.proc.write_line(
+            &json!({"type": "control_request", "request_id": format!("fc-{}", *s), "request": req}),
+        )
     }
 }
 
@@ -465,15 +546,24 @@ impl Backend for Claude {
 
     fn task(&self, action: &str, arg: &str) -> Result<(), String> {
         match action {
-            "stop" if !arg.is_empty() => self.control(json!({"subtype": "stop_task", "task_id": arg})),
+            "stop" if !arg.is_empty() => {
+                self.control(json!({"subtype": "stop_task", "task_id": arg}))
+            }
             "background" if arg.is_empty() => self.control(json!({"subtype": "background_tasks"})),
-            "background" => self.control(json!({"subtype": "background_tasks", "tool_use_id": arg})),
+            "background" => {
+                self.control(json!({"subtype": "background_tasks", "tool_use_id": arg}))
+            }
             _ => Err(format!("unknown task action {action}")),
         }
     }
 
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String> {
-        let (input, suggestions) = self.mapper.lock().unwrap().pending.remove(request_id)
+        let (input, suggestions) = self
+            .mapper
+            .lock()
+            .unwrap()
+            .pending
+            .remove(request_id)
             .ok_or(super::NOT_WAITING)?;
         let response = match decision {
             "allow" => json!({"behavior": "allow", "updatedInput": input}),
@@ -496,7 +586,9 @@ impl Backend for Claude {
 
     fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
         match key {
-            "permission_mode" => self.control(json!({"subtype": "set_permission_mode", "mode": value})),
+            "permission_mode" => {
+                self.control(json!({"subtype": "set_permission_mode", "mode": value}))
+            }
             "effort" => self.control(json!({
                 "subtype": "apply_flag_settings",
                 "settings": {"effortLevel": if value.is_empty() { None } else { Some(value) }}
@@ -526,31 +618,53 @@ mod tests {
 
     fn run(m: &mut Mapper, lines: &[Value], live: bool) -> (Vec<Value>, Vec<Value>) {
         let out = std::cell::RefCell::new(Vec::new());
-        let replies = lines.iter().filter_map(|l| m.line(l, &|v| out.borrow_mut().push(v), live)).collect();
+        let replies = lines
+            .iter()
+            .filter_map(|l| m.line(l, &|v| out.borrow_mut().push(v), live))
+            .collect();
         (out.into_inner(), replies)
     }
 
     #[test]
     fn a_streamed_turn_becomes_deltas_tools_and_one_result() {
-        let (ev, _) = run(&mut Mapper { state: "running", ..Default::default() }, &[
-            json!({"type": "system", "subtype": "init", "session_id": "s1", "model": "sonnet", "cwd": "/w", "tools": ["a", "b"]}),
-            json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1"}}}),
-            json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+        let (ev, _) = run(
+            &mut Mapper {
+                state: "running",
+                ..Default::default()
+            },
+            &[
+                json!({"type": "system", "subtype": "init", "session_id": "s1", "model": "sonnet", "cwd": "/w", "tools": ["a", "b"]}),
+                json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1"}}}),
+                json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
                    "delta": {"type": "text_delta", "text": "Hi"}}}),
-            // Repeats the streamed text, which must not show twice, and adds the tool.
-            json!({"type": "assistant", "message": {"id": "m1", "content": [
+                // Repeats the streamed text, which must not show twice, and adds the tool.
+                json!({"type": "assistant", "message": {"id": "m1", "content": [
                 {"type": "text", "text": "Hi"}, {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}),
-            json!({"type": "user", "message": {"content": [
+                json!({"type": "user", "message": {"content": [
                 {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "out"}], "is_error": true}]}}),
-            json!({"type": "result", "total_cost_usd": 0.5, "is_error": false, "usage": {"input_tokens": 3}}),
-            // The CLI reports the same state change again.
-            json!({"type": "system", "subtype": "session_state_changed", "state": "idle"}),
-        ], true);
+                json!({"type": "result", "total_cost_usd": 0.5, "is_error": false, "usage": {"input_tokens": 3}}),
+                // The CLI reports the same state change again.
+                json!({"type": "system", "subtype": "session_state_changed", "state": "idle"}),
+            ],
+            true,
+        );
         let kinds: Vec<&str> = ev.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["init", "delta", "tool", "tool_result", "result", "state"]);
-        assert_eq!((&ev[0]["native_id"], &ev[0]["tools"]), (&json!("s1"), &json!(2)));
-        assert_eq!((&ev[1]["key"], &ev[1]["text"]), (&json!("m1:0"), &json!("Hi")));
-        assert_eq!((&ev[3]["content"], &ev[3]["is_error"]), (&json!("out"), &json!(true)));
+        assert_eq!(
+            kinds,
+            ["init", "delta", "tool", "tool_result", "result", "state"]
+        );
+        assert_eq!(
+            (&ev[0]["native_id"], &ev[0]["tools"]),
+            (&json!("s1"), &json!(2))
+        );
+        assert_eq!(
+            (&ev[1]["key"], &ev[1]["text"]),
+            (&json!("m1:0"), &json!("Hi"))
+        );
+        assert_eq!(
+            (&ev[3]["content"], &ev[3]["is_error"]),
+            (&json!("out"), &json!(true))
+        );
         assert_eq!(ev[4]["cost"], 0.5);
         assert_eq!(ev[5]["state"], "idle");
     }
@@ -565,18 +679,31 @@ mod tests {
         assert!(replies.is_empty());
         assert_eq!(ev.len(), 2);
         assert_eq!(ev[0]["kind"], "permission");
-        assert_eq!(ev[1], json!({"kind": "permission_cancelled", "request_id": "r1"}));
+        assert_eq!(
+            ev[1],
+            json!({"kind": "permission_cancelled", "request_id": "r1"})
+        );
         assert!(m.pending.is_empty());
     }
 
     #[test]
     fn control_requests_we_do_not_serve_get_an_error_and_old_clis_a_plain_initialize() {
-        let (ev, replies) = run(&mut Mapper::default(), &[
-            json!({"type": "control_request", "request_id": "h1", "request": {"subtype": "hook_callback"}}),
-            json!({"type": "control_response", "response": {"subtype": "error", "request_id": "fc-init", "error": "x"}}),
-        ], true);
+        let (ev, replies) = run(
+            &mut Mapper::default(),
+            &[
+                json!({"type": "control_request", "request_id": "h1", "request": {"subtype": "hook_callback"}}),
+                json!({"type": "control_response", "response": {"subtype": "error", "request_id": "fc-init", "error": "x"}}),
+            ],
+            true,
+        );
         assert!(ev.is_empty());
-        assert_eq!((&replies[0]["response"]["subtype"], &replies[0]["response"]["request_id"]), (&json!("error"), &json!("h1")));
+        assert_eq!(
+            (
+                &replies[0]["response"]["subtype"],
+                &replies[0]["response"]["request_id"]
+            ),
+            (&json!("error"), &json!("h1"))
+        );
         assert_eq!(replies[1]["request"], json!({"subtype": "initialize"}));
     }
 
@@ -587,7 +714,10 @@ mod tests {
             json!({"type": "user", "message": {"content": "<command-name>/x</command-name>"}}),
             json!({"type": "user", "isMeta": true, "message": {"content": "meta"}}),
         ];
-        assert_eq!(run(&mut Mapper::default(), &lines, false).0, [json!({"kind": "user", "text": "hello"})]);
+        assert_eq!(
+            run(&mut Mapper::default(), &lines, false).0,
+            [json!({"kind": "user", "text": "hello"})]
+        );
         assert!(run(&mut Mapper::default(), &lines, true).0.is_empty());
     }
 
@@ -599,7 +729,12 @@ mod tests {
             let ev = Events::default();
             let program = dir.script(script);
             let cwd = dir.0.display().to_string();
-            let opts = StartOpts { program, cwd, resume: "gone".into(), ..Default::default() };
+            let opts = StartOpts {
+                program,
+                cwd,
+                resume: "gone".into(),
+                ..Default::default()
+            };
             let c = Claude::start(&opts, ev.emit()).unwrap();
             c.send("hi", &[]).unwrap();
             (c, ev)
@@ -611,11 +746,18 @@ mod tests {
 echo '{"type":"result","is_error":true,"errors":["No conversation found with session ID: gone"]}'; exit 1"#,
         );
         let end = ev.wait("exit", gone);
-        assert_eq!((&end["unsent"], &end["resume_lost"]), (&json!(true), &json!(true)));
+        assert_eq!(
+            (&end["unsent"], &end["resume_lost"]),
+            (&json!(true), &json!(true))
+        );
         assert_eq!(ev.count(|v| v["kind"] == "result"), 1);
-        assert!(ev.all().iter().any(|v| v["text"].as_str().is_some_and(|t| t.contains("session ID: gone"))));
+        assert!(ev.all().iter().any(|v| v["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("session ID: gone"))));
 
-        let (_c, ev) = start(r#"read a; read b; echo '{"type":"system","subtype":"init","session_id":"gone"}'; exit 1"#);
+        let (_c, ev) = start(
+            r#"read a; read b; echo '{"type":"system","subtype":"init","session_id":"gone"}'; exit 1"#,
+        );
         assert_ne!(ev.wait("exit", gone)["unsent"], true, "it had the message");
 
         let (c, ev) = start("exec sleep 60");

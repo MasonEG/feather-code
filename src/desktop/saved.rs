@@ -90,12 +90,39 @@ mod tests {
         assert_eq!(k_codex, "codex:cx-42");
         assert_eq!(parse_saved_key(&k_codex), (Some("codex"), "cx-42"));
         assert_eq!(parse_saved_key("plain-uuid-123"), (None, "plain-uuid-123"));
-        assert_eq!(parse_saved_key("antigravity:agy-9"), (Some("antigravity"), "agy-9"));
+        assert_eq!(
+            parse_saved_key("antigravity:agy-9"),
+            (Some("antigravity"), "agy-9")
+        );
 
-        assert!(saved_matches_filter("Fix bug", "Fix bug", "/work/app", "codex", "codex"));
-        assert!(saved_matches_filter("Design UI", "Design UI", "/work/app", "antigravity", "agy"));
-        assert!(saved_matches_filter("Design UI", "Design UI", "/work/app", "gemini", "app"));
-        assert!(!saved_matches_filter("Design UI", "Design UI", "/work/app", "gemini", "codex"));
+        assert!(saved_matches_filter(
+            "Fix bug",
+            "Fix bug",
+            "/work/app",
+            "codex",
+            "codex"
+        ));
+        assert!(saved_matches_filter(
+            "Design UI",
+            "Design UI",
+            "/work/app",
+            "antigravity",
+            "agy"
+        ));
+        assert!(saved_matches_filter(
+            "Design UI",
+            "Design UI",
+            "/work/app",
+            "gemini",
+            "app"
+        ));
+        assert!(!saved_matches_filter(
+            "Design UI",
+            "Design UI",
+            "/work/app",
+            "gemini",
+            "codex"
+        ));
     }
 
     #[test]
@@ -108,13 +135,10 @@ mod tests {
             "path": "/tmp/.claude/projects/p/cl-1.jsonl",
             "title": "Claude chat"
         });
-        let cl_fork = prepare_saved_session(
-            &claude_item,
-            "Claude chat".into(),
-            true,
-            &cfg,
-            &|_, _| panic!("claude fork should use native --fork-session"),
-        );
+        let cl_fork =
+            prepare_saved_session(&claude_item, "Claude chat".into(), true, &cfg, &|_, _| {
+                panic!("claude fork should use native --fork-session")
+            });
         assert!(cl_fork.fork);
         assert_eq!(cl_fork.resume, "cl-1");
         assert!(cl_fork.fork_context.is_empty());
@@ -127,16 +151,16 @@ mod tests {
             "path": "/tmp/codex/rollout-1.jsonl",
             "title": "Codex chat"
         });
-        let cx_fork = prepare_saved_session(
-            &codex_item,
-            "Codex chat".into(),
-            true,
-            &cfg,
-            &|b, p| format!("Summary from {b}:{p}"),
-        );
+        let cx_fork =
+            prepare_saved_session(&codex_item, "Codex chat".into(), true, &cfg, &|b, p| {
+                format!("Summary from {b}:{p}")
+            });
         assert!(cx_fork.fork);
         assert!(cx_fork.resume.is_empty());
-        assert_eq!(cx_fork.fork_context, "Summary from codex:/tmp/codex/rollout-1.jsonl");
+        assert_eq!(
+            cx_fork.fork_context,
+            "Summary from codex:/tmp/codex/rollout-1.jsonl"
+        );
         assert_eq!(cx_fork.title, "Fork · Codex chat");
     }
 
@@ -165,7 +189,10 @@ mod tests {
                 "title": "Original chat"
             });
 
-            let mut orig = prepare_saved_session(&item, "Original chat".into(), false, &cfg, &|_, _| String::new());
+            let mut orig =
+                prepare_saved_session(&item, "Original chat".into(), false, &cfg, &|_, _| {
+                    String::new()
+                });
             orig.set_local_archive_dir(Some(archive_dir.clone()));
             orig.event(
                 &json!({"kind": "block", "key": "k1", "block": "text", "text": "original turn"}),
@@ -179,13 +206,10 @@ mod tests {
             );
             let orig_before = std::fs::read_to_string(&orig_path).unwrap();
 
-            let mut forked = prepare_saved_session(
-                &item,
-                "Original chat".into(),
-                true,
-                &cfg,
-                &|b, p| format!("Context {b}:{p}"),
-            );
+            let mut forked =
+                prepare_saved_session(&item, "Original chat".into(), true, &cfg, &|b, p| {
+                    format!("Context {b}:{p}")
+                });
             forked.set_local_archive_dir(Some(archive_dir.clone()));
             // Before any event, archive_path() must NOT point to orig_path.
             assert_ne!(forked.archive_path().as_ref(), Some(&orig_path));

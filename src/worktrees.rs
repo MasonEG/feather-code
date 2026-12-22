@@ -47,7 +47,12 @@ fn record_path(base: &Path, worktree: &str) -> Option<PathBuf> {
 fn process_start(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name may contain spaces, so count fields after its closing parenthesis.
-    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -59,14 +64,21 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { format!("git {} failed", args[0]) } else { err })
+        Err(if err.is_empty() {
+            format!("git {} failed", args[0])
+        } else {
+            err
+        })
     }
 }
 
 fn common_dir(worktree: &Path) -> Option<String> {
-    git(worktree, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .ok()
-        .filter(|s| !s.is_empty())
+    git(
+        worktree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .filter(|s| !s.is_empty())
 }
 
 /// Claims a folder name under `base` that nothing uses yet. An existing folder may hold kept work, so it is
@@ -75,14 +87,21 @@ pub fn claim_dir(base: &Path, name: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(base)
         .map_err(|e| format!("Failed to create worktree base {}: {e}", base.display()))?;
     for n in 1..1000 {
-        let dir = base.join(if n == 1 { name.to_string() } else { format!("{name}-{n}") });
+        let dir = base.join(if n == 1 {
+            name.to_string()
+        } else {
+            format!("{name}-{n}")
+        });
         match std::fs::create_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("Failed to create worktree {}: {e}", dir.display())),
         }
     }
-    Err(format!("No free worktree name for {name} in {}", base.display()))
+    Err(format!(
+        "No free worktree name for {name} in {}",
+        base.display()
+    ))
 }
 
 fn save(base: &Path, rec: &Record) -> Result<(), String> {
@@ -98,7 +117,12 @@ fn forget(base: &Path, worktree: &str) {
 }
 
 /// Records a new worktree as in use by this process.
-pub fn register(base: &Path, path: &str, base_oid: Option<String>, label: &str) -> Result<Record, String> {
+pub fn register(
+    base: &Path,
+    path: &str,
+    base_oid: Option<String>,
+    label: &str,
+) -> Result<Record, String> {
     let pid = std::process::id();
     let rec = Record {
         path: path.to_string(),
@@ -145,9 +169,27 @@ fn is_regenerable(path: &str) -> bool {
     path.split('/').any(|part| {
         matches!(
             part,
-            "target" | "node_modules" | "__pycache__" | ".venv" | "venv" | "dist" | "build" | ".cache"
-                | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox" | ".nox" | ".gradle" | ".next"
-                | ".nuxt" | ".svelte-kit" | ".turbo" | ".parcel-cache" | "CMakeFiles" | ".eggs"
+            "target"
+                | "node_modules"
+                | "__pycache__"
+                | ".venv"
+                | "venv"
+                | "dist"
+                | "build"
+                | ".cache"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+                | ".tox"
+                | ".nox"
+                | ".gradle"
+                | ".next"
+                | ".nuxt"
+                | ".svelte-kit"
+                | ".turbo"
+                | ".parcel-cache"
+                | "CMakeFiles"
+                | ".eggs"
         ) || part.ends_with(".egg-info")
     }) || name == ".DS_Store"
         || name.ends_with(".pyc")
@@ -233,8 +275,9 @@ pub fn release(base: &Path, mut rec: Record, busy: bool) -> Option<Record> {
         Err("its agent was still running".to_string())
     } else {
         // No --force: git repeats the check itself and refuses if something changed in between.
-        check_clean(&path, rec.base_oid.as_deref())
-            .and_then(|()| git(Path::new(&rec.git_dir), &["worktree", "remove", &rec.path]).map(|_| ()))
+        check_clean(&path, rec.base_oid.as_deref()).and_then(|()| {
+            git(Path::new(&rec.git_dir), &["worktree", "remove", &rec.path]).map(|_| ())
+        })
     };
     match result {
         Ok(()) => {
@@ -268,9 +311,13 @@ pub fn discard(base: &Path, rec: &Record) -> Result<(), String> {
             // out of our own folder.
             let ours = path.parent().and_then(|p| p.canonicalize().ok());
             if ours.is_none() || ours != base.canonicalize().ok() {
-                return Err(format!("{} is not in the worktree folder; delete it yourself", rec.path));
+                return Err(format!(
+                    "{} is not in the worktree folder; delete it yourself",
+                    rec.path
+                ));
             }
-            std::fs::remove_dir_all(path).map_err(|e| format!("Failed to remove {}: {e}", rec.path))?;
+            std::fs::remove_dir_all(path)
+                .map_err(|e| format!("Failed to remove {}: {e}", rec.path))?;
         }
     }
     forget(base, &rec.path);
@@ -282,7 +329,10 @@ pub fn summary(kept: &[Record]) -> String {
     let mut text = if kept.len() == 1 {
         "Kept 1 subagent worktree that may hold work you have not applied:".to_string()
     } else {
-        format!("Kept {} subagent worktrees that may hold work you have not applied:", kept.len())
+        format!(
+            "Kept {} subagent worktrees that may hold work you have not applied:",
+            kept.len()
+        )
     };
     for r in kept.iter().take(8) {
         text.push_str(&format!("\n\n{} ({})\n{}", r.label, r.reason, r.path));
@@ -350,7 +400,8 @@ mod tests {
     use super::*;
 
     fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("feather-worktrees-{name}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("feather-worktrees-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -358,7 +409,11 @@ mod tests {
         git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
         git(&repo, &["config", "user.name", "Test User"]).unwrap();
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
-        std::fs::write(repo.join(".gitignore"), "target\n__pycache__\n.env\nreports/\n*.csv\n").unwrap();
+        std::fs::write(
+            repo.join(".gitignore"),
+            "target\n__pycache__\n.env\nreports/\n*.csv\n",
+        )
+        .unwrap();
         git(&repo, &["add", "."]).unwrap();
         git(&repo, &["commit", "-m", "init"]).unwrap();
         let base = root.join("worktrees");
@@ -387,13 +442,18 @@ mod tests {
         let kept = |name: &str, change: &dyn Fn(&Path)| {
             let rec = add(&repo, &base, name);
             change(Path::new(&rec.path));
-            let kept = release(&base, rec.clone(), false).unwrap_or_else(|| panic!("{name} was removed"));
+            let kept =
+                release(&base, rec.clone(), false).unwrap_or_else(|| panic!("{name} was removed"));
             assert!(Path::new(&rec.path).is_dir(), "{name}");
             kept.reason
         };
-        kept("modified", &|p| std::fs::write(p.join("a.txt"), "two\n").unwrap());
+        kept("modified", &|p| {
+            std::fs::write(p.join("a.txt"), "two\n").unwrap()
+        });
         // Ignored files are work too, unless a tool can make them again.
-        let env = kept("ignored-file", &|p| std::fs::write(p.join(".env"), "KEY=1\n").unwrap());
+        let env = kept("ignored-file", &|p| {
+            std::fs::write(p.join(".env"), "KEY=1\n").unwrap()
+        });
         assert_eq!(env, "it has files that git ignores: .env");
         let two = kept("ignored-more", &|p| {
             for dir in ["target", "reports", "data dir"] {
@@ -404,7 +464,9 @@ mod tests {
         assert!(two.ends_with(" and 1 more"), "{two}");
         // A user setting that hides untracked files must not hide them from this check.
         git(&repo, &["config", "status.showUntrackedFiles", "no"]).unwrap();
-        kept("untracked", &|p| std::fs::write(p.join("new.txt"), "n\n").unwrap());
+        kept("untracked", &|p| {
+            std::fs::write(p.join("new.txt"), "n\n").unwrap()
+        });
         let commit = |p: &Path| {
             std::fs::write(p.join("a.txt"), "three\n").unwrap();
             git(p, &["commit", "-am", "work"]).unwrap();
@@ -452,7 +514,10 @@ mod tests {
         assert!(list(&base).is_empty());
         let outside = root.join("precious");
         std::fs::create_dir(&outside).unwrap();
-        let forged = Record { path: outside.to_string_lossy().into(), ..Default::default() };
+        let forged = Record {
+            path: outside.to_string_lossy().into(),
+            ..Default::default()
+        };
         assert!(discard(&base, &forged).is_err());
         assert!(outside.is_dir());
         let _ = std::fs::remove_dir_all(&root);

@@ -91,14 +91,25 @@ fn format_prompt(text: &str, atts: &[Attachment]) -> String {
     }
 }
 
-fn map(v: &Value, emit: &dyn Fn(Value), session_id: &Mutex<String>, model: &str, cwd: &str, turn: u64, seg: &mut u64) {
+fn map(
+    v: &Value,
+    emit: &dyn Fn(Value),
+    session_id: &Mutex<String>,
+    model: &str,
+    cwd: &str,
+    turn: u64,
+    seg: &mut u64,
+) {
     match v["type"].as_str().unwrap_or("") {
         "init" => {
             let sid = v["session_id"].as_str().unwrap_or("").to_string();
             if !sid.is_empty() {
                 *session_id.lock().unwrap() = sid.clone();
             }
-            let m = v["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(model);
+            let m = v["model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(model);
             emit(json!({"kind": "init", "native_id": sid, "model": m, "cwd": cwd}));
         }
         "message" => {
@@ -111,7 +122,9 @@ fn map(v: &Value, emit: &dyn Fn(Value), session_id: &Mutex<String>, model: &str,
                 return;
             }
             let kind = if v["delta"] == true { "delta" } else { "block" };
-            emit(json!({"kind": kind, "key": format!("{turn}:msg:{seg}"), "block": "text", "text": text}));
+            emit(
+                json!({"kind": kind, "key": format!("{turn}:msg:{seg}"), "block": "text", "text": text}),
+            );
             if kind == "block" {
                 *seg += 1;
             }
@@ -121,15 +134,25 @@ fn map(v: &Value, emit: &dyn Fn(Value), session_id: &Mutex<String>, model: &str,
             *seg += 1;
             let tid = v["tool_id"].as_str().unwrap_or("");
             let id = format!("{turn}:{tid}");
-            let name = v["tool_name"].as_str().or(v["name"].as_str()).unwrap_or("tool");
-            let input = v.get("parameters").or_else(|| v.get("input")).cloned().unwrap_or(Value::Null);
+            let name = v["tool_name"]
+                .as_str()
+                .or(v["name"].as_str())
+                .unwrap_or("tool");
+            let input = v
+                .get("parameters")
+                .or_else(|| v.get("input"))
+                .cloned()
+                .unwrap_or(Value::Null);
             emit(json!({"kind": "tool", "id": id, "name": name, "input": input}));
         }
         "tool_result" => {
             let tid = v["tool_id"].as_str().unwrap_or("");
             let id = format!("{turn}:{tid}");
             let is_error = v["status"].as_str() == Some("error") || v["is_error"] == true;
-            let raw = v.get("output").or_else(|| v.get("content")).unwrap_or(&Value::Null);
+            let raw = v
+                .get("output")
+                .or_else(|| v.get("content"))
+                .unwrap_or(&Value::Null);
             let mut ev = json!({
                 "kind": "tool_result",
                 "id": id,
@@ -143,7 +166,10 @@ fn map(v: &Value, emit: &dyn Fn(Value), session_id: &Mutex<String>, model: &str,
             emit(ev);
         }
         "error" => {
-            let msg = v["message"].as_str().or(v["error"].as_str()).unwrap_or("Gemini error");
+            let msg = v["message"]
+                .as_str()
+                .or(v["error"].as_str())
+                .unwrap_or("Gemini error");
             emit(json!({"kind": "error", "text": msg}));
         }
         "result" => {
@@ -181,7 +207,8 @@ impl Backend for Gemini {
         let prompt = format_prompt(text, atts);
 
         let mut cmd = Command::new(&self.prog);
-        cmd.current_dir(&o.cwd).args(["--output-format", "stream-json"]);
+        cmd.current_dir(&o.cwd)
+            .args(["--output-format", "stream-json"]);
         if !o.model.is_empty() {
             cmd.args(["-m", &o.model]);
         }
@@ -229,12 +256,17 @@ impl Backend for Gemini {
             move |code| {
                 cur.lock().unwrap().take();
                 if !ended.load(Ordering::Acquire)
-                    && opening.lock().unwrap().report_unopened(&e3, "Gemini", resuming, true, code)
+                    && opening
+                        .lock()
+                        .unwrap()
+                        .report_unopened(&e3, "Gemini", resuming, true, code)
                 {
                     return;
                 }
                 if code.unwrap_or(0) != 0 {
-                    e3(json!({"kind": "error", "text": format!("gemini exited with status {}", code.unwrap_or(-1))}));
+                    e3(
+                        json!({"kind": "error", "text": format!("gemini exited with status {}", code.unwrap_or(-1))}),
+                    );
                 }
                 e3(json!({"kind": "state", "state": "idle", "failed": code != Some(0)}));
             },
@@ -258,7 +290,10 @@ impl Backend for Gemini {
     }
 
     fn respond(&self, _: &str, _: &str) -> Result<(), String> {
-        Err("Gemini headless mode does not prompt for approval; change the approval mode instead".into())
+        Err(
+            "Gemini headless mode does not prompt for approval; change the approval mode instead"
+                .into(),
+        )
     }
 
     fn interrupt(&self) -> Result<(), String> {
@@ -279,11 +314,22 @@ impl Backend for Gemini {
     }
 
     fn pids(&self) -> Vec<u32> {
-        self.cur.lock().unwrap().as_ref().map(|p| vec![p.pid]).unwrap_or_default()
+        self.cur
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| vec![p.pid])
+            .unwrap_or_default()
     }
 
     fn stop_groups(&self) -> Vec<u32> {
-        let mut ids = self.cur.lock().unwrap().as_ref().map(|p| p.groups()).unwrap_or_default();
+        let mut ids = self
+            .cur
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.groups())
+            .unwrap_or_default();
         ids.extend(self.leftovers.ids());
         ids
     }
@@ -367,7 +413,10 @@ mod tests {
             mime: "image/png".into(),
             name: "my file.png".into(),
         }];
-        assert_eq!(format_prompt("describe", &atts), "@/tmp/my\\ file.png\n\ndescribe");
+        assert_eq!(
+            format_prompt("describe", &atts),
+            "@/tmp/my\\ file.png\n\ndescribe"
+        );
     }
 
     #[test]
@@ -397,7 +446,10 @@ mod tests {
     #[test]
     fn clearing_the_effort_is_not_an_error() {
         let g = Gemini::start(
-            &StartOpts { program: "/bin/true".into(), ..Default::default() },
+            &StartOpts {
+                program: "/bin/true".into(),
+                ..Default::default()
+            },
             Arc::new(|_| {}),
         )
         .unwrap();
@@ -411,10 +463,18 @@ mod tests {
         let dir = TempDir::new();
         let ev = Events::default();
         let program = dir.script("echo 'Error resuming session' >&2; exit 42");
-        let opts = StartOpts { program, cwd: dir.0.display().to_string(), resume: "gone".into(), ..Default::default() };
+        let opts = StartOpts {
+            program,
+            cwd: dir.0.display().to_string(),
+            resume: "gone".into(),
+            ..Default::default()
+        };
         let g = Gemini::start(&opts, ev.emit()).unwrap();
         g.send("hi", &[]).unwrap();
         let end = ev.wait("exit", |v| v["state"] == "exited");
-        assert_eq!((&end["unsent"], &end["resume_lost"]), (&json!(true), &json!(true)));
+        assert_eq!(
+            (&end["unsent"], &end["resume_lost"]),
+            (&json!(true), &json!(true))
+        );
     }
 }

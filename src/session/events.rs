@@ -103,7 +103,8 @@ impl Session {
                                     trace.output.push('\n');
                                 }
                                 trace.output.push_str(text);
-                                if !trace.transcript.is_empty() && !trace.transcript.ends_with('\n') {
+                                if !trace.transcript.is_empty() && !trace.transcript.ends_with('\n')
+                                {
                                     trace.transcript.push('\n');
                                 }
                                 trace.transcript.push_str(text);
@@ -189,8 +190,13 @@ impl Session {
                 if !parent.is_empty() {
                     if let Some(trace) = self.native_subagents.get_mut(parent) {
                         trace.streaming_delta = false;
-                        let snippet: String =
-                            content.lines().next().unwrap_or("").chars().take(120).collect();
+                        let snippet: String = content
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(120)
+                            .collect();
                         let prefix = if failed { "[tool error]" } else { "[tool ok]" };
                         if !trace.transcript.is_empty() && !trace.transcript.ends_with('\n') {
                             trace.transcript.push('\n');
@@ -347,7 +353,9 @@ impl Session {
                             }
                             "progress" => {
                                 trace.status = "running".to_string();
-                                if let Some(s) = ev["summary"].as_str().filter(|s| !s.trim().is_empty()) {
+                                if let Some(s) =
+                                    ev["summary"].as_str().filter(|s| !s.trim().is_empty())
+                                {
                                     let line = format!("[progress] {}", s.trim());
                                     if !trace.transcript.ends_with(&line) {
                                         if !trace.transcript.is_empty()
@@ -466,12 +474,10 @@ impl Session {
                                 .get("usage")
                                 .filter(|v| v.is_object())
                                 .or_else(|| sub_ev.get("usage").filter(|v| v.is_object()));
-                            let in_tok = usage
-                                .and_then(|u| u["input_tokens"].as_u64())
-                                .unwrap_or(0);
-                            let out_tok = usage
-                                .and_then(|u| u["output_tokens"].as_u64())
-                                .unwrap_or(0);
+                            let in_tok =
+                                usage.and_then(|u| u["input_tokens"].as_u64()).unwrap_or(0);
+                            let out_tok =
+                                usage.and_then(|u| u["output_tokens"].as_u64()).unwrap_or(0);
                             self.record_subagent_usage_for(sub_id, cost, in_tok, out_tok);
                             self.evaluate_budget(cfg, &emit);
                         }
@@ -509,10 +515,8 @@ impl Session {
                     self.last_turn_is_error = true;
                     self.unqueue();
                 }
-                let summary_ms = result_ms.unwrap_or_else(|| {
-                    self.last_turn_duration
-                        .map_or(0, |d| d.as_millis() as u64)
-                });
+                let summary_ms = result_ms
+                    .unwrap_or_else(|| self.last_turn_duration.map_or(0, |d| d.as_millis() as u64));
                 self.last_turn_summary = Some(TurnSummary {
                     backend: self.backend.clone(),
                     model: self.model.clone(),
@@ -619,9 +623,16 @@ mod tests {
         assert_eq!(s1.duration_ms, 1234);
         assert!((s1.cost_usd - 0.042).abs() < 1e-9);
         assert!(!s1.is_error);
-        tab.event(&json!({"kind": "state", "state": "idle"}), &cfg, emit.clone());
+        tab.event(
+            &json!({"kind": "state", "state": "idle"}),
+            &cfg,
+            emit.clone(),
+        );
         assert!(!tab.running);
-        assert_eq!(tab.last_turn_summary.as_ref().unwrap().completed_seq, s1.completed_seq);
+        assert_eq!(
+            tab.last_turn_summary.as_ref().unwrap().completed_seq,
+            s1.completed_seq
+        );
 
         // Idle without result also populates summary on error/completion
         tab.draft = "Compare turn 2".into();

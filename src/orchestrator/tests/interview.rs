@@ -58,7 +58,10 @@ fn interview_request_validation_and_normalization() {
     assert_eq!(req.questions[0].kind, QuestionKind::MultiChoice);
     assert!(req.questions[0].allow_other);
     assert_eq!(req.questions[0].options[0].label, "auth");
-    assert_eq!(req.questions[0].options[1].value.as_deref(), Some("billing"));
+    assert_eq!(
+        req.questions[0].options[1].value.as_deref(),
+        Some("billing")
+    );
     assert_eq!(req.questions[1].id, "q2");
     assert_eq!(req.questions[1].kind, QuestionKind::Text);
     assert!(!req.questions[1].allow_other);
@@ -97,8 +100,7 @@ fn ask_user_interview_rpc_caller_attribution_and_shutdown_unblock() {
 
     // 2. With mock handler -> caller attribution, answers, cancel/timeout summary clearing
     {
-        let calls: Arc<Mutex<Vec<(String, InterviewRequest)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let calls: Arc<Mutex<Vec<(String, InterviewRequest)>>> = Arc::new(Mutex::new(Vec::new()));
         let calls_ref = Arc::clone(&calls);
         let mode = Arc::new(Mutex::new("answer"));
         let mode_ref = Arc::clone(&mode);

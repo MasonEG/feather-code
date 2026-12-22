@@ -17,7 +17,11 @@ pub fn pdf(objs: &[Vec<u8>], trailer_extra: &str) -> Vec<u8> {
         out.extend(format!("{o:010} 00000 n \n").bytes());
     }
     out.extend(
-        format!("trailer\n<< /Size {} /Root 1 0 R {trailer_extra} >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).bytes(),
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R {trailer_extra} >>\nstartxref\n{x}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .bytes(),
     );
     out
 }
@@ -67,7 +71,10 @@ pub fn compressed_form(first_extra: &str, extra: &str) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let stm_at = out.len();
     out.extend(b"5 0 obj\n");
-    out.extend(stream(&format!("/Type /ObjStm /N 4 /First {first} /Filter /FlateDecode {first_extra}"), &zlib(&data)));
+    out.extend(stream(
+        &format!("/Type /ObjStm /N 4 /First {first} /Filter /FlateDecode {first_extra}"),
+        &zlib(&data),
+    ));
     out.extend(b"\nendobj\n");
     let x = out.len();
     let mut rows = Vec::new();
@@ -112,20 +119,27 @@ pub fn hostile() -> Vec<(&'static str, Vec<u8>)> {
 
     let mut loop_prev = form();
     let x = loop_prev.windows(5).position(|w| w == b"\nxref").unwrap() + 1;
-    let at = loop_prev.windows(8).rposition(|w| w == b"/Root 1 ").unwrap();
+    let at = loop_prev
+        .windows(8)
+        .rposition(|w| w == b"/Root 1 ")
+        .unwrap();
     loop_prev.splice(at..at, format!("/Prev {x} ").bytes());
 
     let mut self_length = form();
     self_length.extend(b"9 0 obj\n<< /Length 9 0 R >>\nstream\n");
     // no usable xref: forces the recovery scan
-    let mut broken = pdf(&with(5, b"<< /Length 5 0 R >>\nstream\nx\nendstream".to_vec()), "");
+    let mut broken = pdf(
+        &with(5, b"<< /Length 5 0 R >>\nstream\nx\nendstream".to_vec()),
+        "",
+    );
     let at = broken.windows(9).rposition(|w| w == b"startxref").unwrap();
     broken.truncate(at);
     broken.extend(b"startxref\n999999999\n%%EOF\n");
 
     let bomb = stream("/Filter /FlateDecode", &zlib(&vec![0u8; 100 << 20]));
     let mut bombed = with(5, bomb);
-    bombed[0] = b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /XFA 5 0 R >> >>".to_vec();
+    bombed[0] =
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /XFA 5 0 R >> >>".to_vec();
 
     // many object stream entries that all parse the same large array
     let n = 3000;
@@ -140,7 +154,13 @@ pub fn hostile() -> Vec<(&'static str, Vec<u8>)> {
     let start = overlap.windows(7).position(|w| w == b"5 0 obj").unwrap();
     assert!(start < marker && marker < end);
     let mut obj = b"5 0 obj\n".to_vec();
-    obj.extend(stream(&format!("/Type /ObjStm /N {n} /First {} /Filter /FlateDecode", header.len()), &zlib(&data)));
+    obj.extend(stream(
+        &format!(
+            "/Type /ObjStm /N {n} /First {} /Filter /FlateDecode",
+            header.len()
+        ),
+        &zlib(&data),
+    ));
     obj.push(b'\n');
     overlap.splice(start..end, obj);
 
@@ -152,8 +172,24 @@ pub fn hostile() -> Vec<(&'static str, Vec<u8>)> {
         ("self-length", self_length),
         ("self-length-recovery", broken),
         ("prev-loop", loop_prev),
-        ("page-cycle", pdf(&with(2, b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>".to_vec()), "")),
-        ("field-cycle", pdf(&with(4, b"<< /Subtype /Widget /FT /Tx /Parent 4 0 R /Kids [4 0 R] /Rect [0 0 1 1] >>".to_vec()), "")),
+        (
+            "page-cycle",
+            pdf(
+                &with(2, b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>".to_vec()),
+                "",
+            ),
+        ),
+        (
+            "field-cycle",
+            pdf(
+                &with(
+                    4,
+                    b"<< /Subtype /Widget /FT /Tx /Parent 4 0 R /Kids [4 0 R] /Rect [0 0 1 1] >>"
+                        .to_vec(),
+                ),
+                "",
+            ),
+        ),
         ("inflate-bomb", pdf(&bombed, "")),
         ("overlapping-objstm", overlap),
     ]

@@ -161,11 +161,7 @@ pub fn button(b: &mut Button, t: &Theme, primary: bool) {
 
 /// Subtle floating icon button inside the top-right corner of the composer box.
 /// Draws an outward expand icon in normal mode and an inward collapse icon in text edit mode.
-pub fn expand_button(
-    b: &mut Button,
-    t: &Theme,
-    edit_mode: std::rc::Rc<std::cell::Cell<bool>>,
-) {
+pub fn expand_button(b: &mut Button, t: &Theme, edit_mode: std::rc::Rc<std::cell::Cell<bool>>) {
     let field = t.color("field");
     let fg = t.color("field_fg");
     let dim = t.color("dim");

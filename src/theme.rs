@@ -241,7 +241,9 @@ pub fn permission_dialog(
     header.set_label_font(Font::HelveticaBold);
     header.set_label_size(theme.size);
     header.set_label_color(theme.color("heading"));
-    header.set_align(fltk::enums::Align::Inside | fltk::enums::Align::Left | fltk::enums::Align::Clip);
+    header.set_align(
+        fltk::enums::Align::Inside | fltk::enums::Align::Left | fltk::enums::Align::Clip,
+    );
 
     let mut body_y = 40;
     if !reason.trim().is_empty() {
@@ -250,7 +252,9 @@ pub fn permission_dialog(
         sub.set_label(&r_txt.replace('@', "@@"));
         sub.set_label_size(theme.size - 1);
         sub.set_label_color(theme.color("dim"));
-        sub.set_align(fltk::enums::Align::Inside | fltk::enums::Align::Left | fltk::enums::Align::Clip);
+        sub.set_align(
+            fltk::enums::Align::Inside | fltk::enums::Align::Left | fltk::enums::Align::Clip,
+        );
         body_y = 64;
     }
 
@@ -780,22 +784,19 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
                 .and_then(|v| v["local"].as_bool())
                 .unwrap_or_else(|| config.get("command").is_some() && config.get("url").is_none());
             let has_native = info.and_then(|v| v["native"].as_str()).is_some();
-            let source = info
-                .and_then(|v| v["source"].as_str())
-                .unwrap_or("saved");
+            let source = info.and_then(|v| v["source"].as_str()).unwrap_or("saved");
 
             let mut en = CheckButton::new(22, y, 220, 26, None);
             en.set_label(&name.replace('@', "@@"));
             en.set_label_size(13);
             en.set_label_color(theme.color("text"));
-            en.set_value(
-                prev.and_then(|v| v["enabled"].as_bool())
-                    .unwrap_or(true),
-            );
+            en.set_value(prev.and_then(|v| v["enabled"].as_bool()).unwrap_or(true));
 
             let mut src = Frame::new(248, y, 180, 26, None);
             src.set_label(&source.replace('@', "@@"));
-            src.set_align(fltk::enums::Align::Left | fltk::enums::Align::Inside | fltk::enums::Align::Clip);
+            src.set_align(
+                fltk::enums::Align::Left | fltk::enums::Align::Inside | fltk::enums::Align::Clip,
+            );
             src.set_label_size(12);
             src.set_label_color(theme.color("dim"));
 

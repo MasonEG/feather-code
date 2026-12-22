@@ -66,7 +66,12 @@ impl Server {
             }
         });
         let stdin = child.stdin.take().unwrap();
-        let mut s = Server { child, stdin, rx, next: 0 };
+        let mut s = Server {
+            child,
+            stdin,
+            rx,
+            next: 0,
+        };
         let r = s.request(
             "initialize",
             json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}),
@@ -79,7 +84,9 @@ impl Server {
         self.stdin.flush().unwrap();
     }
     fn recv(&mut self) -> Value {
-        self.rx.recv_timeout(Duration::from_secs(30)).expect("no reply (server dead or hung)")
+        self.rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("no reply (server dead or hung)")
     }
     fn request(&mut self, method: &str, params: Value) -> Value {
         self.next += 1;
@@ -98,7 +105,10 @@ impl Server {
 }
 
 fn said(r: &Value) -> String {
-    r["content"].as_array().map(|c| c.iter().filter_map(|x| x["text"].as_str()).collect()).unwrap_or_default()
+    r["content"]
+        .as_array()
+        .map(|c| c.iter().filter_map(|x| x["text"].as_str()).collect())
+        .unwrap_or_default()
 }
 fn failed(r: &Value) -> bool {
     r["isError"] == json!(true)
@@ -127,8 +137,15 @@ fn opens_reads_and_saves() {
     let r = s.tool("save_pdf", json!({"url": url, "data": SAVED_B64}));
     assert!(!failed(&r), "{r}");
     assert_eq!(std::fs::read(&url).unwrap(), SAVED);
-    assert_eq!(std::fs::metadata(&url).unwrap().permissions().mode() & 0o777, 0o640);
-    assert_eq!(std::fs::read_dir(t.p("root")).unwrap().count(), 1, "no temp file left");
+    assert_eq!(
+        std::fs::metadata(&url).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        std::fs::read_dir(t.p("root")).unwrap().count(),
+        1,
+        "no temp file left"
+    );
 }
 
 #[test]
@@ -144,13 +161,22 @@ fn symlinks_cannot_leave_the_root() {
     // the root itself is reached through a link
     let mut s = Server::start(&t, &[&t.p("linkroot")]);
 
-    for bad in ["linkroot/escape.pdf", "linkroot/dir/secret.pdf", "root/escape.pdf", "outside/secret.pdf"] {
+    for bad in [
+        "linkroot/escape.pdf",
+        "linkroot/dir/secret.pdf",
+        "root/escape.pdf",
+        "outside/secret.pdf",
+    ] {
         for tool in ["display_pdf", "read_pdf_bytes"] {
             let r = s.tool(tool, json!({"url": t.p(bad)}));
             assert!(failed(&r), "{tool} {bad}: {r}");
         }
     }
-    for bad in ["linkroot/escape.pdf", "linkroot/dangling.pdf", "linkroot/dir/new.pdf"] {
+    for bad in [
+        "linkroot/escape.pdf",
+        "linkroot/dangling.pdf",
+        "linkroot/dir/new.pdf",
+    ] {
         let r = s.tool("save_pdf", json!({"url": t.p(bad), "data": SAVED_B64}));
         assert!(failed(&r), "{bad}: {r}");
     }
@@ -158,9 +184,15 @@ fn symlinks_cannot_leave_the_root() {
     assert_eq!(std::fs::read_dir(t.p("outside")).unwrap().count(), 1);
 
     for good in ["linkroot/ok.pdf", "root/ok.pdf"] {
-        assert!(!failed(&s.tool("display_pdf", json!({"url": t.p(good)}))), "{good}");
+        assert!(
+            !failed(&s.tool("display_pdf", json!({"url": t.p(good)}))),
+            "{good}"
+        );
     }
-    assert!(!failed(&s.tool("save_pdf", json!({"url": t.p("linkroot/ok.pdf"), "data": SAVED_B64}))));
+    assert!(!failed(&s.tool(
+        "save_pdf",
+        json!({"url": t.p("linkroot/ok.pdf"), "data": SAVED_B64})
+    )));
     assert_eq!(std::fs::read(t.p("root/ok.pdf")).unwrap(), SAVED);
 }
 
@@ -205,7 +237,10 @@ fn hostile_pdfs_do_not_kill_the_server() {
     }
     let mut s = Server::start(&t, &[&t.p("root")]);
     for (name, _) in &files {
-        let r = s.tool("display_pdf", json!({"url": t.p(&format!("root/{name}.pdf"))}));
+        let r = s.tool(
+            "display_pdf",
+            json!({"url": t.p(&format!("root/{name}.pdf"))}),
+        );
         assert!(r.is_object(), "{name}");
     }
     assert!(s.request("ping", json!({}))["result"].is_object());
@@ -256,20 +291,33 @@ fn remote_fetches_are_checked_at_every_hop() {
         "/declared" => reply("200 OK", "Content-Length: 999999999999\r\n", b"%PDF"),
         "/endless" => reply("200 OK", "", &vec![0u8; 51 << 20]),
         // claims a size that must not be allocated for the recovery scan
-        "/liar" => reply("206 Partial Content", "Content-Range: bytes 0-0/900000000000000\r\n", b"%"),
+        "/liar" => reply(
+            "206 Partial Content",
+            "Content-Range: bytes 0-0/900000000000000\r\n",
+            b"%",
+        ),
         _ => reply("404 Not Found", "Content-Length: 0\r\n", b""),
     });
     let mut s = Server::start(&t, &[&t.p("root")]);
-    let read = |s: &mut Server, path: &str| s.tool("read_pdf_bytes", json!({"url": format!("{base}{path}")}));
+    let read = |s: &mut Server, path: &str| {
+        s.tool("read_pdf_bytes", json!({"url": format!("{base}{path}")}))
+    };
 
     let want = pdfgen::form().len();
     for path in ["/form.pdf", "/moved"] {
         let r = read(&mut s, path);
-        assert_eq!(r["structuredContent"]["totalBytes"], json!(want), "{path}: {r}");
+        assert_eq!(
+            r["structuredContent"]["totalBytes"],
+            json!(want),
+            "{path}: {r}"
+        );
     }
     // a host name, so curl is pinned with --resolve to the addresses that were checked
     let by_name = base.replace("127.0.0.1", "localhost");
-    let r = s.tool("read_pdf_bytes", json!({"url": format!("{by_name}/form.pdf")}));
+    let r = s.tool(
+        "read_pdf_bytes",
+        json!({"url": format!("{by_name}/form.pdf")}),
+    );
     assert_eq!(r["structuredContent"]["totalBytes"], json!(want), "{r}");
     for (path, why) in [
         ("/private", "URL blocked"),
@@ -283,7 +331,11 @@ fn remote_fetches_are_checked_at_every_hop() {
         let r = read(&mut s, path);
         assert!(failed(&r) && said(&r).contains(why), "{path}: {r}");
     }
-    for url in ["https://10.0.0.1/a.pdf", "https://[::1]/a.pdf", "https://169.254.169.254/latest"] {
+    for url in [
+        "https://10.0.0.1/a.pdf",
+        "https://[::1]/a.pdf",
+        "https://169.254.169.254/latest",
+    ] {
         let r = s.tool("read_pdf_bytes", json!({"url": url}));
         assert!(said(&r).contains("URL blocked"), "{url}: {r}");
     }

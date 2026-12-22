@@ -1,19 +1,25 @@
 //! Collects changed files and their diffs for the repository and its worktrees.
 
-use crate::git_ops::git_has_head;
-use crate::git_ops::git_cmd;
-use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}};
 use super::attribution::AgentAttribution;
-use super::diff::{DIFF_NOT_LOADED, MAX_DIFF_BYTES, git_ref_exists, load_entry_diff};
-use super::status::{ParsedStatusLine, cap_text, parse_git_status_porcelain};
+use super::diff::{git_ref_exists, load_entry_diff, DIFF_NOT_LOADED, MAX_DIFF_BYTES};
+use super::status::{cap_text, parse_git_status_porcelain, ParsedStatusLine};
 use super::types::{ChangeEntry, ChangesSnapshot, WorktreeInfo};
+use crate::git_ops::git_cmd;
+use crate::git_ops::git_has_head;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 /// Changed files listed per repository or worktree; the rest are only counted.
 pub(super) const MAX_CHANGE_ENTRIES: usize = 500;
 /// Diff text loaded up front per snapshot; later entries load theirs when selected.
 pub(super) const MAX_TOTAL_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
-pub(super) fn worktree_of<'a>(worktrees: &'a [WorktreeInfo], entry: &ChangeEntry) -> Option<&'a WorktreeInfo> {
+pub(super) fn worktree_of<'a>(
+    worktrees: &'a [WorktreeInfo],
+    entry: &ChangeEntry,
+) -> Option<&'a WorktreeInfo> {
     entry.worktree_label.as_ref()?;
     worktrees
         .iter()
@@ -62,7 +68,9 @@ fn collect_root_changes(
         .output()
         .map_err(|e| format!("Failed to run git status: {e}"))?;
     if !status_out.status.success() {
-        let stderr = String::from_utf8_lossy(&status_out.stderr).trim().to_string();
+        let stderr = String::from_utf8_lossy(&status_out.stderr)
+            .trim()
+            .to_string();
         return Err(if stderr.is_empty() {
             format!("git status failed for {}", root.display())
         } else {
@@ -197,7 +205,9 @@ pub fn collect_changes_snapshot_with_base(
     match top_out {
         Ok(o) if o.status.success() => {
             let repo_root = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-            let canon = repo_root.canonicalize().unwrap_or_else(|_| repo_root.clone());
+            let canon = repo_root
+                .canonicalize()
+                .unwrap_or_else(|_| repo_root.clone());
             seen_roots.insert(canon.clone());
             main_repo_root = Some(canon);
         }
@@ -299,7 +309,10 @@ pub fn collect_changes_snapshot_with_base(
     }
 
     let refreshed_label = if hidden > 0 {
-        format!("{} changed files shown, {hidden} more not shown", entries.len())
+        format!(
+            "{} changed files shown, {hidden} more not shown",
+            entries.len()
+        )
     } else if entries.is_empty() {
         "Clean".to_string()
     } else if entries.len() == 1 {
@@ -323,8 +336,8 @@ pub fn collect_changes_snapshot_with_base(
 mod tests {
     use super::*;
     use crate::inspector::{
-        diff::MAX_UNTRACKED_BYTES,
         diff::entry_diff_text,
+        diff::MAX_UNTRACKED_BYTES,
         revert::revert_changed_file,
         tests_support::{git, repo_with, temp_repo_dir},
     };
@@ -406,7 +419,10 @@ mod tests {
 
         // Revert tracked file
         revert_changed_file(&repo, "tracked.txt", " M", false).unwrap();
-        assert_eq!(std::fs::read_to_string(repo.join("tracked.txt")).unwrap(), "hello\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+            "hello\n"
+        );
 
         // Revert staged-new (if gio trash works in this environment; verify unstage regardless)
         let staged_res = revert_changed_file(&repo, "staged_new.txt", "A ", false);
@@ -420,7 +436,10 @@ mod tests {
         }
 
         // Cleanup worktree before removing temp dir
-        git(&repo, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+        git(
+            &repo,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -499,7 +518,10 @@ mod tests {
         let wt_staged = snap
             .entries
             .iter()
-            .find(|e| e.rel_path == "src/wt staged — α.rs" && e.worktree_label.as_deref() == Some("worker-wt"))
+            .find(|e| {
+                e.rel_path == "src/wt staged — α.rs"
+                    && e.worktree_label.as_deref() == Some("worker-wt")
+            })
             .unwrap();
         assert_eq!(wt_staged.status_code, "A ");
         assert!(wt_staged.diff_text.contains("+pub fn alpha() {}"));
@@ -507,7 +529,10 @@ mod tests {
         let wt_untracked = snap
             .entries
             .iter()
-            .find(|e| e.rel_path == "notes/wt untracked.txt" && e.worktree_label.as_deref() == Some("worker-wt"))
+            .find(|e| {
+                e.rel_path == "notes/wt untracked.txt"
+                    && e.worktree_label.as_deref() == Some("worker-wt")
+            })
             .unwrap();
         assert!(wt_untracked.is_untracked);
 
@@ -524,13 +549,27 @@ mod tests {
 
         // Revert staged-new file with spaces + UTF-8: verify index is unstaged even if gio trash fails on tmpfs
         let _ = revert_changed_file(&repo, staged_rel, "A ", false);
-        let status_after = git(&repo, &["-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"]);
+        let status_after = git(
+            &repo,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "status",
+                "--porcelain=v1",
+                "-uall",
+            ],
+        );
         assert!(
-            !status_after.lines().any(|l| l.starts_with("A ") && l.contains(staged_rel)),
+            !status_after
+                .lines()
+                .any(|l| l.starts_with("A ") && l.contains(staged_rel)),
             "staged-new file should be unstaged from index, got:\n{status_after}"
         );
 
-        git(&repo, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+        git(
+            &repo,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -552,7 +591,13 @@ mod tests {
 
         git(
             &repo,
-            &["worktree", "add", "--detach", wt.to_str().unwrap(), &base_oid],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt.to_str().unwrap(),
+                &base_oid,
+            ],
         );
 
         // Committed edit inside detached worktree (only visible when diffing against base_oid)
@@ -579,7 +624,10 @@ mod tests {
         assert_eq!(snap.worktrees.len(), 1);
         assert_eq!(snap.worktrees[0].id, "sub-1");
         assert_eq!(snap.worktrees[0].label, "implementer#1");
-        assert_eq!(snap.worktrees[0].base_oid.as_deref(), Some(base_oid.as_str()));
+        assert_eq!(
+            snap.worktrees[0].base_oid.as_deref(),
+            Some(base_oid.as_str())
+        );
         assert_eq!(snap.worktrees[0].changed_count, 3);
 
         let committed = snap
@@ -606,7 +654,10 @@ mod tests {
         assert!(untracked.is_untracked);
         assert!(untracked.diff_text.contains("+new note"));
 
-        git(&repo, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+        git(
+            &repo,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -618,8 +669,7 @@ mod tests {
         for i in 0..MAX_CHANGE_ENTRIES + extra {
             std::fs::write(repo.join(format!("f{i:04}.txt")), &body).unwrap();
         }
-        let snap =
-            collect_changes_snapshot(repo.to_str().unwrap(), &[], &AgentAttribution::new());
+        let snap = collect_changes_snapshot(repo.to_str().unwrap(), &[], &AgentAttribution::new());
         assert_eq!(snap.entries.len(), MAX_CHANGE_ENTRIES);
         assert!(snap.refreshed_label.contains("7 more not shown"));
         assert!(snap.full_diff.starts_with("… 7 more changed files"));

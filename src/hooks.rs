@@ -32,13 +32,19 @@ pub struct LapseNote {
 
 impl LapseNote {
     fn show(&self, entries: &[HookEntry]) {
-        let hash = entries.iter().find_map(|e| e.checked.as_ref()).map(|c| c.hash.clone()).unwrap_or_default();
+        let hash = entries
+            .iter()
+            .find_map(|e| e.checked.as_ref())
+            .map(|c| c.hash.clone())
+            .unwrap_or_default();
         let mut said = self.said.lock().unwrap();
         if *said != hash {
             *said = hash;
             drop(said);
             // Marked, or a Notification hook that lapsed would answer its own note.
-            (self.emit)(serde_json::json!({"kind": "note", "text": crate::trust::LAPSED, "from_hooks": true}));
+            (self.emit)(
+                serde_json::json!({"kind": "note", "text": crate::trust::LAPSED, "from_hooks": true}),
+            );
         }
     }
 }
@@ -62,8 +68,13 @@ pub fn plugin_data_dir(scope: PluginScope, id: &str, root: &Path) -> PathBuf {
 
 /// Environment for what a plugin runs.
 pub fn plugin_env(scope: PluginScope, id: &str, root: &Path) -> Vec<(&'static str, String)> {
-    let data = plugin_data_dir(scope, id, root).to_string_lossy().into_owned();
-    let mut env = vec![("FEATHER_PLUGIN_DATA", data.clone()), ("CLAUDE_PLUGIN_DATA", data)];
+    let data = plugin_data_dir(scope, id, root)
+        .to_string_lossy()
+        .into_owned();
+    let mut env = vec![
+        ("FEATHER_PLUGIN_DATA", data.clone()),
+        ("CLAUDE_PLUGIN_DATA", data),
+    ];
     if scope == PluginScope::Project {
         // Python would write its cache next to the scripts.
         env.push(("PYTHONDONTWRITEBYTECODE", "1".into()));
@@ -103,7 +114,10 @@ pub fn is_supported(event: &str, kind: &str) -> bool {
 /// - `*` and `.*` match any characters, `.+` at least one, `.` exactly one.
 pub fn matcher_matches(matcher: &str, target: &str) -> bool {
     let trimmed = matcher.trim();
-    trimmed.is_empty() || alternatives(trimmed).iter().any(|p| glob_match(&to_glob(p), target))
+    trimmed.is_empty()
+        || alternatives(trimmed)
+            .iter()
+            .any(|p| glob_match(&to_glob(p), target))
 }
 
 /// Why a matcher cannot work as written, if so.
@@ -133,9 +147,19 @@ fn alternatives(pattern: &str) -> Vec<String> {
         if parts.len() > 1 {
             todo.extend(parts);
         } else if let Some((a, b)) = group {
-            todo.extend(split_top(&p[a + 1..b]).0.iter().map(|alt| format!("{}{alt}{}", &p[..a], &p[b + 1..])));
+            todo.extend(
+                split_top(&p[a + 1..b])
+                    .0
+                    .iter()
+                    .map(|alt| format!("{}{alt}{}", &p[..a], &p[b + 1..])),
+            );
         } else if !p.trim().is_empty() {
-            out.push(p.trim().trim_start_matches('^').trim_end_matches('$').to_string());
+            out.push(
+                p.trim()
+                    .trim_start_matches('^')
+                    .trim_end_matches('$')
+                    .to_string(),
+            );
         }
     }
     out
@@ -245,7 +269,11 @@ impl Capture {
             }
             let _ = tx.send(());
         });
-        Self { text, done, abandon }
+        Self {
+            text,
+            done,
+            abandon,
+        }
     }
 
     fn finish(self) -> String {
@@ -257,7 +285,11 @@ impl Capture {
 }
 
 /// Runs one hook command. `Ok(None)` means it was killed at `deadline`.
-fn run_command(mut cmd: Command, payload: Arc<Vec<u8>>, deadline: Instant) -> std::io::Result<(Option<ExitStatus>, String, String)> {
+fn run_command(
+    mut cmd: Command,
+    payload: Arc<Vec<u8>>,
+    deadline: Instant,
+) -> std::io::Result<(Option<ExitStatus>, String, String)> {
     let mut child = cmd
         .process_group(0)
         .stdin(Stdio::piped())
@@ -326,7 +358,10 @@ pub fn run_hooks_sync(
 
             // Right before each command, since the agent or an earlier hook may have changed the script.
             if entry.scope == PluginScope::Project
-                && !entry.checked.as_ref().is_some_and(|c| crate::trust::fingerprint(&c.cwd).is_ok_and(|h| h == c.hash))
+                && !entry
+                    .checked
+                    .as_ref()
+                    .is_some_and(|c| crate::trust::fingerprint(&c.cwd).is_ok_and(|h| h == c.hash))
             {
                 if !outcome.lapsed {
                     outcome.lapsed = true;
@@ -348,8 +383,16 @@ pub fn run_hooks_sync(
             cmd.env("FEATHER_PLUGIN_ROOT", &entry.plugin_root)
                 .env("CLAUDE_PLUGIN_ROOT", &entry.plugin_root)
                 .env("FEATHER_HOOK_EVENT", event)
-                .envs(plugin_env(entry.scope, &entry.plugin_id, &entry.plugin_root));
-            let _ = std::fs::create_dir_all(plugin_data_dir(entry.scope, &entry.plugin_id, &entry.plugin_root));
+                .envs(plugin_env(
+                    entry.scope,
+                    &entry.plugin_id,
+                    &entry.plugin_root,
+                ));
+            let _ = std::fs::create_dir_all(plugin_data_dir(
+                entry.scope,
+                &entry.plugin_id,
+                &entry.plugin_root,
+            ));
             let left = EVENT_BUDGET.saturating_sub(started.elapsed());
             if left.is_zero() {
                 outcome.warnings.push(format!(
@@ -360,16 +403,17 @@ pub fn run_hooks_sync(
             }
             let timeout = Duration::from_secs(hc.timeout_secs.clamp(1, 120)).min(left);
 
-            let (status, stdout, stderr) = match run_command(cmd, payload.clone(), Instant::now() + timeout) {
-                Ok(r) => r,
-                Err(e) => {
-                    outcome.warnings.push(format!(
-                        "Hook '{}' ({}) failed to start: {e}",
-                        event, entry.plugin_id
-                    ));
-                    continue;
-                }
-            };
+            let (status, stdout, stderr) =
+                match run_command(cmd, payload.clone(), Instant::now() + timeout) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        outcome.warnings.push(format!(
+                            "Hook '{}' ({}) failed to start: {e}",
+                            event, entry.plugin_id
+                        ));
+                        continue;
+                    }
+                };
             let Some(status) = status else {
                 outcome.warnings.push(format!(
                     "Hook '{}' ({}) timed out after {}s",
@@ -471,7 +515,9 @@ impl Drop for Running {
 /// Returns whether all have ended.
 pub fn wait_idle(limit: Duration) -> bool {
     let n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    let (n, _) = ENDED.wait_timeout_while(n, limit, |n| *n > 0).unwrap_or_else(|e| e.into_inner());
+    let (n, _) = ENDED
+        .wait_timeout_while(n, limit, |n| *n > 0)
+        .unwrap_or_else(|e| e.into_inner());
     *n == 0
 }
 
@@ -558,7 +604,10 @@ mod tests {
         assert!(matcher_matches("^(Edit|Write)$", "Write"));
         assert!(!matcher_matches("Edit|Write", "MultiEdit"));
         assert!(matcher_matches("mcp__(github|jira)__.*", "mcp__jira__get"));
-        assert!(!matcher_matches("mcp__(github|jira)__.*", "mcp__slack__get"));
+        assert!(!matcher_matches(
+            "mcp__(github|jira)__.*",
+            "mcp__slack__get"
+        ));
         assert!(matcher_matches(".*", ""));
         assert!(!matcher_matches("a.+", "a"));
         assert!(matcher_problem("Bash|mcp__.*").is_none());
@@ -591,7 +640,11 @@ mod tests {
     fn a_timeout_kills_the_whole_process_group() {
         let mark = std::env::temp_dir().join(format!("feather-hook-group-{}", std::process::id()));
         let _ = std::fs::remove_file(&mark);
-        let (_, took) = timed(&format!("(sleep 2; touch '{}') & wait", mark.display()), 1, &json!({}));
+        let (_, took) = timed(
+            &format!("(sleep 2; touch '{}') & wait", mark.display()),
+            1,
+            &json!({}),
+        );
         assert!(took < Duration::from_secs(2), "{took:?}");
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!mark.exists(), "a grandchild outlived the timeout");
@@ -614,10 +667,14 @@ mod tests {
         }
         std::fs::write(p.join(".feather-code/plugin.json"), r#"{"name":"p"}"#).unwrap();
         let hook = json!([{"hooks": [{"command": "sh \"$CLAUDE_PLUGIN_ROOT/run.sh\""}]}]);
-        let hooks = json!({"hooks": {"UserPromptSubmit": hook, "Stop": hook, "SubagentStart": hook}});
+        let hooks =
+            json!({"hooks": {"UserPromptSubmit": hook, "Stop": hook, "SubagentStart": hook}});
         std::fs::write(p.join("hooks/hooks.json"), hooks.to_string()).unwrap();
         std::fs::write(p.join("run.sh"), script).unwrap();
-        let reg = crate::plugins::PluginRegistry::discover(d.to_str().unwrap(), &crate::trust::trusting(&d));
+        let reg = crate::plugins::PluginRegistry::discover(
+            d.to_str().unwrap(),
+            &crate::trust::trusting(&d),
+        );
         (d, reg)
     }
 
@@ -625,11 +682,16 @@ mod tests {
     fn a_script_changed_after_the_last_send_does_not_run() {
         let (d, reg) = project("changed", "echo ok > ran");
         let cwd = d.to_str().unwrap();
-        let run = |event: &str| run_hooks_sync(&reg.hooks_for(event), event, "", &json!({}), cwd, true);
+        let run =
+            |event: &str| run_hooks_sync(&reg.hooks_for(event), event, "", &json!({}), cwd, true);
         assert!(!run("Stop").lapsed);
         assert_eq!(std::fs::read_to_string(d.join("ran")).unwrap(), "ok\n");
         std::fs::write(d.join(".feather-code/plugins/p/run.sh"), "echo no > ran").unwrap();
-        for (event, blocks) in [("Stop", false), ("UserPromptSubmit", true), ("SubagentStart", true)] {
+        for (event, blocks) in [
+            ("Stop", false),
+            ("UserPromptSubmit", true),
+            ("SubagentStart", true),
+        ] {
             let out = run(event);
             assert_eq!((out.lapsed, out.blocked), (true, blocks), "{event}");
         }
@@ -638,10 +700,21 @@ mod tests {
         // In the background the user hears about it, once.
         let notes = Arc::new(Mutex::new(Vec::new()));
         let n = notes.clone();
-        let note = LapseNote { emit: Arc::new(move |v| n.lock().unwrap().push(v)), said: Default::default() };
+        let note = LapseNote {
+            emit: Arc::new(move |v| n.lock().unwrap().push(v)),
+            said: Default::default(),
+        };
         for _ in 0..3 {
             let entries = reg.hooks_for("Stop");
-            run_hooks_async(entries, "Stop".into(), String::new(), json!({}), cwd.into(), true, Some(note.clone()));
+            run_hooks_async(
+                entries,
+                "Stop".into(),
+                String::new(),
+                json!({}),
+                cwd.into(),
+                true,
+                Some(note.clone()),
+            );
         }
         assert!(wait_idle(Duration::from_secs(10)));
         assert_eq!(notes.lock().unwrap().len(), 1);
@@ -651,8 +724,20 @@ mod tests {
 
     #[test]
     fn a_plugin_can_keep_files_without_losing_its_trust() {
-        let (d, reg) = project("data", "echo \"$PYTHONDONTWRITEBYTECODE\" > \"$CLAUDE_PLUGIN_DATA/state\"");
-        let run = || run_hooks_sync(&reg.hooks_for("Stop"), "Stop", "", &json!({}), d.to_str().unwrap(), true);
+        let (d, reg) = project(
+            "data",
+            "echo \"$PYTHONDONTWRITEBYTECODE\" > \"$CLAUDE_PLUGIN_DATA/state\"",
+        );
+        let run = || {
+            run_hooks_sync(
+                &reg.hooks_for("Stop"),
+                "Stop",
+                "",
+                &json!({}),
+                d.to_str().unwrap(),
+                true,
+            )
+        };
         assert!(run().warnings.is_empty());
         assert!(!run().lapsed);
         let p = reg.plugins.iter().find(|p| p.id == "p").unwrap();
@@ -666,7 +751,11 @@ mod tests {
     fn a_timeout_also_kills_what_left_the_process_group() {
         let mark = std::env::temp_dir().join(format!("feather-hook-setsid-{}", std::process::id()));
         let _ = std::fs::remove_file(&mark);
-        timed(&format!("setsid sh -c 'sleep 2; touch {}' & wait", mark.display()), 1, &json!({}));
+        timed(
+            &format!("setsid sh -c 'sleep 2; touch {}' & wait", mark.display()),
+            1,
+            &json!({}),
+        );
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!mark.exists());
     }
@@ -677,7 +766,15 @@ mod tests {
         let _ = std::fs::remove_file(&mark);
         let command = format!("sleep 0.4; touch '{}'", mark.display());
         let entry = make_entry("SessionEnd", "", PluginScope::User, &command, 5);
-        run_hooks_async(vec![entry], "SessionEnd".into(), String::new(), json!({}), "/tmp".into(), false, None);
+        run_hooks_async(
+            vec![entry],
+            "SessionEnd".into(),
+            String::new(),
+            json!({}),
+            "/tmp".into(),
+            false,
+            None,
+        );
         assert!(!wait_idle(Duration::from_millis(20)));
         assert!(wait_idle(Duration::from_secs(10)));
         assert!(mark.exists());
@@ -686,7 +783,11 @@ mod tests {
 
     #[test]
     fn output_is_capped() {
-        let (out, _) = timed("head -c 5000000 /dev/zero | tr '\\0' x >&2; exit 2", 10, &json!({}));
+        let (out, _) = timed(
+            "head -c 5000000 /dev/zero | tr '\\0' x >&2; exit 2",
+            10,
+            &json!({}),
+        );
         assert_eq!(out.reason.unwrap().len(), MAX_OUTPUT);
     }
 
@@ -752,10 +853,8 @@ mod tests {
 
     #[test]
     fn untrusted_project_hook_is_skipped() {
-        let marker = std::env::temp_dir().join(format!(
-            "feather-hook-untrusted-{}.txt",
-            std::process::id()
-        ));
+        let marker =
+            std::env::temp_dir().join(format!("feather-hook-untrusted-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&marker);
         let cmd = format!("touch '{}' && echo blocked >&2 && exit 2", marker.display());
         let mut entry = make_entry("UserPromptSubmit", "", PluginScope::Project, &cmd, 5);
@@ -773,12 +872,21 @@ mod tests {
         assert_eq!(untrusted.warnings.len(), 1);
 
         // The flag alone is not enough: it may be from before a change.
-        let stale = run_hooks_sync(std::slice::from_ref(&entry), "UserPromptSubmit", "", &json!({}), "/tmp", true);
+        let stale = run_hooks_sync(
+            std::slice::from_ref(&entry),
+            "UserPromptSubmit",
+            "",
+            &json!({}),
+            "/tmp",
+            true,
+        );
         assert!(stale.lapsed);
         assert!(!marker.exists());
         let project = marker.with_extension("project");
         std::fs::create_dir_all(&project).unwrap();
-        entry.checked = crate::trust::snapshot(project.to_str().unwrap()).ok().map(Arc::new);
+        entry.checked = crate::trust::snapshot(project.to_str().unwrap())
+            .ok()
+            .map(Arc::new);
         let trusted = run_hooks_sync(&[entry], "UserPromptSubmit", "", &json!({}), "/tmp", true);
         assert!(trusted.blocked);
         assert!(marker.exists());
@@ -791,7 +899,10 @@ mod tests {
         let start = Instant::now();
         let outcome = run_hooks_sync(&[entry], "UserPromptSubmit", "", &json!({}), "/tmp", true);
         let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(5), "took too long: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "took too long: {elapsed:?}"
+        );
         assert!(!outcome.blocked);
         assert!(
             outcome.warnings.iter().any(|w| w.contains("timed out")),

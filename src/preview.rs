@@ -47,7 +47,8 @@ fn dimensions(r: &mut (impl Read + Seek)) -> Option<(Kind, u32, u32)> {
             if head[..6] != *b"NG\r\n\x1a\n" || head[10..14] != *b"IHDR" {
                 return None;
             }
-            let be = |i: usize| u32::from_be_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+            let be =
+                |i: usize| u32::from_be_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
             Some((Kind::Png, be(14), be(18)))
         }
         [0xff, 0xd8] => {
@@ -156,10 +157,8 @@ pub fn check_image(path: &Path) -> Result<Kind, Refused> {
     if !path.is_file() {
         return Err(Refused::Unreadable);
     }
-    let mut file = std::io::BufReader::with_capacity(
-        512,
-        File::open(path).map_err(|_| Refused::Unreadable)?,
-    );
+    let mut file =
+        std::io::BufReader::with_capacity(512, File::open(path).map_err(|_| Refused::Unreadable)?);
     match dimensions(&mut file) {
         Some((_, w, h)) if w as u64 * h as u64 > MAX_PIXELS => Err(Refused::TooLarge(w, h)),
         Some((kind, w, h)) if w > 0 && h > 0 => Ok(kind),
@@ -190,7 +189,11 @@ impl State {
         let p = &self.paths[self.index];
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         let nav = if self.paths.len() > 1 {
-            format!(" [{}/{}]   ·   ←/→ switch   ·  ", self.index + 1, self.paths.len())
+            format!(
+                " [{}/{}]   ·   ←/→ switch   ·  ",
+                self.index + 1,
+                self.paths.len()
+            )
         } else {
             String::new()
         };

@@ -75,7 +75,9 @@ impl C {
         s.flush().unwrap();
     }
     fn recv(&self) -> Value {
-        self.rx.recv_timeout(Duration::from_secs(10)).expect("timed out waiting for message")
+        self.rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for message")
     }
     fn none_within(&self, ms: u64) -> Option<Value> {
         self.rx.recv_timeout(Duration::from_millis(ms)).ok()
@@ -101,7 +103,11 @@ impl C {
 }
 
 fn status(rt: &PathBuf) -> Vec<Value> {
-    let out = Command::new(BIN).args(["--status", "--json"]).env("XDG_RUNTIME_DIR", rt).output().unwrap();
+    let out = Command::new(BIN)
+        .args(["--status", "--json"])
+        .env("XDG_RUNTIME_DIR", rt)
+        .output()
+        .unwrap();
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
@@ -141,8 +147,14 @@ fn shares_one_server_remaps_ids_and_caches_initialize() {
     let (xa, xb) = (a.recv(), b.recv());
     assert_eq!(xa["id"], json!(2));
     assert_eq!(xb["id"], json!(2));
-    assert!(xa["result"]["content"][0]["text"].as_str().unwrap().contains("\"a\""));
-    assert!(xb["result"]["content"][0]["text"].as_str().unwrap().contains("\"b\""));
+    assert!(xa["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"a\""));
+    assert!(xb["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"b\""));
 
     // string ids survive the round trip too
     let r = a.call(json!("abc"), "echo", json!({"k":1}));
@@ -150,10 +162,21 @@ fn shares_one_server_remaps_ids_and_caches_initialize() {
 
     let sa = a.stats(10);
     let sb = b.stats(11);
-    assert_eq!(sa["pid"], sb["pid"], "both clients must hit the same server process");
+    assert_eq!(
+        sa["pid"], sb["pid"],
+        "both clients must hit the same server process"
+    );
     assert_eq!(sa["initialize"], 1, "initialize forwarded once");
-    assert_eq!(sa["initialized"], 1, "notifications/initialized forwarded once");
-    let ids: Vec<i64> = sb["ids"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+    assert_eq!(
+        sa["initialized"], 1,
+        "notifications/initialized forwarded once"
+    );
+    let ids: Vec<i64> = sb["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
     let mut dedup = ids.clone();
     dedup.sort();
     dedup.dedup();
@@ -168,8 +191,14 @@ fn shares_one_server_remaps_ids_and_caches_initialize() {
     let pid = sa["pid"].as_i64().unwrap();
     a.close();
     b.close();
-    assert!(wait_until(8, || !alive(pid)), "server should exit after idle timeout");
-    assert!(wait_until(3, || status(&rt).is_empty()), "daemon socket should be gone");
+    assert!(
+        wait_until(8, || !alive(pid)),
+        "server should exit after idle timeout"
+    );
+    assert!(
+        wait_until(3, || status(&rt).is_empty()),
+        "daemon socket should be gone"
+    );
 }
 
 #[test]
@@ -182,7 +211,11 @@ fn broadcast_progress_and_server_requests_are_routed() {
 
     // list_changed goes to everyone
     let r = a.call(json!(5), "notify", json!({}));
-    let (n_a, resp) = if r.get("method").is_some() { (r, a.recv()) } else { (a.recv(), r) };
+    let (n_a, resp) = if r.get("method").is_some() {
+        (r, a.recv())
+    } else {
+        (a.recv(), r)
+    };
     assert_eq!(n_a["method"], "notifications/tools/list_changed");
     assert_eq!(resp["id"], json!(5));
     assert_eq!(b.recv()["method"], "notifications/tools/list_changed");
@@ -197,9 +230,14 @@ fn broadcast_progress_and_server_requests_are_routed() {
     }
     let done = b.recv();
     assert_eq!(done["id"], json!(6));
-    assert!(done["result"]["content"][0]["text"].as_str().unwrap().starts_with("done:mcps-"));
-    assert!(a.none_within(300).is_none(), "client A must not see B's progress");
-
+    assert!(done["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("done:mcps-"));
+    assert!(
+        a.none_within(300).is_none(),
+        "client A must not see B's progress"
+    );
 
     // late joiner B (cached initialize) made the server re-ask for roots
     assert_eq!(b.stats(30)["roots_changed"], 1);
@@ -229,7 +267,10 @@ fn broadcast_progress_and_server_requests_are_routed() {
     a.send(json!({"jsonrpc":"2.0","id":q["id"],"result":{"roots":[{"uri":"file:///only-a"}]}}));
     let r = c.recv();
     assert_eq!(r["id"], json!(2));
-    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("only-a"));
+    assert!(r["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("only-a"));
     let mut b = c; // keep the rest of the test using a second live client
 
     // client cancels -> upstream sees its upstream id
@@ -241,10 +282,17 @@ fn broadcast_progress_and_server_requests_are_routed() {
     a.send(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"hang","arguments":{}}}));
     std::thread::sleep(Duration::from_millis(100));
     a.close();
-    assert!(wait_until(5, || status(&rt)[0]["clients"].as_array().unwrap().len() == 1));
+    assert!(wait_until(5, || status(&rt)[0]["clients"]
+        .as_array()
+        .unwrap()
+        .len()
+        == 1));
     let s = b.stats(20);
     assert_eq!(s["cancelled"].as_array().unwrap().len(), 2, "{s}");
-    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", &*rt).status();
+    let _ = Command::new(BIN)
+        .args(["--stop", "all"])
+        .env("XDG_RUNTIME_DIR", &*rt)
+        .status();
     b.close();
 }
 
@@ -260,7 +308,10 @@ fn upstream_crash_errors_inflight_and_respawns() {
     std::thread::sleep(Duration::from_millis(100));
     let r = a.call(json!(4), "die", json!({}));
     assert_eq!(r["id"], json!(4));
-    assert!(r["error"]["message"].as_str().unwrap().contains("upstream"), "{r}");
+    assert!(
+        r["error"]["message"].as_str().unwrap().contains("upstream"),
+        "{r}"
+    );
     let rb = b.recv();
     assert_eq!(rb["id"], json!(3));
     assert!(rb.get("error").is_some());
@@ -271,7 +322,10 @@ fn upstream_crash_errors_inflight_and_respawns() {
     assert_ne!(s["pid"].as_i64().unwrap(), pid1);
     assert_eq!(s["pid"], s2["pid"]);
     assert_eq!(s2["initialize"], 1);
-    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", &*rt).status();
+    let _ = Command::new(BIN)
+        .args(["--stop", "all"])
+        .env("XDG_RUNTIME_DIR", &*rt)
+        .status();
     a.close();
     b.close();
 }
@@ -288,21 +342,31 @@ fn concurrent_startup_race_spawns_one_daemon() {
     pids.dedup();
     assert_eq!(pids.len(), 1, "{pids:?}");
     assert_eq!(status(&rt).len(), 1);
-    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", &*rt).status();
+    let _ = Command::new(BIN)
+        .args(["--stop", "all"])
+        .env("XDG_RUNTIME_DIR", &*rt)
+        .status();
     for c in cs {
         c.close();
     }
 }
 
 fn stop_all(rt: &PathBuf) {
-    let _ = Command::new(BIN).args(["--stop", "all"]).env("XDG_RUNTIME_DIR", rt).status();
+    let _ = Command::new(BIN)
+        .args(["--stop", "all"])
+        .env("XDG_RUNTIME_DIR", rt)
+        .status();
 }
 
 #[test]
 fn unanswered_initialize_is_resent_after_the_daemon_dies() {
     let rt = rt_dir("reinit");
     let marker = rt.join("hung");
-    let mut a = C::with_env(&rt, &[], &[("FAKE_HANG_INIT_ONCE", marker.to_str().unwrap())]);
+    let mut a = C::with_env(
+        &rt,
+        &[],
+        &[("FAKE_HANG_INIT_ONCE", marker.to_str().unwrap())],
+    );
     a.send(json!({"jsonrpc":"2.0","id":41,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}));
     assert!(wait_until(5, || marker.exists()));
     stop_all(&rt);
@@ -318,7 +382,11 @@ fn text_mentioning_the_reinit_id_is_delivered() {
     let rt = rt_dir("marker");
     let mut a = C::new(&rt, &[]);
     a.init(json!(1));
-    let r = a.call(json!(2), "echo", json!({"s":"__mcp_share_reinit__","id":"__mcp_share_reinit__"}));
+    let r = a.call(
+        json!(2),
+        "echo",
+        json!({"s":"__mcp_share_reinit__","id":"__mcp_share_reinit__"}),
+    );
     assert_eq!(r["id"], json!(2));
     stop_all(&rt);
     a.close();
@@ -335,7 +403,11 @@ fn in_flight_requests_fail_when_the_daemon_stops() {
     let r = a.recv();
     assert_eq!(r["id"], json!("slow"), "{r}");
     assert_eq!(r["error"]["code"], -32000, "{r}");
-    assert_eq!(a.stats(3)["initialize"], 1, "the session carries on with a new server");
+    assert_eq!(
+        a.stats(3)["initialize"],
+        1,
+        "the session carries on with a new server"
+    );
 
     let mut b = C::new(&rt, &["--no-reconnect"]);
     b.init(json!(1));
@@ -381,10 +453,19 @@ fn leaving_roots_client_makes_the_server_ask_again() {
     a.init(json!(1));
     b.init(json!(1));
     let mut id = 100;
-    let mut changed = |a: &mut C, n: i64| wait_until(5, || { id += 1; a.stats(id)["roots_changed"] == n });
+    let mut changed = |a: &mut C, n: i64| {
+        wait_until(5, || {
+            id += 1;
+            a.stats(id)["roots_changed"] == n
+        })
+    };
     assert!(changed(&mut a, 1));
     b.close();
-    assert!(wait_until(5, || status(&rt)[0]["clients"].as_array().unwrap().len() == 1));
+    assert!(wait_until(5, || status(&rt)[0]["clients"]
+        .as_array()
+        .unwrap()
+        .len()
+        == 1));
     assert!(changed(&mut a, 2));
     stop_all(&rt);
     a.close();
@@ -404,8 +485,13 @@ fn client_that_stops_reading_is_disconnected() {
         .find(|p| p.extension().is_some_and(|x| x == "sock"))
         .unwrap();
     let mut mute = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-    mute.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").unwrap();
-    assert!(wait_until(5, || status(&rt)[0]["clients"].as_array().unwrap().len() == 2));
+    mute.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .unwrap();
+    assert!(wait_until(5, || status(&rt)[0]["clients"]
+        .as_array()
+        .unwrap()
+        .len()
+        == 2));
     a.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"flood","arguments":{"count":1}}}));
     for count in 0..40 {
         // pace the flood so the reading client keeps up

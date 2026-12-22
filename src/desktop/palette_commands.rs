@@ -39,19 +39,17 @@ impl Desktop {
         let cfg = self.cfg.clone();
         // Ask the system once, not on every row the cursor passes.
         let mut pinned = cfg.clone();
-        pinned["appearance"] = json!(if theme::is_dark(&cfg) { "dark" } else { "light" });
+        pinned["appearance"] = json!(if theme::is_dark(&cfg) {
+            "dark"
+        } else {
+            "light"
+        });
         let original = self.theme.clone();
-        let picked = palette::pick_with(
-            "Choose theme",
-            &entries,
-            &original,
-            options,
-            &mut |id| {
-                let theme = Theme::from_config(&gallery.choose(&pinned, id));
-                self.restyle(theme.clone());
-                Some(theme)
-            },
-        );
+        let picked = palette::pick_with("Choose theme", &entries, &original, options, &mut |id| {
+            let theme = Theme::from_config(&gallery.choose(&pinned, id));
+            self.restyle(theme.clone());
+            Some(theme)
+        });
         match picked {
             Some(id) => {
                 self.cfg = gallery.choose(&cfg, &id);
@@ -110,7 +108,12 @@ impl Desktop {
             ("New tab", "session", "Ctrl+T", "cmd:new"),
             ("New Claude Code tab", "session", "", "cmd:new-claude"),
             ("New Codex tab", "session", "", "cmd:new-codex"),
-            ("New Antigravity (agy) tab", "session", "", "cmd:new-antigravity"),
+            (
+                "New Antigravity (agy) tab",
+                "session",
+                "",
+                "cmd:new-antigravity",
+            ),
             ("New Gemini CLI tab", "session", "", "cmd:new-gemini"),
             ("New OpenClaw (ACP) tab", "session", "", "cmd:new-acp"),
             ("Close tab", "session", "Ctrl+W", "cmd:close"),
@@ -119,26 +122,51 @@ impl Desktop {
             ("Previous tab", "session", "Ctrl+Shift+Tab", "cmd:prev"),
             ("Rename tab", "session", "", "cmd:rename"),
             ("Attach files…", "session", "Ctrl+Shift+A", "cmd:attach"),
-            ("Paste image from clipboard", "session", "Ctrl+V", "cmd:paste-img"),
+            (
+                "Paste image from clipboard",
+                "session",
+                "Ctrl+V",
+                "cmd:paste-img",
+            ),
             ("Clear attachments", "session", "", "cmd:clear-atts"),
             ("Copy transcript", "session", "", "cmd:copy"),
             ("Save transcript", "session", "Ctrl+S", "cmd:save"),
             ("Find in transcript", "view", "Ctrl+Shift+F", "cmd:find"),
             ("Find next", "view", "F3", "cmd:find-next"),
             ("Find previous", "view", "Shift+F3", "cmd:find-prev"),
-            ("Jump to tab needing attention", "view", "Ctrl+J", "cmd:jump-attention"),
+            (
+                "Jump to tab needing attention",
+                "view",
+                "Ctrl+J",
+                "cmd:jump-attention",
+            ),
             ("Compare in parallel…", "session", "", "cmd:compare"),
             ("Toggle split view", "view", "Ctrl+\\", "cmd:split"),
-            ("Move tab to other pane", "view", "Ctrl+Shift+M", "cmd:move-pane"),
+            (
+                "Move tab to other pane",
+                "view",
+                "Ctrl+Shift+M",
+                "cmd:move-pane",
+            ),
             ("Toggle sidebar", "view", "Ctrl+B", "cmd:sidebar"),
-            ("Toggle right inspector", "view", "Ctrl+Shift+B", "cmd:toggle_inspector"),
+            (
+                "Toggle right inspector",
+                "view",
+                "Ctrl+Shift+B",
+                "cmd:toggle_inspector",
+            ),
             ("Filter sessions", "view", "Ctrl+F", "cmd:filter"),
             ("Refresh saved sessions", "view", "", "cmd:refresh"),
             ("Switch light and dark", "view", "Ctrl+Shift+L", "cmd:theme"),
             ("Choose theme…", "view", "Ctrl+Shift+K", "cmd:pick-theme"),
             ("Zoom in (larger UI)", "view", "Ctrl+=", "cmd:zoom-in"),
             ("Zoom out (smaller UI)", "view", "Ctrl+-", "cmd:zoom-out"),
-            ("Reset zoom (default size)", "view", "Ctrl+0", "cmd:zoom-reset"),
+            (
+                "Reset zoom (default size)",
+                "view",
+                "Ctrl+0",
+                "cmd:zoom-reset",
+            ),
             ("Interrupt agent", "agent", "Esc", "cmd:stop"),
             ("Send running work to background", "agent", "", "cmd:bg"),
             ("Restart agent", "agent", "", "cmd:restart"),
@@ -196,7 +224,11 @@ impl Desktop {
             return Ok(());
         };
         if let Some(cmd) = tag.strip_prefix("slash:") {
-            let known = |s: &str| entries.iter().any(|e| e.tag.strip_prefix("slash:") == Some(s));
+            let known = |s: &str| {
+                entries
+                    .iter()
+                    .any(|e| e.tag.strip_prefix("slash:") == Some(s))
+            };
             let text = composer::with_slash_command(cmd, &self.ui.message.value(), &known);
             self.ui.message.set_value(&text);
             self.tabs[self.active].session.draft = text;
@@ -227,7 +259,11 @@ impl Desktop {
         }
         match tag.as_str() {
             "cmd:new" => self.handle(Action::New),
-            "cmd:new-claude" | "cmd:new-codex" | "cmd:new-antigravity" | "cmd:new-gemini" | "cmd:new-acp" => {
+            "cmd:new-claude"
+            | "cmd:new-codex"
+            | "cmd:new-antigravity"
+            | "cmd:new-gemini"
+            | "cmd:new-acp" => {
                 let mut s = Session::new(&self.cfg);
                 let b = tag.strip_prefix("cmd:new-").unwrap_or("claude");
                 s.switch_backend(b, &self.cfg);

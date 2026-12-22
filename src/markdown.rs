@@ -413,7 +413,10 @@ impl Rich {
                         i += 1;
                         break;
                     }
-                    if quote == b'"' && bytes[i] == b'\n' && !matches!(norm, "python" | "rust" | "go") {
+                    if quote == b'"'
+                        && bytes[i] == b'\n'
+                        && !matches!(norm, "python" | "rust" | "go")
+                    {
                         break;
                     }
                     i += 1;
@@ -432,7 +435,11 @@ impl Rich {
                     if j < n {
                         if bytes[j] == b'\\' && j + 1 < n {
                             j += 1 + text[j + 1..].chars().next().map_or(1, char::len_utf8);
-                            while j < n && bytes[j] != b'\'' && bytes[j] != b'\n' && (j - start) < 12 {
+                            while j < n
+                                && bytes[j] != b'\''
+                                && bytes[j] != b'\n'
+                                && (j - start) < 12
+                            {
                                 j += 1;
                             }
                             if j < n && bytes[j] == b'\'' {
@@ -481,17 +488,13 @@ impl Rich {
             }
 
             // Numbers at identifier boundary
-            if bytes[i].is_ascii_digit()
-                && (i == 0 || !is_ident_continue(bytes[i - 1]))
-            {
+            if bytes[i].is_ascii_digit() && (i == 0 || !is_ident_continue(bytes[i - 1])) {
                 let start = i;
                 i += 1;
                 while i < n
                     && (bytes[i].is_ascii_alphanumeric()
                         || bytes[i] == b'_'
-                        || (bytes[i] == b'.'
-                            && i + 1 < n
-                            && bytes[i + 1].is_ascii_digit()))
+                        || (bytes[i] == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit()))
                 {
                     i += 1;
                 }
@@ -599,71 +602,330 @@ fn is_keyword(lang: &str, word: &str) -> bool {
     match lang {
         "rust" => matches!(
             word,
-            "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
-                | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let"
-                | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self"
-                | "Self" | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe"
-                | "use" | "where" | "while"
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "crate"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "self"
+                | "Self"
+                | "static"
+                | "struct"
+                | "super"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
         ),
         "js" | "ts" => matches!(
             word,
-            "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue"
-                | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false"
-                | "finally" | "for" | "from" | "function" | "if" | "implements" | "import" | "in"
-                | "instanceof" | "interface" | "let" | "new" | "null" | "of" | "private"
-                | "protected" | "public" | "readonly" | "return" | "static" | "super" | "switch"
-                | "this" | "throw" | "true" | "try" | "type" | "typeof" | "undefined" | "var"
-                | "void" | "while" | "yield"
+            "async"
+                | "await"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "false"
+                | "finally"
+                | "for"
+                | "from"
+                | "function"
+                | "if"
+                | "implements"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "interface"
+                | "let"
+                | "new"
+                | "null"
+                | "of"
+                | "private"
+                | "protected"
+                | "public"
+                | "readonly"
+                | "return"
+                | "static"
+                | "super"
+                | "switch"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "type"
+                | "typeof"
+                | "undefined"
+                | "var"
+                | "void"
+                | "while"
+                | "yield"
         ),
         "python" => matches!(
             word,
-            "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
-                | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
-                | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda"
-                | "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "try" | "while"
-                | "with" | "yield"
+            "False"
+                | "None"
+                | "True"
+                | "and"
+                | "as"
+                | "assert"
+                | "async"
+                | "await"
+                | "break"
+                | "class"
+                | "continue"
+                | "def"
+                | "del"
+                | "elif"
+                | "else"
+                | "except"
+                | "finally"
+                | "for"
+                | "from"
+                | "global"
+                | "if"
+                | "import"
+                | "in"
+                | "is"
+                | "lambda"
+                | "nonlocal"
+                | "not"
+                | "or"
+                | "pass"
+                | "raise"
+                | "return"
+                | "try"
+                | "while"
+                | "with"
+                | "yield"
         ),
         "go" => matches!(
             word,
-            "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else"
-                | "fallthrough" | "false" | "for" | "func" | "go" | "goto" | "if" | "import"
-                | "interface" | "map" | "nil" | "package" | "range" | "return" | "select"
-                | "struct" | "switch" | "true" | "type" | "var"
+            "break"
+                | "case"
+                | "chan"
+                | "const"
+                | "continue"
+                | "default"
+                | "defer"
+                | "else"
+                | "fallthrough"
+                | "false"
+                | "for"
+                | "func"
+                | "go"
+                | "goto"
+                | "if"
+                | "import"
+                | "interface"
+                | "map"
+                | "nil"
+                | "package"
+                | "range"
+                | "return"
+                | "select"
+                | "struct"
+                | "switch"
+                | "true"
+                | "type"
+                | "var"
         ),
         "c" | "cpp" | "java" => matches!(
             word,
-            "auto" | "bool" | "break" | "case" | "catch" | "char" | "class" | "const"
-                | "continue" | "default" | "delete" | "do" | "double" | "else" | "enum" | "extern"
-                | "false" | "final" | "finally" | "float" | "for" | "goto" | "if" | "import"
-                | "int" | "interface" | "long" | "namespace" | "new" | "null" | "nullptr"
-                | "override" | "private" | "protected" | "public" | "return" | "short" | "sizeof"
-                | "static" | "struct" | "switch" | "template" | "this" | "throw" | "true" | "try"
-                | "typedef" | "typename" | "union" | "unsigned" | "using" | "virtual" | "void"
-                | "volatile" | "while"
+            "auto"
+                | "bool"
+                | "break"
+                | "case"
+                | "catch"
+                | "char"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "double"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "final"
+                | "finally"
+                | "float"
+                | "for"
+                | "goto"
+                | "if"
+                | "import"
+                | "int"
+                | "interface"
+                | "long"
+                | "namespace"
+                | "new"
+                | "null"
+                | "nullptr"
+                | "override"
+                | "private"
+                | "protected"
+                | "public"
+                | "return"
+                | "short"
+                | "sizeof"
+                | "static"
+                | "struct"
+                | "switch"
+                | "template"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "typedef"
+                | "typename"
+                | "union"
+                | "unsigned"
+                | "using"
+                | "virtual"
+                | "void"
+                | "volatile"
+                | "while"
         ),
         "bash" => matches!(
             word,
-            "case" | "do" | "done" | "elif" | "else" | "esac" | "exit" | "export" | "false" | "fi"
-                | "for" | "function" | "if" | "in" | "local" | "readonly" | "return" | "then"
-                | "true" | "unset" | "until" | "while"
+            "case"
+                | "do"
+                | "done"
+                | "elif"
+                | "else"
+                | "esac"
+                | "exit"
+                | "export"
+                | "false"
+                | "fi"
+                | "for"
+                | "function"
+                | "if"
+                | "in"
+                | "local"
+                | "readonly"
+                | "return"
+                | "then"
+                | "true"
+                | "unset"
+                | "until"
+                | "while"
         ),
         "json" | "toml" | "yaml" => matches!(word, "true" | "false" | "null"),
         "sql" => matches!(
             word.to_ascii_uppercase().as_str(),
-            "ALL" | "ALTER" | "AND" | "AS" | "ASC" | "BY" | "CREATE" | "DELETE" | "DESC"
-                | "DISTINCT" | "DROP" | "FALSE" | "FOREIGN" | "FROM" | "GROUP" | "HAVING"
-                | "INDEX" | "INNER" | "INSERT" | "INTO" | "JOIN" | "KEY" | "LEFT" | "LIMIT"
-                | "NOT" | "NULL" | "OFFSET" | "ON" | "OR" | "ORDER" | "PRIMARY" | "REFERENCES"
-                | "RIGHT" | "SELECT" | "SET" | "TABLE" | "TRUE" | "UNION" | "UPDATE" | "VALUES"
+            "ALL"
+                | "ALTER"
+                | "AND"
+                | "AS"
+                | "ASC"
+                | "BY"
+                | "CREATE"
+                | "DELETE"
+                | "DESC"
+                | "DISTINCT"
+                | "DROP"
+                | "FALSE"
+                | "FOREIGN"
+                | "FROM"
+                | "GROUP"
+                | "HAVING"
+                | "INDEX"
+                | "INNER"
+                | "INSERT"
+                | "INTO"
+                | "JOIN"
+                | "KEY"
+                | "LEFT"
+                | "LIMIT"
+                | "NOT"
+                | "NULL"
+                | "OFFSET"
+                | "ON"
+                | "OR"
+                | "ORDER"
+                | "PRIMARY"
+                | "REFERENCES"
+                | "RIGHT"
+                | "SELECT"
+                | "SET"
+                | "TABLE"
+                | "TRUE"
+                | "UNION"
+                | "UPDATE"
+                | "VALUES"
                 | "WHERE"
         ),
         _ => matches!(
             word,
-            "async" | "await" | "break" | "case" | "class" | "const" | "continue" | "def"
-                | "else" | "enum" | "export" | "false" | "fn" | "for" | "func" | "function"
-                | "if" | "impl" | "import" | "in" | "let" | "match" | "mut" | "nil" | "null"
-                | "pub" | "return" | "struct" | "switch" | "trait" | "true" | "type" | "use"
-                | "var" | "while"
+            "async"
+                | "await"
+                | "break"
+                | "case"
+                | "class"
+                | "const"
+                | "continue"
+                | "def"
+                | "else"
+                | "enum"
+                | "export"
+                | "false"
+                | "fn"
+                | "for"
+                | "func"
+                | "function"
+                | "if"
+                | "impl"
+                | "import"
+                | "in"
+                | "let"
+                | "match"
+                | "mut"
+                | "nil"
+                | "null"
+                | "pub"
+                | "return"
+                | "struct"
+                | "switch"
+                | "trait"
+                | "true"
+                | "type"
+                | "use"
+                | "var"
+                | "while"
         ),
     }
 }
@@ -785,15 +1047,21 @@ mod tests {
         assert_eq!(rpy.text.len(), rpy.styles.len());
         assert_eq!(rpy.styles.as_bytes()[0] as char, SYN_COMMENT);
         let def_i = rpy.text.find("def").unwrap();
-        assert!(rpy.styles[def_i..def_i + 3].chars().all(|c| c == SYN_KEYWORD));
+        assert!(rpy.styles[def_i..def_i + 3]
+            .chars()
+            .all(|c| c == SYN_KEYWORD));
 
         let mut rsql = Rich::default();
         rsql.highlight_code("sql", "-- note\nselect 123 from users;\n");
         assert_eq!(rsql.text.len(), rsql.styles.len());
         assert_eq!(rsql.styles.as_bytes()[0] as char, SYN_COMMENT);
         let sel_i = rsql.text.find("select").unwrap();
-        assert!(rsql.styles[sel_i..sel_i + 6].chars().all(|c| c == SYN_KEYWORD));
+        assert!(rsql.styles[sel_i..sel_i + 6]
+            .chars()
+            .all(|c| c == SYN_KEYWORD));
         let num_i = rsql.text.find("123").unwrap();
-        assert!(rsql.styles[num_i..num_i + 3].chars().all(|c| c == SYN_NUMBER));
+        assert!(rsql.styles[num_i..num_i + 3]
+            .chars()
+            .all(|c| c == SYN_NUMBER));
     }
 }

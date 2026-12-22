@@ -163,8 +163,7 @@ impl Session {
                 obj.remove("archive");
             }
             self.append_archive_record(&clean);
-        } else if matches!(kind, "state")
-            && matches!(ev["state"].as_str(), Some("idle" | "exited"))
+        } else if matches!(kind, "state") && matches!(ev["state"].as_str(), Some("idle" | "exited"))
         {
             self.flush_archive_deltas();
         }
@@ -238,13 +237,21 @@ mod tests {
                 &cfg,
                 emit.clone(),
             );
-            tab.event(&json!({"kind": "note", "text": "Note text"}), &cfg, emit.clone());
+            tab.event(
+                &json!({"kind": "note", "text": "Note text"}),
+                &cfg,
+                emit.clone(),
+            );
             tab.event(
                 &json!({"kind": "result", "duration_ms": 100, "cost": 0.01, "is_error": false}),
                 &cfg,
                 emit.clone(),
             );
-            tab.event(&json!({"kind": "error", "text": "Minor err"}), &cfg, emit.clone());
+            tab.event(
+                &json!({"kind": "error", "text": "Minor err"}),
+                &cfg,
+                emit.clone(),
+            );
             // Replayed events must never be re-archived
             tab.event(
                 &json!({"kind": "note", "text": "Replayed only", "replay": true}),
@@ -254,11 +261,9 @@ mod tests {
 
             let archive_file = tab.archive_path().unwrap();
             let replayed = std::cell::RefCell::new(Vec::new());
-            crate::history::replay_for_backend(
-                backend,
-                archive_file.to_str().unwrap(),
-                &|ev| replayed.borrow_mut().push(ev),
-            )
+            crate::history::replay_for_backend(backend, archive_file.to_str().unwrap(), &|ev| {
+                replayed.borrow_mut().push(ev)
+            })
             .unwrap();
             let replayed = replayed.into_inner();
 
@@ -273,7 +278,9 @@ mod tests {
             assert!(replayed.iter().any(|v| v["kind"] == "tool"));
             assert!(replayed.iter().any(|v| v["kind"] == "tool_result"));
             assert!(replayed.iter().any(|v| v["kind"] == "plan"));
-            assert!(replayed.iter().any(|v| v["kind"] == "note" && v["text"] == "Note text"));
+            assert!(replayed
+                .iter()
+                .any(|v| v["kind"] == "note" && v["text"] == "Note text"));
             assert!(replayed.iter().any(|v| v["kind"] == "result"));
             assert!(replayed.iter().any(|v| v["kind"] == "error"));
             assert!(!replayed.iter().any(|v| v["text"] == "Replayed only"));
@@ -329,7 +336,9 @@ mod tests {
         forked.draft = "Forked turn 1".into();
         forked.send(&cfg, Arc::new(|_| {})).unwrap();
 
-        let fork_path = forked.archive_path().expect("fork should allocate a fresh archive path");
+        let fork_path = forked
+            .archive_path()
+            .expect("fork should allocate a fresh archive path");
         assert_ne!(fork_path, orig_path);
         assert!(fork_path
             .file_name()
@@ -372,18 +381,34 @@ mod tests {
         tab.set_local_archive_dir(Some(tmp.clone()));
         tab.resume = "s1".into();
         assert!(tab.needs_agent_replay());
-        tab.event(&json!({"kind": "user", "text": "old", "replay": true, "archive": true}), &cfg, emit.clone());
+        tab.event(
+            &json!({"kind": "user", "text": "old", "replay": true, "archive": true}),
+            &cfg,
+            emit.clone(),
+        );
         // From disk: already there.
-        tab.event(&json!({"kind": "user", "text": "disk", "replay": true}), &cfg, emit.clone());
+        tab.event(
+            &json!({"kind": "user", "text": "disk", "replay": true}),
+            &cfg,
+            emit.clone(),
+        );
         let saved = std::fs::read_to_string(tab.archive_path().unwrap()).unwrap();
         assert_eq!(saved.matches("\"old\"").count(), 1);
         assert!(!saved.contains("disk"));
         // Once it has been opened here, restarting the agent must not show it again.
-        tab.event(&json!({"kind": "init", "native_id": "s1"}), &cfg, emit.clone());
+        tab.event(
+            &json!({"kind": "init", "native_id": "s1"}),
+            &cfg,
+            emit.clone(),
+        );
         assert!(!tab.needs_agent_replay());
 
         tab.queue_main_permission(&json!({"request_id": "p1", "tool": "Run"}));
-        tab.event(&json!({"kind": "permission_cancelled", "request_id": "p1"}), &cfg, emit);
+        tab.event(
+            &json!({"kind": "permission_cancelled", "request_id": "p1"}),
+            &cfg,
+            emit,
+        );
         assert!(tab.pending_main_perms.is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }

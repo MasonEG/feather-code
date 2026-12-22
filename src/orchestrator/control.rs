@@ -40,14 +40,19 @@ impl Orchestrator {
     }
 
     pub fn stop_subagent(&self, id: &str) -> Result<Value, String> {
-        self.inner.stop_subagent(&Caller::default(), &json!({"id": id}))
+        self.inner
+            .stop_subagent(&Caller::default(), &json!({"id": id}))
     }
 
     /// Process groups of the subagents that are up, with servers they left running.
     pub fn live_pids(&self) -> Vec<u32> {
         let (lock, _) = &*self.inner.state;
         let st = lock.lock().unwrap();
-        st.subagents.iter().filter_map(|r| r.live.as_ref()).flat_map(|b| b.stop_groups()).collect()
+        st.subagents
+            .iter()
+            .filter_map(|r| r.live.as_ref())
+            .flat_map(|b| b.stop_groups())
+            .collect()
     }
 
     pub fn stop_all(&self) {
@@ -73,7 +78,13 @@ impl OrchestratorInner {
             let pids = live.stop_groups();
             live.stop();
             let (lock, _) = &*self.state;
-            if let Some(r) = lock.lock().unwrap().subagents.iter_mut().find(|r| r.id == id) {
+            if let Some(r) = lock
+                .lock()
+                .unwrap()
+                .subagents
+                .iter_mut()
+                .find(|r| r.id == id)
+            {
                 r.last_pids = pids;
             }
         }
@@ -128,7 +139,9 @@ impl OrchestratorInner {
         let stopped = {
             let (lock, _) = &*self.state;
             let st = lock.lock().unwrap();
-            st.subagents.iter().any(|r| r.id == id && r.status == "stopped")
+            st.subagents
+                .iter()
+                .any(|r| r.id == id && r.status == "stopped")
         };
         if stopped {
             self.stop_backends(vec![(id.to_string(), Arc::clone(live))]);
@@ -137,7 +150,11 @@ impl OrchestratorInner {
         Ok(())
     }
 
-    pub(super) fn message_subagent(self: &Arc<Self>, caller: &Caller, params: &Value) -> Result<Value, String> {
+    pub(super) fn message_subagent(
+        self: &Arc<Self>,
+        caller: &Caller,
+        params: &Value,
+    ) -> Result<Value, String> {
         if self.budget_exceeded.load(Ordering::Acquire) {
             return Err("Session cost/token budget cap exceeded".to_string());
         }
@@ -209,8 +226,7 @@ impl OrchestratorInner {
                 .iter()
                 .filter(|r| r.active_counted && r.status == "running" && r.slot_id == slot_id)
                 .count()
-                + st
-                    .pending_spawns
+                + st.pending_spawns
                     .values()
                     .filter(|sid| *sid == &slot_id)
                     .count();
@@ -298,7 +314,11 @@ impl OrchestratorInner {
                 let (lock, cvar) = &*self.state;
                 let mut st = lock.lock().unwrap();
                 // Stopped meanwhile: that is final, so there is nothing to roll back.
-                if let Some(rec) = st.subagents.iter_mut().find(|r| r.id == id && r.status != "stopped") {
+                if let Some(rec) = st
+                    .subagents
+                    .iter_mut()
+                    .find(|r| r.id == id && r.status != "stopped")
+                {
                     if rec.active_counted {
                         rec.active_counted = false;
                         self.global_active.fetch_sub(1, Ordering::AcqRel);
@@ -412,7 +432,8 @@ impl OrchestratorInner {
                 }
                 snaps.push(rec.snapshot());
             }
-            st.pending_permissions.retain(|p| !ids.contains(&p.subagent_id));
+            st.pending_permissions
+                .retain(|p| !ids.contains(&p.subagent_id));
         }
 
         self.stop_backends(lives);

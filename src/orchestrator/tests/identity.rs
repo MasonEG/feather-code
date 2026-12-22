@@ -23,7 +23,11 @@ fn callers_are_identified_by_token_and_reach_only_their_own_descendants() {
     let c = as_child(&orch, &starts, 0, "spawn_subagent", forged).unwrap();
     assert_eq!(c["depth"], 2);
     let c = c["id"].as_str().unwrap().to_string();
-    let snap = orch.subagent_snapshots().into_iter().find(|s| s.id == c).unwrap();
+    let snap = orch
+        .subagent_snapshots()
+        .into_iter()
+        .find(|s| s.id == c)
+        .unwrap();
     assert_eq!(snap.parent_id.as_deref(), Some(a.as_str()));
 
     // Siblings, its own parent and itself are out of reach, and look like unknown ids.
@@ -63,7 +67,13 @@ fn config_files_are_per_process_and_removed() {
     std::fs::write(cfg.join("mcp.generated.p999999999-t1-sub-1.json"), "{}").unwrap();
     std::fs::write(cfg.join("mcp.generated.json"), "{}").unwrap();
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
-    let (orch, _) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(
+        &dir,
+        default_same_model(),
+        test_ctx(&dir, &dir),
+        None,
+        spawner,
+    );
     assert!(!cfg.join("mcp.generated.p999999999-t1-sub-1.json").exists());
     spawn(&orch, "a");
     let path = starts.lock().unwrap()[0].mcp_config.clone();
@@ -242,7 +252,12 @@ fn all_six_rpc_commands_over_unix_socket() {
         .contains("reply to: Follow up"));
 
     // 5. list_subagents
-    let listed = rpc_call(&sock, 8, "list_subagents", json!({"include_completed": true}));
+    let listed = rpc_call(
+        &sock,
+        8,
+        "list_subagents",
+        json!({"include_completed": true}),
+    );
     assert_eq!(listed["ok"], true);
     assert_eq!(listed["result"]["session_count"], 1);
     assert_eq!(listed["result"]["active_count"], 0);

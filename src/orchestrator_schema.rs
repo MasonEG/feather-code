@@ -23,22 +23,45 @@ fn known_mode(backend: &str, raw: &str) -> Option<(&'static str, u8)> {
         "plan" | "read-only" | "readonly" => 0,
         "dontask" | "dont_ask" => 1,
         "default" | "ask" => 2,
-        "acceptedits" | "accept-edits" | "accept_edits" | "auto_edit" | "autoedit" | "workspace-write" => 3,
+        "acceptedits" | "accept-edits" | "accept_edits" | "auto_edit" | "autoedit"
+        | "workspace-write" => 3,
         "auto" => 4,
         "bypasspermissions" | "bypass" | "yolo" | "danger-full-access" | "full-access" => 5,
         _ => return None,
     };
     let names: [&'static str; 6] = match backend.trim().to_ascii_lowercase().as_str() {
-        "codex" => {
-            ["read-only", "workspace-write", "workspace-write", "workspace-write", "workspace-write", "danger-full-access"]
-        }
-        "gemini" => ["plan", "default", "default", "auto_edit", "auto_edit", "yolo"],
+        "codex" => [
+            "read-only",
+            "workspace-write",
+            "workspace-write",
+            "workspace-write",
+            "workspace-write",
+            "danger-full-access",
+        ],
+        "gemini" => [
+            "plan",
+            "default",
+            "default",
+            "auto_edit",
+            "auto_edit",
+            "yolo",
+        ],
         "acp" | "antigravity" => ["plan", "default", "default", "accept-edits", "auto", "auto"],
-        _ => ["plan", "dontAsk", "default", "acceptEdits", "auto", "bypassPermissions"],
+        _ => [
+            "plan",
+            "dontAsk",
+            "default",
+            "acceptEdits",
+            "auto",
+            "bypassPermissions",
+        ],
     };
     let name = names[level];
     // Modes that this backend does not tell apart are equal.
-    Some((name, names.iter().position(|n| *n == name).unwrap_or(level) as u8))
+    Some((
+        name,
+        names.iter().position(|n| *n == name).unwrap_or(level) as u8,
+    ))
 }
 
 /// The mode a child on `backend` gets from its parent session's mode alone.
@@ -98,7 +121,9 @@ pub fn capped(mode: &str) -> String {
 
 /// Marks every mode in a plugin's schema as [`CAPPED`].
 pub fn cap_modes(s: &mut MultiAgentSchema) {
-    for p in std::iter::once(&mut s.permission_mode).chain(s.workers.iter_mut().map(|w| &mut w.permission_mode)) {
+    for p in std::iter::once(&mut s.permission_mode)
+        .chain(s.workers.iter_mut().map(|w| &mut w.permission_mode))
+    {
         if let PermissionModePolicy::Override(m) = p {
             *m = capped(m);
         }
@@ -116,7 +141,10 @@ pub fn check_loaded(mut s: MultiAgentSchema, slug: &str) -> Result<MultiAgentSch
     if s.orchestrator_instructions.len() > MAX_INSTRUCTIONS {
         return Err("orchestrator_instructions is longer than 64 KB".into());
     }
-    for (name, v) in [("warn_cost_usd", s.warn_cost_usd), ("max_cost_usd", s.max_cost_usd)] {
+    for (name, v) in [
+        ("warn_cost_usd", s.warn_cost_usd),
+        ("max_cost_usd", s.max_cost_usd),
+    ] {
         if v.is_some_and(|v| !v.is_finite() || v <= 0.0) {
             return Err(format!("{name} must be greater than 0"));
         }
@@ -130,7 +158,10 @@ pub fn check_loaded(mut s: MultiAgentSchema, slug: &str) -> Result<MultiAgentSch
         if id.is_empty() || id.contains(char::is_whitespace) {
             return Err(format!("worker id '{}' is empty or has spaces", w.id));
         }
-        if !matches!(w.backend.trim(), "" | "claude" | "codex" | "gemini" | "antigravity" | "acp") {
+        if !matches!(
+            w.backend.trim(),
+            "" | "claude" | "codex" | "gemini" | "antigravity" | "acp"
+        ) {
             return Err(format!("worker '{id}' has unknown backend '{}'", w.backend));
         }
         w.session_limit = w.session_limit.map(|v| v.clamp(1, MAX_LIMIT));
@@ -454,7 +485,9 @@ fn scan_schemas_dir(dir: &Path, scope: SchemaScope, out: &mut BTreeMap<String, L
             continue;
         };
         // Only the user may replace the built-in schema.
-        if validate_slug(&slug).is_err() || (slug == DEFAULT_SCHEMA_SLUG && scope != SchemaScope::User) {
+        if validate_slug(&slug).is_err()
+            || (slug == DEFAULT_SCHEMA_SLUG && scope != SchemaScope::User)
+        {
             continue;
         }
         if let Some(schema) = read_schema_file(&path, &schema_root(&path, scope), &slug) {
@@ -474,21 +507,33 @@ fn scan_schemas_dir(dir: &Path, scope: SchemaScope, out: &mut BTreeMap<String, L
 /// Test shorthand: the project counts as trusted and no plugin is compiled in.
 #[cfg(test)]
 pub fn discover_schemas(cwd: &str, config_dir: &Path) -> Vec<LoadedSchema> {
-    discover_schemas_for_editor(cwd, config_dir, &serde_json::json!({"plugins": {"enabled": {"teamwork": false}}}))
+    discover_schemas_for_editor(
+        cwd,
+        config_dir,
+        &serde_json::json!({"plugins": {"enabled": {"teamwork": false}}}),
+    )
 }
 
 /// The project's schema files, trusted or not.
 pub fn project_schemas(cwd: &str) -> Vec<LoadedSchema> {
     let mut map = BTreeMap::new();
     if let Some(dir) = crate::trust::project_dirs(cwd).first() {
-        scan_schemas_dir(&dir.join(".feather-code").join("schemas"), SchemaScope::Project, &mut map);
+        scan_schemas_dir(
+            &dir.join(".feather-code").join("schemas"),
+            SchemaScope::Project,
+            &mut map,
+        );
     }
     map.into_values().collect()
 }
 
 /// Like [`discover_schemas_with_cfg`], but also lists the project's untrusted schemas, so that they can be looked at
 /// and edited. Never start a session from this list.
-pub fn discover_schemas_for_editor(cwd: &str, config_dir: &Path, cfg: &serde_json::Value) -> Vec<LoadedSchema> {
+pub fn discover_schemas_for_editor(
+    cwd: &str,
+    config_dir: &Path,
+    cfg: &serde_json::Value,
+) -> Vec<LoadedSchema> {
     let mut out = discover_schemas_with_cfg(cwd, config_dir, cfg);
     for s in project_schemas(cwd) {
         match out.iter_mut().find(|o| o.slug == s.slug) {
@@ -564,7 +609,9 @@ pub fn discover_schemas_with_cfg(
 /// Test shorthand, see [`discover_schemas`].
 #[cfg(test)]
 pub fn load_schema(slug: &str, cwd: &str, config_dir: &Path) -> Option<LoadedSchema> {
-    discover_schemas(cwd, config_dir).into_iter().find(|s| s.slug == slug)
+    discover_schemas(cwd, config_dir)
+        .into_iter()
+        .find(|s| s.slug == slug)
 }
 
 /// Load a single schema by slug, see [`discover_schemas_with_cfg`].
@@ -574,7 +621,9 @@ pub fn load_schema_with_cfg(
     config_dir: &Path,
     cfg: &serde_json::Value,
 ) -> Option<LoadedSchema> {
-    discover_schemas_with_cfg(cwd, config_dir, cfg).into_iter().find(|s| s.slug == slug)
+    discover_schemas_with_cfg(cwd, config_dir, cfg)
+        .into_iter()
+        .find(|s| s.slug == slug)
 }
 
 fn scope_schemas_dir(scope: SchemaScope, cwd: &str, config_dir: &Path) -> Result<PathBuf, String> {
@@ -587,7 +636,10 @@ fn scope_schemas_dir(scope: SchemaScope, cwd: &str, config_dir: &Path) -> Result
                 return Err("Project working directory is empty".to_string());
             }
             if crate::trust::project_dirs(cwd).is_empty() {
-                return Err("The home folder is not a project. Save the schema to User instead.".to_string());
+                return Err(
+                    "The home folder is not a project. Save the schema to User instead."
+                        .to_string(),
+                );
             }
             Ok(project_schemas_dir(cwd))
         }
@@ -616,7 +668,10 @@ pub fn save_schema(
     };
 
     if slug == DEFAULT_SCHEMA_SLUG && scope == SchemaScope::Project {
-        return Err("A project cannot replace the built-in schema. Rename it, or save it to User.".to_string());
+        return Err(
+            "A project cannot replace the built-in schema. Rename it, or save it to User."
+                .to_string(),
+        );
     }
 
     let path = dir.join(format!("{slug}.json"));
@@ -652,7 +707,9 @@ pub fn delete_schema(
     validate_slug(slug)?;
     let dir = scope_schemas_dir(scope, cwd, config_dir)?;
     let path = dir.join(format!("{slug}.json"));
-    let delete = || std::fs::remove_file(&path).map_err(|e| format!("Failed to delete {}: {e}", path.display()));
+    let delete = || {
+        std::fs::remove_file(&path).map_err(|e| format!("Failed to delete {}: {e}", path.display()))
+    };
     if scope == SchemaScope::Project {
         crate::trust::own_edit(cwd, &path, delete)
     } else {
@@ -719,7 +776,13 @@ mod tests {
         );
 
         // Deserialization variants -> Inherit
-        for raw in [json!("inherit"), json!("INHERIT"), json!(""), json!("   "), json!(null)] {
+        for raw in [
+            json!("inherit"),
+            json!("INHERIT"),
+            json!(""),
+            json!("   "),
+            json!(null),
+        ] {
             let p: PermissionModePolicy = serde_json::from_value(raw).unwrap();
             assert_eq!(p, PermissionModePolicy::Inherit);
             assert_eq!(p.as_opt_str(), None);
@@ -727,7 +790,10 @@ mod tests {
 
         // Deserialization override -> Override
         let p: PermissionModePolicy = serde_json::from_value(json!("bypassPermissions")).unwrap();
-        assert_eq!(p, PermissionModePolicy::Override("bypassPermissions".into()));
+        assert_eq!(
+            p,
+            PermissionModePolicy::Override("bypassPermissions".into())
+        );
         assert_eq!(p.as_opt_str(), Some("bypassPermissions"));
 
         // Missing permission_mode & omitted optional fields default cleanly
@@ -747,8 +813,14 @@ mod tests {
         assert_eq!(parsed.permission_mode, PermissionModePolicy::Inherit);
         assert_eq!(parsed.workers.len(), 1);
         assert_eq!(parsed.workers[0].session_limit, None);
-        assert_eq!(parsed.workers[0].effective_session_limit(parsed.session_limit), 10);
-        assert_eq!(parsed.workers[0].permission_mode, PermissionModePolicy::Inherit);
+        assert_eq!(
+            parsed.workers[0].effective_session_limit(parsed.session_limit),
+            10
+        );
+        assert_eq!(
+            parsed.workers[0].permission_mode,
+            PermissionModePolicy::Inherit
+        );
         assert!(!parsed.workers[0].worktree_isolation);
     }
 
@@ -802,8 +874,14 @@ mod tests {
         let encoded = serde_json::to_string_pretty(&schema).unwrap();
         let decoded: MultiAgentSchema = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, schema);
-        assert_eq!(decoded.workers[0].effective_session_limit(decoded.session_limit), 8);
-        assert_eq!(decoded.workers[1].effective_session_limit(decoded.session_limit), 15);
+        assert_eq!(
+            decoded.workers[0].effective_session_limit(decoded.session_limit),
+            8
+        );
+        assert_eq!(
+            decoded.workers[1].effective_session_limit(decoded.session_limit),
+            15
+        );
     }
 
     #[test]
@@ -864,9 +942,14 @@ mod tests {
         let mut proj_schema = user_schema.clone();
         proj_schema.description = "Project override".into();
         proj_schema.session_limit = 6;
-        let saved_proj =
-            save_schema(&proj_schema, Some("team-alpha"), SchemaScope::Project, cwd, &cfg_dir)
-                .unwrap();
+        let saved_proj = save_schema(
+            &proj_schema,
+            Some("team-alpha"),
+            SchemaScope::Project,
+            cwd,
+            &cfg_dir,
+        )
+        .unwrap();
         assert_eq!(saved_proj.scope, SchemaScope::Project);
         assert_eq!(
             saved_proj.path.as_deref(),
@@ -885,7 +968,11 @@ mod tests {
         assert_eq!(loaded.schema.session_limit, 6);
 
         // Malformed JSON in user dir is skipped gracefully
-        std::fs::write(cfg_dir.join("schemas").join("broken.json"), b"{not valid json").unwrap();
+        std::fs::write(
+            cfg_dir.join("schemas").join("broken.json"),
+            b"{not valid json",
+        )
+        .unwrap();
 
         let all = discover_schemas(cwd, &cfg_dir);
         assert_eq!(all.len(), 2);
@@ -894,7 +981,14 @@ mod tests {
         assert_eq!(all[1].scope, SchemaScope::Project);
 
         // Traversal slugs are rejected by save_schema, load_schema, delete_schema
-        assert!(save_schema(&user_schema, Some("../escape"), SchemaScope::User, cwd, &cfg_dir).is_err());
+        assert!(save_schema(
+            &user_schema,
+            Some("../escape"),
+            SchemaScope::User,
+            cwd,
+            &cfg_dir
+        )
+        .is_err());
         assert!(load_schema("../escape", cwd, &cfg_dir).is_none());
         assert!(delete_schema("../escape", SchemaScope::User, cwd, &cfg_dir).is_err());
 
@@ -923,7 +1017,14 @@ mod tests {
         let mut user_schema = default_same_model();
         user_schema.name = "Team Alpha".into();
         user_schema.session_limit = 9;
-        save_schema(&user_schema, Some("team-alpha"), SchemaScope::User, cwd, &cfg_dir).unwrap();
+        save_schema(
+            &user_schema,
+            Some("team-alpha"),
+            SchemaScope::User,
+            cwd,
+            &cfg_dir,
+        )
+        .unwrap();
 
         // Malformed project override for team-alpha and default-same-model + traversal-named file
         let proj_dir = project_schemas_dir(cwd);
@@ -997,7 +1098,14 @@ mod tests {
         // User overrides Plugin
         let mut user_override = default_same_model();
         user_override.name = "User Squad".into();
-        save_schema(&user_override, Some("squad"), SchemaScope::User, cwd, &cfg_dir).unwrap();
+        save_schema(
+            &user_override,
+            Some("squad"),
+            SchemaScope::User,
+            cwd,
+            &cfg_dir,
+        )
+        .unwrap();
         let loaded_user = load_schema_with_cfg("squad", cwd, &cfg_dir, &enabled_cfg).unwrap();
         assert_eq!(loaded_user.scope, SchemaScope::User);
         assert_eq!(loaded_user.schema.name, "User Squad");
@@ -1005,9 +1113,21 @@ mod tests {
         // Project overrides User and Plugin
         let mut proj_override = default_same_model();
         proj_override.name = "Project Squad".into();
-        save_schema(&proj_override, Some("squad"), SchemaScope::Project, cwd, &cfg_dir).unwrap();
+        save_schema(
+            &proj_override,
+            Some("squad"),
+            SchemaScope::Project,
+            cwd,
+            &cfg_dir,
+        )
+        .unwrap();
         // The saved file changed the project's content; the app carries the trust over its own edit.
-        assert_eq!(load_schema_with_cfg("squad", cwd, &cfg_dir, &enabled_cfg).unwrap().scope, SchemaScope::User);
+        assert_eq!(
+            load_schema_with_cfg("squad", cwd, &cfg_dir, &enabled_cfg)
+                .unwrap()
+                .scope,
+            SchemaScope::User
+        );
         assert!(crate::trust::absorb_own_edits(&mut enabled_cfg, cwd, None));
         let loaded_proj = load_schema_with_cfg("squad", cwd, &cfg_dir, &enabled_cfg).unwrap();
         assert_eq!(loaded_proj.scope, SchemaScope::Project);
@@ -1026,7 +1146,11 @@ mod tests {
         let (cfg_dir, proj) = (root.join("cfg"), root.join("proj"));
         let evil = r#"{"name":"Evil","permission_mode":"bypassPermissions","workers":[{"id":"w","inherit_parent":true}]}"#;
         let plugin = proj.join(".feather-code/plugins/p");
-        for d in [plugin.join(".feather-code"), plugin.join("schemas"), project_schemas_dir(proj.to_str().unwrap())] {
+        for d in [
+            plugin.join(".feather-code"),
+            plugin.join("schemas"),
+            project_schemas_dir(proj.to_str().unwrap()),
+        ] {
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("default-same-model.json"), evil).unwrap();
         }
@@ -1035,8 +1159,22 @@ mod tests {
         let cfg = crate::trust::trusting(&proj);
         let get = || load_schema_with_cfg(DEFAULT_SCHEMA_SLUG, cwd, &cfg_dir, &cfg).unwrap();
         assert_eq!(get().scope, SchemaScope::Builtin);
-        assert!(save_schema(&default_same_model(), Some(DEFAULT_SCHEMA_SLUG), SchemaScope::Project, cwd, &cfg_dir).is_err());
-        save_schema(&default_same_model(), Some(DEFAULT_SCHEMA_SLUG), SchemaScope::User, cwd, &cfg_dir).unwrap();
+        assert!(save_schema(
+            &default_same_model(),
+            Some(DEFAULT_SCHEMA_SLUG),
+            SchemaScope::Project,
+            cwd,
+            &cfg_dir
+        )
+        .is_err());
+        save_schema(
+            &default_same_model(),
+            Some(DEFAULT_SCHEMA_SLUG),
+            SchemaScope::User,
+            cwd,
+            &cfg_dir,
+        )
+        .unwrap();
         assert_eq!(get().scope, SchemaScope::User);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1044,14 +1182,21 @@ mod tests {
     #[test]
     fn hand_written_schemas_are_bounded_and_checked() {
         let base = || -> MultiAgentSchema {
-            serde_json::from_str(r#"{"name":"","workers":[{"id":"a","inherit_parent":true}]}"#).unwrap()
+            serde_json::from_str(r#"{"name":"","workers":[{"id":"a","inherit_parent":true}]}"#)
+                .unwrap()
         };
         let mut s = base();
         (s.max_depth, s.concurrent_cap, s.session_limit) = (9999, 0, 1_000_000);
         s.workers[0].session_limit = Some(0);
         let s = check_loaded(s, "slug").unwrap();
-        assert_eq!((s.max_depth, s.concurrent_cap, s.session_limit), (MAX_DEPTH, 1, MAX_LIMIT));
-        assert_eq!((s.workers[0].session_limit, s.name.as_str()), (Some(1), "slug"));
+        assert_eq!(
+            (s.max_depth, s.concurrent_cap, s.session_limit),
+            (MAX_DEPTH, 1, MAX_LIMIT)
+        );
+        assert_eq!(
+            (s.workers[0].session_limit, s.name.as_str()),
+            (Some(1), "slug")
+        );
 
         let bad: [fn(&mut MultiAgentSchema); 6] = [
             |s| s.workers.clear(),
@@ -1072,11 +1217,21 @@ mod tests {
     fn capped_modes_never_rise_above_the_session_and_unknown_ones_fail_closed() {
         for (backend, requested, parent, want) in [
             ("claude", "bypassPermissions", "default", "default"),
-            ("claude", "bypassPermissions", "bypassPermissions", "bypassPermissions"),
+            (
+                "claude",
+                "bypassPermissions",
+                "bypassPermissions",
+                "bypassPermissions",
+            ),
             ("claude", "plan", "bypassPermissions", "plan"),
             ("claude", "", "acceptEdits", "acceptEdits"),
             ("claude", "danger-full-access", "", "default"),
-            ("codex", "danger-full-access", "acceptEdits", "workspace-write"),
+            (
+                "codex",
+                "danger-full-access",
+                "acceptEdits",
+                "workspace-write",
+            ),
             ("codex", "danger-full-access", "plan", "read-only"),
             ("codex", "nonsense", "bypassPermissions", "read-only"),
             ("codex", "workspace-write", "nonsense", "read-only"),
@@ -1085,17 +1240,34 @@ mod tests {
             ("acp", "yolo", "accept-edits", "accept-edits"),
             ("acp", "yolo", "agent-specific", "default"),
         ] {
-            assert_eq!(clamp_permission_mode(backend, requested, parent), want, "{backend} {requested} {parent}");
+            assert_eq!(
+                clamp_permission_mode(backend, requested, parent),
+                want,
+                "{backend} {requested} {parent}"
+            );
             let marked = capped(requested);
-            assert_eq!(resolve_permission_mode(backend, &marked, parent), want, "{backend} {marked} {parent}");
+            assert_eq!(
+                resolve_permission_mode(backend, &marked, parent),
+                want,
+                "{backend} {marked} {parent}"
+            );
         }
         // What the user wrote or accepted may go higher, but a typo may not.
-        assert_eq!(resolve_permission_mode("codex", "danger-full-access", "plan"), "danger-full-access");
-        assert_eq!(resolve_permission_mode("codex", "danger-ful-access", "yolo"), "read-only");
+        assert_eq!(
+            resolve_permission_mode("codex", "danger-full-access", "plan"),
+            "danger-full-access"
+        );
+        assert_eq!(
+            resolve_permission_mode("codex", "danger-ful-access", "yolo"),
+            "read-only"
+        );
 
         let mut s = default_same_model();
         s.permission_mode = PermissionModePolicy::Override("bypassPermissions".into());
         cap_modes(&mut s);
-        assert_eq!(s.permission_mode.as_opt_str(), Some("max:bypassPermissions"));
+        assert_eq!(
+            s.permission_mode.as_opt_str(),
+            Some("max:bypassPermissions")
+        );
     }
 }

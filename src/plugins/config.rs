@@ -5,7 +5,8 @@ use super::*;
 pub fn user_plugins_dir() -> PathBuf {
     if cfg!(test) {
         // Tests must neither depend on nor run the developer's own plugins.
-        return std::env::temp_dir().join(format!("feather-no-user-plugins-{}", std::process::id()));
+        return std::env::temp_dir()
+            .join(format!("feather-no-user-plugins-{}", std::process::id()));
     }
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -154,7 +155,10 @@ mod tests {
         assert_eq!(cfg["plugins"]["dirs"].as_array().unwrap().len(), 0);
 
         // A plugin inside a registered folder: removing the plugin's own path changes nothing.
-        write_file(&d.join("one/.feather-code/plugin.json"), r#"{"name": "one"}"#);
+        write_file(
+            &d.join("one/.feather-code/plugin.json"),
+            r#"{"name": "one"}"#,
+        );
         add_plugin_dir(&mut cfg, d.to_str().unwrap()).unwrap();
         let one = d.join("one");
         assert!(!remove_plugin_dir(&mut cfg, one.to_str().unwrap()));

@@ -24,21 +24,30 @@ impl Session {
     /// Whether agents of this chat work, or have not exited yet after a stop.
     pub fn busy(&self) -> bool {
         self.running
-            || self.orchestrator.as_ref().is_some_and(|o| {
-                o.subagent_snapshots().iter().any(|s| s.status == "running")
-            })
+            || self
+                .orchestrator
+                .as_ref()
+                .is_some_and(|o| o.subagent_snapshots().iter().any(|s| s.status == "running"))
             || !crate::sys::wait_stopped(&self.stopping_pids(), &[], Duration::ZERO).0
     }
 
     /// Agents stopped lately. A stop kills them within two seconds, and later their ids may belong to others.
     fn stopping_pids(&self) -> Vec<u32> {
-        self.stopping.iter().filter(|(_, t)| t.elapsed() < Duration::from_secs(10)).map(|(p, _)| *p).collect()
+        self.stopping
+            .iter()
+            .filter(|(_, t)| t.elapsed() < Duration::from_secs(10))
+            .map(|(p, _)| *p)
+            .collect()
     }
 
     /// Stops the chat and its subagents and waits until they are gone, so that none writes files any more. Returns how
     /// many processes they started run on by themselves.
     pub fn stop_and_wait(&mut self) -> Result<usize, String> {
-        let mut pids = self.live.as_ref().map(|b| b.stop_groups()).unwrap_or_default();
+        let mut pids = self
+            .live
+            .as_ref()
+            .map(|b| b.stop_groups())
+            .unwrap_or_default();
         if let Some(orch) = &self.orchestrator {
             pids.extend(orch.live_pids());
         }
@@ -47,10 +56,14 @@ impl Session {
         if let Some(orch) = &self.orchestrator {
             orch.stop_all();
         }
-        self.stopping.extend(pids.into_iter().map(|p| (p, Instant::now())));
+        self.stopping
+            .extend(pids.into_iter().map(|p| (p, Instant::now())));
         match crate::sys::wait_stopped(&self.stopping_pids(), &below, Duration::from_secs(4)) {
             (true, left) => Ok(left),
-            _ => Err("The agent has not exited yet, so no files were changed. Try again in a moment.".into()),
+            _ => Err(
+                "The agent has not exited yet, so no files were changed. Try again in a moment."
+                    .into(),
+            ),
         }
     }
 
@@ -79,8 +92,10 @@ impl Session {
                     self.trusted_project,
                 );
             }
-            self.stopping.retain(|(_, t)| t.elapsed() < Duration::from_secs(10));
-            self.stopping.extend(b.stop_groups().into_iter().map(|p| (p, Instant::now())));
+            self.stopping
+                .retain(|(_, t)| t.elapsed() < Duration::from_secs(10));
+            self.stopping
+                .extend(b.stop_groups().into_iter().map(|p| (p, Instant::now())));
             b.stop();
         } else {
             self.plugin_registry = None;
@@ -123,11 +138,19 @@ mod tests {
             ..Default::default()
         };
         tab.plugin_registry = Some(crate::plugins::PluginRegistry {
-            plugins: vec![crate::plugins::Plugin { enabled: true, hooks: vec![hook], ..Default::default() }],
+            plugins: vec![crate::plugins::Plugin {
+                enabled: true,
+                hooks: vec![hook],
+                ..Default::default()
+            }],
             ..Default::default()
         });
         tab.trusted_project = true;
-        tab.event(&json!({"kind": "state", "state": "exited"}), &cfg, Arc::new(|_| {}));
+        tab.event(
+            &json!({"kind": "state", "state": "exited"}),
+            &cfg,
+            Arc::new(|_| {}),
+        );
         let end = Instant::now() + Duration::from_secs(5);
         while !marker.exists() {
             assert!(Instant::now() < end, "SessionEnd hook did not run");
@@ -158,7 +181,11 @@ mod tests {
                 vec![self.0]
             }
         }
-        let mut server = std::process::Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
+        let mut server = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
         let mut tab = Session::new(&json!({}));
         tab.live = Some(Arc::new(Idle(server.id())));
         tab.stop();

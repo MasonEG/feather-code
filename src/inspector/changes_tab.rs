@@ -1,15 +1,25 @@
 //! Changes tab: callbacks, layout, file list and the selected file's diff.
 
-use crate::theme;
-use fltk::{app, button::Button, dialog, enums::{Event, Key}, frame::Frame, text::{TextBuffer, TextDisplay}};
-use fltk::prelude::*;
-use super::Inspector;
 use super::diff::entry_diff_text;
 use super::drafts::swap_input_draft;
 use super::format::{compute_diff_display_buffers, esc};
-use super::revert::{StageAction, conflict_message, is_unmerged, revert_allowed, revert_prompt, stage_action, validate_path_inside_root};
+use super::revert::{
+    conflict_message, is_unmerged, revert_allowed, revert_prompt, stage_action,
+    validate_path_inside_root, StageAction,
+};
 use super::types::{ChangeEntry, ChangesSnapshot, InspectorCommand};
 use super::widgets::sync_choice_items;
+use super::Inspector;
+use crate::theme;
+use fltk::prelude::*;
+use fltk::{
+    app,
+    button::Button,
+    dialog,
+    enums::{Event, Key},
+    frame::Frame,
+    text::{TextBuffer, TextDisplay},
+};
 
 impl Inspector {
     pub(super) fn wire_changes_callbacks(&mut self) {
@@ -210,8 +220,12 @@ impl Inspector {
                     return;
                 }
                 let prompt = revert_prompt(&entry);
-                if dialog::choice2_default(&theme::safe_dialog_text(&prompt), "Cancel", "Revert", "")
-                    == Some(1)
+                if dialog::choice2_default(
+                    &theme::safe_dialog_text(&prompt),
+                    "Cancel",
+                    "Revert",
+                    "",
+                ) == Some(1)
                 {
                     if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                         (cb)(InspectorCommand::RevertChangedFile {
@@ -311,7 +325,14 @@ impl Inspector {
         }
     }
 
-    pub(super) fn layout_changes_tab(&mut self, cx: i32, body_y: i32, cw: i32, body_h: i32, t_size: i32) {
+    pub(super) fn layout_changes_tab(
+        &mut self,
+        cx: i32,
+        body_y: i32,
+        cw: i32,
+        body_h: i32,
+        t_size: i32,
+    ) {
         self.changes_group.resize(cx, body_y, cw, body_h);
         let row_h = (t_size + 11).max(24);
         let line_h = (t_size + 5).max(17);
@@ -332,7 +353,8 @@ impl Inspector {
             let btns_w = btn_apply_w + btn_patch_w + btn_disc_w + 12;
             let ch_w = (cw - btns_w).max(52);
             self.choice_wt.resize(cx, sy, ch_w, row_h);
-            self.btn_wt_apply.resize(cx + ch_w + 4, sy, btn_apply_w, row_h);
+            self.btn_wt_apply
+                .resize(cx + ch_w + 4, sy, btn_apply_w, row_h);
             self.btn_wt_patch
                 .resize(cx + ch_w + 4 + btn_apply_w + 4, sy, btn_patch_w, row_h);
             self.btn_wt_discard.resize(
@@ -378,13 +400,10 @@ impl Inspector {
         let gw = ((cw - 12) / 4).max(42);
         self.btn_chg_stage.resize(cx, sy, gw, row_h);
         self.btn_chg_stage_all.resize(cx + gw + 4, sy, gw, row_h);
-        self.btn_chg_unstage_all.resize(cx + (gw + 4) * 2, sy, gw, row_h);
-        self.btn_chg_commits.resize(
-            cx + (gw + 4) * 3,
-            sy,
-            (cw - (gw + 4) * 3).max(44),
-            row_h,
-        );
+        self.btn_chg_unstage_all
+            .resize(cx + (gw + 4) * 2, sy, gw, row_h);
+        self.btn_chg_commits
+            .resize(cx + (gw + 4) * 3, sy, (cw - (gw + 4) * 3).max(44), row_h);
         sy += row_h + 4;
 
         // Row C: Commit message + Draft + Commit
@@ -392,7 +411,8 @@ impl Inspector {
         let commit_w = (t_size * 5 + 8).min(cw / 4).max(54);
         let inp_w = (cw - draft_w - commit_w - 8).max(48);
         self.input_commit_msg.resize(cx, sy, inp_w, row_h);
-        self.btn_chg_draft.resize(cx + inp_w + 4, sy, draft_w, row_h);
+        self.btn_chg_draft
+            .resize(cx + inp_w + 4, sy, draft_w, row_h);
         self.btn_chg_commit.resize(
             cx + inp_w + 4 + draft_w + 4,
             sy,
@@ -408,7 +428,11 @@ impl Inspector {
 
     /// Notes that a commit starts in `cwd`; false when one is already running there.
     pub fn begin_commit(&mut self, cwd: &str) -> bool {
-        let started = self.state.borrow_mut().committing.insert(cwd.trim().to_string());
+        let started = self
+            .state
+            .borrow_mut()
+            .committing
+            .insert(cwd.trim().to_string());
         self.sync_commit_button();
         started
     }
@@ -431,7 +455,9 @@ impl Inspector {
     fn sync_commit_button(&mut self) {
         let busy = {
             let st = self.state.borrow();
-            st.commit_drafts.key().is_some_and(|k| st.committing.contains(k))
+            st.commit_drafts
+                .key()
+                .is_some_and(|k| st.committing.contains(k))
         };
         if busy {
             self.btn_chg_commit.deactivate();
@@ -478,12 +504,7 @@ impl Inspector {
             let wt_items: Vec<(String, String)> = snap
                 .worktrees
                 .iter()
-                .map(|w| {
-                    (
-                        w.id.clone(),
-                        format!("{} ({})", w.label, w.changed_count),
-                    )
-                })
+                .map(|w| (w.id.clone(), format!("{} ({})", w.label, w.changed_count)))
                 .collect();
             let mut st = self.state.borrow_mut();
             let prev_wt = st.selected_wt_id.clone().unwrap_or_default();
@@ -510,7 +531,8 @@ impl Inspector {
         let prev_key = self.state.borrow().selected_change_key.clone();
         self.list_changes.clear();
         if count > 1 {
-            self.list_changes.add(&esc(&format!("All changes ({count})")));
+            self.list_changes
+                .add(&esc(&format!("All changes ({count})")));
         }
         for entry in &snap.entries {
             let wt = entry
@@ -547,8 +569,12 @@ impl Inspector {
         {
             let mut st = self.state.borrow_mut();
             st.changes = snap.clone();
-            st.selected_change_key = selected_entry_idx
-                .map(|idx| (snap.entries[idx].root.clone(), snap.entries[idx].rel_path.clone()));
+            st.selected_change_key = selected_entry_idx.map(|idx| {
+                (
+                    snap.entries[idx].root.clone(),
+                    snap.entries[idx].rel_path.clone(),
+                )
+            });
         }
 
         if let Some(idx) = selected_entry_idx {

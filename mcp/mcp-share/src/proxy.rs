@@ -29,7 +29,9 @@ fn heads(line: &[u8]) -> Vec<Head> {
     if line.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
         serde_json::from_slice(line).unwrap_or_default()
     } else {
-        serde_json::from_slice::<Head>(line).map(|h| vec![h]).unwrap_or_default()
+        serde_json::from_slice::<Head>(line)
+            .map(|h| vec![h])
+            .unwrap_or_default()
     }
 }
 
@@ -82,7 +84,12 @@ impl Session {
             Some((_, id)) if keep_init && !self.init_answered => Some(id.to_string()),
             _ => None,
         };
-        let lost: Vec<String> = self.pending.keys().filter(|k| Some(*k) != keep.as_ref()).cloned().collect();
+        let lost: Vec<String> = self
+            .pending
+            .keys()
+            .filter(|k| Some(*k) != keep.as_ref())
+            .cloned()
+            .collect();
         lost.iter().filter_map(|k| self.pending.remove(k)).collect()
     }
 }
@@ -111,7 +118,10 @@ fn send_to_daemon(link: &Mutex<Link>, session: &Mutex<Session>, line: &[u8]) {
                 }
             }
         }
-    } else if heads(line).iter().any(|h| h.method.as_deref() == Some("initialize")) {
+    } else if heads(line)
+        .iter()
+        .any(|h| h.method.as_deref() == Some("initialize"))
+    {
         session.lock().unwrap().sending(line);
     }
     l.queue.push(line.to_vec());
@@ -136,7 +146,10 @@ fn resume(link: &Mutex<Link>, session: &Mutex<Session>, mut ws: UnixStream) {
     for line in std::mem::take(&mut l.queue) {
         // The handshake is covered above; replies to the old server's requests are stale.
         let skip = heads(&line).iter().all(|h| {
-            matches!(h.method.as_deref(), None | Some("initialize") | Some("notifications/initialized"))
+            matches!(
+                h.method.as_deref(),
+                None | Some("initialize") | Some("notifications/initialized")
+            )
         });
         if !skip {
             session.lock().unwrap().sending(&line);
@@ -195,8 +208,15 @@ pub fn connect_or_spawn(o: &Opts, key: &str) -> Result<UnixStream, String> {
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
-    cmd.arg("--daemon").arg(key).arg("--idle").arg(o.idle.to_string()).arg("--").args(&o.cmd);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(util::open_log(key)));
+    cmd.arg("--daemon")
+        .arg(key)
+        .arg("--idle")
+        .arg(o.idle.to_string())
+        .arg("--")
+        .args(&o.cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(util::open_log(key)));
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -213,7 +233,10 @@ pub fn connect_or_spawn(o: &Opts, key: &str) -> Result<UnixStream, String> {
             return Ok(s);
         }
         if let Ok(Some(st)) = child.try_wait() {
-            return Err(format!("daemon exited early ({st}); see {}", util::log_path(key).display()));
+            return Err(format!(
+                "daemon exited early ({st}); see {}",
+                util::log_path(key).display()
+            ));
         }
         if Instant::now() > deadline {
             return Err(format!("daemon did not open {} in time", sock.display()));
@@ -231,7 +254,10 @@ pub fn run(o: &Opts, key: &str) -> i32 {
             return 1;
         }
     };
-    let link = Arc::new(Mutex::new(Link { sock: Some(stream.try_clone().expect("clone socket")), queue: Vec::new() }));
+    let link = Arc::new(Mutex::new(Link {
+        sock: Some(stream.try_clone().expect("clone socket")),
+        queue: Vec::new(),
+    }));
     let session = Arc::new(Mutex::new(Session::default()));
 
     {
@@ -278,7 +304,11 @@ pub fn run(o: &Opts, key: &str) -> i32 {
             if !line.ends_with(b"\n") {
                 break;
             }
-            if let [Head { id: Some(id), method: None }] = &heads(&line)[..] {
+            if let [Head {
+                id: Some(id),
+                method: None,
+            }] = &heads(&line)[..]
+            {
                 if id.as_str() == Some(REINIT_ID) {
                     continue; // answer to our own replayed initialize
                 }
@@ -302,7 +332,10 @@ pub fn run(o: &Opts, key: &str) -> i32 {
         }
         restarts.retain(|t| t.elapsed() < Duration::from_secs(60));
         if restarts.len() >= 3 {
-            eprintln!("mcp-share: shared server keeps dying; giving up (see {})", util::log_path(key).display());
+            eprintln!(
+                "mcp-share: shared server keeps dying; giving up (see {})",
+                util::log_path(key).display()
+            );
             fail_all(&link, &session);
             return 1;
         }

@@ -6,8 +6,8 @@ use crate::agents::{
 };
 use crate::backends::home;
 use crate::orchestrator_schema::{cap_modes, check_loaded, validate_slug, MultiAgentSchema};
-use crate::trust::{is_inside, read_inside};
 pub use crate::trust::is_project_trusted;
+use crate::trust::{is_inside, read_inside};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,25 +26,29 @@ mod registry;
 mod tests_support;
 mod types;
 
+use crate::util::expand_tilde;
+use builtin::builtin_plugins;
 use components::{
-    load_agents_from, load_commands_from, load_hooks_file, load_mcp_file, load_schemas_from, load_skills_from,
-    parse_command_text, parse_hooks_value, parse_mcp_value, parse_skill_text,
+    load_agents_from, load_commands_from, load_hooks_file, load_mcp_file, load_schemas_from,
+    load_skills_from, parse_command_text, parse_hooks_value, parse_mcp_value, parse_skill_text,
 };
 pub use config::{
-    add_plugin_dir, is_plugin_enabled, registered_dir_of, remove_plugin_dir, set_plugin_enabled, user_plugins_dir,
+    add_plugin_dir, is_plugin_enabled, registered_dir_of, remove_plugin_dir, set_plugin_enabled,
+    user_plugins_dir,
 };
-use builtin::builtin_plugins;
-use crate::util::expand_tilde;
 pub use import::{scan_importable, stage_candidate};
-use install::{refuse_existing, TempDirGuard};
 pub use install::{
-    apply_plugin_update, fetch_plugin_update, stage_plugin_from_git, validate_git_url, PluginUpdate, StagedPlugin,
+    apply_plugin_update, fetch_plugin_update, stage_plugin_from_git, validate_git_url,
+    PluginUpdate, StagedPlugin,
 };
+use install::{refuse_existing, TempDirGuard};
 pub use manifest::load_plugin;
+use manifest::{
+    expand_plugin_vars, expand_plugin_vars_in_json, normalize_for_containment, sanitize_id,
+};
 pub(crate) use manifest::{extract_path_list, resolve_inside_root};
-use manifest::{expand_plugin_vars, expand_plugin_vars_in_json, normalize_for_containment, sanitize_id};
 pub use registry::project_plugins_in;
 pub use types::{
-    CommandDef, ExpandedPrompt, HookCommand, HookEntry, ImportCandidate, Plugin, PluginManifest, PluginMcpServer,
-    PluginRegistry, PluginSchemaDef, PluginScope, SkillDef, SlashTarget,
+    CommandDef, ExpandedPrompt, HookCommand, HookEntry, ImportCandidate, Plugin, PluginManifest,
+    PluginMcpServer, PluginRegistry, PluginSchemaDef, PluginScope, SkillDef, SlashTarget,
 };

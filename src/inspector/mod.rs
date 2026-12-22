@@ -24,18 +24,37 @@ mod tests_support;
 mod types;
 mod widgets;
 
-pub use attribution::{AgentAttribution, extract_tool_file_paths};
+pub use attribution::{extract_tool_file_paths, AgentAttribution};
 pub use dialogs::{edit_context_file_dialog, prompt_budget_dialog, show_recent_commits_dialog};
 pub(crate) use diff::show_commit_capped;
 pub use revert::{is_entry_staged, revert_changed_file};
 pub use snapshot::collect_changes_snapshot_with_base;
-pub use types::{BudgetInputValues, ChangeEntry, ChangesSnapshot, CheckpointListItem, InspectorCommand, InspectorStatusData, InspectorTab, PendingPermissionItem, SubagentListItem, SubagentsViewData};
+pub use types::{
+    BudgetInputValues, ChangeEntry, ChangesSnapshot, CheckpointListItem, InspectorCommand,
+    InspectorStatusData, InspectorTab, PendingPermissionItem, SubagentListItem, SubagentsViewData,
+};
 
-use crate::{git_ops::ContextEntry, Theme};
-use fltk::{app, browser::HoldBrowser, button::Button, enums::{Cursor, Event}, frame::Frame, group::{Group, Scroll}, input::Input, menu::Choice, misc::InputChoice, text::{TextBuffer, TextDisplay}};
-use fltk::prelude::*;
-use std::{cell::{Cell, RefCell}, path::PathBuf, rc::Rc, time::Instant};
 use self::drafts::{Drafts, SubagentDraftKey};
+use crate::{git_ops::ContextEntry, Theme};
+use fltk::prelude::*;
+use fltk::{
+    app,
+    browser::HoldBrowser,
+    button::Button,
+    enums::{Cursor, Event},
+    frame::Frame,
+    group::{Group, Scroll},
+    input::Input,
+    menu::Choice,
+    misc::InputChoice,
+    text::{TextBuffer, TextDisplay},
+};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    time::Instant,
+};
 
 pub const MIN_INSPECTOR_WIDTH: i32 = 220;
 pub const MAX_INSPECTOR_WIDTH: i32 = 560;
@@ -439,7 +458,8 @@ impl Inspector {
         let tab_w = ((cw - gap * 2) / 3).max(40);
 
         self.tab_status.resize(cx, cy, tab_w, tab_h);
-        self.tab_subagents.resize(cx + tab_w + gap, cy, tab_w, tab_h);
+        self.tab_subagents
+            .resize(cx + tab_w + gap, cy, tab_w, tab_h);
         self.tab_changes.resize(
             cx + (tab_w + gap) * 2,
             cy,

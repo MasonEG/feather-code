@@ -44,7 +44,13 @@ impl FieldInfo {
             put(&mut m, "exportValue", e.as_str());
         }
         if let Some(o) = &self.options {
-            put(&mut m, "options", o.iter().map(|s| Value::String(s.clone())).collect::<Vec<_>>());
+            put(
+                &mut m,
+                "options",
+                o.iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect::<Vec<_>>(),
+            );
         }
         Value::Object(m)
     }
@@ -154,7 +160,13 @@ impl<'a> Ctx<'a> {
         d
     }
 
-    fn inheritable(&mut self, d: &Rc<Dict>, self_ref: Option<(u32, u32)>, key: &str, get_array: bool) -> Option<Obj> {
+    fn inheritable(
+        &mut self,
+        d: &Rc<Dict>,
+        self_ref: Option<(u32, u32)>,
+        key: &str,
+        get_array: bool,
+    ) -> Option<Obj> {
         let mut visited: HashSet<u32> = HashSet::new();
         let mut cur = d.clone();
         let mut cur_ref = self_ref.map(|r| r.0);
@@ -164,7 +176,11 @@ impl<'a> Ctx<'a> {
                     return None;
                 }
             }
-            let v = if get_array { self.doc.get_array(&cur, key) } else { self.doc.get(&cur, key) };
+            let v = if get_array {
+                self.doc.get_array(&cur, key)
+            } else {
+                self.doc.get(&cur, key)
+            };
             if v.is_some() {
                 return v;
             }
@@ -209,7 +225,10 @@ impl<'a> Ctx<'a> {
         }
         let mut cur = d.clone();
         let mut levels = 0;
-        while cur.has("Parent") && levels < 100 && parts.iter().map(String::len).sum::<usize>() < MAX_NAME {
+        while cur.has("Parent")
+            && levels < 100
+            && parts.iter().map(String::len).sum::<usize>() < MAX_NAME
+        {
             levels += 1;
             let raw = cur.get_raw("Parent").cloned();
             let (next, id) = match raw {
@@ -272,7 +291,12 @@ impl<'a> Ctx<'a> {
         if let Some(Obj::Arr(rc)) = self.doc.get_array(&d, "Rect") {
             if rc.len() == 4 && rc.iter().all(|x| matches!(x, Obj::Num(_))) {
                 let v: Vec<f64> = rc.iter().map(|x| x.num().unwrap_or(0.0)).collect();
-                a.rect = [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])];
+                a.rect = [
+                    v[0].min(v[2]),
+                    v[1].min(v[3]),
+                    v[0].max(v[2]),
+                    v[1].max(v[3]),
+                ];
             }
         }
         if collect {
@@ -401,7 +425,12 @@ impl<'a> Ctx<'a> {
 
     fn field_object(&self, a: &Ann) -> Option<FieldObj> {
         match a.kind {
-            Kind::Text => Some(FieldObj { ty: "text".into(), editable: Some(!a.read_only), export_values: None, items: vec![] }),
+            Kind::Text => Some(FieldObj {
+                ty: "text".into(),
+                editable: Some(!a.read_only),
+                export_values: None,
+                items: vec![],
+            }),
             Kind::Button => {
                 let ty = if a.checkbox {
                     "checkbox"
@@ -413,21 +442,39 @@ impl<'a> Ctx<'a> {
                 Some(FieldObj {
                     ty: ty.into(),
                     editable: Some(!a.read_only),
-                    export_values: if a.radio { a.button_value.clone() } else { None },
+                    export_values: if a.radio {
+                        a.button_value.clone()
+                    } else {
+                        None
+                    },
                     items: vec![],
                 })
             }
             Kind::Choice => Some(FieldObj {
-                ty: if a.combo { "combobox".into() } else { "listbox".into() },
+                ty: if a.combo {
+                    "combobox".into()
+                } else {
+                    "listbox".into()
+                },
                 editable: Some(!a.read_only),
                 export_values: None,
                 items: a.options.clone(),
             }),
-            Kind::Sig => Some(FieldObj { ty: "signature".into(), editable: None, export_values: None, items: vec![] }),
+            Kind::Sig => Some(FieldObj {
+                ty: "signature".into(),
+                editable: None,
+                export_values: None,
+                items: vec![],
+            }),
             Kind::OtherWidget => None,
             Kind::NotWidget => {
                 if a.kid_ids {
-                    Some(FieldObj { ty: String::new(), editable: None, export_values: None, items: vec![] })
+                    Some(FieldObj {
+                        ty: String::new(),
+                        editable: None,
+                        export_values: None,
+                        items: vec![],
+                    })
                 } else {
                     None
                 }
@@ -471,12 +518,19 @@ impl<'a> Ctx<'a> {
         let mut name = name;
         if field.has("T") {
             let part = str_of(self.doc.get(&field, "T").as_ref());
-            name = if name.is_empty() { part } else { format!("{}.{}", name, part) };
+            name = if name.is_empty() {
+                part
+            } else {
+                format!("{}.{}", name, part)
+            };
         } else {
             let mut obj: Obj = Obj::Dict(field.clone());
             for _ in 0..1000 {
                 let next = match &obj {
-                    Obj::Dict(d) => d.get_raw("Parent").cloned().or_else(|| parent.map(|p| Obj::Ref(p.0, p.1))),
+                    Obj::Dict(d) => d
+                        .get_raw("Parent")
+                        .cloned()
+                        .or_else(|| parent.map(|p| Obj::Ref(p.0, p.1))),
                     _ => None,
                 };
                 let next = match next {
@@ -496,7 +550,11 @@ impl<'a> Ctx<'a> {
                     Obj::Dict(d) => {
                         if d.has("T") {
                             let part = str_of(self.doc.get(d, "T").as_ref());
-                            name = if name.is_empty() { part } else { format!("{}.{}", name, part) };
+                            name = if name.is_empty() {
+                                part
+                            } else {
+                                format!("{}.{}", name, part)
+                            };
                             break;
                         }
                     }
@@ -514,7 +572,11 @@ impl<'a> Ctx<'a> {
             return false;
         }
         let ann = self.create(Some((n, g)), field.clone(), true);
-        let fo = if ann.failed { None } else { self.field_object(&ann) };
+        let fo = if ann.failed {
+            None
+        } else {
+            self.field_object(&ann)
+        };
         match out.iter_mut().find(|(k, _)| *k == name) {
             Some((_, v)) => {
                 if let Some(fo) = fo {
@@ -583,7 +645,10 @@ impl<'a> Ctx<'a> {
                         while i < nm.len() {
                             if let Obj::Dict(fs) = self.doc.resolve(&nm[i]) {
                                 if let Some(Obj::Dict(efd)) = self.doc.get(&fs, "EF") {
-                                    let f = self.doc.get(&efd, "F").or_else(|| self.doc.get(&efd, "UF"));
+                                    let f = self
+                                        .doc
+                                        .get(&efd, "F")
+                                        .or_else(|| self.doc.get(&efd, "UF"));
                                     if let Some(Obj::Stream(st)) = f {
                                         let _ = self.doc.decode_stream(&st, false);
                                     }
@@ -627,7 +692,12 @@ impl<'a> Ctx<'a> {
                     }
                     match self.doc.fetch(n, g) {
                         Obj::Dict(d) => (Some((n, g)), d),
-                        _ => return Err("Page dictionary kid reference points to wrong type of object.".into()),
+                        _ => {
+                            return Err(
+                                "Page dictionary kid reference points to wrong type of object."
+                                    .into(),
+                            )
+                        }
                     }
                 }
                 Obj::Dict(d) => (None, d),
@@ -657,7 +727,12 @@ impl<'a> Ctx<'a> {
         match self.inheritable(d, r, key, true) {
             Some(Obj::Arr(a)) if a.len() == 4 && a.iter().all(|x| matches!(x, Obj::Num(_))) => {
                 let v: Vec<f64> = a.iter().map(|x| x.num().unwrap_or(0.0)).collect();
-                let b = [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])];
+                let b = [
+                    v[0].min(v[2]),
+                    v[1].min(v[3]),
+                    v[0].max(v[2]),
+                    v[1].max(v[3]),
+                ];
                 if b[2] - b[0] > 0.0 && b[3] - b[1] > 0.0 {
                     Some(b)
                 } else {
@@ -670,7 +745,9 @@ impl<'a> Ctx<'a> {
 
     /// `page.getViewport({ scale: 1 }).height`
     fn page_height(&mut self, d: &Rc<Dict>, r: Option<(u32, u32)>) -> f64 {
-        let media = self.page_box(d, r, "MediaBox").unwrap_or([0.0, 0.0, 612.0, 792.0]);
+        let media = self
+            .page_box(d, r, "MediaBox")
+            .unwrap_or([0.0, 0.0, 612.0, 792.0]);
         let crop = self.page_box(d, r, "CropBox").unwrap_or(media);
         let mut view = media;
         if crop != media {
@@ -743,8 +820,12 @@ impl<'a> Ctx<'a> {
 }
 
 fn is_mechanical(name: &str) -> bool {
-    name.chars().any(|c| matches!(c, '[' | ']' | '(' | ')' | '.'))
-        || (!name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+    name.chars()
+        .any(|c| matches!(c, '[' | ']' | '(' | ')' | '.'))
+        || (!name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
 }
 
 /// Order a list of (name, value) the way JS orders plain-object keys.
@@ -764,7 +845,10 @@ fn js_order<T>(v: Vec<(String, T)>) -> Vec<(String, T)> {
 }
 
 pub fn probe(src: Box<dyn ReadAt>) -> Probe {
-    let none = || Probe { schema: None, fields: vec![] };
+    let none = || Probe {
+        schema: None,
+        fields: vec![],
+    };
     let mut doc = match Doc::open(src) {
         Ok(d) => d,
         Err(_) => return none(),
@@ -814,7 +898,8 @@ pub fn probe(src: Box<dyn ReadAt>) -> Probe {
             return none();
         }
     }
-    let all: Vec<(String, Vec<FieldObj>)> = js_order(all.into_iter().filter(|(_, v)| !v.is_empty()).collect());
+    let all: Vec<(String, Vec<FieldObj>)> =
+        js_order(all.into_iter().filter(|(_, v)| !v.is_empty()).collect());
     if all.is_empty() {
         return none();
     }
@@ -870,8 +955,13 @@ pub fn probe(src: Box<dyn ReadAt>) -> Probe {
                 }
             }
             "combobox" | "listbox" => {
-                let items: Vec<Value> =
-                    field.items.iter().filter_map(|i| i.clone()).filter(|s| !s.is_empty()).map(Value::String).collect();
+                let items: Vec<Value> = field
+                    .items
+                    .iter()
+                    .filter_map(|i| i.clone())
+                    .filter(|s| !s.is_empty())
+                    .map(Value::String)
+                    .collect();
                 put(&mut m, "type", "string");
                 put(&mut m, "title", name.as_str());
                 if !items.is_empty() {
@@ -898,7 +988,9 @@ pub fn probe(src: Box<dyn ReadAt>) -> Probe {
             p.insert("title".into(), Value::String(l.clone()));
         }
     }
-    let mechanical = props.iter().any(|(n, _)| !labels.contains_key(n) && is_mechanical(n));
+    let mechanical = props
+        .iter()
+        .any(|(n, _)| !labels.contains_key(n) && is_mechanical(n));
     let schema = if props.is_empty() || mechanical {
         None
     } else {
@@ -932,14 +1024,26 @@ pub fn probe(src: Box<dyn ReadAt>) -> Probe {
             };
             infos.push(FieldInfo {
                 name: a.field_name.clone(),
-                ty: a.field_type.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "unknown".into()),
+                ty: a
+                    .field_type
+                    .clone()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "unknown".into()),
                 page: i + 1,
                 x: js_round(x1),
                 y: js_round(h - y2),
                 width: js_round(x2 - x1),
                 height: js_round(y2 - y1),
-                label: if a.alt_text.is_empty() { None } else { Some(a.alt_text.clone()) },
-                export_value: if a.radio { a.button_value.clone() } else { None },
+                label: if a.alt_text.is_empty() {
+                    None
+                } else {
+                    Some(a.alt_text.clone())
+                },
+                export_value: if a.radio {
+                    a.button_value.clone()
+                } else {
+                    None
+                },
                 options,
             });
         }
@@ -947,19 +1051,23 @@ pub fn probe(src: Box<dyn ReadAt>) -> Probe {
     if pages_failed {
         infos.clear();
     }
-    Probe { schema, fields: infos }
+    Probe {
+        schema,
+        fields: infos,
+    }
 }
 
 /// pdf.js content-stream Lexer (with EvaluatorPreprocessor.opMap as
 /// knownCommands): does reading the first two tokens of `s` throw?
 fn da_first_tokens_throw(s: &[u8]) -> bool {
     const KNOWN: &[&[u8]] = &[
-        b"w", b"J", b"j", b"M", b"d", b"ri", b"i", b"gs", b"q", b"Q", b"cm", b"m", b"l", b"c", b"v", b"y", b"h",
-        b"re", b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n", b"W", b"W*", b"BT", b"ET", b"Tc",
-        b"Tw", b"Tz", b"TL", b"Tf", b"Tr", b"Ts", b"Td", b"TD", b"Tm", b"T*", b"Tj", b"TJ", b"'", b"\"", b"d0",
-        b"d1", b"CS", b"cs", b"SC", b"SCN", b"sc", b"scn", b"G", b"g", b"RG", b"rg", b"K", b"k", b"sh", b"BI",
-        b"ID", b"EI", b"Do", b"MP", b"DP", b"BMC", b"BDC", b"EMC", b"BX", b"EX", b"BM", b"BD", b"true", b"fa",
-        b"fal", b"fals", b"false", b"nu", b"nul", b"null",
+        b"w", b"J", b"j", b"M", b"d", b"ri", b"i", b"gs", b"q", b"Q", b"cm", b"m", b"l", b"c",
+        b"v", b"y", b"h", b"re", b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n",
+        b"W", b"W*", b"BT", b"ET", b"Tc", b"Tw", b"Tz", b"TL", b"Tf", b"Tr", b"Ts", b"Td", b"TD",
+        b"Tm", b"T*", b"Tj", b"TJ", b"'", b"\"", b"d0", b"d1", b"CS", b"cs", b"SC", b"SCN", b"sc",
+        b"scn", b"G", b"g", b"RG", b"rg", b"K", b"k", b"sh", b"BI", b"ID", b"EI", b"Do", b"MP",
+        b"DP", b"BMC", b"BDC", b"EMC", b"BX", b"EX", b"BM", b"BD", b"true", b"fa", b"fal", b"fals",
+        b"false", b"nu", b"nul", b"null",
     ];
     fn special(c: u8) -> u8 {
         match c {
@@ -1158,7 +1266,13 @@ mod tests {
     fn probe_names(data: Vec<u8>) -> Vec<String> {
         std::thread::Builder::new()
             .stack_size(1024 * 1024)
-            .spawn(move || probe(Box::new(Mem(data))).fields.into_iter().map(|f| f.name).collect())
+            .spawn(move || {
+                probe(Box::new(Mem(data)))
+                    .fields
+                    .into_iter()
+                    .map(|f| f.name)
+                    .collect()
+            })
             .unwrap()
             .join()
             .unwrap()
@@ -1181,8 +1295,16 @@ mod tests {
     #[test]
     fn survives_mutated_files() {
         let seeds = [pdfgen::form(), pdfgen::compressed_form("", "")];
-        let words: [&[u8]; 8] =
-            [b"99999999999999999999", b"-1", b"4294967295", b" 1 0 R ", b"<<", b"[", b"/Prev 9", b"/Columns 0"];
+        let words: [&[u8]; 8] = [
+            b"99999999999999999999",
+            b"-1",
+            b"4294967295",
+            b" 1 0 R ",
+            b"<<",
+            b"[",
+            b"/Prev 9",
+            b"/Columns 0",
+        ];
         let mut x = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: usize| {
             x ^= x << 13;
@@ -1201,7 +1323,9 @@ mod tests {
                     _ => {
                         // replace a number
                         if let Some(s) = (at..d.len()).find(|&k| d[k].is_ascii_digit()) {
-                            let e = (s..d.len()).find(|&k| !d[k].is_ascii_digit()).unwrap_or(d.len());
+                            let e = (s..d.len())
+                                .find(|&k| !d[k].is_ascii_digit())
+                                .unwrap_or(d.len());
                             d.splice(s..e, words[next(3)].iter().copied());
                         }
                     }

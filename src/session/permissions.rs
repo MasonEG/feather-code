@@ -84,7 +84,10 @@ mod tests {
         assert_eq!(tab.pending_main_perms.len(), 2);
 
         tab.resolve_main_permission("req-1", "allow").unwrap();
-        assert_eq!(mock.perm_responses(), vec![("req-1".into(), "allow".into())]);
+        assert_eq!(
+            mock.perm_responses(),
+            vec![("req-1".into(), "allow".into())]
+        );
         assert_eq!(tab.pending_main_perms.len(), 1);
         assert!(tab.resolve_main_permission("missing", "deny").is_err());
 

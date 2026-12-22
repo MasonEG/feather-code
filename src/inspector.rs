@@ -5,7 +5,7 @@
 //! This module is intentionally decoupled from `Session` internals so it can be wired
 //! cleanly via view-model structs and `InspectorCommand` callbacks.
 
-use crate::{git_ops::ContextEntry, markdown, paint, sys, theme, transcript, Theme};
+use crate::{git_ops::{git_cmd, ContextEntry}, markdown, paint, sys, theme, transcript, Theme};
 use fltk::{
     app,
     browser::HoldBrowser,
@@ -562,23 +562,6 @@ fn cap_text(mut s: String, max_bytes: usize) -> String {
     s
 }
 
-/// A `git` command for `root` that treats every path literally (so `[id].js` is one
-/// file, not a pattern) and never waits for a prompt. `read_only` background calls
-/// also skip optional index locks so they cannot block the user's or agent's git.
-fn git_command(root: &Path, read_only: bool) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("--literal-pathspecs");
-    if read_only {
-        cmd.arg("--no-optional-locks");
-    }
-    cmd.arg("-C")
-        .arg(root)
-        .args(["-c", "core.quotePath=false"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null());
-    cmd
-}
-
 /// Run `cmd` keeping at most `max` bytes of stdout; a child that writes more is killed.
 /// Returns the output, its exit code (`None` when cut off) and whether it was cut off.
 fn bounded_stdout(mut cmd: Command, max: usize) -> std::io::Result<(Vec<u8>, Option<i32>, bool)> {
@@ -608,7 +591,7 @@ fn lossy_capped(bytes: Vec<u8>, cut: bool, note: &str) -> String {
 
 /// `git show --stat --patch`, cut off at a fixed size. `hash` must already be validated.
 pub(crate) fn show_commit_capped(root: &Path, hash: &str) -> Result<String, String> {
-    let mut cmd = git_command(root, true);
+    let mut cmd = git_cmd(root);
     cmd.args(["show", "--stat", "--patch", hash]);
     let (bytes, code, cut) = bounded_stdout(cmd, MAX_COMMIT_DIFF_BYTES)
         .map_err(|e| format!("Failed to run git show: {e}"))?;
@@ -673,14 +656,14 @@ fn preview_untracked_file(abs_path: &Path, rel_path: &str) -> String {
 }
 
 fn git_has_head(root: &Path) -> bool {
-    git_command(root, true)
+    git_cmd(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .is_ok_and(|o| o.status.success())
 }
 
 fn run_git_diff(root: &Path, args: &[&str], rel_path: &str) -> String {
-    let mut cmd = git_command(root, true);
+    let mut cmd = git_cmd(root);
     cmd.args(args).arg("--").arg(rel_path);
     match bounded_stdout(cmd, MAX_DIFF_BYTES) {
         Ok((bytes, code, cut)) if cut || matches!(code, Some(0 | 1)) => {
@@ -699,7 +682,7 @@ fn git_ref_exists(root: &Path, rev: &str) -> bool {
     {
         return false;
     }
-    git_command(root, true)
+    git_cmd(root)
         .args(["rev-parse", "--verify", trimmed])
         .output()
         .is_ok_and(|o| o.status.success())
@@ -815,7 +798,7 @@ fn collect_root_changes(
     full_diff_out: &mut String,
     diff_budget: &mut usize,
 ) -> Result<usize, String> {
-    let status_out = git_command(root, true)
+    let status_out = git_cmd(root)
         .args(["status", "--porcelain=v1", "-uall"])
         .output()
         .map_err(|e| format!("Failed to run git status: {e}"))?;
@@ -833,7 +816,7 @@ fn collect_root_changes(
 
     // Against a base, committed changes count too, so the file list comes from `git diff`.
     if let Some(rev) = base {
-        let ns_out = git_command(root, true)
+        let ns_out = git_cmd(root)
             .args(["diff", "--name-status", "-z", rev])
             .output()
             .map_err(|e| format!("Failed to run git diff --name-status: {e}"))?;
@@ -948,7 +931,7 @@ pub fn collect_changes_snapshot_with_base(
     let mut main_error: Option<String> = None;
     let mut main_repo_root: Option<PathBuf> = None;
 
-    let top_out = git_command(Path::new(trimmed_cwd), true)
+    let top_out = git_cmd(Path::new(trimmed_cwd))
         .args(["rev-parse", "--show-toplevel"])
         .output();
     match top_out {
@@ -1156,7 +1139,7 @@ fn conflict_message(rel_path: &str) -> String {
 }
 
 fn has_unmerged_stages(root: &Path, rel_path: &str) -> bool {
-    git_command(root, true)
+    git_cmd(root)
         .args(["ls-files", "-u", "--"])
         .arg(rel_path)
         .output()
@@ -1165,7 +1148,7 @@ fn has_unmerged_stages(root: &Path, rel_path: &str) -> bool {
 
 /// The path a staged rename moved `rel_path` from.
 fn staged_rename_source(root: &Path, rel_path: &str) -> Option<String> {
-    let out = git_command(root, true)
+    let out = git_cmd(root)
         .args(["diff", "--cached", "--name-status", "-z", "-M"])
         .output()
         .ok()
@@ -1184,7 +1167,7 @@ fn staged_rename_source(root: &Path, rel_path: &str) -> Option<String> {
 }
 
 fn run_git_write(root: &Path, args: &[&str], what: &str) -> Result<(), String> {
-    let out = git_command(root, false)
+    let out = git_cmd(root)
         .args(args)
         .output()
         .map_err(|e| format!("Failed to run git {what}: {e}"))?;
@@ -1196,7 +1179,7 @@ fn run_git_write(root: &Path, args: &[&str], what: &str) -> Result<(), String> {
 }
 
 fn git_file_in_head(root: &Path, rel_path: &str) -> bool {
-    git_command(root, true)
+    git_cmd(root)
         .args(["cat-file", "-e"])
         .arg(format!("HEAD:{rel_path}"))
         .output()
@@ -2508,16 +2491,9 @@ impl Inspector {
                 let Some(cp) = cp else {
                     return;
                 };
-                let prompt = format!(
-                    "Rewind files and transcript to before Turn {}?\n\n{}",
-                    cp.turn_index, cp.label
-                );
-                if dialog::choice2_default(&theme::safe_dialog_text(&prompt), "Cancel", "Rewind", "")
-                    == Some(1)
-                {
-                    if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
-                        (cb)(InspectorCommand::RewindCheckpoint(cp.turn_index));
-                    }
+                // The window asks first, with the list of files that change.
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(InspectorCommand::RewindCheckpoint(cp.turn_index));
                 }
             });
         }

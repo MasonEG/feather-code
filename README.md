@@ -128,29 +128,35 @@ cargo build --release --manifest-path mcp/pdf-mcp/Cargo.toml     # native Rust P
 
 ## Keyboard Shortcuts
 
+Most actions are also in the menu bar.
+
 | Key | Action |
 |---|---|
 | `Enter` / `Shift+Enter` | Send message / insert newline |
+| `Ctrl+Enter` | Send, or queue while an agent is running |
+| `Ctrl+Shift+Enter` | Send to every tab in the compare group, or to both split panes |
 | `Esc` | Interrupt running agent |
-| `Ctrl+K` or `Ctrl+Shift+P` | Command palette (`/` in an empty composer lists slash commands) |
+| `Ctrl+K` or `Ctrl+Shift+P` | Command palette (`/` in an empty composer also opens it) |
 | `↑` / `↓` (first / last line of composer) | Cycle through previously sent messages |
+| `Ctrl+Space` | Complete the `@file` reference at the cursor |
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
 | `Ctrl+Shift+T` | Reopen last closed tab |
-| `Ctrl+Tab`, `Ctrl+1`…`9` | Switch tabs |
-| `Ctrl+\` / `Ctrl+Shift+M` | Toggle split view / swap tab between panes |
-| `Ctrl+B` / `Ctrl+F` | Toggle sidebar / filter saved sessions |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+1`…`Ctrl+9` | Switch to tab N |
+| `Ctrl+J` | Jump to a tab that needs you (permission or unread output) |
+| `Ctrl+\` / `Ctrl+Shift+M` | Toggle split view / move the tab to the other pane |
+| `Ctrl+B` / `Ctrl+Shift+B` / `Ctrl+F` | Toggle sidebar / toggle inspector / filter saved sessions |
 | `Ctrl+Shift+F`, `F3` / `Shift+F3` | Find in transcript, next / previous match |
 | `Ctrl+Shift+A` / `Ctrl+V` | Attach files / paste clipboard image (`wl-paste` or `xclip`) |
 | `Backspace` (empty composer) | Remove last attachment |
 | `Ctrl+S` | Export transcript as Markdown to Downloads |
 | `Ctrl+Shift+L` | Toggle light / dark appearance |
 | `Ctrl+Shift+K` | Choose theme (searchable, live preview) |
-| `Ctrl+=` / `Ctrl+-` | Increase / decrease text size |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset text size |
 | `Ctrl+,` | Open Settings and themes |
 | `Shift+F10` / Menu key | Context menu for active tab or selected sidebar row |
+| `Ctrl+Q` | Quit |
 | Image preview gallery | `←` `→` switch, scroll zoom, drag pan, `0` fit, `1` 100%, `c` copy path, `o` open externally, `Esc` close |
-
----
 
 ## Themes
 

@@ -178,6 +178,7 @@ pub struct InspectorStatusData {
     pub budget_max_tokens: Option<u64>,
     pub budget_warned: bool,
     pub budget_exceeded: bool,
+    pub budget_unpriced: Vec<String>,
     pub plugins_summary: String,
     pub mcp_summary: String,
     pub pending_permissions: Vec<PendingPermissionItem>,
@@ -1599,11 +1600,14 @@ pub fn format_budget_status_line(data: &InspectorStatusData) -> (String, &'stati
         caps.push(format!("warn {} tok", format_commas(w)));
     }
 
-    let cap_part = if caps.is_empty() {
+    let mut cap_part = if caps.is_empty() {
         "No budget cap".to_string()
     } else {
         caps.join(" / ")
     };
+    if data.budget_max_cost.is_some() && !data.budget_unpriced.is_empty() {
+        cap_part.push_str(&format!("; $ cap not enforced for {}", data.budget_unpriced.join(", ")));
+    }
 
     if data.budget_exceeded {
         (

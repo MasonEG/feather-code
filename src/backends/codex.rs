@@ -289,11 +289,22 @@ pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
             .collect();
         out.push(format!("mcp_servers.{qname}.args=[{}]", args.join(", ")));
 
+        if name == "feather-orchestrator" {
+            // Codex gives up on a tool after 60 s, but waiting for subagents or the user takes longer.
+            out.push(format!("mcp_servers.{qname}.tool_timeout_sec=3600"));
+        }
+
         let mut env_pairs: Vec<String> = Vec::new();
+        let mut forwarded: Vec<String> = Vec::new();
         match srv.get("env") {
             Some(Value::Array(arr)) => {
                 for item in arr {
                     if let Some(k) = item.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        if k == "FEATHER_ORCH_CALLER" {
+                            // Already in Codex's own environment; its command line is readable by other users.
+                            forwarded.push(toml_string(k));
+                            continue;
+                        }
                         let v = item
                             .get("value")
                             .map(|val| val.as_str().map(String::from).unwrap_or_else(|| val.to_string()))
@@ -312,6 +323,9 @@ pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
                 }
             }
             _ => {}
+        }
+        if !forwarded.is_empty() {
+            out.push(format!("mcp_servers.{qname}.env_vars=[{}]", forwarded.join(", ")));
         }
         if !env_pairs.is_empty() {
             out.push(format!("mcp_servers.{qname}.env={{{}}}", env_pairs.join(", ")));
@@ -333,6 +347,7 @@ mod tests {
                 "args": ["--orch-mcp", "--sock", "/tmp/a\nb"],
                 "env": [
                     {"name": "FEATHER_ORCH_SOCK", "value": "/run/user/1000/orch.sock"},
+                    {"name": "FEATHER_ORCH_CALLER", "value": "secret"},
                     {"name": "FEATHER_ORCH_DEPTH", "value": "0"}
                 ]
             }),
@@ -343,7 +358,12 @@ mod tests {
             }),
         ];
         let overrides = mcp_config_overrides(&servers);
-        assert_eq!(overrides.len(), 3);
+        assert_eq!(overrides.len(), 5);
+        assert!(!overrides.iter().any(|o| o.contains("secret")));
+        assert_eq!(
+            overrides[3],
+            r#"mcp_servers."feather-orchestrator".env_vars=["FEATHER_ORCH_CALLER"]"#
+        );
         assert_eq!(
             overrides[0],
             r#"mcp_servers."feather-orchestrator".command="/opt/feather \"dev\"\\bin""#
@@ -354,6 +374,10 @@ mod tests {
         );
         assert_eq!(
             overrides[2],
+            r#"mcp_servers."feather-orchestrator".tool_timeout_sec=3600"#
+        );
+        assert_eq!(
+            overrides[4],
             r#"mcp_servers."feather-orchestrator".env={"FEATHER_ORCH_SOCK" = "/run/user/1000/orch.sock", "FEATHER_ORCH_DEPTH" = "0"}"#
         );
     }

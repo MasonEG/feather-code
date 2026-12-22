@@ -37,6 +37,8 @@ impl BackendHandler {
 /// Context passed when injecting multi-agent orchestrator MCP, env, and instructions.
 #[derive(Clone, Debug, Default)]
 pub struct OrchestratorContext {
+    /// Proves to the orchestrator who is calling. Never log it.
+    pub token: String,
     pub sock_path: String,
     pub depth: usize,
     pub max_depth: usize,
@@ -185,6 +187,7 @@ pub fn inject_orchestrator_opts(
 ) -> Result<(), String> {
     let exe_path = current_exe_string();
     set_env_var(&mut opts.env, "FEATHER_ORCH_SOCK", ctx.sock_path.clone());
+    set_env_var(&mut opts.env, "FEATHER_ORCH_CALLER", ctx.token.clone());
     set_env_var(&mut opts.env, "FEATHER_ORCH_DEPTH", ctx.depth.to_string());
     set_env_var(&mut opts.env, "FEATHER_ORCH_BIN", exe_path.clone());
     if let Some(pid) = ctx.parent_id.as_deref().filter(|s| !s.is_empty()) {
@@ -195,12 +198,13 @@ pub fn inject_orchestrator_opts(
         Value::Object(map) => Value::Object(map.clone()),
         _ => json!({}),
     };
-    let (orch_name, orch_entry) = crate::mcp::orchestrator_mcp_entry(
+    let (orch_name, mut orch_entry) = crate::mcp::orchestrator_mcp_entry(
         &exe_path,
         &ctx.sock_path,
         ctx.depth,
         ctx.parent_id.as_deref(),
     );
+    orch_entry["config"]["env"]["FEATHER_ORCH_CALLER"] = json!(ctx.token);
     if let Some(map) = merged.as_object_mut() {
         map.insert(orch_name, orch_entry);
     }
@@ -224,6 +228,12 @@ pub fn inject_orchestrator_opts(
             };
             let filename = format!("mcp.generated.{safe_key}.json");
             opts.mcp_config = crate::mcp::write_named(&merged, config_dir, &filename)?;
+            // The file holds the token.
+            std::fs::set_permissions(
+                &opts.mcp_config,
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            )
+            .map_err(|e| format!("cannot protect {}: {e}", opts.mcp_config))?;
             // Never force strict_mcp = true unless already set by user config.
             if ctx.depth < ctx.max_depth {
                 let block = format_orchestrator_instructions(backend, ctx);
@@ -700,6 +710,7 @@ mod tests {
             }
         });
         let ctx = OrchestratorContext {
+            token: "secret".to_string(),
             sock_path: "/tmp/orch-42.sock".to_string(),
             depth: 0,
             max_depth: 2,
@@ -722,6 +733,14 @@ mod tests {
                 .unwrap();
         assert!(mcp_json["mcpServers"].get("user-fs").is_some());
         assert!(mcp_json["mcpServers"].get("feather-orchestrator").is_some());
+        assert_eq!(
+            mcp_json["mcpServers"]["feather-orchestrator"]["env"]["FEATHER_ORCH_CALLER"],
+            "secret"
+        );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&claude_opts.mcp_config).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
         assert!(claude_opts.system_prompt.contains("<orchestrator_instructions>"));
         assert!(claude_opts.system_prompt.contains("spawn_subagent"));
         assert!(claude_opts.system_prompt.contains("--orch-ctl"));
@@ -768,6 +787,7 @@ mod tests {
     #[test]
     fn prepend_orchestrator_instructions_respects_backend_turn_and_depth() {
         let ctx = OrchestratorContext {
+            token: "secret".to_string(),
             sock_path: "/tmp/orch.sock".to_string(),
             depth: 0,
             max_depth: 2,
@@ -805,6 +825,7 @@ mod tests {
     #[test]
     fn format_orchestrator_instructions_covers_interview_across_all_five_backends() {
         let ctx = OrchestratorContext {
+            token: "secret".to_string(),
             sock_path: "/tmp/orch.sock".to_string(),
             depth: 0,
             max_depth: 2,

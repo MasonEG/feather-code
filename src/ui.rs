@@ -1307,7 +1307,8 @@ impl Ui {
         }
         self.send
             .set_label(if s.running { "Queue" } else { "Send" });
-        if s.running {
+        let subagents_running = s.orchestrator.as_ref().is_some_and(|o| o.session_active_count() > 0);
+        if s.running || subagents_running {
             self.stop.activate()
         } else {
             self.stop.deactivate()

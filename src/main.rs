@@ -32,6 +32,7 @@ mod theme;
 mod thumbs;
 mod transcript;
 mod ui;
+mod worktrees;
 
 use backends::{Attachment, Emit};
 use fltk::{app, dialog, enums::Key, prelude::*};
@@ -1063,6 +1064,7 @@ impl Desktop {
             budget_max_tokens: eff_budget.max_tokens,
             budget_warned: s.budget.warned,
             budget_exceeded: s.is_budget_exceeded(),
+            budget_unpriced: s.unpriced_backends(),
             plugins_summary,
             mcp_summary,
             pending_permissions,
@@ -2886,6 +2888,9 @@ impl Desktop {
                 self.ui.set_edit_mode(false);
             }
             Action::Stop => {
+                if let Some(orch) = &s.orchestrator {
+                    orch.stop_running("Stopped by you");
+                }
                 let result = s.interrupt();
                 // Queued messages are back in the draft even when the interrupt failed.
                 self.ui.message.set_value(&s.draft);
@@ -3253,6 +3258,7 @@ impl Desktop {
             ("Send running work to background", "agent", "", "cmd:bg"),
             ("Restart agent", "agent", "", "cmd:restart"),
             ("Multi-agent schemas…", "agent", "", "cmd:schemas"),
+            ("Kept worktrees…", "agent", "", "cmd:worktrees"),
             ("Budget & guardrails…", "agent", "", "cmd:budget"),
             ("Connections…", "agent", "", "cmd:connections"),
             ("Test current connection", "agent", "", "cmd:test-conn"),
@@ -3360,6 +3366,7 @@ impl Desktop {
             "cmd:zoom-out" => self.handle(Action::ZoomOut),
             "cmd:zoom-reset" => self.handle(Action::ZoomReset),
             "cmd:stop" => self.handle(Action::Stop),
+            "cmd:worktrees" => worktrees::manage(&self.theme),
             "cmd:bg" => self.handle(Action::BackgroundWork),
             "cmd:restart" => self.handle(Action::Restart),
             "cmd:schemas" => self.handle(Action::OpenSchemas),
@@ -3638,10 +3645,12 @@ fn main() {
         }
         cvar.notify_all();
     }
+    let mut kept = Vec::new();
     for tab in &mut desktop.tabs {
         tab.session.stop();
-        tab.session.shutdown_orchestrator();
+        kept.extend(tab.session.shutdown_orchestrator());
     }
+    worktrees::announce(&kept);
 }
 
 #[cfg(test)]

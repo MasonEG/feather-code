@@ -28,23 +28,6 @@ pub struct AgentDef {
     pub path: PathBuf,
 }
 
-/// Backward-compatible scan for a session started in `cwd`, sorted by name;
-/// a project agent hides a user agent of the same name.
-pub fn scan(cwd: &str) -> Vec<Value> {
-    scan_standalone_defs(cwd)
-        .into_iter()
-        .map(|a| {
-            json!({
-                "name": a.name,
-                "description": clip(&a.description),
-                "model": a.model,
-                "source": a.source,
-                "path": a.path,
-            })
-        })
-        .collect()
-}
-
 /// Scan standalone user and project agent definitions.
 ///
 /// Precedence (later overrides earlier by `name`):
@@ -479,17 +462,6 @@ fn read_dir_agent_defs(dir: &Path, source: &str, out: &mut BTreeMap<String, Agen
         if let Some(def) = parse_agent_file(&p, source, None) {
             out.insert(def.name.clone(), def);
         }
-    }
-}
-
-fn clip(s: &str) -> String {
-    let s = s.replace("\\n", " ").replace('\n', " ");
-    if s.chars().count() > 200 {
-        let mut t: String = s.chars().take(199).collect();
-        t.push('…');
-        t
-    } else {
-        s
     }
 }
 

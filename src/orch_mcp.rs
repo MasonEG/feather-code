@@ -2,9 +2,12 @@
 //! for the per-session `feather-code` multi-agent orchestrator Unix socket.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -46,14 +49,19 @@ pub fn resolve_sock_path(cli_sock: Option<&Path>) -> Result<PathBuf, String> {
 /// orchestrator Unix domain socket.
 struct OrchClient {
     sock_path: PathBuf,
+    token: String,
+    /// Set for calls that can be abandoned from another thread.
+    cancel: Option<Arc<Mutex<InFlight>>>,
     conn: Option<(BufReader<UnixStream>, UnixStream)>,
     next_id: u64,
 }
 
 impl OrchClient {
-    fn new(sock_path: PathBuf) -> Self {
+    fn new(sock_path: PathBuf, token: &str) -> Self {
         Self {
             sock_path,
+            token: token.to_string(),
+            cancel: None,
             conn: None,
             next_id: 1,
         }
@@ -69,6 +77,13 @@ impl OrchClient {
         let writer = stream
             .try_clone()
             .map_err(|e| format!("Failed to clone UnixStream: {e}"))?;
+        if let Some(call) = &self.cancel {
+            let mut call = call.lock().unwrap();
+            if call.cancelled {
+                return Err("Cancelled".to_string());
+            }
+            call.stream = stream.try_clone().ok();
+        }
         self.conn = Some((BufReader::new(stream), writer));
         Ok(())
     }
@@ -82,6 +97,7 @@ impl OrchClient {
         self.next_id += 1;
         let mut encoded = serde_json::to_string(&json!({
             "id": req_id,
+            "token": self.token,
             "method": method,
             "params": params,
         }))
@@ -154,82 +170,152 @@ impl OrchClient {
     }
 }
 
+/// The token the app gave this agent. Taken only from the environment: arguments show up in process lists.
+fn env_token() -> String {
+    std::env::var("FEATHER_ORCH_CALLER").unwrap_or_default()
+}
+
 /// Run the MCP stdio server over `stdin`/`stdout` against `sock_path` (or `FEATHER_ORCH_SOCK`).
 #[allow(dead_code)]
 pub fn run_mcp_stdio(sock_path: Option<&Path>) -> Result<(), String> {
     let resolved = resolve_sock_path(sock_path)?;
     let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    serve_stdio(stdin.lock(), stdout.lock(), &resolved)
+    serve_stdio(stdin.lock(), std::io::stdout(), &resolved, &env_token())
+}
+
+/// How long a closed input leaves running calls to finish before they are abandoned.
+const EOF_GRACE: Duration = Duration::from_secs(2);
+
+/// A call running on its own thread and socket, so the reader stays free for `ping` and cancellation.
+#[derive(Default)]
+struct InFlight {
+    cancelled: bool,
+    stream: Option<UnixStream>,
+}
+
+type InFlightMap = Mutex<HashMap<String, Arc<Mutex<InFlight>>>>;
+
+fn abandon(call: &Mutex<InFlight>) {
+    let mut c = call.lock().unwrap();
+    c.cancelled = true;
+    if let Some(s) = c.stream.take() {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn respond<W: Write>(
+    writer: &Mutex<W>,
+    framing: Framing,
+    id: Value,
+    result: Result<Value, (i64, String)>,
+) -> Result<(), String> {
+    let response = match result {
+        Ok(result) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }),
+        Err((code, msg)) => jsonrpc_error(id, code, &msg),
+    };
+    write_mcp_message(&mut *writer.lock().unwrap(), framing, &response)
 }
 
 /// Serve MCP JSON-RPC 2.0 requests over `reader` and `writer`, auto-detecting per-message
-/// NDJSON (`{...}\n`) and `Content-Length: N\r\n\r\n` framing.
-pub fn serve_stdio<R: BufRead, W: Write>(
+/// NDJSON (`{...}\n`) and `Content-Length: N\r\n\r\n` framing. `token` proves which agent this server
+/// belongs to. Calls that wait for subagents or the user are answered whenever they finish, so their
+/// responses may come after those of later requests.
+pub fn serve_stdio<R: BufRead, W: Write + Send>(
     mut reader: R,
-    mut writer: W,
+    writer: W,
     sock_path: &Path,
+    token: &str,
 ) -> Result<(), String> {
     if sock_path.as_os_str().is_empty() {
         return Err("Orchestrator socket path cannot be empty".to_string());
     }
-    let mut client = OrchClient::new(sock_path.to_path_buf());
+    let mut client = OrchClient::new(sock_path.to_path_buf(), token);
+    let writer = Mutex::new(writer);
+    let in_flight: InFlightMap = Mutex::new(HashMap::new());
 
-    loop {
-        let Some((framing, payload)) = read_mcp_message(&mut reader)? else {
-            break;
-        };
+    std::thread::scope(|scope| {
+        let served = loop {
+            let (framing, payload) = match read_mcp_message(&mut reader) {
+                Ok(Some(m)) => m,
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            };
+            let reply = |id: Value, result| respond(&writer, framing, id, result);
 
-        let req: Value = match serde_json::from_str(&payload) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_resp = jsonrpc_error(Value::Null, -32700, &format!("Parse error: {e}"));
-                write_mcp_message(&mut writer, framing, &err_resp)?;
+            let req: Value = match serde_json::from_str(&payload) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Err(e) = reply(Value::Null, Err((-32700, format!("Parse error: {e}")))) {
+                        break Err(e);
+                    }
+                    continue;
+                }
+            };
+            let Some(obj) = req.as_object() else {
+                let err = (-32600, "Invalid Request: expected JSON object".to_string());
+                if let Err(e) = reply(Value::Null, Err(err)) {
+                    break Err(e);
+                }
+                continue;
+            };
+
+            let id_opt = obj.get("id").cloned();
+            let method = obj.get("method").and_then(Value::as_str);
+            let params = obj.get("params").cloned().unwrap_or(Value::Null);
+            // Notifications never get a response.
+            let Some(id) = id_opt else {
+                if method == Some("notifications/cancelled") {
+                    let call = in_flight.lock().unwrap().get(&params["requestId"].to_string()).cloned();
+                    if let Some(call) = call {
+                        abandon(&call);
+                    }
+                }
+                continue;
+            };
+            let Some(method) = method else {
+                let err = (-32600, "Invalid Request: missing 'method'".to_string());
+                if let Err(e) = reply(id, Err(err)) {
+                    break Err(e);
+                }
+                continue;
+            };
+
+            let waits = method == "tools/call"
+                && matches!(params["name"].as_str(), Some("wait_subagents" | "ask_user_interview"));
+            if waits {
+                let call = Arc::new(Mutex::new(InFlight::default()));
+                in_flight.lock().unwrap().insert(id.to_string(), Arc::clone(&call));
+                let mut client = OrchClient::new(sock_path.to_path_buf(), token);
+                client.cancel = Some(Arc::clone(&call));
+                let (writer, in_flight) = (&writer, &in_flight);
+                scope.spawn(move || {
+                    let result = handle_request("tools/call", &params, &mut client);
+                    in_flight.lock().unwrap().remove(&id.to_string());
+                    if !call.lock().unwrap().cancelled {
+                        let _ = respond(writer, framing, id, result);
+                    }
+                });
                 continue;
             }
-        };
-
-        let Some(obj) = req.as_object() else {
-            let err_resp = jsonrpc_error(
-                Value::Null,
-                -32600,
-                "Invalid Request: expected JSON object",
-            );
-            write_mcp_message(&mut writer, framing, &err_resp)?;
-            continue;
-        };
-
-        let id_opt = obj.get("id").cloned();
-        let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            if let Some(id) = id_opt {
-                let err_resp = jsonrpc_error(id, -32600, "Invalid Request: missing 'method'");
-                write_mcp_message(&mut writer, framing, &err_resp)?;
+            if let Err(e) = reply(id, handle_request(method, &params, &mut client)) {
+                break Err(e);
             }
-            continue;
         };
 
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        let is_notification = id_opt.is_none();
-
-        if is_notification {
-            // Notifications (e.g. `notifications/initialized`) never emit a JSON-RPC response.
-            let _ = handle_notification(method);
-            continue;
+        // The agent is gone or going: nobody will read a result that takes much longer.
+        let deadline = Instant::now() + EOF_GRACE;
+        while !in_flight.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
-
-        let id = id_opt.unwrap();
-        let response = match handle_request(method, &params, &mut client) {
-            Ok(result) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result,
-            }),
-            Err((code, msg)) => jsonrpc_error(id, code, &msg),
-        };
-        write_mcp_message(&mut writer, framing, &response)?;
-    }
-
-    Ok(())
+        for call in in_flight.lock().unwrap().values() {
+            abandon(call);
+        }
+        served
+    })
 }
 
 fn read_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, String)>, String> {
@@ -337,10 +423,6 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
-fn handle_notification(_method: &str) {
-    // `notifications/initialized`, `notifications/cancelled`, etc. require no response.
-}
-
 fn handle_request(
     method: &str,
     params: &Value,
@@ -383,7 +465,7 @@ fn handle_tools_call(params: &Value, client: &mut OrchClient) -> Result<Value, (
         return Err((-32602, format!("Unknown tool: {name}")));
     }
 
-    let mut rpc_args = match params_obj.get("arguments") {
+    let rpc_args = match params_obj.get("arguments") {
         None | Some(Value::Null) => json!({}),
         Some(v) if v.is_object() => v.clone(),
         Some(_) => {
@@ -393,10 +475,6 @@ fn handle_tools_call(params: &Value, client: &mut OrchClient) -> Result<Value, (
             ));
         }
     };
-
-    if name == "spawn_subagent" || name == "ask_user_interview" {
-        inject_env_hierarchy(&mut rpc_args);
-    }
 
     match client.call(name, &rpc_args) {
         Ok(Ok(result)) => {
@@ -429,34 +507,11 @@ fn handle_tools_call(params: &Value, client: &mut OrchClient) -> Result<Value, (
     }
 }
 
-fn inject_env_hierarchy(args: &mut Value) {
-    let Some(map) = args.as_object_mut() else {
-        return;
-    };
-    let needs_depth = map.get("depth").is_none_or(Value::is_null);
-    if needs_depth {
-        if let Ok(raw) = std::env::var("FEATHER_ORCH_DEPTH") {
-            if let Ok(depth) = raw.trim().parse::<usize>() {
-                map.insert("depth".to_string(), json!(depth));
-            }
-        }
-    }
-    let needs_parent = map.get("parent_id").is_none_or(Value::is_null);
-    if needs_parent {
-        if let Ok(raw) = std::env::var("FEATHER_ORCH_PARENT_ID") {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                map.insert("parent_id".to_string(), json!(trimmed));
-            }
-        }
-    }
-}
-
 pub fn mcp_tools_schema() -> Vec<Value> {
     vec![
         json!({
             "name": "list_subagent_profiles",
-            "description": "List available worker slots/profiles, limits, and active subagent counts for the active multi-agent schema.",
+            "description": "List available worker slots/profiles, limits, and active subagent counts for the active multi-agent schema. A profile with usd_cap_enforced=false uses a backend that reports no cost, so the session's USD budget cap does not stop it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -502,7 +557,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
                     "ids": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Subagent IDs to wait on. Omit or pass empty array to wait on all subagents in the session."
+                        "description": "Subagent IDs to wait on. Omit or pass an empty array to wait on all subagents you started; then each result is returned once, unless wait_all is true."
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -518,7 +573,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "message_subagent",
-            "description": "Send a follow-up message/turn to an idle or completed subagent.",
+            "description": "Send a follow-up message/turn to an idle or completed subagent. The next wait_subagents returns only the output of the new turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -549,7 +604,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "stop_subagent",
-            "description": "Stop a running subagent immediately.",
+            "description": "Stop a running subagent, and any subagents it started, immediately.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1125,7 +1180,7 @@ pub fn parse_ctl_args_with_reader<R: std::io::Read>(
 pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool, String> {
     let parsed = parse_ctl_args(args)?;
     let sock_path = resolve_sock_path(parsed.sock.as_deref())?;
-    let mut client = OrchClient::new(sock_path);
+    let mut client = OrchClient::new(sock_path, &env_token());
 
     let (method, params) = match parsed.command {
         CtlCommand::ListProfiles => ("list_subagent_profiles", json!({})),
@@ -1134,8 +1189,9 @@ pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool
             prompt,
             label,
             worktree,
-            parent_id,
-            depth,
+            // Accepted for old scripts; the orchestrator knows the caller from its token.
+            parent_id: _,
+            depth: _,
         } => {
             let mut p = json!({ "prompt": prompt });
             if let Some(s) = slot_id.filter(|s| !s.trim().is_empty()) {
@@ -1147,13 +1203,6 @@ pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool
             if let Some(wt) = worktree {
                 p["worktree"] = json!(wt);
             }
-            if let Some(pid) = parent_id.filter(|s| !s.trim().is_empty()) {
-                p["parent_id"] = json!(pid);
-            }
-            if let Some(d) = depth {
-                p["depth"] = json!(d);
-            }
-            inject_env_hierarchy(&mut p);
             ("spawn_subagent", p)
         }
         CtlCommand::Wait {
@@ -1182,10 +1231,7 @@ pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool
             ("list_subagents", p)
         }
         CtlCommand::Stop { id } => ("stop_subagent", json!({ "id": id })),
-        CtlCommand::Interview { mut request } => {
-            inject_env_hierarchy(&mut request);
-            ("ask_user_interview", request)
-        }
+        CtlCommand::Interview { request } => ("ask_user_interview", request),
     };
 
     let rpc_res = client.call(method, &params)?;
@@ -1458,7 +1504,7 @@ mod tests {
         }
 
         let mut output = Vec::new();
-        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path())
+        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path(), &orch.orchestrator_context().token)
             .expect("serve_stdio should succeed");
 
         let lines: Vec<String> = String::from_utf8(output)
@@ -1469,10 +1515,12 @@ mod tests {
         // 12 messages, minus 1 notification (`notifications/initialized`) = 11 responses.
         assert_eq!(lines.len(), 11);
 
-        let resps: Vec<Value> = lines
+        let mut resps: Vec<Value> = lines
             .iter()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
+        // Waits are answered when they finish, so responses may come in another order.
+        resps.sort_by_key(|r| r["id"].as_u64());
 
         // 1. initialize
         assert_eq!(resps[0]["id"], 1);
@@ -1524,12 +1572,12 @@ mod tests {
         assert_eq!(profiles_json["schema_slug"], "test-schema");
         assert_eq!(profiles_json["profiles"].as_array().unwrap().len(), 2);
 
-        // 5. spawn_subagent (verifies FEATHER_ORCH_DEPTH=1 -> child depth 2)
+        // 5. spawn_subagent (the token, not FEATHER_ORCH_DEPTH, decides the depth)
         assert_eq!(resps[4]["id"], 5);
         let (spawn_json, is_err) = extract_tool_json(&resps[4]);
         assert!(!is_err);
         assert_eq!(spawn_json["id"], "sub-1");
-        assert_eq!(spawn_json["depth"], 2);
+        assert_eq!(spawn_json["depth"], 1);
         assert_eq!(spawn_json["label"], "Auditor");
 
         // 6. wait_subagents
@@ -1546,12 +1594,12 @@ mod tests {
         assert!(!is_err);
         assert_eq!(msg_json["id"], "sub-1");
 
-        // 8. list_subagents (verifies parent_id was injected from FEATHER_ORCH_PARENT_ID)
+        // 8. list_subagents (FEATHER_ORCH_PARENT_ID cannot forge a parent)
         assert_eq!(resps[7]["id"], 8);
         let (list_json, is_err) = extract_tool_json(&resps[7]);
         assert!(!is_err);
         assert_eq!(list_json["session_count"], 1);
-        assert_eq!(list_json["subagents"][0]["parent_id"], "root-agent");
+        assert_eq!(list_json["subagents"][0]["parent_id"], Value::Null);
 
         // 9. stop_subagent
         assert_eq!(resps[8]["id"], 9);
@@ -1597,7 +1645,7 @@ mod tests {
         }
 
         let mut output = Vec::new();
-        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path())
+        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path(), &orch.orchestrator_context().token)
             .expect("serve_stdio Content-Length should succeed");
 
         let resps = parse_content_length_responses(&output);
@@ -1734,6 +1782,7 @@ mod tests {
         let (orch, dir, _starts) =
             start_test_orchestrator("ctl-e2e", MockBehavior::ImmediateResult);
         std::env::set_var("FEATHER_ORCH_SOCK", orch.sock_path());
+        std::env::set_var("FEATHER_ORCH_CALLER", orch.orchestrator_context().token);
         std::env::set_var("FEATHER_ORCH_DEPTH", "0");
         std::env::remove_var("FEATHER_ORCH_PARENT_ID");
 
@@ -1836,7 +1885,7 @@ mod tests {
         );
 
         let mut output_cl = Vec::new();
-        serve_stdio(Cursor::new(cl_with_ct.as_bytes()), &mut output_cl, orch.sock_path())
+        serve_stdio(Cursor::new(cl_with_ct.as_bytes()), &mut output_cl, orch.sock_path(), &orch.orchestrator_context().token)
             .expect("serve_stdio should handle Content-Type + Content-Length");
         let resps_cl = parse_content_length_responses(&output_cl);
         assert_eq!(resps_cl.len(), 1);
@@ -1844,7 +1893,7 @@ mod tests {
 
         let ndjson_bad = "{not json\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{}}\n";
         let mut output_nd = Vec::new();
-        serve_stdio(Cursor::new(ndjson_bad.as_bytes()), &mut output_nd, orch.sock_path())
+        serve_stdio(Cursor::new(ndjson_bad.as_bytes()), &mut output_nd, orch.sock_path(), &orch.orchestrator_context().token)
             .expect("serve_stdio should emit JSON-RPC errors on malformed input");
         let lines: Vec<Value> = String::from_utf8(output_nd)
             .unwrap()
@@ -1884,7 +1933,7 @@ mod tests {
         input.push('\n');
 
         let mut output = Vec::new();
-        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path())
+        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path(), &orch.orchestrator_context().token)
             .expect("mixed framing serve_stdio should succeed");
 
         let mut cursor = Cursor::new(output.as_slice());
@@ -1899,7 +1948,7 @@ mod tests {
         assert_eq!(r2["id"], 2);
         let (spawn_res, is_err) = extract_tool_json(&r2);
         assert!(!is_err);
-        assert_eq!(spawn_res["depth"], 2);
+        assert_eq!(spawn_res["depth"], 1);
 
         let (f3, p3) = read_mcp_message(&mut cursor).unwrap().unwrap();
         assert_eq!(f3, Framing::Ndjson);
@@ -1924,10 +1973,13 @@ mod tests {
     fn start_test_orchestrator_with_interview(
         prefix: &str,
         handler: InterviewHandler,
-    ) -> (Orchestrator, PathBuf) {
+    ) -> (Orchestrator, PathBuf, Arc<Mutex<Vec<StartOpts>>>) {
         let dir = temp_dir(prefix);
         let sock_path = dir.join("orch.sock");
-        let spawner: BackendSpawner = Arc::new(|_opts, emit| {
+        let starts: Arc<Mutex<Vec<StartOpts>>> = Arc::default();
+        let starts2 = Arc::clone(&starts);
+        let spawner: BackendSpawner = Arc::new(move |opts, emit| {
+            starts2.lock().unwrap().push(opts.clone());
             (emit)(json!({"kind": "state", "state": "idle", "program": "mock"}));
             Ok(Arc::new(MockBackend {
                 emit,
@@ -1957,7 +2009,55 @@ mod tests {
             interview_handler: Some(handler),
         })
         .expect("orchestrator should start");
-        (orch, dir)
+        (orch, dir, starts)
+    }
+
+    fn child_token(starts: &Mutex<Vec<StartOpts>>) -> String {
+        let starts = starts.lock().unwrap();
+        let (_, token) = starts[0].env.iter().find(|(k, _)| k == "FEATHER_ORCH_CALLER").unwrap();
+        token.clone()
+    }
+
+    #[test]
+    fn ping_and_cancel_are_answered_during_a_wait() {
+        use std::io::{BufRead, BufReader, Write};
+        let (orch, dir, _) = start_test_orchestrator("mcp-ping", MockBehavior::HoldRunning);
+        let id = orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "slow"})).unwrap()["id"].clone();
+        let token = orch.orchestrator_context().token;
+        let (client, server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let reader = BufReader::new(server.try_clone().unwrap());
+                serve_stdio(reader, server, orch.sock_path(), &token).unwrap();
+            });
+            let mut reader = BufReader::new(&client);
+            let mut ask = |msg: Value| writeln!(&client, "{msg}").unwrap();
+            let mut answer = || {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            let wait = |n: u32| json!({"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                "params": {"name": "wait_subagents", "arguments": {"ids": [id], "timeout_ms": 60000}}});
+            ask(wait(1));
+            ask(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}));
+            assert_eq!(answer()["id"], 2);
+            // A cancelled wait gets no response; the next one does.
+            ask(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}));
+            ask(wait(3));
+            ask(json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}));
+            assert_eq!(answer()["id"], 4);
+            orch.stop_subagent(id.as_str().unwrap()).unwrap();
+            let done = answer();
+            assert_eq!(done["id"], 3);
+            assert_eq!(extract_tool_json(&done).0["completed"][0]["status"], "stopped");
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+        orch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1989,7 +2089,7 @@ mod tests {
             })
         });
 
-        let (orch, dir) = start_test_orchestrator_with_interview("mcp-interview", handler);
+        let (orch, dir, starts) = start_test_orchestrator_with_interview("mcp-interview", handler);
         let spawned = orch
             .dispatch_rpc(
                 "spawn_subagent",
@@ -2048,29 +2148,28 @@ mod tests {
         input.push('\n');
 
         let mut output = Vec::new();
-        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path())
+        serve_stdio(Cursor::new(input.as_bytes()), &mut output, orch.sock_path(), &child_token(&starts))
             .expect("serve_stdio should succeed");
 
+        // Interviews run side by side, so match the responses by id.
         let mut cursor = Cursor::new(output.as_slice());
-        let (f1, p1) = read_mcp_message(&mut cursor).unwrap().unwrap();
-        assert_eq!(f1, Framing::Ndjson);
-        let r1: Value = serde_json::from_str(&p1).unwrap();
-        let (v1, err1) = extract_tool_json(&r1);
+        let mut by_id = BTreeMap::new();
+        while let Some((framing, payload)) = read_mcp_message(&mut cursor).unwrap() {
+            let resp: Value = serde_json::from_str(&payload).unwrap();
+            by_id.insert(resp["id"].as_u64().unwrap(), (framing, extract_tool_json(&resp)));
+        }
+        assert_eq!(by_id.len(), 3);
+        let (f1, (v1, err1)) = &by_id[&1];
+        assert_eq!(*f1, Framing::Ndjson);
         assert!(!err1);
         assert_eq!(v1["answers"]["db"]["value"], "opt-a");
         assert!(v1["summary"].as_str().unwrap().contains("Q: Which DB?"));
-
-        let (f2, p2) = read_mcp_message(&mut cursor).unwrap().unwrap();
-        assert_eq!(f2, Framing::ContentLength);
-        let r2: Value = serde_json::from_str(&p2).unwrap();
-        let (v2, err2) = extract_tool_json(&r2);
+        let (f2, (v2, err2)) = &by_id[&2];
+        assert_eq!(*f2, Framing::ContentLength);
         assert!(!err2);
         assert_eq!(v2["answers"]["cache"]["value"], "opt-a");
-
-        let (f3, p3) = read_mcp_message(&mut cursor).unwrap().unwrap();
-        assert_eq!(f3, Framing::Ndjson);
-        let r3: Value = serde_json::from_str(&p3).unwrap();
-        let (v3, err3) = extract_tool_json(&r3);
+        let (f3, (v3, err3)) = &by_id[&3];
+        assert_eq!(*f3, Framing::Ndjson);
         assert!(err3);
         assert_eq!(v3["ok"], false);
 
@@ -2202,7 +2301,7 @@ mod tests {
                 summary: String::new(),
             })
         });
-        let (orch, orch_dir) = start_test_orchestrator_with_interview("ctl-interview", handler);
+        let (orch, orch_dir, starts) = start_test_orchestrator_with_interview("ctl-interview", handler);
         let spawned = orch
             .dispatch_rpc(
                 "spawn_subagent",
@@ -2212,6 +2311,7 @@ mod tests {
         let sub_id = spawned["id"].as_str().unwrap().to_string();
 
         std::env::set_var("FEATHER_ORCH_SOCK", orch.sock_path());
+        std::env::set_var("FEATHER_ORCH_CALLER", child_token(&starts));
         std::env::set_var("FEATHER_ORCH_PARENT_ID", &sub_id);
 
         let mut out = Vec::new();

@@ -17,6 +17,7 @@ use crate::plugin_bridge::{
     OrchestratorContext,
 };
 use crate::plugins::PluginRegistry;
+use crate::worktrees;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -31,6 +32,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const MAX_LIVE_LINES: usize = 500;
+/// Finished children whose process stays loaded for a follow-up message. Each one also holds its MCP servers.
+const MAX_IDLE_LIVE: usize = 3;
+/// How long closing a tab waits for stopped agents to exit before their worktrees are judged.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
+const UNLOADED: &str = "was unloaded to free memory and cannot be resumed. Spawn a new subagent and include the context it needs";
+const SHUTTING_DOWN: &str = "Orchestrator session is shutting down";
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_INTERVIEW_TIMEOUT_MS: u64 = 600_000;
 const MAX_INTERVIEW_QUESTIONS: usize = 16;
@@ -570,9 +577,54 @@ struct SubagentRecord {
     trusted_project: bool,
     cfg: Value,
     live: Option<Arc<dyn Backend>>,
+    /// Secret that identifies this child on the socket. Never log it or put it in a snapshot.
+    token: String,
+    /// Counts the processes this child has had; events from an earlier one are stale.
+    gen: u64,
+    /// The backend's own session id, for resuming after the process was unloaded.
+    native_id: String,
+    start_opts: StartOpts,
+    /// Processes of the last stopped backend, which may still be exiting.
+    last_pids: Vec<u32>,
+    bg_tasks: usize,
+    /// Cost of earlier processes: a resumed one counts from zero again.
+    cost_base: f64,
+    cost_seen: f64,
+    /// Callers ("" is the main session) that already received this turn's result.
+    delivered_to: HashSet<String>,
+    worktree: Option<worktrees::Record>,
+}
+
+/// The part of a record a follow-up message resets, kept to restore if the message cannot be sent.
+struct PrevTurn {
+    status: String,
+    turns_sent: u64,
+    stop_hook_fired: bool,
+    started_at: Instant,
+    finished_at: Option<Instant>,
+    duration_ms: u64,
+    output: String,
+    delivered_to: HashSet<String>,
 }
 
 impl SubagentRecord {
+    fn stop_hook_payload(&self) -> StopHookPayload {
+        StopHookPayload {
+            subagent_id: self.id.clone(),
+            slot_id: self.slot_id.clone(),
+            hook_target: self.hook_target.clone(),
+            label: self.label.clone(),
+            backend: self.backend.clone(),
+            model: self.model.clone(),
+            cwd: self.cwd.clone(),
+            parent_cwd: self.parent_cwd.clone(),
+            trusted_project: self.trusted_project,
+            cfg: self.cfg.clone(),
+            status: self.status.clone(),
+            duration_ms: self.effective_duration_ms(),
+        }
+    }
+
     fn snapshot(&self) -> SubagentSnapshot {
         SubagentSnapshot {
             id: self.id.clone(),
@@ -678,6 +730,66 @@ struct OrchState {
     pending_spawns: HashMap<usize, String>,
     subagents: Vec<SubagentRecord>,
     pending_permissions: Vec<PendingPermission>,
+    /// Bumped whenever everything is stopped, so spawns still in flight at that moment are undone.
+    stop_epoch: u64,
+}
+
+/// Who is calling, as proven by the token. `id` is None for the main session.
+#[derive(Clone, Debug, Default)]
+struct Caller {
+    id: Option<String>,
+    depth: usize,
+}
+
+impl Caller {
+    fn key(&self) -> &str {
+        self.id.as_deref().unwrap_or("")
+    }
+}
+
+/// `id` and everything spawned below it, parents before children.
+fn subtree(subagents: &[SubagentRecord], id: &str) -> Vec<String> {
+    let mut out = vec![id.to_string()];
+    // A parent is always recorded before its children, so one pass finds every level.
+    for r in subagents {
+        if r.parent_id.as_ref().is_some_and(|p| out.contains(p)) {
+            out.push(r.id.clone());
+        }
+    }
+    out
+}
+
+impl OrchState {
+    /// Subagents the caller may see and control: all of them for the main session, else its own descendants.
+    fn permitted(&self, caller: &Caller) -> Vec<String> {
+        match &caller.id {
+            None => self.subagents.iter().map(|r| r.id.clone()).collect(),
+            Some(id) => subtree(&self.subagents, id).split_off(1),
+        }
+    }
+
+    /// Position of a subagent the caller may control. Others look the same as unknown ones.
+    fn target(&self, caller: &Caller, id: &str) -> Result<usize, String> {
+        self.subagents
+            .iter()
+            .position(|r| r.id == id)
+            .filter(|_| caller.id.is_none() || self.permitted(caller).iter().any(|p| p == id))
+            .ok_or_else(|| format!("Unknown subagent id: {id}"))
+    }
+}
+
+fn new_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .map_err(|e| format!("Cannot create an orchestrator token: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Compares without stopping at the first difference, so timing does not reveal a token.
+fn token_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && std::hint::black_box(a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
 /// RAII guard rolling back a reserved `global_active` slot on any pre-commit failure.
@@ -732,10 +844,11 @@ impl PendingSpawnGuard {
 impl Drop for PendingSpawnGuard {
     fn drop(&mut self) {
         if self.armed {
-            let (lock, _) = &*self.state;
+            let (lock, cvar) = &*self.state;
             if let Ok(mut st) = lock.lock() {
                 st.pending_spawns.remove(&self.seq);
             }
+            cvar.notify_all();
             self.armed = false;
         }
     }
@@ -743,30 +856,24 @@ impl Drop for PendingSpawnGuard {
 
 /// RAII guard cleaning up a newly created `git worktree` if spawn fails before commit.
 struct WorktreeGuard {
-    repo_root: String,
-    wt_path: String,
-    armed: bool,
+    base: PathBuf,
+    record: Option<worktrees::Record>,
 }
 
 impl WorktreeGuard {
-    fn new(repo_root: String, wt_path: String) -> Self {
-        Self {
-            repo_root,
-            wt_path,
-            armed: true,
-        }
-    }
-
     fn disarm(&mut self) {
-        self.armed = false;
+        self.record = None;
     }
 }
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = remove_git_worktree(&self.repo_root, &self.wt_path, true);
-            self.armed = false;
+        if let Some(kept) = self
+            .record
+            .take()
+            .and_then(|rec| worktrees::release(&self.base, rec, false))
+        {
+            eprintln!("warning: kept worktree {}: {}", kept.path, kept.reason);
         }
     }
 }
@@ -801,6 +908,8 @@ struct OrchestratorInner {
     spawner: BackendSpawner,
     interview_handler: Option<InterviewHandler>,
     state: Arc<(Mutex<OrchState>, Condvar)>,
+    /// The main session's own token.
+    token: String,
     budget_exceeded: AtomicBool,
     shutdown: Arc<AtomicBool>,
     shutdown_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -837,15 +946,6 @@ fn socket_path_with_runtime_dir(tab_id: usize, runtime_dir: Option<&std::ffi::Os
 pub fn socket_path(tab_id: usize) -> PathBuf {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR");
     socket_path_with_runtime_dir(tab_id, runtime.as_deref())
-}
-
-fn default_worktree_base() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".local").join("share"))
-        .join("feather-code")
-        .join("worktrees")
 }
 
 fn expand_tilde(path: &str) -> String {
@@ -931,6 +1031,60 @@ pub fn normalize_permission_mode(target_backend: &str, raw_mode: &str) -> String
             _ => "default".to_string(),
         },
         _ => backend_default(),
+    }
+}
+
+/// How much a mode lets an agent do without asking, comparable across backends.
+fn permission_rank(backend: &str, mode: &str) -> Option<u8> {
+    Some(match mode {
+        "plan" | "read-only" => 0,
+        "dontAsk" => 1,
+        "default" => 2,
+        "acceptEdits" | "accept-edits" | "auto_edit" | "workspace-write" => 3,
+        "auto" if backend == "claude" => 4,
+        "auto" | "bypassPermissions" | "yolo" | "danger-full-access" => 5,
+        _ => return None,
+    })
+}
+
+/// `mode` for `backend`, lowered to the broadest one that is no broader than what the calling subagent has.
+fn cap_permission_mode(backend: &str, mode: String, caller_backend: &str, caller_mode: &str) -> String {
+    let limit = permission_rank(caller_backend, caller_mode).unwrap_or(0);
+    if permission_rank(backend, &mode).is_some_and(|r| r <= limit) {
+        return mode;
+    }
+    let broadest_first: &[&str] = match backend {
+        "codex" => &["danger-full-access", "workspace-write", "read-only"],
+        "gemini" => &["yolo", "auto_edit", "default", "plan"],
+        "claude" => &["bypassPermissions", "auto", "acceptEdits", "default", "dontAsk", "plan"],
+        _ => &["auto", "accept-edits", "default", "plan"],
+    };
+    broadest_first
+        .iter()
+        .find(|m| permission_rank(backend, m).is_some_and(|r| r <= limit))
+        .unwrap_or(&"plan")
+        .to_string()
+}
+
+/// Whether a backend reports what a turn cost in USD. For the others a USD budget cap cannot be enforced.
+pub fn reports_cost(backend: &str) -> bool {
+    backend == "claude"
+}
+
+/// Removes MCP config files, which hold tokens, left in `dir` by app processes that no longer run.
+fn sweep_mcp_configs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let pid = name
+            .strip_prefix("mcp.generated.p")
+            .and_then(|r| r.split_once('-'))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        if pid.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -1037,32 +1191,6 @@ fn run_stop_hook(p: StopHookPayload) {
     );
 }
 
-fn remove_git_worktree(repo_root: &str, wt_path: &str, prune: bool) -> Option<String> {
-    let mut warning = None;
-    let rm_out = Command::new("git")
-        .args(["-C", repo_root, "worktree", "remove", "--force", wt_path])
-        .output();
-    match rm_out {
-        Ok(out) if !out.status.success() => {
-            if Path::new(wt_path).exists() {
-                if let Err(e) = std::fs::remove_dir_all(wt_path) {
-                    warning = Some(format!("Failed to remove worktree {wt_path}: {e}"));
-                }
-            }
-        }
-        Err(e) => {
-            warning = Some(format!("git worktree remove failed for {wt_path}: {e}"));
-        }
-        _ => {}
-    }
-    if prune {
-        let _ = Command::new("git")
-            .args(["-C", repo_root, "worktree", "prune"])
-            .output();
-    }
-    warning
-}
-
 fn create_git_worktree(
     parent_cwd: &str,
     worktree_base: &Path,
@@ -1098,19 +1226,10 @@ fn create_git_worktree(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    std::fs::create_dir_all(worktree_base)
-        .map_err(|e| format!("Failed to create worktree base {}: {e}", worktree_base.display()))?;
-
-    let wt_dir = worktree_base.join(format!("t{tab_id}-p{}-{subagent_id}", std::process::id()));
-    if wt_dir.exists() {
-        let _ = Command::new("git")
-            .args(["-C", &repo_root, "worktree", "remove", "--force"])
-            .arg(&wt_dir)
-            .output();
-        if wt_dir.exists() {
-            let _ = std::fs::remove_dir_all(&wt_dir);
-        }
-    }
+    let wt_dir = worktrees::claim_dir(
+        worktree_base,
+        &format!("t{tab_id}-p{}-{subagent_id}", std::process::id()),
+    )?;
 
     let add_out = Command::new("git")
         .args(["-C", &repo_root, "worktree", "add", "--detach"])
@@ -1120,6 +1239,7 @@ fn create_git_worktree(
         .map_err(|e| format!("Failed to run git worktree add: {e}"))?;
     if !add_out.status.success() {
         let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_string();
+        let _ = std::fs::remove_dir(&wt_dir);
         return Err(format!("git worktree add failed: {stderr}"));
     }
 
@@ -1211,7 +1331,7 @@ impl Orchestrator {
 
         let worktree_base = opts
             .worktree_base_override
-            .unwrap_or_else(default_worktree_base);
+            .unwrap_or_else(worktrees::default_base);
         let global_active = opts
             .global_active
             .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
@@ -1219,7 +1339,12 @@ impl Orchestrator {
             .spawner
             .unwrap_or_else(|| Arc::new(spawn_real_backend));
 
+        if !opts.parent_ctx.config_dir.as_os_str().is_empty() {
+            sweep_mcp_configs(&opts.parent_ctx.config_dir);
+        }
+
         let inner = Arc::new(OrchestratorInner {
+            token: new_token()?,
             tab_id: opts.tab_id,
             sock_path,
             worktree_base,
@@ -1236,6 +1361,7 @@ impl Orchestrator {
                     pending_spawns: HashMap::new(),
                     subagents: Vec::new(),
                     pending_permissions: Vec::new(),
+                    stop_epoch: 0,
                 }),
                 Condvar::new(),
             )),
@@ -1293,9 +1419,33 @@ impl Orchestrator {
     }
 
     /// Set or clear the session cost/token budget cap flag.
-    /// When `true`, `spawn_subagent` and `message_subagent` are rejected.
+    /// When `true`, `spawn_subagent` and `message_subagent` are rejected; crossing the cap also stops
+    /// the subagents that are running.
     pub fn set_budget_exceeded(&self, exceeded: bool) {
-        self.inner.budget_exceeded.store(exceeded, Ordering::Release);
+        let was = self.inner.budget_exceeded.swap(exceeded, Ordering::AcqRel);
+        if exceeded && !was {
+            self.stop_running("Stopped: the session budget cap was reached");
+        }
+    }
+
+    /// Stops every running subagent, and undoes spawns that are still starting.
+    pub fn stop_running(&self, reason: &str) {
+        let ids: Vec<String> = {
+            let (lock, _) = &*self.inner.state;
+            let mut st = lock.lock().unwrap();
+            st.stop_epoch += 1;
+            st.subagents
+                .iter()
+                .filter(|r| r.status == "running")
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        self.inner.stop_ids(&ids, ids.len(), Some(reason));
+    }
+
+    /// Key for the main session's MCP config file. The pid keeps two app instances apart.
+    pub fn main_config_key(&self) -> String {
+        format!("p{}-tab-{}", std::process::id(), self.inner.tab_id)
     }
 
     /// Returns whether the session cost/token budget cap is currently exceeded.
@@ -1340,6 +1490,7 @@ impl Orchestrator {
         let st = lock.lock().unwrap();
         OrchestratorContext {
             sock_path: self.socket_path_str(),
+            token: self.inner.token.clone(),
             depth: 0,
             max_depth: st.schema.max_depth.max(1),
             parent_id: None,
@@ -1423,26 +1574,25 @@ impl Orchestrator {
 
     pub fn message_subagent(&self, id: &str, message: &str) -> Result<Value, String> {
         self.inner
-            .message_subagent(&json!({"id": id, "message": message}))
+            .message_subagent(&Caller::default(), &json!({"id": id, "message": message}))
     }
 
     pub fn stop_subagent(&self, id: &str) -> Result<Value, String> {
-        self.inner.stop_subagent(&json!({"id": id}))
+        self.inner.stop_subagent(&Caller::default(), &json!({"id": id}))
     }
 
     pub fn stop_all(&self) {
         let ids: Vec<String> = {
             let (lock, _) = &*self.inner.state;
-            let st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap();
+            st.stop_epoch += 1;
             st.subagents
                 .iter()
                 .filter(|r| r.status == "running" || r.live.is_some())
                 .map(|r| r.id.clone())
                 .collect()
         };
-        for id in ids {
-            let _ = self.stop_subagent(&id);
-        }
+        self.inner.stop_ids(&ids, ids.len(), None);
     }
 
     /// Returns `(subagent_id, repo_root, worktree_path)` for all active/retained worktrees.
@@ -1482,7 +1632,7 @@ impl Orchestrator {
     /// Stop the subagent (if running), remove its git worktree checkout, clear worktree
     /// metadata on its record, and emit an updated `orch_subagent` snapshot.
     pub fn discard_worktree(&self, subagent_id: &str) -> Result<(), String> {
-        let (should_stop, repo_root, wt_path) = {
+        let (should_stop, record) = {
             let (lock, _) = &*self.inner.state;
             let st = lock.lock().unwrap();
             let rec = st
@@ -1490,25 +1640,19 @@ impl Orchestrator {
                 .iter()
                 .find(|r| r.id == subagent_id)
                 .ok_or_else(|| format!("Unknown subagent id: {subagent_id}"))?;
-            let repo = rec
-                .repo_root
+            let record = rec
+                .worktree
                 .clone()
                 .ok_or_else(|| format!("Subagent '{subagent_id}' has no worktree"))?;
-            let wt = rec
-                .worktree_path
-                .clone()
-                .ok_or_else(|| format!("Subagent '{subagent_id}' has no worktree"))?;
-            let running = rec.status == "running" || rec.live.is_some();
-            (running, repo, wt)
+            (rec.status == "running" || rec.live.is_some(), record)
         };
 
         if should_stop {
             let _ = self.stop_subagent(subagent_id);
         }
-
-        if let Some(err) = remove_git_worktree(&repo_root, &wt_path, true) {
-            return Err(err);
-        }
+        // An agent that is still exiting could write the folder back.
+        worktrees::wait_for_exit(&self.inner.exiting_pids(subagent_id), Instant::now() + EXIT_WAIT);
+        worktrees::discard(&self.inner.worktree_base, &record)?;
 
         let snap = {
             let (lock, _) = &*self.inner.state;
@@ -1521,6 +1665,7 @@ impl Orchestrator {
             rec.repo_root = None;
             rec.worktree_path = None;
             rec.base_oid = None;
+            rec.worktree = None;
             rec.snapshot()
         };
 
@@ -1531,54 +1676,38 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Clean up all tracked `git worktree` checkouts created by this orchestrator.
-    pub fn cleanup_worktrees(&self) -> Vec<String> {
-        let items: Vec<(String, String)> = {
+    /// Removes the worktrees that are provably clean. The others stay on disk, are recorded so they can be found
+    /// later, and are returned.
+    pub fn cleanup_worktrees(&self) -> Vec<worktrees::Record> {
+        let items: Vec<(worktrees::Record, Vec<u32>, bool)> = {
             let (lock, _) = &*self.inner.state;
             let mut st = lock.lock().unwrap();
-            let mut out = Vec::new();
-            for r in &mut st.subagents {
-                if let (Some(repo), Some(wt)) = (r.repo_root.take(), r.worktree_path.take()) {
+            st.subagents
+                .iter_mut()
+                .filter_map(|r| {
+                    r.repo_root = None;
+                    r.worktree_path = None;
                     r.base_oid = None;
-                    out.push((repo, wt));
-                }
-            }
-            out
+                    Some((r.worktree.take()?, r.last_pids.clone(), r.live.is_some()))
+                })
+                .collect()
         };
-        let mut warnings = Vec::new();
-        let mut pruned_repos = HashSet::new();
-        for (repo_root, wt_path) in items {
-            let rm_out = Command::new("git")
-                .args(["-C", &repo_root, "worktree", "remove", "--force", &wt_path])
-                .output();
-            match rm_out {
-                Ok(out) if !out.status.success() => {
-                    if Path::new(&wt_path).exists() {
-                        if let Err(e) = std::fs::remove_dir_all(&wt_path) {
-                            warnings.push(format!(
-                                "Failed to remove worktree {}: {e}",
-                                wt_path
-                            ));
-                        }
-                    }
-                }
-                Err(e) => {
-                    warnings.push(format!("git worktree remove failed for {}: {e}", wt_path));
-                }
-                _ => {}
-            }
-            if pruned_repos.insert(repo_root.clone()) {
-                let _ = Command::new("git")
-                    .args(["-C", &repo_root, "worktree", "prune"])
-                    .output();
-            }
-        }
-        warnings
+        let deadline = Instant::now() + EXIT_WAIT;
+        let mut kept: Vec<worktrees::Record> = items
+            .into_iter()
+            .rev() // nested worktrees before the ones they were made from
+            .filter_map(|(rec, pids, live)| {
+                let busy = live || !worktrees::wait_for_exit(&pids, deadline);
+                worktrees::release(&self.inner.worktree_base, rec, busy)
+            })
+            .collect();
+        kept.reverse();
+        kept
     }
 
-    /// Dispatch one RPC method directly (used by both the Unix socket server and tests).
+    /// Dispatch one RPC method as the main session.
     pub fn dispatch_rpc(&self, method: &str, params: &Value) -> Result<Value, String> {
-        self.inner.dispatch_rpc(method, params)
+        self.inner.dispatch_rpc(&Caller::default(), method, params)
     }
 
     /// Cleanly stop all running subagents, stop the accept loop, and remove the socket file.
@@ -1599,8 +1728,21 @@ impl Orchestrator {
             let _ = handle.join();
         }
         self.stop_all();
-        let (_, cvar) = &*self.inner.state;
+        let (lock, cvar) = &*self.inner.state;
         cvar.notify_all();
+        // Spawns in flight undo themselves; give them a moment so none outlives the app.
+        let st = lock.lock().unwrap();
+        let (st, _) = cvar
+            .wait_timeout_while(st, EXIT_WAIT, |st| !st.pending_spawns.is_empty())
+            .unwrap();
+        for r in &st.subagents {
+            if !r.start_opts.mcp_config.is_empty() {
+                let _ = std::fs::remove_file(&r.start_opts.mcp_config);
+            }
+        }
+        let main_config = format!("mcp.generated.{}.json", self.main_config_key());
+        let _ = std::fs::remove_file(st.parent_ctx.config_dir.join(main_config));
+        drop(st);
         if std::fs::symlink_metadata(&self.inner.sock_path).is_ok() {
             let _ = std::fs::remove_file(&self.inner.sock_path);
         }
@@ -1610,7 +1752,9 @@ impl Orchestrator {
 impl Drop for Orchestrator {
     fn drop(&mut self) {
         self.shutdown();
-        let _ = self.cleanup_worktrees();
+        for kept in self.cleanup_worktrees() {
+            eprintln!("kept worktree {}: {}", kept.path, kept.reason);
+        }
     }
 }
 
@@ -1631,12 +1775,21 @@ fn handle_connection(inner: Arc<OrchestratorInner>, stream: UnixStream) {
                 if trimmed.is_empty() {
                     continue;
                 }
+                let mut waited: Option<(Caller, Value)> = None;
                 let resp = match serde_json::from_str::<Value>(trimmed) {
                     Ok(req) => {
                         let id = req.get("id").cloned().unwrap_or(Value::Null);
                         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
                         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-                        match inner.dispatch_rpc(method, &params) {
+                        let token = req.get("token").and_then(Value::as_str).unwrap_or("");
+                        let result = inner.authenticate(token).and_then(|caller| {
+                            let result = inner.dispatch_rpc(&caller, method, &params)?;
+                            if method == "wait_subagents" {
+                                waited = Some((caller, result.clone()));
+                            }
+                            Ok(result)
+                        });
+                        match result {
                             Ok(result) => json!({ "id": id, "ok": true, "result": result }),
                             Err(err) => json!({ "id": id, "ok": false, "error": err }),
                         }
@@ -1652,6 +1805,9 @@ fn handle_connection(inner: Arc<OrchestratorInner>, stream: UnixStream) {
                 };
                 encoded.push('\n');
                 if writer.write_all(encoded.as_bytes()).is_err() || writer.flush().is_err() {
+                    if let Some((caller, result)) = waited {
+                        inner.undeliver(&caller, &result);
+                    }
                     break;
                 }
             }
@@ -1660,35 +1816,131 @@ fn handle_connection(inner: Arc<OrchestratorInner>, stream: UnixStream) {
 }
 
 impl OrchestratorInner {
-    fn dispatch_rpc(self: &Arc<Self>, method: &str, params: &Value) -> Result<Value, String> {
+    fn dispatch_rpc(
+        self: &Arc<Self>,
+        caller: &Caller,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, String> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(SHUTTING_DOWN.to_string());
+        }
         match method {
             "list_subagent_profiles" => self.list_subagent_profiles(),
-            "spawn_subagent" => self.spawn_subagent(params),
-            "wait_subagents" => self.wait_subagents(params),
-            "message_subagent" => self.message_subagent(params),
-            "list_subagents" => self.list_subagents(params),
-            "stop_subagent" => self.stop_subagent(params),
-            "ask_user_interview" => self.ask_user_interview(params),
+            "spawn_subagent" => self.spawn_subagent(caller, params),
+            "wait_subagents" => self.wait_subagents(caller, params),
+            "message_subagent" => self.message_subagent(caller, params),
+            "list_subagents" => self.list_subagents(caller, params),
+            "stop_subagent" => self.stop_subagent(caller, params),
+            "ask_user_interview" => self.ask_user_interview(caller, params),
             other => Err(format!("Unknown orchestrator method: {other}")),
         }
     }
 
-    fn ask_user_interview(&self, params: &Value) -> Result<Value, String> {
-        let req = parse_interview_request(params)?;
-        if self.shutdown.load(Ordering::Acquire) {
-            return Err("Orchestrator session is shutting down".to_string());
+    /// Finds the caller by its token. A subagent's token works only while its process is loaded.
+    fn authenticate(&self, token: &str) -> Result<Caller, String> {
+        let mut found = token_eq(token, &self.token).then(Caller::default);
+        let (lock, _) = &*self.state;
+        for r in &lock.lock().unwrap().subagents {
+            if token_eq(token, &r.token) && r.live.is_some() {
+                found = Some(Caller {
+                    id: Some(r.id.clone()),
+                    depth: r.depth,
+                });
+            }
         }
-        let caller_id = params
-            .get("parent_id")
-            .or_else(|| params.get("caller_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        found.ok_or_else(|| {
+            "Orchestrator token is missing or no longer valid; restart the agent session".to_string()
+        })
+    }
+
+    /// Takes back results that a disconnected or cancelled caller never received.
+    fn undeliver(&self, caller: &Caller, result: &Value) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        for done in result["completed"].as_array().into_iter().flatten() {
+            if let Some(r) = st.subagents.iter_mut().find(|r| done["id"] == r.id.as_str()) {
+                r.delivered_to.remove(caller.key());
+            }
+        }
+        cvar.notify_all();
+    }
+
+    fn exiting_pids(&self, id: &str) -> Vec<u32> {
+        let (lock, _) = &*self.state;
+        let st = lock.lock().unwrap();
+        st.subagents
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.last_pids.clone())
+            .unwrap_or_default()
+    }
+
+    /// Stops backends taken out of their records. Never called with the state locked: a backend may hold its
+    /// own lock while it emits an event.
+    fn stop_backends(&self, lives: Vec<(String, Arc<dyn Backend>)>) {
+        for (id, live) in lives {
+            let pids = live.pids();
+            live.stop();
+            let (lock, _) = &*self.state;
+            if let Some(r) = lock.lock().unwrap().subagents.iter_mut().find(|r| r.id == id) {
+                r.last_pids = pids;
+            }
+        }
+    }
+
+    /// Unloads the longest-idle finished children beyond [`MAX_IDLE_LIVE`].
+    fn unload_idle(&self) {
+        let is_idle = |st: &OrchState, r: &SubagentRecord| {
+            r.status != "running"
+                && r.bg_tasks == 0
+                && !st.pending_permissions.iter().any(|p| p.subagent_id == r.id)
+        };
+        let (lock, _) = &*self.state;
+        let mut idle: Vec<(Instant, String, u64, Arc<dyn Backend>)> = {
+            let st = lock.lock().unwrap();
+            st.subagents
+                .iter()
+                .filter(|r| is_idle(&st, r))
+                .filter_map(|r| {
+                    let since = r.finished_at.unwrap_or(r.started_at);
+                    Some((since, r.id.clone(), r.gen, r.live.clone()?))
+                })
+                .collect()
+        };
+        // Backends that run one process per turn hold nothing while idle.
+        idle.retain(|(_, _, _, live)| !live.pids().is_empty());
+        if idle.len() <= MAX_IDLE_LIVE {
+            return;
+        }
+        idle.sort_by_key(|(since, ..)| *since);
+        idle.truncate(idle.len() - MAX_IDLE_LIVE);
+        let mut lives = Vec::new();
+        {
+            let mut st = lock.lock().unwrap();
+            for (_, id, gen, _) in idle {
+                let Some(i) = st.subagents.iter().position(|r| r.id == id && r.gen == gen) else {
+                    continue;
+                };
+                if is_idle(&st, &st.subagents[i]) {
+                    let r = &mut st.subagents[i];
+                    r.gen += 1;
+                    lives.extend(r.live.take().map(|l| (id, l)));
+                }
+            }
+        }
+        self.stop_backends(lives);
+    }
+
+    fn ask_user_interview(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
+        let req = parse_interview_request(params)?;
         let caller_label = {
             let (lock, _) = &*self.state;
             let st = lock.lock().unwrap();
-            caller_id
-                .and_then(|cid| st.subagents.iter().find(|r| r.id == cid))
+            caller
+                .id
+                .as_ref()
+                .and_then(|cid| st.subagents.iter().find(|r| r.id == *cid))
                 .map(|r| {
                     let lbl = r.label.trim();
                     if lbl.is_empty() {
@@ -1757,6 +2009,7 @@ impl OrchestratorInner {
                     "permission_mode": eff_perm,
                     "worktree_isolation": w.worktree_isolation,
                     "agent_def": w.agent_def,
+                    "usd_cap_enforced": reports_cost(&eff_backend),
                 })
             })
             .collect();
@@ -1774,7 +2027,7 @@ impl OrchestratorInner {
         }))
     }
 
-    fn spawn_subagent(self: &Arc<Self>, params: &Value) -> Result<Value, String> {
+    fn spawn_subagent(self: &Arc<Self>, caller: &Caller, params: &Value) -> Result<Value, String> {
         if self.budget_exceeded.load(Ordering::Acquire) {
             return Err("Session cost/token budget cap exceeded".to_string());
         }
@@ -1791,18 +2044,8 @@ impl OrchestratorInner {
             .or_else(|| params.get("profile_id"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let caller_depth = params
-            .get("depth")
-            .and_then(Value::as_u64)
-            .map(|d| usize::try_from(d).unwrap_or(usize::MAX))
-            .unwrap_or(0);
-        let child_depth = caller_depth.saturating_add(1);
-        let parent_id = params
-            .get("parent_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
+        let child_depth = caller.depth.saturating_add(1);
+        let parent_id = caller.id.clone();
         let worktree_override = params.get("worktree").and_then(Value::as_bool);
         let label_override = params
             .get("label")
@@ -1815,7 +2058,9 @@ impl OrchestratorInner {
             subagent_id,
             slot,
             schema_snapshot,
+            session_ctx,
             parent_ctx,
+            stop_epoch,
             mut pending_guard,
             mut slot_guard,
             pending_seq,
@@ -1830,6 +2075,23 @@ impl OrchestratorInner {
             let max_depth = st.schema.max_depth.max(1);
             if child_depth > max_depth {
                 return Err(format!("Max orchestration depth ({max_depth}) exceeded"));
+            }
+
+            // What the child inherits comes from whoever calls: a helper of an isolated subagent works in that
+            // subagent's worktree, never in the user's checkout.
+            let session_ctx = st.parent_ctx.clone();
+            let mut parent_ctx = session_ctx.clone();
+            if let Some(id) = &parent_id {
+                let rec = st
+                    .subagents
+                    .iter()
+                    .find(|r| &r.id == id)
+                    .ok_or_else(|| format!("Unknown subagent id: {id}"))?;
+                parent_ctx.backend = rec.backend.clone();
+                parent_ctx.model = rec.model.clone();
+                parent_ctx.effort = rec.effort.clone();
+                parent_ctx.mode = rec.permission_mode.clone();
+                parent_ctx.cwd = rec.cwd.clone();
             }
 
             // 3. Fast concurrent cap check (matches §4.3 order without transient global_active spikes)
@@ -1900,7 +2162,9 @@ impl OrchestratorInner {
                 id,
                 slot,
                 st.schema.clone(),
-                st.parent_ctx.clone(),
+                session_ctx,
+                parent_ctx,
+                st.stop_epoch,
                 p_guard,
                 guard,
                 seq,
@@ -1917,7 +2181,8 @@ impl OrchestratorInner {
         });
 
         // Discover plugins & resolve AgentDef (fail loudly if configured AgentDef is missing)
-        let registry = PluginRegistry::discover(&parent_ctx.cwd, &parent_ctx.cfg);
+        // (from the session's folder: a subagent can write to its own, and hooks run outside its sandbox).
+        let registry = PluginRegistry::discover(&session_ctx.cwd, &session_ctx.cfg);
         let agent_def: Option<AgentDef> = if let Some(agent_name) = slot
             .agent_def
             .as_deref()
@@ -1925,7 +2190,7 @@ impl OrchestratorInner {
             .filter(|s| !s.is_empty())
         {
             let def = registry
-                .find_agent(&parent_ctx.cwd, agent_name)
+                .find_agent(&session_ctx.cwd, agent_name)
                 .ok_or_else(|| format!("Configured agent definition '{agent_name}' not found"))?;
             Some(def)
         } else {
@@ -1984,6 +2249,11 @@ impl OrchestratorInner {
             })
             .unwrap_or(parent_ctx.mode.as_str());
         let permission_mode = normalize_permission_mode(&backend, raw_mode);
+        let permission_mode = if parent_id.is_some() {
+            cap_permission_mode(&backend, permission_mode, &parent_ctx.backend, &parent_ctx.mode)
+        } else {
+            permission_mode
+        };
 
         // Run SubagentStart hooks BEFORE creating worktree or spawning backend
         let hook_target = agent_def
@@ -2013,7 +2283,7 @@ impl OrchestratorInner {
             "SubagentStart",
             &hook_target,
             &start_payload,
-            &parent_ctx.cwd,
+            &session_ctx.cwd,
             parent_ctx.trusted_project,
         );
         if hook_outcome.blocked {
@@ -2027,17 +2297,26 @@ impl OrchestratorInner {
             || agent_def
                 .as_ref()
                 .is_some_and(|a| a.isolation.eq_ignore_ascii_case("worktree"));
-        let (effective_cwd, repo_root, worktree_path, base_oid, mut wt_guard) = if use_worktree {
+        let mut wt_guard = WorktreeGuard {
+            base: self.worktree_base.clone(),
+            record: None,
+        };
+        let (effective_cwd, repo_root, worktree_path, base_oid) = if use_worktree {
             let (repo, wt, oid) = create_git_worktree(
                 &parent_ctx.cwd,
                 &self.worktree_base,
                 self.tab_id,
                 &subagent_id,
             )?;
-            let g = WorktreeGuard::new(repo.clone(), wt.clone());
-            (wt.clone(), Some(repo), Some(wt), oid, Some(g))
+            let record = worktrees::register(&self.worktree_base, &wt, oid.clone(), &label).map_err(|e| {
+                let unused = worktrees::Record { path: wt.clone(), ..Default::default() };
+                let _ = worktrees::discard(&self.worktree_base, &unused);
+                format!("Failed to record worktree {wt}: {e}")
+            })?;
+            wt_guard.record = Some(record);
+            (wt.clone(), Some(repo), Some(wt), oid)
         } else {
-            (parent_ctx.cwd.clone(), None, None, None, None)
+            (parent_ctx.cwd.clone(), None, None, None)
         };
 
         // Construct StartOpts
@@ -2074,7 +2353,7 @@ impl OrchestratorInner {
 
         // Attach AgentDef + all discovered agents for Claude, or prompt instructions for non-Claude
         if backend == "claude" {
-            let all_agents = registry.all_agents(&parent_ctx.cwd);
+            let all_agents = registry.all_agents(&session_ctx.cwd);
             if let Some(json_str) = to_claude_agents_json(&all_agents) {
                 start_opts.agents_json = json_str;
             }
@@ -2092,7 +2371,9 @@ impl OrchestratorInner {
         }
 
         // Inject orchestrator MCP + env vars (+ Claude orchestrator instructions if depth < max_depth)
+        let token = new_token()?;
         let orch_ctx = OrchestratorContext {
+            token: token.clone(),
             sock_path: self.sock_path.to_string_lossy().into_owned(),
             depth: child_depth,
             max_depth,
@@ -2106,7 +2387,7 @@ impl OrchestratorInner {
         } else {
             parent_ctx.config_dir.clone()
         };
-        let tab_key = format!("t{}-{}", self.tab_id, subagent_id);
+        let tab_key = format!("p{}-t{}-{}", std::process::id(), self.tab_id, subagent_id);
         inject_orchestrator_opts(
             &backend,
             &mut start_opts,
@@ -2129,19 +2410,33 @@ impl OrchestratorInner {
         initial_prompt = prepend_agent_instructions(&backend, &initial_prompt, true, agent_def.as_ref());
         initial_prompt = prepend_orchestrator_instructions(&backend, &initial_prompt, true, &orch_ctx);
 
-        // Build child Emit callback
-        let emit_inner = Arc::clone(self);
-        let emit_sub_id = subagent_id.clone();
-        let child_emit: Emit = Arc::new(move |ev| {
-            emit_inner.on_child_event(&emit_sub_id, ev);
-        });
-
-        let backend_handle = (self.spawner)(&start_opts, child_emit)?;
+        let backend_handle = (self.spawner)(&start_opts, self.child_emit(&subagent_id, 0))?;
 
         // Commit record to state BEFORE calling send() so synchronous mocks work cleanly
         let record_snapshot = {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap();
+            // Everything may have been stopped while this child was starting; then it must not be left behind.
+            let refused = if self.shutdown.load(Ordering::Acquire) {
+                Some(SHUTTING_DOWN)
+            } else if self.budget_exceeded.load(Ordering::Acquire) {
+                Some("Session cost/token budget cap exceeded")
+            } else if st.stop_epoch != stop_epoch
+                || parent_id.as_ref().is_some_and(|id| {
+                    !st.subagents.iter().any(|r| &r.id == id && r.live.is_some())
+                })
+            {
+                Some("Stopped while the subagent was starting")
+            } else {
+                None
+            };
+            if let Some(reason) = refused {
+                drop(st);
+                let pids = backend_handle.pids();
+                backend_handle.stop();
+                worktrees::wait_for_exit(&pids, Instant::now() + EXIT_WAIT);
+                return Err(reason.to_string());
+            }
             let rec = SubagentRecord {
                 id: subagent_id.clone(),
                 slot_id: slot.id.clone(),
@@ -2170,19 +2465,27 @@ impl OrchestratorInner {
                 tool_count: 0,
                 live_lines: Vec::new(),
                 files_touched: Vec::new(),
-                parent_cwd: parent_ctx.cwd.clone(),
+                parent_cwd: session_ctx.cwd.clone(),
                 trusted_project: parent_ctx.trusted_project,
                 cfg: parent_ctx.cfg.clone(),
                 live: Some(Arc::clone(&backend_handle)),
+                token,
+                gen: 0,
+                native_id: String::new(),
+                start_opts,
+                last_pids: Vec::new(),
+                bg_tasks: 0,
+                cost_base: 0.0,
+                cost_seen: 0.0,
+                delivered_to: HashSet::new(),
+                worktree: wt_guard.record.clone(),
             };
             let snap = rec.snapshot();
             st.pending_spawns.remove(&pending_seq);
             pending_guard.disarm();
             st.subagents.push(rec);
             slot_guard.disarm();
-            if let Some(ref mut g) = wt_guard {
-                g.disarm();
-            }
+            wt_guard.disarm();
             snap
         };
 
@@ -2192,8 +2495,9 @@ impl OrchestratorInner {
         }));
 
         if let Err(err) = backend_handle.send(&initial_prompt, &[]) {
+            let pids = backend_handle.pids();
             backend_handle.stop();
-            let mut removed_wt: Option<(String, String)> = None;
+            let mut removed_wt: Option<worktrees::Record> = None;
             {
                 let (lock, cvar) = &*self.state;
                 let mut st = lock.lock().unwrap();
@@ -2203,17 +2507,17 @@ impl OrchestratorInner {
                         rec.active_counted = false;
                         self.global_active.fetch_sub(1, Ordering::AcqRel);
                     }
-                    if let (Some(repo), Some(wt)) = (rec.repo_root.take(), rec.worktree_path.take()) {
-                        removed_wt = Some((repo, wt));
-                    }
+                    removed_wt = rec.worktree.take();
                 }
                 cvar.notify_all();
             }
-            if let Some((repo, wt)) = removed_wt {
-                let _ = remove_git_worktree(&repo, &wt, true);
+            if let Some(rec) = removed_wt {
+                let busy = !worktrees::wait_for_exit(&pids, Instant::now() + EXIT_WAIT);
+                worktrees::release(&self.worktree_base, rec, busy);
             }
             return Err(err);
         }
+        self.stop_if_stopped(&subagent_id, &backend_handle)?;
 
         let mut res = json!({
             "id": subagent_id,
@@ -2233,12 +2537,36 @@ impl OrchestratorInner {
         Ok(res)
     }
 
-    fn on_child_event(&self, subagent_id: &str, ev: Value) {
+    fn child_emit(self: &Arc<Self>, id: &str, gen: u64) -> Emit {
+        let inner = Arc::clone(self);
+        let id = id.to_string();
+        Arc::new(move |ev| inner.on_child_event(&id, gen, ev))
+    }
+
+    /// A stop that lands between recording a child and sending its prompt finds no process to end when the
+    /// backend starts one per turn. End it here instead.
+    fn stop_if_stopped(&self, id: &str, live: &Arc<dyn Backend>) -> Result<(), String> {
+        let stopped = {
+            let (lock, _) = &*self.state;
+            let st = lock.lock().unwrap();
+            st.subagents.iter().any(|r| r.id == id && r.status == "stopped")
+        };
+        if stopped {
+            self.stop_backends(vec![(id.to_string(), Arc::clone(live))]);
+            return Err("Stopped while the subagent was starting".to_string());
+        }
+        Ok(())
+    }
+
+    fn on_child_event(&self, subagent_id: &str, gen: u64, ev: Value) {
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
         let mut stop_hook_payload: Option<StopHookPayload> = None;
         let mut sub_snapshot: Option<SubagentSnapshot> = None;
         let mut perm_event: Option<Value> = None;
+        let mut cancelled_perm: Option<String> = None;
         let mut should_notify = false;
+        let mut total_cost = None;
+        let mut stale = false;
 
         {
             let (lock, _) = &*self.state;
@@ -2250,9 +2578,35 @@ impl OrchestratorInner {
             let mut perm_to_push: Option<PendingPermission> = None;
             let mut became_inactive = false;
 
-            {
+            if kind == "result" {
+                let rec = &mut st.subagents[idx];
+                let cost = ["cost", "total_cost_usd", "cost_usd"]
+                    .iter()
+                    .find_map(|k| ev.get(*k).and_then(Value::as_f64));
+                if let Some(cost) = cost {
+                    rec.cost_seen = rec.cost_seen.max(rec.cost_base + cost);
+                    total_cost = Some(rec.cost_seen);
+                }
+            }
+            // The process was stopped or unloaded: it no longer speaks for this child, but what it spent counts.
+            if st.subagents[idx].gen != gen {
+                if kind != "result" {
+                    return;
+                }
+                stale = true;
+            }
+
+            if !stale {
                 let rec = &mut st.subagents[idx];
                 match kind {
+                    "init" => {
+                        if let Some(id) = ev.get("native_id").and_then(Value::as_str) {
+                            rec.native_id = id.to_string();
+                        }
+                    }
+                    "tasks" => {
+                        rec.bg_tasks = ev.get("tasks").and_then(Value::as_array).map_or(0, Vec::len);
+                    }
                     "delta" => {
                         let block = ev.get("block").and_then(Value::as_str).unwrap_or("text");
                         let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
@@ -2358,6 +2712,9 @@ impl OrchestratorInner {
                         }));
                         perm_to_push = Some(perm);
                     }
+                    "permission_cancelled" => {
+                        cancelled_perm = ev.get("request_id").and_then(Value::as_str).map(String::from);
+                    }
                     "result" => {
                         rec.streaming_delta = false;
                         let is_err = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
@@ -2414,17 +2771,17 @@ impl OrchestratorInner {
                             }
                             "exited" => {
                                 rec.live = None;
-                                let nonzero = ev
-                                    .get("code")
-                                    .and_then(Value::as_i64)
-                                    .is_some_and(|c| c != 0);
+                                rec.bg_tasks = 0;
+                                let code = ev.get("code").and_then(Value::as_i64);
+                                let nonzero = code.is_some_and(|c| c != 0);
                                 if rec.status != "stopped" && (rec.status == "running" || nonzero) {
-                                    if nonzero || rec.error.is_some() {
+                                    // No code means a signal ended it, here before it gave a result.
+                                    if code != Some(0) || rec.error.is_some() {
                                         if rec.error.is_none() {
-                                            rec.error = Some(format!(
-                                                "Subagent process exited with code {}",
-                                                ev.get("code").and_then(Value::as_i64).unwrap_or(-1)
-                                            ));
+                                            rec.error = Some(match code {
+                                                Some(c) => format!("Subagent process exited with code {c}"),
+                                                None => "Subagent process was killed before it finished".to_string(),
+                                            });
                                         }
                                         rec.status = "failed".to_string();
                                     } else {
@@ -2453,20 +2810,7 @@ impl OrchestratorInner {
                     should_notify = true;
                     if !rec.stop_hook_fired {
                         rec.stop_hook_fired = true;
-                        stop_hook_payload = Some(StopHookPayload {
-                            subagent_id: rec.id.clone(),
-                            slot_id: rec.slot_id.clone(),
-                            hook_target: rec.hook_target.clone(),
-                            label: rec.label.clone(),
-                            backend: rec.backend.clone(),
-                            model: rec.model.clone(),
-                            cwd: rec.cwd.clone(),
-                            parent_cwd: rec.parent_cwd.clone(),
-                            trusted_project: rec.trusted_project,
-                            cfg: rec.cfg.clone(),
-                            status: rec.status.clone(),
-                            duration_ms: rec.effective_duration_ms(),
-                        });
+                        stop_hook_payload = Some(rec.stop_hook_payload());
                     }
                 }
             }
@@ -2474,10 +2818,23 @@ impl OrchestratorInner {
             if let Some(perm) = perm_to_push {
                 st.pending_permissions.push(perm);
             }
+            if let Some(req) = &cancelled_perm {
+                let before = st.pending_permissions.len();
+                st.pending_permissions
+                    .retain(|p| p.subagent_id != subagent_id || p.request_id != *req);
+                if st.pending_permissions.len() < before {
+                    perm_event = Some(json!({
+                        "kind": "orch_permission_resolved",
+                        "subagent_id": subagent_id,
+                        "request_id": req,
+                        "decision": "cancelled",
+                    }));
+                }
+            }
             if kind == "state" && ev.get("state").and_then(Value::as_str) == Some("exited") {
                 st.pending_permissions.retain(|p| p.subagent_id != subagent_id);
             }
-            if became_inactive || matches!(kind, "tool" | "tool_result" | "error" | "state" | "result") {
+            if !stale && (became_inactive || matches!(kind, "tool" | "tool_result" | "error" | "state" | "result")) {
                 sub_snapshot = Some(st.subagents[idx].snapshot());
             }
         }
@@ -2488,6 +2845,7 @@ impl OrchestratorInner {
         if should_notify {
             let (_, cvar) = &*self.state;
             cvar.notify_all();
+            self.unload_idle();
         }
         if let Some(pev) = perm_event {
             (self.parent_emit)(pev);
@@ -2505,15 +2863,8 @@ impl OrchestratorInner {
             "subagent_id": subagent_id,
         });
         if is_result {
-            let cost_val = forwarded_ev
-                .get("cost")
-                .and_then(Value::as_f64)
-                .or_else(|| forwarded_ev.get("total_cost_usd").and_then(Value::as_f64))
-                .or_else(|| forwarded_ev.get("cost_usd").and_then(Value::as_f64));
-            if let Some(cost) = cost_val {
-                if forwarded_ev.get("cost").is_none_or(Value::is_null) {
-                    forwarded_ev["cost"] = json!(cost);
-                }
+            if let Some(cost) = total_cost {
+                forwarded_ev["cost"] = json!(cost);
                 orch_ev["cost"] = json!(cost);
             }
             if let Some(usage) = forwarded_ev.get("usage").filter(|u| !u.is_null()) {
@@ -2524,7 +2875,7 @@ impl OrchestratorInner {
         (self.parent_emit)(orch_ev);
     }
 
-    fn wait_subagents(&self, params: &Value) -> Result<Value, String> {
+    fn wait_subagents(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
         let explicit_ids: Option<Vec<String>> = params
             .get("ids")
             .and_then(Value::as_array)
@@ -2550,87 +2901,51 @@ impl OrchestratorInner {
         let (lock, cvar) = &*self.state;
         let mut st = lock.lock().unwrap();
 
+        // Without ids, "any" means any result this caller has not seen yet; otherwise every later wait would
+        // return the first finished subagent again at once.
+        let only_new = explicit_ids.is_none() && !wait_all;
         let target_ids: Vec<String> = match explicit_ids {
             Some(ids) => {
                 for id in &ids {
-                    if !st.subagents.iter().any(|r| &r.id == id) {
-                        return Err(format!("Unknown subagent id: {id}"));
-                    }
+                    st.target(caller, id)?;
                 }
                 ids
             }
-            None => {
-                if st.subagents.is_empty() {
-                    return Ok(json!({
-                        "timed_out": false,
-                        "completed": [],
-                        "still_running": [],
-                    }));
-                }
-                st.subagents.iter().map(|r| r.id.clone()).collect()
-            }
+            None => st.permitted(caller),
+        };
+        let running = |st: &OrchState| -> Vec<String> {
+            st.subagents
+                .iter()
+                .filter(|r| r.status == "running" && target_ids.contains(&r.id))
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        let is_ready = |r: &SubagentRecord| {
+            r.status != "running"
+                && target_ids.contains(&r.id)
+                && !(only_new && r.delivered_to.contains(caller.key()))
         };
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        // A day at most: a larger number of milliseconds could overflow the clock.
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(86_400_000));
         let timed_out = loop {
-            let running_count = target_ids
-                .iter()
-                .filter(|id| {
-                    st.subagents
-                        .iter()
-                        .find(|r| &r.id == *id)
-                        .is_some_and(|r| r.status == "running")
-                })
-                .count();
-            let done_count = target_ids.len() - running_count;
-            let satisfied = if wait_all {
-                running_count == 0
-            } else {
-                done_count > 0
-            };
-            if satisfied {
+            if running(&st).is_empty() || (!wait_all && st.subagents.iter().any(&is_ready)) {
                 break false;
             }
-            if self.shutdown.load(Ordering::Acquire) {
-                break true;
-            }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || self.shutdown.load(Ordering::Acquire) {
                 break true;
             }
-            let (next_st, wait_res) = cvar
-                .wait_timeout(st, deadline.saturating_duration_since(now))
-                .unwrap();
-            st = next_st;
-            if wait_res.timed_out() {
-                // Re-check once after timeout in case status changed right at the boundary.
-                let running_after = target_ids
-                    .iter()
-                    .filter(|id| {
-                        st.subagents
-                            .iter()
-                            .find(|r| &r.id == *id)
-                            .is_some_and(|r| r.status == "running")
-                    })
-                    .count();
-                let done_after = target_ids.len() - running_after;
-                let ok_after = if wait_all {
-                    running_after == 0
-                } else {
-                    done_after > 0
-                };
-                break !ok_after;
-            }
+            st = cvar.wait_timeout(st, deadline - now).unwrap().0;
         };
 
+        let still_running = running(&st);
         let mut completed = Vec::new();
-        let mut still_running = Vec::new();
         for id in &target_ids {
-            if let Some(rec) = st.subagents.iter().find(|r| &r.id == id) {
-                if rec.status == "running" {
-                    still_running.push(Value::String(rec.id.clone()));
-                } else {
+            if let Some(rec) = st.subagents.iter_mut().find(|r| &r.id == id) {
+                if is_ready(rec) {
                     completed.push(rec.wait_result_json());
+                    rec.delivered_to.insert(caller.key().to_string());
                 }
             }
         }
@@ -2642,7 +2957,7 @@ impl OrchestratorInner {
         }))
     }
 
-    fn message_subagent(&self, params: &Value) -> Result<Value, String> {
+    fn message_subagent(self: &Arc<Self>, caller: &Caller, params: &Value) -> Result<Value, String> {
         if self.budget_exceeded.load(Ordering::Acquire) {
             return Err("Session cost/token budget cap exceeded".to_string());
         }
@@ -2663,26 +2978,24 @@ impl OrchestratorInner {
             return Err("Subagent 'message' cannot be empty".to_string());
         }
 
-        let (backend_handle, prev_status, prev_turns, prev_stop_fired, prev_finished, snap) = {
+        let (loaded, resume_opts, gen, prev, snap) = {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap();
-
-            let idx = st
-                .subagents
-                .iter()
-                .position(|r| r.id == id)
-                .ok_or_else(|| format!("Unknown subagent id: {id}"))?;
+            let idx = st.target(caller, &id)?;
 
             if st.subagents[idx].status == "running" {
                 return Err("Subagent is already running".to_string());
             }
-            if matches!(st.subagents[idx].status.as_str(), "stopped" | "exited")
-                || st.subagents[idx].live.is_none()
-            {
+            if matches!(st.subagents[idx].status.as_str(), "stopped" | "exited") {
                 return Err(format!(
                     "Subagent '{id}' cannot receive messages (status: {})",
                     st.subagents[idx].status
                 ));
+            }
+            if st.subagents[idx].live.is_none()
+                && (st.subagents[idx].backend != "claude" || st.subagents[idx].native_id.is_empty())
+            {
+                return Err(format!("Subagent '{id}' {UNLOADED}"));
             }
 
             let slot_id = st.subagents[idx].slot_id.clone();
@@ -2744,21 +3057,39 @@ impl OrchestratorInner {
             )?;
 
             let rec = &mut st.subagents[idx];
-            let live = rec.live.clone().unwrap();
-            let prev_status = rec.status.clone();
-            let prev_turns = rec.turns_sent;
-            let prev_stop_fired = rec.stop_hook_fired;
-            let prev_finished = rec.finished_at;
+            let prev = PrevTurn {
+                status: rec.status.clone(),
+                turns_sent: rec.turns_sent,
+                stop_hook_fired: rec.stop_hook_fired,
+                started_at: rec.started_at,
+                finished_at: rec.finished_at,
+                duration_ms: rec.duration_ms,
+                output: std::mem::take(&mut rec.output),
+                delivered_to: std::mem::take(&mut rec.delivered_to),
+            };
+            let loaded = rec.live.clone();
+            let resume_opts = if loaded.is_none() {
+                rec.gen += 1;
+                rec.cost_base = rec.cost_seen;
+                let mut opts = rec.start_opts.clone();
+                opts.resume = rec.native_id.clone();
+                Some(opts)
+            } else {
+                None
+            };
 
             guard.disarm();
             rec.active_counted = true;
             rec.stop_hook_fired = false;
             rec.status = "running".to_string();
             rec.turns_sent += 1;
+            rec.started_at = Instant::now();
             rec.finished_at = None;
+            rec.duration_ms = 0;
+            rec.streaming_delta = false;
             rec.error = None;
             let snap = rec.snapshot();
-            (live, prev_status, prev_turns, prev_stop_fired, prev_finished, snap)
+            (loaded, resume_opts, rec.gen, prev, snap)
         };
 
         (self.parent_emit)(json!({
@@ -2766,20 +3097,40 @@ impl OrchestratorInner {
             "subagent": snap,
         }));
 
-        if let Err(err) = backend_handle.send(&message, &[]) {
+        let sent = match (loaded, resume_opts) {
+            (Some(live), _) => Ok(live),
+            (None, opts) => self.resume_child(&id, gen, &opts.unwrap_or_default()),
+        }
+        .and_then(|live| live.send(&message, &[]).map(|()| live));
+        let err = match sent {
+            Ok(live) => {
+                self.stop_if_stopped(&id, &live)?;
+                return Ok(json!({
+                    "id": id,
+                    "status": "running",
+                }));
+            }
+            Err(err) => err,
+        };
+        {
             let mut rolled_snap: Option<SubagentSnapshot> = None;
             {
                 let (lock, cvar) = &*self.state;
                 let mut st = lock.lock().unwrap();
-                if let Some(rec) = st.subagents.iter_mut().find(|r| r.id == id) {
+                // Stopped meanwhile: that is final, so there is nothing to roll back.
+                if let Some(rec) = st.subagents.iter_mut().find(|r| r.id == id && r.status != "stopped") {
                     if rec.active_counted {
                         rec.active_counted = false;
                         self.global_active.fetch_sub(1, Ordering::AcqRel);
                     }
-                    rec.status = prev_status;
-                    rec.turns_sent = prev_turns;
-                    rec.stop_hook_fired = prev_stop_fired;
-                    rec.finished_at = prev_finished;
+                    rec.status = prev.status;
+                    rec.turns_sent = prev.turns_sent;
+                    rec.stop_hook_fired = prev.stop_hook_fired;
+                    rec.started_at = prev.started_at;
+                    rec.finished_at = prev.finished_at;
+                    rec.duration_ms = prev.duration_ms;
+                    rec.output = prev.output;
+                    rec.delivered_to = prev.delivered_to;
                     rec.error = Some(err.clone());
                     rolled_snap = Some(rec.snapshot());
                 }
@@ -2791,37 +3142,58 @@ impl OrchestratorInner {
                     "subagent": s,
                 }));
             }
-            return Err(err);
         }
-
-        Ok(json!({
-            "id": id,
-            "status": "running",
-        }))
+        Err(err)
     }
 
-    fn list_subagents(&self, params: &Value) -> Result<Value, String> {
+    /// Starts a new process that continues an unloaded child's session.
+    fn resume_child(
+        self: &Arc<Self>,
+        id: &str,
+        gen: u64,
+        opts: &StartOpts,
+    ) -> Result<Arc<dyn Backend>, String> {
+        // Two processes must not write one session at once.
+        worktrees::wait_for_exit(&self.exiting_pids(id), Instant::now() + EXIT_WAIT);
+        let live = (self.spawner)(opts, self.child_emit(id, gen))?;
+        {
+            let (lock, _) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            if !self.shutdown.load(Ordering::Acquire) {
+                if let Some(r) = st.subagents.iter_mut().find(|r| r.id == id && r.gen == gen) {
+                    r.live = Some(Arc::clone(&live));
+                    return Ok(live);
+                }
+            }
+        }
+        self.stop_backends(vec![(id.to_string(), live)]);
+        Err("Stopped while the subagent was starting".to_string())
+    }
+
+    fn list_subagents(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
         let include_completed = params
             .get("include_completed")
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let (lock, _) = &*self.state;
         let st = lock.lock().unwrap();
+        let permitted = st.permitted(caller);
         let active_count = st
             .subagents
             .iter()
-            .filter(|r| r.active_counted && r.status == "running")
+            .filter(|r| r.active_counted && r.status == "running" && permitted.contains(&r.id))
             .count();
         let subagents: Vec<Value> = st
             .subagents
             .iter()
+            .filter(|r| permitted.contains(&r.id))
             .filter(|r| include_completed || r.status == "running")
             .map(SubagentRecord::summary_json)
             .collect();
         Ok(json!({
             "active_count": active_count,
             "global_active": self.global_active.load(Ordering::Acquire),
-            "session_count": st.subagents.len(),
+            "session_count": permitted.len(),
             "concurrent_cap_enabled": st.schema.concurrent_cap_enabled,
             "concurrent_cap": st.schema.concurrent_cap,
             "session_limit": st.schema.session_limit.max(1),
@@ -2829,7 +3201,7 @@ impl OrchestratorInner {
         }))
     }
 
-    fn stop_subagent(&self, params: &Value) -> Result<Value, String> {
+    fn stop_subagent(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
         let id = params
             .get("id")
             .and_then(Value::as_str)
@@ -2837,72 +3209,75 @@ impl OrchestratorInner {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Missing required 'id' parameter".to_string())?
             .to_string();
+        let ids = {
+            let (lock, _) = &*self.state;
+            let st = lock.lock().unwrap();
+            st.target(caller, &id)?;
+            subtree(&st.subagents, &id)
+        };
+        self.stop_ids(&ids, 1, None);
+        Ok(json!({
+            "id": id,
+            "status": "stopped",
+            "also_stopped": ids[1..],
+        }))
+    }
 
-        let (live, stop_hook_payload, snap) = {
+    /// Stops `ids`. The first `named` become "stopped" whatever they were doing; the rest, stopped along with
+    /// a parent, keep their result if they had finished.
+    fn stop_ids(&self, ids: &[String], named: usize, reason: Option<&str>) {
+        let mut lives = Vec::new();
+        let mut hook_payloads = Vec::new();
+        let mut snaps = Vec::new();
+        {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap();
-            let idx = st
-                .subagents
-                .iter()
-                .position(|r| r.id == id)
-                .ok_or_else(|| format!("Unknown subagent id: {id}"))?;
-
-            let (live, hook_payload, snap) = {
-                let rec = &mut st.subagents[idx];
-                let live = rec.live.take();
+            for (n, id) in ids.iter().enumerate() {
+                let Some(rec) = st.subagents.iter_mut().find(|r| &r.id == id) else {
+                    continue;
+                };
+                rec.gen += 1;
+                rec.bg_tasks = 0;
+                lives.extend(rec.live.take().map(|l| (id.clone(), l)));
                 if rec.active_counted {
                     rec.active_counted = false;
                     self.global_active.fetch_sub(1, Ordering::AcqRel);
                 }
-                rec.status = "stopped".to_string();
+                if rec.status == "running" {
+                    if let Some(reason) = reason {
+                        rec.error = Some(reason.to_string());
+                    }
+                }
+                if n < named || rec.status == "running" {
+                    rec.status = "stopped".to_string();
+                }
                 if rec.finished_at.is_none() {
                     rec.finished_at = Some(Instant::now());
                 }
                 if rec.duration_ms == 0 {
                     rec.duration_ms = rec.started_at.elapsed().as_millis() as u64;
                 }
-                let hook_payload = if !rec.stop_hook_fired {
+                if !rec.stop_hook_fired {
                     rec.stop_hook_fired = true;
-                    Some(StopHookPayload {
-                        subagent_id: rec.id.clone(),
-                        slot_id: rec.slot_id.clone(),
-                        hook_target: rec.hook_target.clone(),
-                        label: rec.label.clone(),
-                        backend: rec.backend.clone(),
-                        model: rec.model.clone(),
-                        cwd: rec.cwd.clone(),
-                        parent_cwd: rec.parent_cwd.clone(),
-                        trusted_project: rec.trusted_project,
-                        cfg: rec.cfg.clone(),
-                        status: rec.status.clone(),
-                        duration_ms: rec.effective_duration_ms(),
-                    })
-                } else {
-                    None
-                };
-                (live, hook_payload, rec.snapshot())
-            };
-            st.pending_permissions.retain(|p| p.subagent_id != id);
-            (live, hook_payload, snap)
-        };
-
-        if let Some(b) = live {
-            b.stop();
+                    hook_payloads.push(rec.stop_hook_payload());
+                }
+                snaps.push(rec.snapshot());
+            }
+            st.pending_permissions.retain(|p| !ids.contains(&p.subagent_id));
         }
-        if let Some(payload) = stop_hook_payload {
+
+        self.stop_backends(lives);
+        for payload in hook_payloads {
             run_stop_hook(payload);
         }
         let (_, cvar) = &*self.state;
         cvar.notify_all();
-        (self.parent_emit)(json!({
-            "kind": "orch_subagent",
-            "subagent": snap,
-        }));
-
-        Ok(json!({
-            "id": id,
-            "status": "stopped",
-        }))
+        for snap in snaps {
+            (self.parent_emit)(json!({
+                "kind": "orch_subagent",
+                "subagent": snap,
+            }));
+        }
     }
 }
 
@@ -3072,9 +3447,9 @@ mod tests {
         (emit, events)
     }
 
-    fn rpc_call(sock: &Path, id: u64, method: &str, params: Value) -> Value {
+    fn rpc_call(sock: &Path, token: &str, id: u64, method: &str, params: Value) -> Value {
         let mut stream = UnixStream::connect(sock).unwrap();
-        let req = json!({"id": id, "method": method, "params": params});
+        let req = json!({"id": id, "token": token, "method": method, "params": params});
         let mut line = serde_json::to_string(&req).unwrap();
         line.push('\n');
         stream.write_all(line.as_bytes()).unwrap();
@@ -3110,6 +3485,437 @@ mod tests {
         })
         .unwrap();
         (orch, events)
+    }
+
+    fn child_token(starts: &Mutex<Vec<StartOpts>>, n: usize) -> String {
+        let starts = starts.lock().unwrap();
+        let (_, token) = starts[n].env.iter().find(|(k, _)| k == "FEATHER_ORCH_CALLER").unwrap();
+        token.clone()
+    }
+
+    /// Calls over the socket as the `n`th started child.
+    fn as_child(
+        orch: &Orchestrator,
+        starts: &Mutex<Vec<StartOpts>>,
+        n: usize,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let resp = rpc_call(orch.sock_path(), &child_token(starts, n), 1, method, params);
+        if resp["ok"] == true {
+            Ok(resp["result"].clone())
+        } else {
+            Err(resp["error"].as_str().unwrap().to_string())
+        }
+    }
+
+    fn init_repo(repo: &Path) {
+        std::fs::create_dir_all(repo).unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test User"],
+            &["commit", "--allow-empty", "-m", "init"],
+        ] {
+            let out = Command::new("git").args(args).current_dir(repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        }
+    }
+
+    fn test_ctx(dir: &Path, cwd: &Path) -> ParentContext {
+        ParentContext {
+            backend: "claude".into(),
+            model: "main-model".into(),
+            mode: "bypassPermissions".into(),
+            cwd: cwd.to_string_lossy().into(),
+            config_dir: dir.join("cfg"),
+            ..Default::default()
+        }
+    }
+
+    fn spawn(orch: &Orchestrator, prompt: &str) -> String {
+        let r = orch.dispatch_rpc("spawn_subagent", &json!({"prompt": prompt})).unwrap();
+        r["id"].as_str().unwrap().to_string()
+    }
+
+    fn status_of(orch: &Orchestrator, id: &str) -> String {
+        orch.subagent_snapshots().into_iter().find(|s| s.id == id).unwrap().status
+    }
+
+    type Emits = Arc<Mutex<Vec<Emit>>>;
+
+    /// A spawner whose children run until the test emits events for them.
+    fn manual_spawner() -> (BackendSpawner, Arc<Mutex<Vec<StartOpts>>>, Emits) {
+        let (inner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
+        let emits: Emits = Arc::default();
+        let e2 = Arc::clone(&emits);
+        let spawner: BackendSpawner = Arc::new(move |opts, emit| {
+            e2.lock().unwrap().push(emit.clone());
+            inner(opts, emit)
+        });
+        (spawner, starts, emits)
+    }
+
+    fn finish(emits: &Emits, n: usize, text: &str) {
+        let emit = emits.lock().unwrap()[n].clone();
+        emit(json!({"kind": "init", "native_id": format!("native-{n}")}));
+        emit(json!({"kind": "block", "block": "text", "text": text}));
+        emit(json!({"kind": "result", "is_error": false, "cost": 1.0, "duration_ms": 7}));
+    }
+
+    #[test]
+    fn callers_are_identified_by_token_and_reach_only_their_own_descendants() {
+        let dir = temp_dir("tokens");
+        let mut schema = default_same_model();
+        schema.max_depth = 3;
+        let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
+        let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+        let a = spawn(&orch, "a");
+        let b = spawn(&orch, "b");
+
+        for bad in ["", "wrong", &"0".repeat(64)] {
+            let r = rpc_call(orch.sock_path(), bad, 1, "list_subagents", json!({}));
+            assert_eq!(r["ok"], false);
+            assert!(r["error"].as_str().unwrap().contains("token is missing"));
+        }
+
+        // The child claims to be the main session; the server knows better.
+        let forged = json!({"prompt": "c", "depth": 0, "parent_id": b});
+        let c = as_child(&orch, &starts, 0, "spawn_subagent", forged).unwrap();
+        assert_eq!(c["depth"], 2);
+        let c = c["id"].as_str().unwrap().to_string();
+        let snap = orch.subagent_snapshots().into_iter().find(|s| s.id == c).unwrap();
+        assert_eq!(snap.parent_id.as_deref(), Some(a.as_str()));
+
+        // Siblings, its own parent and itself are out of reach, and look like unknown ids.
+        for target in [&b, &a] {
+            for (method, params) in [
+                ("stop_subagent", json!({"id": target})),
+                ("message_subagent", json!({"id": target, "message": "hi"})),
+                ("wait_subagents", json!({"ids": [target], "timeout_ms": 0})),
+            ] {
+                let err = as_child(&orch, &starts, 0, method, params).unwrap_err();
+                assert!(err.contains("Unknown subagent id"), "{method}: {err}");
+            }
+        }
+        let seen = as_child(&orch, &starts, 0, "list_subagents", json!({})).unwrap();
+        assert_eq!(seen["session_count"], 1);
+        assert_eq!(seen["subagents"][0]["id"], c.as_str());
+
+        // Stopping the parent takes the grandchild along, and a stopped child's token is dead.
+        orch.stop_subagent(&a).unwrap();
+        assert_eq!(status_of(&orch, &c), "stopped");
+        assert_eq!(status_of(&orch, &b), "running");
+        assert!(as_child(&orch, &starts, 0, "list_subagents", json!({})).is_err());
+
+        let token = child_token(&starts, 1);
+        let dump = format!("{:?}{:?}", events.lock().unwrap(), seen);
+        assert!(!dump.contains(&token) && !dump.contains(&orch.orchestrator_context().token));
+        orch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grandchildren_inherit_worktree_model_and_mode_from_their_caller() {
+        let dir = temp_dir("inherit");
+        let repo = dir.join("repo");
+        init_repo(&repo);
+        let mut schema = default_same_model();
+        schema.max_depth = 3;
+        schema.workers = vec![
+            WorkerSlot {
+                id: "impl".into(),
+                backend: "claude".into(),
+                model: "impl-model".into(),
+                permission_mode: PermissionModePolicy::Override("acceptEdits".into()),
+                worktree_isolation: true,
+                ..Default::default()
+            },
+            WorkerSlot { id: "helper".into(), inherit_parent: true, ..Default::default() },
+            WorkerSlot {
+                id: "wild".into(),
+                backend: "codex".into(),
+                permission_mode: PermissionModePolicy::Override("danger-full-access".into()),
+                worktree_isolation: true,
+                ..Default::default()
+            },
+        ];
+        let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
+        let (orch, _) = start_test_orch(&dir, schema, test_ctx(&dir, &repo), None, spawner);
+        let a = orch.dispatch_rpc("spawn_subagent", &json!({"slot_id": "impl", "prompt": "a"})).unwrap();
+        let wt = a["worktree_path"].as_str().unwrap();
+        std::fs::write(Path::new(wt).join("new.txt"), "x").unwrap();
+        for args in [&["add", "."][..], &["commit", "-m", "child work"]] {
+            assert!(Command::new("git").args(args).current_dir(wt).output().unwrap().status.success());
+        }
+
+        let h = json!({"slot_id": "helper", "prompt": "h"});
+        let h = as_child(&orch, &starts, 0, "spawn_subagent", h).unwrap();
+        assert_eq!(h["cwd"], wt);
+        assert_eq!(h["model"], "impl-model");
+        assert_eq!(h["permission_mode"], "acceptEdits");
+
+        // Its own worktree starts from the caller's commit, and its mode is capped at the caller's.
+        let w = json!({"slot_id": "wild", "prompt": "w"});
+        let w = as_child(&orch, &starts, 0, "spawn_subagent", w).unwrap();
+        assert!(Path::new(w["worktree_path"].as_str().unwrap()).join("new.txt").is_file());
+        assert_eq!(w["permission_mode"], "workspace-write");
+
+        // The nested, unchanged worktree goes; the one with a commit stays.
+        orch.shutdown();
+        let kept = orch.cleanup_worktrees();
+        assert_eq!(kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), [wt]);
+        assert!(!Path::new(w["worktree_path"].as_str().unwrap()).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_modes_are_capped_across_backends() {
+        let cap = |b: &str, m: &str, cb: &str, cm: &str| cap_permission_mode(b, m.into(), cb, cm);
+        assert_eq!(cap("claude", "bypassPermissions", "claude", "plan"), "plan");
+        assert_eq!(cap("claude", "plan", "claude", "bypassPermissions"), "plan");
+        assert_eq!(cap("codex", "workspace-write", "claude", "default"), "read-only");
+        assert_eq!(cap("gemini", "yolo", "codex", "workspace-write"), "auto_edit");
+        assert_eq!(cap("acp", "auto", "claude", "auto"), "accept-edits");
+        assert_eq!(cap("claude", "bypassPermissions", "acp", "auto"), "bypassPermissions");
+        assert_eq!(cap("claude", "default", "acp", "made-up"), "plan");
+    }
+
+    #[test]
+    fn wait_without_ids_returns_each_result_once_per_caller() {
+        let dir = temp_dir("wait-once");
+        let (spawner, _, emits) = manual_spawner();
+        let (orch, _) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+        let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
+        let wait = || orch.dispatch_rpc("wait_subagents", &json!({"timeout_ms": 30})).unwrap();
+
+        finish(&emits, 0, "first");
+        assert_eq!(wait()["completed"][0]["id"], a.as_str());
+        let again = wait();
+        assert_eq!(again["timed_out"], true, "the old result must not end the next wait");
+        assert_eq!(again["completed"], json!([]));
+        assert_eq!(again["still_running"], json!([b]));
+        // Asking by id still returns it, and nothing left to wait for returns at once.
+        let by_id = orch.dispatch_rpc("wait_subagents", &json!({"ids": [a]})).unwrap();
+        assert_eq!(by_id["completed"][0]["output"], "first");
+        finish(&emits, 1, "second");
+        let result = wait();
+        assert_eq!(result["completed"][0]["id"], b.as_str());
+        assert_eq!(wait()["timed_out"], false);
+
+        // A result the caller never received is handed out again.
+        orch.inner.undeliver(&Caller::default(), &result);
+        assert_eq!(wait()["completed"][0]["id"], b.as_str());
+
+        // A new turn starts clean and counts as new.
+        orch.message_subagent(&a, "more").unwrap();
+        let snap = orch.subagent_snapshots().remove(0);
+        assert_eq!(snap.output, "");
+        assert_ne!(snap.duration_ms, 7);
+        finish(&emits, 0, "third");
+        assert_eq!(wait()["completed"][0]["output"], "third");
+        orch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_children_are_unloaded_and_resumed_only_when_possible() {
+        let dir = temp_dir("idle");
+        let mut schema = default_same_model();
+        schema.workers.push(WorkerSlot {
+            id: "other".into(),
+            backend: "acp".into(),
+            ..Default::default()
+        });
+        let (spawner, starts, emits) = manual_spawner();
+        let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+        let loaded = |orch: &Orchestrator| {
+            let st = orch.inner.state.0.lock().unwrap();
+            st.subagents.iter().filter(|r| r.live.is_some()).map(|r| r.id.clone()).collect::<Vec<_>>()
+        };
+
+        let acp = json!({"slot_id": "other", "prompt": "p"});
+        let acp = orch.dispatch_rpc("spawn_subagent", &acp).unwrap()["id"].as_str().unwrap().to_string();
+        finish(&emits, 0, "acp");
+        let mut ids = Vec::new();
+        for n in 1..=MAX_IDLE_LIVE + 1 {
+            ids.push(orch.dispatch_rpc("spawn_subagent", &json!({"slot_id": "worker", "prompt": "p"}))
+                .unwrap()["id"].as_str().unwrap().to_string());
+            finish(&emits, n, "done");
+        }
+        assert_eq!(loaded(&orch), ids[1..]);
+
+        // The exit of an unloaded process is expected and does not turn its result into a failure.
+        emits.lock().unwrap()[1].clone()(json!({"kind": "state", "state": "exited", "code": 143}));
+        assert_eq!(status_of(&orch, &ids[0]), "completed");
+
+        assert!(orch.message_subagent(&acp, "hi").unwrap_err().contains("cannot be resumed"));
+        orch.message_subagent(&ids[0], "hi").unwrap();
+        assert_eq!(starts.lock().unwrap().last().unwrap().resume, "native-1");
+        assert!(loaded(&orch).contains(&ids[0]));
+        // The new process counts its cost from zero; the total must not drop.
+        finish(&emits, MAX_IDLE_LIVE + 2, "again");
+        let last_cost = events.lock().unwrap().iter().rev().find_map(|e| e["cost"].as_f64());
+        assert_eq!(last_cost, Some(2.0));
+        orch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_results_and_killed_children_get_the_right_status() {
+        let dir = temp_dir("late");
+        let (spawner, _, emits) = manual_spawner();
+        let (orch, events) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+        let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
+        orch.stop_subagent(&a).unwrap();
+        finish(&emits, 0, "too late");
+        assert_eq!(status_of(&orch, &a), "stopped");
+        // What it spent still reaches the session's total.
+        assert!(events.lock().unwrap().iter().any(|e| e["kind"] == "orch_event" && e["cost"] == 1.0));
+
+        emits.lock().unwrap()[1].clone()(json!({"kind": "state", "state": "exited", "code": null}));
+        assert_eq!(status_of(&orch, &b), "failed");
+        orch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_permission_request_is_dropped_and_reported() {
+        let dir = temp_dir("perm-cancel");
+        let (spawner, _, emits) = manual_spawner();
+        let (orch, events) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+        spawn(&orch, "a");
+        let emit = emits.lock().unwrap()[0].clone();
+        for id in ["r1", "r2"] {
+            emit(json!({"kind": "permission", "request_id": id, "tool": "Bash"}));
+        }
+        emit(json!({"kind": "permission_cancelled", "request_id": "r1"}));
+        emit(json!({"kind": "permission_cancelled", "request_id": "unknown"}));
+        let left: Vec<String> = orch.pending_permissions().into_iter().map(|p| p.request_id).collect();
+        assert_eq!(left, ["r2"]);
+        let events = events.lock().unwrap();
+        let resolved: Vec<_> = events.iter().filter(|e| e["kind"] == "orch_permission_resolved").collect();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0]["request_id"], "r1");
+        drop(events);
+        orch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn budget_cap_stops_running_children() {
+        let dir = temp_dir("budget-stop");
+        let (spawner, _, emits) = manual_spawner();
+        let (orch, _) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+        let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
+        finish(&emits, 0, "done");
+        orch.set_budget_exceeded(true);
+        assert_eq!(status_of(&orch, &a), "completed");
+        assert_eq!(status_of(&orch, &b), "stopped");
+        assert_eq!(orch.global_active_count(), 0);
+        assert!(orch.subagent_snapshots()[1].error.as_ref().unwrap().contains("budget cap"));
+        orch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_spawn_in_flight_is_undone_by_shutdown_and_by_stop() {
+        for shut_down in [true, false] {
+            let dir = temp_dir("race");
+            let repo = dir.join("repo");
+            init_repo(&repo);
+            let mut schema = default_same_model();
+            schema.workers[0].worktree_isolation = true;
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stopped2 = Arc::clone(&stopped);
+            let (inner, starts, prompts) = make_mock_spawner(MockBehavior::HoldRunning);
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let gate2 = Arc::clone(&gate);
+            struct Tracked(Arc<dyn Backend>, Arc<AtomicBool>);
+            impl Backend for Tracked {
+                fn send(&self, text: &str, atts: &[Attachment]) -> Result<(), String> {
+                    self.0.send(text, atts)
+                }
+                fn respond(&self, id: &str, decision: &str) -> Result<(), String> {
+                    self.0.respond(id, decision)
+                }
+                fn interrupt(&self) -> Result<(), String> {
+                    Ok(())
+                }
+                fn stop(&self) {
+                    self.1.store(true, Ordering::Release);
+                }
+                fn pids(&self) -> Vec<u32> {
+                    Vec::new()
+                }
+            }
+            let spawner: BackendSpawner = Arc::new(move |opts, emit| {
+                gate2.wait(); // the backend is starting
+                gate2.wait(); // the test has begun the stop
+                Ok(Arc::new(Tracked(inner(opts, emit)?, Arc::clone(&stopped2))))
+            });
+            let (orch, _) = start_test_orch(&dir, schema, test_ctx(&dir, &repo), None, spawner);
+
+            // An already open connection.
+            let stream = UnixStream::connect(orch.sock_path()).unwrap();
+            let token = orch.orchestrator_context().token;
+            let request = |mut s: &UnixStream| {
+                let req = json!({"id": 1, "token": token, "method": "spawn_subagent", "params": {"prompt": "p"}});
+                writeln!(s, "{req}").unwrap();
+            };
+            let reply = |s: &UnixStream| {
+                let mut line = String::new();
+                BufReader::new(s).read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            request(&stream);
+            gate.wait();
+            std::thread::scope(|s| {
+                if shut_down {
+                    s.spawn(|| orch.shutdown());
+                    while !orch.shutdown_flag().load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                } else {
+                    orch.stop_running("Stopped by you");
+                }
+                gate.wait();
+                assert_eq!(reply(&stream)["ok"], false);
+            });
+            assert!(stopped.load(Ordering::Acquire));
+            assert!(prompts.lock().unwrap().is_empty());
+            assert!(orch.subagent_snapshots().is_empty());
+            assert_eq!(orch.global_active_count(), 0);
+            assert_eq!(std::fs::read_dir(dir.join("worktrees")).unwrap().count(), 0);
+
+            if shut_down {
+                request(&stream);
+                assert!(reply(&stream)["error"].as_str().unwrap().contains("shutting down"));
+                assert_eq!(starts.lock().unwrap().len(), 1);
+            }
+            orch.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn config_files_are_per_process_and_removed() {
+        let dir = temp_dir("cfg-files");
+        let cfg = dir.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        // Pids are far below this on Linux.
+        std::fs::write(cfg.join("mcp.generated.p999999999-t1-sub-1.json"), "{}").unwrap();
+        std::fs::write(cfg.join("mcp.generated.json"), "{}").unwrap();
+        let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
+        let (orch, _) = start_test_orch(&dir, default_same_model(), test_ctx(&dir, &dir), None, spawner);
+        assert!(!cfg.join("mcp.generated.p999999999-t1-sub-1.json").exists());
+        spawn(&orch, "a");
+        let path = starts.lock().unwrap()[0].mcp_config.clone();
+        assert!(path.contains(&format!("mcp.generated.p{}-t", std::process::id())));
+        orch.shutdown();
+        assert!(!Path::new(&path).exists());
+        assert!(cfg.join("mcp.generated.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3200,6 +4006,9 @@ mod tests {
             spawner,
         );
         let sock = orch.sock_path().to_path_buf();
+        let token = orch.orchestrator_context().token;
+        let rpc_call =
+            |sock: &Path, id, method: &str, params| rpc_call(sock, &token, id, method, params);
 
         // 0-subagent wait_subagents fast return
         let empty_wait = rpc_call(&sock, 1, "wait_subagents", json!({}));
@@ -3301,7 +4110,7 @@ mod tests {
             let mut writer = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
             for (req_id, meth) in [(11, "list_subagent_profiles"), (12, "list_subagents")] {
-                let req = json!({"id": req_id, "method": meth, "params": {}});
+                let req = json!({"id": req_id, "token": token, "method": meth, "params": {}});
                 writeln!(writer, "{}", req).unwrap();
                 writer.flush().unwrap();
                 let mut line = String::new();
@@ -3419,18 +4228,15 @@ mod tests {
         {
             let mut schema = default_same_model();
             schema.max_depth = 2;
-            let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
+            let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
             let (orch, _) = start_test_orch(&dir, schema, pctx.clone(), None, spawner);
-            // depth=0 -> child_depth=1 <= 2 OK
-            orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "d1", "depth": 0}))
+            orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "d1"}))
                 .unwrap();
-            // depth=1 -> child_depth=2 <= 2 OK
-            orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "d2", "depth": 1}))
-                .unwrap();
-            // depth=2 -> child_depth=3 > 2 BLOCKED
-            let err = orch
-                .dispatch_rpc("spawn_subagent", &json!({"prompt": "d3", "depth": 2}))
-                .unwrap_err();
+            let d2 = as_child(&orch, &starts, 0, "spawn_subagent", json!({"prompt": "d2"})).unwrap();
+            assert_eq!(d2["depth"], 2);
+            // A caller-supplied depth or parent is ignored: this caller is at depth 2.
+            let forged = json!({"prompt": "d3", "depth": 0, "parent_id": null});
+            let err = as_child(&orch, &starts, 1, "spawn_subagent", forged).unwrap_err();
             assert!(err.contains("Max orchestration depth"));
             orch.shutdown();
         }
@@ -3845,13 +4651,24 @@ mod tests {
         assert_eq!(tracked.len(), 1);
         assert_eq!(tracked[0].2, wt_path.to_string_lossy());
 
-        // Clean up worktree and verify removal
-        let warnings = orch.cleanup_worktrees();
-        assert!(warnings.is_empty(), "warnings: {warnings:?}");
-        assert!(!wt_path.exists());
-        assert!(orch.worktree_paths().is_empty());
+        let clean = orch
+            .dispatch_rpc("spawn_subagent", &json!({"prompt": "only read"}))
+            .unwrap();
+        let clean_path = PathBuf::from(clean["worktree_path"].as_str().unwrap());
 
+        // Closing removes the untouched worktree and keeps the one with work in it, on record
         orch.shutdown();
+        let kept = orch.cleanup_worktrees();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, wt_path.to_string_lossy());
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("hello.txt")).unwrap(),
+            "modified in worktree\n"
+        );
+        assert!(!clean_path.exists());
+        assert_eq!(worktrees::list(&dir.join("worktrees")), kept);
+        drop(orch);
+        assert!(wt_path.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4415,37 +5232,6 @@ mod tests {
     }
 
     #[test]
-    fn depth_u64_max_is_rejected_without_overflow() {
-        let dir = temp_dir("depth-max");
-        let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch, _) = start_test_orch(
-            &dir,
-            default_same_model(),
-            ParentContext {
-                backend: "claude".into(),
-                cwd: dir.to_string_lossy().into(),
-                config_dir: dir.join("cfg"),
-                ..Default::default()
-            },
-            None,
-            spawner,
-        );
-
-        let err = orch
-            .dispatch_rpc(
-                "spawn_subagent",
-                &json!({"prompt": "overflow check", "depth": u64::MAX}),
-            )
-            .unwrap_err();
-        assert!(err.contains("Max orchestration depth"));
-        assert_eq!(orch.global_active_count(), 0);
-        assert_eq!(orch.session_active_count(), 0);
-
-        orch.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn worktree_cleaned_up_when_spawner_fails() {
         let dir = temp_dir("wt-fail-cleanup");
         let repo = dir.join("repo");
@@ -4718,7 +5504,7 @@ mod tests {
                 }
             });
 
-            let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
+            let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
             let (emit, _) = noop_emit();
             let sock = dir.join("interview.sock");
             let orch = Orchestrator::start_with_options(OrchestratorOptions {
@@ -4741,7 +5527,7 @@ mod tests {
                     &json!({"prompt": "ask", "label": "Spec Interviewer"}),
                 )
                 .unwrap();
-            let sub_id = spawned["id"].as_str().unwrap().to_string();
+            assert_eq!(spawned["status"], "running");
 
             // Main session caller
             let r_main = orch
@@ -4758,12 +5544,14 @@ mod tests {
                 .contains("Q: Proceed?\nA: Yes"));
 
             // Subagent caller attribution
-            let _ = orch
-                .dispatch_rpc(
-                    "ask_user_interview",
-                    &json!({"parent_id": sub_id, "questions": [{"prompt": "Proceed?", "options": ["Yes", "No"]}]}),
-                )
-                .unwrap();
+            as_child(
+                &orch,
+                &starts,
+                0,
+                "ask_user_interview",
+                json!({"questions": [{"prompt": "Proceed?", "options": ["Yes", "No"]}]}),
+            )
+            .unwrap();
 
             {
                 let recorded = calls.lock().unwrap();

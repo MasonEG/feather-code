@@ -301,6 +301,7 @@ impl Desktop {
         }
         self.keep_draft();
         let active = self.tabs[self.active].id;
+        let mut kept = Vec::new();
         let mut i = 0;
         while i < self.tabs.len() {
             if !ids.contains(&self.tabs[i].id) {
@@ -310,7 +311,7 @@ impl Desktop {
             let mut removed = self.tabs.remove(i);
             self.cancel_interviews_for_tab(removed.id);
             removed.session.stop();
-            removed.session.shutdown_orchestrator();
+            kept.extend(removed.session.shutdown_orchestrator());
             self.closed.push(removed.session.snapshot());
             if self.closed.len() > 20 {
                 self.closed.remove(0);
@@ -332,6 +333,7 @@ impl Desktop {
             .position(|t| t.id == active)
             .unwrap_or(self.active.min(self.tabs.len() - 1));
         self.select(self.active);
+        crate::worktrees::announce(&kept);
     }
 
     fn split_with(&mut self, index: usize) {

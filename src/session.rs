@@ -434,11 +434,25 @@ impl Session {
             .or_else(|| self.native_subagents.values().find(|t| t.task_id == id || t.id == id))
     }
 
-    pub fn shutdown_orchestrator(&mut self) {
-        if let Some(orch) = self.orchestrator.take() {
-            orch.shutdown();
-            let _ = orch.cleanup_worktrees();
+    /// Stops all subagents and returns the worktrees that had to be kept.
+    pub fn shutdown_orchestrator(&mut self) -> Vec<crate::worktrees::Record> {
+        let Some(orch) = self.orchestrator.take() else {
+            return Vec::new();
+        };
+        orch.shutdown();
+        orch.cleanup_worktrees()
+    }
+
+    /// Backends in use here that report no USD cost, so a USD cap cannot stop them.
+    pub fn unpriced_backends(&self) -> Vec<String> {
+        let mut out = vec![self.backend.clone()];
+        if let Some(orch) = &self.orchestrator {
+            out.extend(orch.subagent_snapshots().into_iter().map(|s| s.backend));
         }
+        out.retain(|b| !crate::orchestrator::reports_cost(b));
+        out.sort();
+        out.dedup();
+        out
     }
     pub fn new(cfg: &Value) -> Self {
         Self::restore(&Value::Null, cfg)
@@ -803,7 +817,7 @@ impl Session {
             });
             let orch_ctx = orch.orchestrator_context();
             let extra_servers = crate::mcp::merged_servers_for_session(&registry, cfg);
-            let tab_key = format!("tab-{}", orch.tab_id());
+            let tab_key = orch.main_config_key();
             crate::plugin_bridge::inject_orchestrator_opts(
                 &self.backend,
                 &mut opts,

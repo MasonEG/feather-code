@@ -239,6 +239,53 @@ pub struct SessionSnap {
     pub broadcast: bool,
     #[serde(default)]
     pub budget: BudgetConfig,
+    #[serde(default)]
+    pub usage: UsageTotals,
+}
+
+/// What the conversation has used so far, kept across restarts so that a budget cap keeps counting.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageTotals {
+    cost_usd: f64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    subagent_cost_usd: f64,
+    subagent_input_tokens: u64,
+    subagent_output_tokens: u64,
+}
+
+/// The last message handed to the backend, in case the backend reports that it never went out.
+struct SentTurn {
+    text: String,
+    files: Vec<Attachment>,
+    fork: bool,
+    fork_context: String,
+}
+
+/// Most text kept of one subagent's transcript, and of its output.
+const MAX_TRACE_TEXT: usize = 256 << 10;
+
+/// Drops the oldest part of `text` once it passes the limit; a quarter at a time, so it is not done per token.
+fn keep_tail(text: &mut String) {
+    const CUT: &str = "[earlier text dropped]\n";
+    if text.len() <= MAX_TRACE_TEXT {
+        return;
+    }
+    let mut from = text.len() - MAX_TRACE_TEXT / 4 * 3;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    text.replace_range(..from, CUT);
+}
+
+impl NativeSubagentTrace {
+    fn trim(&mut self) {
+        keep_tail(&mut self.transcript);
+        keep_tail(&mut self.output);
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -302,6 +349,8 @@ pub struct Session {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub total_cost_usd: f64,
+    /// Part of `total_cost_usd` that the current Claude process has reported (it reports a running total).
+    process_cost_usd: f64,
     pub subagent_cost_usd: f64,
     pub subagent_input_tokens: u64,
     pub subagent_output_tokens: u64,
@@ -324,6 +373,9 @@ pub struct Session {
     pub broadcast: bool,
     pub last_turn_summary: Option<TurnSummary>,
     pub budget: BudgetConfig,
+    last_sent: Option<SentTurn>,
+    /// Whether an ACP agent's replay of the resumed conversation is the only copy to show; None = not checked yet.
+    show_replay: Option<bool>,
     last_turn_is_error: bool,
     generation: u64,
     turns_sent: u64,
@@ -487,6 +539,12 @@ impl Session {
             .get("budget")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
+        // A fork starts its own count.
+        let usage: UsageTotals = s
+            .get("usage")
+            .filter(|_| s["fork"] != true)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
         #[cfg(not(test))]
         let local_archive_dir = Some(crate::history::local_archive_dir());
         #[cfg(test)]
@@ -523,15 +581,17 @@ impl Session {
             native_subagent_order: Vec::new(),
             rate_limits_summary: String::new(),
             last_duration_ms: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            total_cost_usd: 0.0,
-            subagent_cost_usd: 0.0,
-            subagent_input_tokens: 0,
-            subagent_output_tokens: 0,
-            subagent_anon_cost_usd: 0.0,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            total_cost_usd: usage.cost_usd,
+            process_cost_usd: 0.0,
+            subagent_cost_usd: usage.subagent_cost_usd,
+            subagent_input_tokens: usage.subagent_input_tokens,
+            subagent_output_tokens: usage.subagent_output_tokens,
+            // Not under their ids: a new orchestrator numbers its subagents from the start again.
+            subagent_anon_cost_usd: usage.subagent_cost_usd,
             subagent_costs: HashMap::new(),
             exited: false,
             attribution: AgentAttribution::new(),
@@ -549,6 +609,8 @@ impl Session {
             broadcast,
             last_turn_summary: None,
             budget,
+            last_sent: None,
+            show_replay: None,
             last_turn_is_error: false,
             generation: 0,
             turns_sent: 0,
@@ -625,6 +687,7 @@ impl Session {
             .unwrap_or_default()
             .into();
         self.fork = saved["fork"] == true;
+        self.show_replay = None;
     }
 
     pub fn switch_backend(&mut self, backend: &str, cfg: &Value) {
@@ -678,6 +741,16 @@ impl Session {
             compare_group: self.compare_group.clone(),
             broadcast: self.broadcast,
             budget: self.budget.clone(),
+            usage: UsageTotals {
+                cost_usd: self.total_cost_usd,
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cache_read_tokens: self.cache_read_tokens,
+                cache_write_tokens: self.cache_write_tokens,
+                subagent_cost_usd: self.subagent_cost_usd,
+                subagent_input_tokens: self.subagent_input_tokens,
+                subagent_output_tokens: self.subagent_output_tokens,
+            },
         }
     }
 
@@ -827,6 +900,8 @@ impl Session {
                 &config_dir,
             )?;
         }
+        opts.show_replay = self.needs_agent_replay();
+        self.process_cost_usd = 0.0;
         let live: Arc<dyn Backend> = match self.backend.as_str() {
             "claude" => Arc::new(backends::claude::Claude::start(&opts, post)?),
             "codex" => Arc::new(backends::codex::Codex::start(&opts, post)?),
@@ -839,6 +914,46 @@ impl Session {
         self.turns_sent = 0;
         self.live = Some(live);
         Ok(())
+    }
+
+    /// Looked up once, before this run writes its own archive of the conversation, which would then be found.
+    fn needs_agent_replay(&mut self) -> bool {
+        if self.resume.is_empty() || !matches!(self.backend.as_str(), "acp" | "antigravity") {
+            return false;
+        }
+        let (path, backend, resume) = (&self.history_path, &self.backend, &self.resume);
+        *self.show_replay.get_or_insert_with(|| {
+            path.is_empty()
+                && (cfg!(test) || crate::history::find_for_backend(backend, resume).is_none())
+        })
+    }
+
+    /// Adds a `result` event's cost. Claude reports the running total of its process; the others start a process
+    /// per turn, so theirs is the cost of that turn.
+    fn add_cost(&mut self, cost: f64) {
+        if !cost.is_finite() || cost <= 0.0 {
+            return;
+        }
+        if self.backend != "claude" {
+            self.total_cost_usd += cost;
+            return;
+        }
+        // Less than before means its count started again.
+        let counted = if cost < self.process_cost_usd { 0.0 } else { self.process_cost_usd };
+        self.total_cost_usd += cost - counted;
+        self.process_cost_usd = cost;
+    }
+
+    /// The backend never delivered the last message: put it back in the draft, as if it had not been sent.
+    fn take_back_last_sent(&mut self) {
+        let Some(turn) = self.last_sent.take() else {
+            return;
+        };
+        self.turns_sent = self.turns_sent.saturating_sub(1);
+        self.fork = turn.fork;
+        self.fork_context = turn.fork_context;
+        self.queue.push_front((turn.text, turn.files));
+        self.unqueue();
     }
 
     pub fn set_local_archive_dir(&mut self, dir: Option<PathBuf>) {
@@ -966,6 +1081,7 @@ impl Session {
             let mut clean = ev.clone();
             if let Some(obj) = clean.as_object_mut() {
                 obj.remove("generation");
+                obj.remove("archive");
             }
             self.append_archive_record(&clean);
         } else if matches!(kind, "state")
@@ -1365,6 +1481,12 @@ impl Session {
             return Err(err);
         }
 
+        self.last_sent = Some(SentTurn {
+            text: text.clone(),
+            files: files.clone(),
+            fork: self.fork,
+            fork_context: self.fork_context.clone(),
+        });
         if inject_fork_ctx || (is_first_turn && self.backend != "claude") {
             self.fork = false;
             self.fork_context.clear();
@@ -1462,6 +1584,10 @@ impl Session {
 
     pub fn event(&mut self, ev: &Value, cfg: &Value, emit: Emit) {
         if !self.accepts(ev) || ev["replay"] == true {
+            // History an agent replayed because nothing here had it: keep it, so that next time it is here.
+            if self.accepts(ev) && ev["archive"] == true {
+                self.archive_event(ev);
+            }
             return;
         }
         let kind_str = ev["kind"].as_str().unwrap_or("");
@@ -1481,6 +1607,7 @@ impl Session {
             Some("init") => {
                 if let Some(id) = ev["native_id"].as_str().filter(|s| !s.is_empty()) {
                     self.resume = id.into();
+                    self.show_replay = Some(false);
                     if self.fork {
                         self.history_path.clear();
                         self.fork = false;
@@ -1547,6 +1674,7 @@ impl Session {
                                 }
                                 trace.transcript.push_str(text);
                             }
+                            trace.trim();
                         }
                     }
                 }
@@ -1609,6 +1737,7 @@ impl Session {
                         trace.transcript.push('\n');
                     }
                     trace.transcript.push_str(&format!("[tool] {raw_name}\n"));
+                    trace.trim();
                     let attr_label = format!("Task:{}", trace.subagent_type);
                     for p in crate::inspector::extract_tool_file_paths(raw_name, input) {
                         if !trace.files_touched.iter().any(|existing| existing == &p) {
@@ -1637,6 +1766,7 @@ impl Session {
                         } else {
                             trace.transcript.push_str(&format!("{prefix} {snippet}\n"));
                         }
+                        trace.trim();
                     }
                 } else if !id.is_empty() {
                     if let Some(trace) = self.native_subagents.get_mut(id) {
@@ -1676,6 +1806,7 @@ impl Session {
                                 trace.transcript.push('\n');
                             }
                             trace.transcript.push_str(content);
+                            trace.trim();
                         }
                     }
                 }
@@ -1827,6 +1958,7 @@ impl Session {
                             }
                             _ => {}
                         }
+                        trace.trim();
                     }
                 }
             }
@@ -1850,6 +1982,10 @@ impl Session {
                         })
                         .collect();
                 }
+            }
+            Some("permission_cancelled") => {
+                let id = ev["request_id"].as_str().unwrap_or("");
+                self.pending_main_perms.retain(|p| p.request_id != id);
             }
             Some("limits") => {
                 let formatted = format_rate_limits(&ev["windows"]);
@@ -1892,6 +2028,15 @@ impl Session {
                                 .or_else(|| sub_ev["total_cost_usd"].as_f64())
                                 .or_else(|| sub_ev["cost_usd"].as_f64())
                                 .unwrap_or(0.0);
+                            // Gemini runs a process per turn, so each result is that turn's cost alone.
+                            let per_turn = self.orchestrator.as_ref().is_some_and(|o| {
+                                o.subagent_snapshots().iter().any(|s| s.id == sub_id && s.backend == "gemini")
+                            });
+                            let cost = if per_turn {
+                                cost + self.subagent_costs.get(sub_id).copied().unwrap_or(0.0)
+                            } else {
+                                cost
+                            };
                             let usage = ev
                                 .get("usage")
                                 .filter(|v| v.is_object())
@@ -1923,9 +2068,7 @@ impl Session {
                     self.last_duration_ms = ms;
                 }
                 if let Some(cost) = ev["cost"].as_f64() {
-                    if cost > 0.0 {
-                        self.total_cost_usd = cost;
-                    }
+                    self.add_cost(cost);
                 }
                 if let Some(u) = ev.get("usage").filter(|v| v.is_object()) {
                     self.input_tokens += u["input_tokens"].as_u64().unwrap_or(0);
@@ -1964,12 +2107,21 @@ impl Session {
                     }
                 }
                 Some("exited") => {
+                    if ev["unsent"] == true {
+                        self.take_back_last_sent();
+                    }
+                    if ev["resume_lost"] == true {
+                        self.resume.clear();
+                    }
                     self.exited = true;
-                    self.live = None;
+                    // `live` stays for stop() to see, or the SessionEnd hooks would not run.
                     self.stop();
                 }
                 // The initial idle announcement precedes the first running event.
                 Some("idle") if ev.get("program").is_none() => {
+                    if ev["unsent"] == true {
+                        self.take_back_last_sent();
+                    }
                     let was_running = self.running;
                     self.running = false;
                     self.exited = false;
@@ -3070,6 +3222,155 @@ mod tests {
         assert_ne!(fork2_path, orig_path);
         assert_ne!(fork2_path, fork_path);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cost_adds_up_across_processes_and_restarts() {
+        let cfg = json!({"max_cost_usd": 1.0});
+        let emit: Emit = Arc::new(|_| {});
+        let cost = |tab: &mut Session, c: f64| {
+            tab.event(&json!({"kind": "result", "cost": c, "usage": {"input_tokens": 10}}), &cfg, emit.clone())
+        };
+        // Claude reports a running total, which starts again with a new process.
+        let mut tab = Session::new(&cfg);
+        cost(&mut tab, 0.2);
+        cost(&mut tab, 0.5);
+        assert!((tab.total_cost_usd() - 0.5).abs() < 1e-9);
+        cost(&mut tab, 0.1);
+        assert!((tab.total_cost_usd() - 0.6).abs() < 1e-9);
+        tab.record_subagent_usage_for("sub-1", 0.3, 1, 2);
+
+        let snap = tab.snapshot();
+        let mut tab = Session::restore(&snap, &cfg);
+        assert!((tab.total_cost_usd() - 0.9).abs() < 1e-9);
+        assert_eq!(tab.total_billed_tokens(), 33);
+        // A new subagent with an old id adds to the old one instead of replacing it.
+        tab.record_subagent_usage_for("sub-1", 0.05, 0, 0);
+        cost(&mut tab, 0.04);
+        assert!((tab.total_cost_usd() - 0.99).abs() < 1e-9);
+        assert!(!tab.is_budget_exceeded());
+        cost(&mut tab, 0.06);
+        assert!(tab.is_budget_exceeded());
+
+        let mut fork = snap.clone();
+        fork["fork"] = json!(true);
+        assert_eq!(Session::restore(&fork, &cfg).total_cost_usd(), 0.0);
+        let mut old = snap;
+        old.as_object_mut().unwrap().remove("usage");
+        assert_eq!(Session::restore(&old, &cfg).total_cost_usd(), 0.0);
+
+        // Gemini: one process, and so one separate cost, per turn.
+        let mut tab = Session::new(&json!({"backend": "gemini"}));
+        cost(&mut tab, 0.3);
+        cost(&mut tab, 0.2);
+        assert!((tab.total_cost_usd() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subagent_text_is_bounded_and_keeps_the_newest() {
+        let cfg = json!({});
+        let mut tab = Session::new(&cfg);
+        let emit: Emit = Arc::new(|_| {});
+        tab.event(&json!({"kind": "tool", "id": "a", "name": "Agent", "input": {}}), &cfg, emit.clone());
+        let chunk = "é".repeat(50_000);
+        for _ in 0..20 {
+            tab.event(&json!({"kind": "delta", "parent": "a", "block": "text", "text": chunk}), &cfg, emit.clone());
+        }
+        tab.event(&json!({"kind": "delta", "parent": "a", "block": "text", "text": "the end"}), &cfg, emit);
+        let t = &tab.native_subagents["a"];
+        for s in [&t.transcript, &t.output] {
+            assert!(s.len() <= MAX_TRACE_TEXT, "{}", s.len());
+            assert!(s.starts_with("[earlier text dropped]") && s.ends_with("the end"));
+        }
+    }
+
+    #[test]
+    fn an_undelivered_message_returns_to_the_draft_with_its_context() {
+        let tmp = temp_session_dir("unsent");
+        let cfg = json!({"backend": "acp", "cwd": tmp});
+        for end in [
+            json!({"kind": "state", "state": "exited", "unsent": true, "resume_lost": true}),
+            json!({"kind": "state", "state": "idle", "unsent": true}),
+        ] {
+            let mut tab = Session::new(&cfg);
+            let mock = MockBackend::new(false);
+            tab.live = Some(mock.clone());
+            tab.set_checkpoint_dir(Some(tmp.join("ckpt")));
+            tab.resume = "gone".into();
+            tab.fork_context = "earlier work".into();
+            tab.draft = "first".into();
+            tab.attachments.push(Attachment { path: "/tmp/a.png".into(), ..Default::default() });
+            let emit: Emit = Arc::new(|_| {});
+            tab.send(&cfg, emit.clone()).unwrap();
+            tab.draft = "second".into();
+            tab.send(&cfg, emit.clone()).unwrap();
+            tab.event(&end, &cfg, emit);
+            assert_eq!(tab.draft, "first\n\nsecond");
+            assert_eq!(tab.attachments.len(), 1);
+            assert_eq!(tab.fork_context, "earlier work");
+            assert!(!tab.running && tab.queue.is_empty());
+            assert_eq!(tab.live.is_none(), end["state"] == "exited");
+            assert_eq!(tab.resume.is_empty(), end["resume_lost"] == true);
+            assert_eq!(mock.sent_prompts().len(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_replayed_conversation_is_archived_once_and_a_cancelled_permission_forgotten() {
+        let tmp = temp_session_dir("replay");
+        let cfg = json!({"backend": "acp"});
+        let emit: Emit = Arc::new(|_| {});
+        let mut tab = Session::new(&cfg);
+        tab.set_local_archive_dir(Some(tmp.clone()));
+        tab.resume = "s1".into();
+        assert!(tab.needs_agent_replay());
+        tab.event(&json!({"kind": "user", "text": "old", "replay": true, "archive": true}), &cfg, emit.clone());
+        // From disk: already there.
+        tab.event(&json!({"kind": "user", "text": "disk", "replay": true}), &cfg, emit.clone());
+        let saved = std::fs::read_to_string(tab.archive_path().unwrap()).unwrap();
+        assert_eq!(saved.matches("\"old\"").count(), 1);
+        assert!(!saved.contains("disk"));
+        // Once it has been opened here, restarting the agent must not show it again.
+        tab.event(&json!({"kind": "init", "native_id": "s1"}), &cfg, emit.clone());
+        assert!(!tab.needs_agent_replay());
+
+        tab.queue_main_permission(&json!({"request_id": "p1", "tool": "Run"}));
+        tab.event(&json!({"kind": "permission_cancelled", "request_id": "p1"}), &cfg, emit);
+        assert!(tab.pending_main_perms.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_end_hooks_run_when_the_agent_exits_by_itself() {
+        let tmp = temp_session_dir("session-end");
+        let marker = tmp.join("ended");
+        let cfg = json!({});
+        let mut tab = Session::new(&cfg);
+        tab.cwd = tmp.to_string_lossy().into_owned();
+        tab.live = Some(MockBackend::new(false));
+        let hook = crate::plugins::HookEntry {
+            event: "SessionEnd".into(),
+            matcher: "*".into(),
+            plugin_root: tmp.clone(),
+            hooks: vec![crate::plugins::HookCommand {
+                kind: "command".into(),
+                command: format!("touch '{}'", marker.display()),
+                timeout_secs: 5,
+            }],
+            ..Default::default()
+        };
+        tab.plugin_registry = Some(crate::plugins::PluginRegistry {
+            plugins: vec![crate::plugins::Plugin { enabled: true, hooks: vec![hook], ..Default::default() }],
+        });
+        tab.trusted_project = true;
+        tab.event(&json!({"kind": "state", "state": "exited"}), &cfg, Arc::new(|_| {}));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(Instant::now() < end, "SessionEnd hook did not run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

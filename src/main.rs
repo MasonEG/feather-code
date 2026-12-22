@@ -26,6 +26,7 @@ mod plugins;
 mod plugins_ui;
 mod preview;
 mod session;
+mod signals;
 mod store;
 mod sys;
 mod theme;
@@ -1955,6 +1956,7 @@ impl Desktop {
                 | "mode_changed"
                 | "task"
                 | "tasks"
+                | "permission_cancelled"
         ) {
             if kind == "state" && ev["state"] == "exited" {
                 self.tabs[i].rss_kb = None;
@@ -1963,7 +1965,9 @@ impl Desktop {
                 self.tabs[i].unread = true;
             }
             if i == self.active {
-                if terminal && queued > self.tabs[i].session.queue.len() {
+                if terminal
+                    && (queued > self.tabs[i].session.queue.len() || ev["unsent"] == true)
+                {
                     self.ui.message.set_value(&self.tabs[i].session.draft);
                 }
                 self.ui.lock_options(self.tabs[i].session.live.is_some());
@@ -3502,6 +3506,7 @@ fn main() {
             .filter_map(|t| t.session.compare_group.as_deref()),
     );
     desktop.ui.window.show();
+    signals::quit_cleanly();
     let active = active.min(desktop.tabs.len() - 1);
     if let Some(other) = peer.filter(|i| *i < desktop.tabs.len() && *i != active) {
         desktop.select(other);
@@ -3650,7 +3655,12 @@ fn main() {
         tab.session.stop();
         kept.extend(tab.session.shutdown_orchestrator());
     }
-    worktrees::announce(&kept);
+    // Everything above only signals; after this process ends nobody could kill an agent that ignored it.
+    backends::stop_all_and_wait(Duration::from_millis(1500));
+    // Logging out: nobody is there to close a dialog. The worktrees stay listed under Kept worktrees.
+    if !signals::received() {
+        worktrees::announce(&kept);
+    }
 }
 
 #[cfg(test)]

@@ -346,10 +346,29 @@ impl Inspector {
         sy += row_h + 4;
 
         let has_wt = !self.state.borrow().changes.worktrees.is_empty();
+        let btn_font = (t_size - 1).max(11);
         if has_wt {
-            let btn_apply_w = (t_size * 4 + 6).min(cw / 5).max(44);
-            let btn_patch_w = (t_size * 6 + 10).min(cw / 4).max(64);
-            let btn_disc_w = (t_size * 4 + 10).min(cw / 5).max(52);
+            let btn_apply_w = (crate::paint::measure_text(
+                &self.btn_wt_apply.label(),
+                fltk::enums::Font::Helvetica,
+                btn_font,
+            ) + 12)
+                .min(cw / 5)
+                .max(44);
+            let btn_patch_w = (crate::paint::measure_text(
+                &self.btn_wt_patch.label(),
+                fltk::enums::Font::Helvetica,
+                btn_font,
+            ) + 12)
+                .min(cw / 3)
+                .max(64);
+            let btn_disc_w = (crate::paint::measure_text(
+                &self.btn_wt_discard.label(),
+                fltk::enums::Font::Helvetica,
+                btn_font,
+            ) + 12)
+                .min(cw / 5)
+                .max(52);
             let btns_w = btn_apply_w + btn_patch_w + btn_disc_w + 12;
             let ch_w = (cw - btns_w).max(52);
             self.choice_wt.resize(cx, sy, ch_w, row_h);
@@ -396,14 +415,39 @@ impl Inspector {
             .resize(cx + (bw + 4) * 2, sy, (cw - (bw + 4) * 2).max(48), row_h);
         sy += row_h + 4;
 
-        // Row B: Git actions
-        let gw = ((cw - 12) / 4).max(42);
-        self.btn_chg_stage.resize(cx, sy, gw, row_h);
-        self.btn_chg_stage_all.resize(cx + gw + 4, sy, gw, row_h);
+        // Row B: Git actions (proportional to measured button labels)
+        let wg0 = crate::paint::measure_text(
+            &self.btn_chg_stage.label(),
+            fltk::enums::Font::Helvetica,
+            btn_font,
+        ) + 12;
+        let wg1 = crate::paint::measure_text(
+            &self.btn_chg_stage_all.label(),
+            fltk::enums::Font::Helvetica,
+            btn_font,
+        ) + 12;
+        let wg2 = crate::paint::measure_text(
+            &self.btn_chg_unstage_all.label(),
+            fltk::enums::Font::Helvetica,
+            btn_font,
+        ) + 12;
+        let wg3 = crate::paint::measure_text(
+            &self.btn_chg_commits.label(),
+            fltk::enums::Font::Helvetica,
+            btn_font,
+        ) + 12;
+        let gtotal = (wg0 + wg1 + wg2 + wg3).max(1);
+        let gavail = (cw - 12).max(120);
+        let g0 = (gavail * wg0 / gtotal).max(36);
+        let g1 = (gavail * wg1 / gtotal).max(36);
+        let g2 = (gavail * wg2 / gtotal).max(36);
+        let g3 = (gavail - g0 - g1 - g2).max(36);
+        self.btn_chg_stage.resize(cx, sy, g0, row_h);
+        self.btn_chg_stage_all.resize(cx + g0 + 4, sy, g1, row_h);
         self.btn_chg_unstage_all
-            .resize(cx + (gw + 4) * 2, sy, gw, row_h);
+            .resize(cx + g0 + g1 + 8, sy, g2, row_h);
         self.btn_chg_commits
-            .resize(cx + (gw + 4) * 3, sy, (cw - (gw + 4) * 3).max(44), row_h);
+            .resize(cx + g0 + g1 + g2 + 12, sy, g3, row_h);
         sy += row_h + 4;
 
         // Row C: Commit message + Draft + Commit

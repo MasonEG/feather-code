@@ -1,4 +1,4 @@
-> **Historical.** This is the handoff for the retired Tauri app (`app/`). It is kept for reference and no longer describes the code. For the current project, see `HANDOFF.md` at the repository root.
+> **Historical.** This is the handoff for the retired Tauri app (`app/`). It is kept for reference and no longer describes the code. For the current project, see `AGENTS.md` and `README.md` at the repository root.
 
 # Handoff: feather-code feature work
 

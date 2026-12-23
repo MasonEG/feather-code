@@ -152,6 +152,20 @@ impl Session {
                 send_text = format!("{ctx}\n\n{send_text}");
             }
         }
+        let custom_sp = self.effective_custom_system_prompt(cfg);
+        if is_first_turn
+            && !compacting
+            && self.backend != "claude"
+            && !backends::api::is_api_backend(&self.backend)
+            && !custom_sp.trim().is_empty()
+        {
+            let sp = custom_sp.trim();
+            if send_text.trim().is_empty() {
+                send_text = format!("<system_prompt>\n{sp}\n</system_prompt>");
+            } else {
+                send_text = format!("<system_prompt>\n{sp}\n</system_prompt>\n\n{send_text}");
+            }
+        }
         if let Some(orch) = &self.orchestrator {
             let orch_ctx = orch.orchestrator_context();
             send_text = crate::plugin_bridge::prepend_orchestrator_instructions(

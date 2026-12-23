@@ -1,18 +1,18 @@
 //! Creates the inspector's widgets.
 
 use super::types::InspectorCommand;
-use super::widgets::{make_card, make_card_header, make_info_line, make_row_label};
+use super::widgets::{
+    make_card, make_card_header, make_info_line, make_row_label, make_section_header,
+};
 use super::{Inspector, SharedState};
 use fltk::prelude::*;
 use fltk::{
     browser::HoldBrowser,
     button::Button,
-    enums::CallbackTrigger,
     frame::Frame,
     group::{Group, Scroll, ScrollType},
     input::Input,
     menu::Choice,
-    misc::InputChoice,
     text::{TextBuffer, TextDisplay, WrapMode},
 };
 use std::{cell::RefCell, rc::Rc};
@@ -43,17 +43,30 @@ impl Inspector {
         status_scroll.set_type(ScrollType::Vertical);
         status_scroll.begin();
 
+        let card_perms = make_card();
+        let hdr_perms = make_card_header("Pending Permissions");
+        let mut lbl_perms_empty = make_info_line(false);
+        lbl_perms_empty.set_label("No pending permission requests.");
+        let list_perms = HoldBrowser::default();
+        let mut perm_buf = TextBuffer::default();
+        perm_buf.can_undo(false);
+        let mut perm_detail = TextDisplay::default();
+        perm_detail.set_buffer(perm_buf.clone());
+        perm_detail.wrap_mode(WrapMode::AtBounds, 0);
+        perm_detail.show_cursor(false);
+        let btn_perm_allow = Button::default().with_label("Allow");
+        let btn_perm_always = Button::default().with_label("Always");
+        let btn_perm_deny = Button::default().with_label("Deny");
+
+        let card_controls = make_card();
+        let hdr_controls = make_section_header("Session Config");
         let lbl_backend = make_row_label("Backend");
         let mut choice_backend = Choice::default();
         choice_backend.set_tooltip("Active session backend");
 
         let lbl_model = make_row_label("Model");
-        let mut input_model = InputChoice::default();
-        input_model.set_tooltip("Model ID (blank or Default for backend default)");
-        input_model.set_trigger(CallbackTrigger::Release | CallbackTrigger::EnterKey);
-        input_model
-            .input()
-            .set_trigger(CallbackTrigger::Release | CallbackTrigger::EnterKey);
+        let mut input_model = crate::model_picker::ModelField::default();
+        input_model.set_tooltip("Model ID (blank or Default for backend default; ↓ to search)");
 
         let lbl_effort = make_row_label("Effort");
         let mut choice_effort = Choice::default();
@@ -73,14 +86,19 @@ impl Inspector {
         let mut btn_manage_schemas = Button::default().with_label("Manage…");
         btn_manage_schemas.set_tooltip("Open Multi-Agent Schema Manager");
 
+        let lbl_prompt = make_row_label("Prompt");
+        let mut btn_system_prompt = Button::default().with_label("View / Edit…");
+        btn_system_prompt
+            .set_tooltip("View effective system prompt or edit custom session instructions");
+
         let card_session = make_card();
-        let hdr_session = make_card_header("Live Session");
+        let hdr_session = make_section_header("Live Session");
         let lbl_state = make_info_line(false);
         let lbl_session_id = make_info_line(false);
         let lbl_pid_mem = make_info_line(false);
 
         let card_usage = make_card();
-        let hdr_usage = make_card_header("Tokens, Cost & Rate Limits");
+        let hdr_usage = make_section_header("Usage & Budget");
         let lbl_tokens = make_info_line(false);
         let lbl_cache_tokens = make_info_line(false);
         let lbl_cost_dur = make_info_line(false);
@@ -90,33 +108,18 @@ impl Inspector {
         let lbl_budget = make_info_line(true);
         let mut btn_budget = Button::default().with_label("Budget…");
         btn_budget.set_tooltip("Configure session cost & token guardrails");
-        let mut btn_clear_budget = Button::default().with_label("Raise / Clear Cap");
+        let mut btn_clear_budget = Button::default().with_label("Clear Cap");
         btn_clear_budget.set_tooltip("Clear or raise active cost/token cap");
         btn_clear_budget.deactivate();
         let lbl_rate_limits = make_info_line(true);
 
         let card_ext = make_card();
-        let hdr_ext = make_card_header("Plugins & MCP");
+        let hdr_ext = make_section_header("Plugins & MCP");
         let lbl_plugins = make_info_line(true);
         let lbl_mcp = make_info_line(true);
 
-        let card_perms = make_card();
-        let hdr_perms = make_card_header("Pending Permissions");
-        let mut lbl_perms_empty = make_info_line(false);
-        lbl_perms_empty.set_label("No pending permission requests.");
-        let list_perms = HoldBrowser::default();
-        let mut perm_buf = TextBuffer::default();
-        perm_buf.can_undo(false);
-        let mut perm_detail = TextDisplay::default();
-        perm_detail.set_buffer(perm_buf.clone());
-        perm_detail.wrap_mode(WrapMode::AtBounds, 0);
-        perm_detail.show_cursor(false);
-        let btn_perm_allow = Button::default().with_label("Allow");
-        let btn_perm_always = Button::default().with_label("Always");
-        let btn_perm_deny = Button::default().with_label("Deny");
-
         let card_checkpoints = make_card();
-        let hdr_checkpoints = make_card_header("Turn Checkpoints");
+        let hdr_checkpoints = make_section_header("Turn Checkpoints");
         let mut lbl_checkpoints_empty = make_info_line(false);
         lbl_checkpoints_empty.set_label("No turn checkpoints yet.");
         let list_checkpoints = HoldBrowser::default();
@@ -125,16 +128,21 @@ impl Inspector {
         btn_rewind_checkpoint.deactivate();
 
         let card_context = make_card();
-        let hdr_context = make_card_header("Active Context & Rules");
-        let mut lbl_context_empty = make_info_line(false);
-        lbl_context_empty.set_label("No context or rule files found.");
-        let list_context = HoldBrowser::default();
-        let mut btn_ctx_edit = Button::default().with_label("Edit…");
-        btn_ctx_edit.set_tooltip("Open selected context or rule file in editor");
-        btn_ctx_edit.deactivate();
+        let hdr_context = make_section_header("Active Context & Rules");
+        let mut lbl_context_summary = make_info_line(true);
+        lbl_context_summary.set_label("No context or rule files found.");
+        let mut list_context = HoldBrowser::default();
+        list_context.set_tooltip("Double-click to edit, or click View / Edit… for the full view");
+        let mut btn_ctx_manage = Button::default().with_label("View / Edit…");
+        btn_ctx_manage.set_tooltip(
+            "Open full Active Context & Rules view to browse, reveal, or edit entries",
+        );
         let mut btn_ctx_reveal = Button::default().with_label("Reveal");
         btn_ctx_reveal.set_tooltip("Reveal selected file in file manager");
         btn_ctx_reveal.deactivate();
+
+        let mut status_bottom_spacer = Frame::default();
+        status_bottom_spacer.set_frame(fltk::enums::FrameType::NoBox);
 
         status_scroll.end();
 
@@ -234,6 +242,8 @@ impl Inspector {
             tab_subagents,
             tab_changes,
             status_scroll,
+            card_controls,
+            hdr_controls,
             lbl_backend,
             choice_backend,
             lbl_model,
@@ -247,6 +257,8 @@ impl Inspector {
             lbl_schema,
             choice_schema,
             btn_manage_schemas,
+            lbl_prompt,
+            btn_system_prompt,
             card_session,
             hdr_session,
             lbl_state,
@@ -283,10 +295,11 @@ impl Inspector {
             btn_rewind_checkpoint,
             card_context,
             hdr_context,
-            lbl_context_empty,
+            lbl_context_summary,
             list_context,
-            btn_ctx_edit,
+            btn_ctx_manage,
             btn_ctx_reveal,
+            status_bottom_spacer,
             subagents_group,
             card_sub_usage,
             lbl_sub_usage,

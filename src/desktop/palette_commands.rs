@@ -128,6 +128,7 @@ impl Desktop {
                 "Ctrl+V",
                 "cmd:paste-img",
             ),
+            ("Insert emoji…", "session", "Ctrl+Shift+E", "cmd:emoji"),
             ("Clear attachments", "session", "", "cmd:clear-atts"),
             ("Copy transcript", "session", "", "cmd:copy"),
             ("Save transcript", "session", "Ctrl+S", "cmd:save"),
@@ -170,6 +171,7 @@ impl Desktop {
             ("Interrupt agent", "agent", "Esc", "cmd:stop"),
             ("Send running work to background", "agent", "", "cmd:bg"),
             ("Restart agent", "agent", "", "cmd:restart"),
+            ("System prompt…", "agent", "", "cmd:system-prompt"),
             ("Multi-agent schemas…", "agent", "", "cmd:schemas"),
             ("Kept worktrees…", "agent", "", "cmd:worktrees"),
             ("Compact context", "agent", "", "cmd:compact"),
@@ -191,6 +193,14 @@ impl Desktop {
                 group: group.into(),
                 shortcut: shortcut.into(),
                 tag: tag.into(),
+            });
+        }
+        for ep in crate::backends::api::endpoints_from_cfg(&self.cfg) {
+            entries.push(palette::Entry {
+                title: format!("New {} (API) tab", ep.name),
+                group: "session".into(),
+                shortcut: String::new(),
+                tag: format!("cmd:new-{}", ep.id),
             });
         }
         for cp in &tab.session.checkpoints {
@@ -264,20 +274,15 @@ impl Desktop {
                 }
             }
         }
+        if let Some(b) = tag.strip_prefix("cmd:new-") {
+            let mut s = Session::new(&self.cfg);
+            s.switch_backend(b, &self.cfg);
+            self.open(s);
+            self.select(self.tabs.len() - 1);
+            return Ok(());
+        }
         match tag.as_str() {
             "cmd:new" => self.handle(Action::New),
-            "cmd:new-claude"
-            | "cmd:new-codex"
-            | "cmd:new-antigravity"
-            | "cmd:new-gemini"
-            | "cmd:new-acp" => {
-                let mut s = Session::new(&self.cfg);
-                let b = tag.strip_prefix("cmd:new-").unwrap_or("claude");
-                s.switch_backend(b, &self.cfg);
-                self.open(s);
-                self.select(self.tabs.len() - 1);
-                Ok(())
-            }
             "cmd:close" => self.handle(Action::Close),
             "cmd:reopen" => self.handle(Action::Reopen),
             "cmd:next" => self.handle(Action::Next),
@@ -285,6 +290,7 @@ impl Desktop {
             "cmd:rename" => self.handle(Action::Rename),
             "cmd:attach" => self.handle(Action::Attach),
             "cmd:paste-img" => self.handle(Action::PasteImage),
+            "cmd:emoji" => self.handle(Action::InsertEmoji),
             "cmd:clear-atts" => self.handle(Action::Clear),
             "cmd:copy" => self.handle(Action::Copy),
             "cmd:save" => self.handle(Action::Save),
@@ -308,6 +314,7 @@ impl Desktop {
             "cmd:worktrees" => worktrees::manage(&self.theme),
             "cmd:bg" => self.handle(Action::BackgroundWork),
             "cmd:restart" => self.handle(Action::Restart),
+            "cmd:system-prompt" => self.handle(Action::OpenSystemPrompt),
             "cmd:schemas" => self.handle(Action::OpenSchemas),
             "cmd:compact" => self.handle(Action::Compact),
             "cmd:continue" => self.handle(Action::ContinueInNewChat),

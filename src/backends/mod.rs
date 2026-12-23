@@ -32,6 +32,7 @@
 //! outputFile), or absent.
 
 pub mod acp;
+pub mod api;
 pub mod claude;
 pub mod codex;
 pub mod gemini;
@@ -76,7 +77,7 @@ pub trait Backend: Send + Sync {
 /// Whether a `result` event's cost is that of its turn alone, because the agent runs a process per turn. Otherwise it
 /// is the running total of the process.
 pub fn cost_is_per_turn(backend: &str) -> bool {
-    backend == "gemini"
+    backend == "gemini" || api::is_api_backend(backend)
 }
 
 /// A file attached to a message. An empty or non-image `mime` means a plain file reference.
@@ -145,6 +146,12 @@ pub struct StartOpts {
     /// Extra system prompt appended when starting a session (e.g. Claude `--append-system-prompt`).
     #[serde(default)]
     pub system_prompt: String,
+    /// API backends (`openrouter`, `huggingface`, `api`): base URL (e.g. `https://openrouter.ai/api/v1`).
+    #[serde(default)]
+    pub api_base_url: String,
+    /// API backends: resolved API key / bearer token (stored in 0600 `secrets.json`, never `config.json`).
+    #[serde(default)]
+    pub api_key: String,
 }
 
 /// Input that may wait for an agent that is not reading. One message always fits, whatever its size.

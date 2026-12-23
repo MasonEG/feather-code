@@ -76,15 +76,18 @@ impl Rich {
                 .unwrap()
                 .trim_end_matches(['.', ',', ')', ']', ';', '!', '?']);
             if !url.starts_with("https://") && !url.starts_with("http://") {
-                self.push(&rest[..i + 4], style);
+                let seg = crate::emoji::expand_shortcodes(&rest[..i + 4]);
+                self.push(&seg, style);
                 rest = &rest[i + 4..];
                 continue;
             }
-            self.push(&rest[..i], style);
+            let prefix = crate::emoji::expand_shortcodes(&rest[..i]);
+            self.push(&prefix, style);
             self.action(url, LINK, Hit::Link(url.into()));
             rest = &rest[i + url.len()..];
         }
-        self.push(rest, style);
+        let tail = crate::emoji::expand_shortcodes(rest);
+        self.push(&tail, style);
     }
 
     pub fn markdown(&mut self, src: &str) {
@@ -267,7 +270,8 @@ impl Rich {
         let mut widths: Vec<usize> = Vec::new();
         for event in events {
             match event {
-                Event::Text(s) | Event::Code(s) | Event::InlineHtml(s) => cell.push_str(&s),
+                Event::Text(s) => cell.push_str(&crate::emoji::expand_shortcodes(&s)),
+                Event::Code(s) | Event::InlineHtml(s) => cell.push_str(&s),
                 Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                     link = Some((cell.len(), dest_url.into_string()))
                 }
@@ -1063,5 +1067,15 @@ mod tests {
         assert!(rsql.styles[num_i..num_i + 3]
             .chars()
             .all(|c| c == SYN_NUMBER));
+    }
+
+    #[test]
+    fn markdown_expands_emoji_shortcodes_in_prose_only() {
+        let mut r = Rich::default();
+        r.markdown("Ship it :rocket: and keep `:rocket:` and `std::fmt` literal.");
+        assert_eq!(r.text.len(), r.styles.len());
+        assert!(r.text.contains("Ship it 🚀"));
+        assert!(r.text.contains("keep :rocket:"));
+        assert!(r.text.contains("std::fmt"));
     }
 }

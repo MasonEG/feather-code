@@ -253,6 +253,7 @@ pub fn format_checkpoint_row(cp: &CheckpointListItem) -> String {
     format!("Turn {} · {}{ts}{fs_note}", cp.turn_index, cp.label)
 }
 
+#[cfg(test)]
 pub fn format_context_row(entry: &ContextEntry) -> String {
     let marker = if entry.active_for_backend {
         "●"
@@ -265,6 +266,119 @@ pub fn format_context_row(entry: &ContextEntry) -> String {
         entry.label,
         entry.scope
     )
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Concise single-line label for the simplified sidebar Context & Rules card.
+pub fn format_context_row_compact(entry: &ContextEntry) -> String {
+    let marker = if entry.active_for_backend {
+        "●"
+    } else {
+        "○"
+    };
+    format!("{marker} {}", entry.label)
+}
+
+/// Rich row for the full Context & Rules manager modal.
+pub fn format_context_row_detailed(entry: &ContextEntry) -> String {
+    let marker = if entry.active_for_backend {
+        "●"
+    } else {
+        "○"
+    };
+    format!(
+        "{marker} [{}] {}  ·  {}  ·  {}",
+        entry.kind.as_str(),
+        entry.label,
+        entry.scope,
+        format_bytes(entry.size_bytes)
+    )
+}
+
+/// Short summary for the sidebar Context & Rules card (e.g. "3 active · 2 rules, 1 skill").
+pub fn format_context_summary(entries: &[ContextEntry]) -> String {
+    use crate::git_ops::ContextKind;
+    if entries.is_empty() {
+        return "No context or rule files found.".to_string();
+    }
+    let active = entries.iter().filter(|e| e.active_for_backend).count();
+    let mut rules = 0usize;
+    let mut skills = 0usize;
+    let mut cmds = 0usize;
+    let mut agents = 0usize;
+    for e in entries {
+        match e.kind {
+            ContextKind::Rules => rules += 1,
+            ContextKind::Skill => skills += 1,
+            ContextKind::Command => cmds += 1,
+            ContextKind::Agent => agents += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if rules > 0 {
+        parts.push(if rules == 1 {
+            "1 rule".to_string()
+        } else {
+            format!("{rules} rules")
+        });
+    }
+    if skills > 0 {
+        parts.push(if skills == 1 {
+            "1 skill".to_string()
+        } else {
+            format!("{skills} skills")
+        });
+    }
+    if cmds > 0 {
+        parts.push(if cmds == 1 {
+            "1 cmd".to_string()
+        } else {
+            format!("{cmds} cmds")
+        });
+    }
+    if agents > 0 {
+        parts.push(if agents == 1 {
+            "1 agent".to_string()
+        } else {
+            format!("{agents} agents")
+        });
+    }
+    if parts.is_empty() {
+        format!("{active}/{} active", entries.len())
+    } else {
+        format!("{active}/{} active · {}", entries.len(), parts.join(", "))
+    }
+}
+
+/// Compact badge shown on the right of the Plugins & MCP header (e.g. "2 plug · 3 MCP").
+pub fn format_extensions_badge(plugins_summary: &str, mcp_summary: &str) -> String {
+    let parse_count = |s: &str| -> usize {
+        let t = s.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("none") {
+            return 0;
+        }
+        t.split_whitespace()
+            .next()
+            .and_then(|w| w.parse::<usize>().ok())
+            .unwrap_or(1)
+    };
+    let p = parse_count(plugins_summary);
+    let m = parse_count(mcp_summary);
+    match (p, m) {
+        (0, 0) => "None".to_string(),
+        (p, 0) => format!("{p} plugin{}", if p == 1 { "" } else { "s" }),
+        (0, m) => format!("{m} MCP"),
+        (p, m) => format!("{p} plug · {m} MCP"),
+    }
 }
 
 pub(super) fn format_subagent_detail_text(item: &SubagentListItem) -> String {
@@ -499,5 +613,39 @@ mod tests {
         );
         assert_eq!(permission_row(&a), "[] Bash — run a…");
         assert!(permission_detail(&a).ends_with("run a\nsecond line"));
+    }
+
+    #[test]
+    fn context_and_extensions_summary_formatters() {
+        use crate::git_ops::{ContextEntry, ContextKind};
+        let entries = vec![
+            ContextEntry {
+                label: "CLAUDE.md".into(),
+                kind: ContextKind::Rules,
+                scope: "project".into(),
+                path: std::path::PathBuf::from("/tmp/CLAUDE.md"),
+                active_for_backend: true,
+                size_bytes: 1536,
+            },
+            ContextEntry {
+                label: "deploy".into(),
+                kind: ContextKind::Skill,
+                scope: "plugin:ops".into(),
+                path: std::path::PathBuf::from("/tmp/deploy/SKILL.md"),
+                active_for_backend: false,
+                size_bytes: 512,
+            },
+        ];
+        assert_eq!(format_context_row_compact(&entries[0]), "● CLAUDE.md");
+        assert!(format_context_row_detailed(&entries[0]).contains("1.5 KiB"));
+        assert_eq!(
+            format_context_summary(&entries),
+            "1/2 active · 1 rule, 1 skill"
+        );
+        assert_eq!(
+            format_extensions_badge("2 (a, b)", "3 (x, y, z)"),
+            "2 plug · 3 MCP"
+        );
+        assert_eq!(format_extensions_badge("None", "None"), "None");
     }
 }

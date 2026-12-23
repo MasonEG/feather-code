@@ -6,12 +6,13 @@ use crate::backends::NOT_WAITING;
 /// How much a mode lets an agent do without asking, comparable across backends.
 fn permission_rank(backend: &str, mode: &str) -> Option<u8> {
     Some(match mode {
-        "plan" | "read-only" => 0,
-        "dontAsk" => 1,
-        "default" => 2,
-        "acceptEdits" | "accept-edits" | "auto_edit" | "workspace-write" => 3,
-        "auto" if backend == "claude" => 4,
-        "auto" | "bypassPermissions" | "yolo" | "danger-full-access" => 5,
+        "chat" => 0,
+        "plan" | "read-only" => 1,
+        "dontAsk" => 2,
+        "default" => 3,
+        "acceptEdits" | "accept-edits" | "auto_edit" | "workspace-write" => 4,
+        "auto" if backend == "claude" => 5,
+        "auto" | "bypassPermissions" | "yolo" | "danger-full-access" => 6,
         _ => return None,
     })
 }
@@ -38,12 +39,16 @@ pub(super) fn cap_permission_mode(
             "dontAsk",
             "plan",
         ],
+        b if crate::backends::api::is_api_backend(b) => {
+            &["auto", "accept-edits", "default", "plan", "chat"]
+        }
         _ => &["auto", "accept-edits", "default", "plan"],
     };
+    let fallback = broadest_first.last().copied().unwrap_or("plan");
     broadest_first
         .iter()
         .find(|m| permission_rank(backend, m).is_some_and(|r| r <= limit))
-        .unwrap_or(&"plan")
+        .unwrap_or(&fallback)
         .to_string()
 }
 

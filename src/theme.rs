@@ -12,10 +12,11 @@ use fltk::{
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::PathBuf,
     rc::Rc,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -102,10 +103,15 @@ fn load_catalog() -> Catalog {
 
 const MIN_FONT_SIZE: i32 = 10;
 const MAX_FONT_SIZE: i32 = 20;
+const MAX_CONTENT_FONT_SIZE: i32 = 24;
 const DEFAULT_FONT_SIZE: i32 = 13;
 
 pub fn clamp_font_size(size: i32) -> i32 {
     size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+}
+
+pub fn clamp_content_font_size(size: i32) -> i32 {
+    size.clamp(MIN_FONT_SIZE, MAX_CONTENT_FONT_SIZE)
 }
 
 pub fn default_font_size() -> i32 {
@@ -113,10 +119,25 @@ pub fn default_font_size() -> i32 {
 }
 
 pub fn font_size_from_config(cfg: &Value) -> i32 {
-    cfg["font_size"]
+    cfg["ui_font_size"]
         .as_i64()
+        .or_else(|| cfg["font_size"].as_i64())
         .map(|v| clamp_font_size(v as i32))
         .unwrap_or(DEFAULT_FONT_SIZE)
+}
+
+pub fn chat_font_size_from_config(cfg: &Value) -> i32 {
+    cfg["chat_font_size"]
+        .as_i64()
+        .map(|v| clamp_content_font_size(v as i32))
+        .unwrap_or_else(|| font_size_from_config(cfg))
+}
+
+pub fn mono_font_size_from_config(cfg: &Value) -> i32 {
+    cfg["mono_font_size"]
+        .as_i64()
+        .map(|v| clamp_content_font_size(v as i32))
+        .unwrap_or_else(|| font_size_from_config(cfg))
 }
 
 /// GNOME reports 'default' for its light style, so only 'prefer-dark' means dark.
@@ -288,17 +309,30 @@ pub fn permission_dialog(
     view.set_color(theme.color("field"));
     view.set_text_color(theme.color("field_fg"));
     view.set_text_font(Font::Courier);
-    view.set_text_size((theme.size - 1).max(11));
-    view.set_scrollbar_size(12);
+    view.set_text_size((theme.mono_size - 1).max(10));
+    view.set_scrollbar_size(crate::paint::scrollbar_size(theme));
     win.resizable(&view);
 
-    let mut deny = Button::new(266, 344, 100, 32, "Deny");
-    let mut allow = Button::new(374, 344, 110, 32, "Allow once");
-    let mut always = Button::new(492, 344, 112, 32, "Always allow");
+    let always_w = crate::paint::button_width("Always allow", theme, false, 112);
+    let allow_w = crate::paint::button_width("Allow once", theme, true, 108);
+    let deny_w = crate::paint::button_width("Deny", theme, false, 92);
+    let always_x = 604 - always_w;
+    let allow_x = always_x - 8 - allow_w;
+    let deny_x = allow_x - 8 - deny_w;
+    let mut deny = Button::new(deny_x, 344, deny_w, 32, "Deny");
+    let mut allow = Button::new(allow_x, 344, allow_w, 32, "Allow once");
+    let mut always = Button::new(always_x, 344, always_w, 32, "Always allow");
     crate::paint::button(&mut deny, theme, false);
     crate::paint::button(&mut allow, theme, true);
     crate::paint::button(&mut always, theme, false);
     win.end();
+    win.handle(|w, ev| {
+        if ev == fltk::enums::Event::KeyDown && app::event_key() == fltk::enums::Key::Escape {
+            w.hide();
+            return true;
+        }
+        false
+    });
 
     let decision = std::rc::Rc::new(std::cell::Cell::new("deny"));
     for (btn, val) in [
@@ -328,9 +362,12 @@ pub fn permission_dialog(
 #[derive(Clone)]
 pub struct Theme {
     pub size: i32,
+    pub chat_size: i32,
+    pub mono_size: i32,
     pub radius: i32,
     colors: BTreeMap<String, Color>,
     ui: String,
+    chat: String,
     mono: String,
 }
 
@@ -359,6 +396,12 @@ impl Theme {
         } else {
             font("ui_font", "font", "Inter, Noto Sans, DejaVu Sans")
         };
+        let chat = cfg["chat_font"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| values.get("chat_font").map(String::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| ui.clone());
         let mut colors: BTreeMap<String, Color> = fallback
             .iter()
             .chain(values)
@@ -377,8 +420,11 @@ impl Theme {
                 .unwrap_or(3)
                 .clamp(0, 6),
             size: font_size_from_config(cfg),
+            chat_size: chat_font_size_from_config(cfg),
+            mono_size: mono_font_size_from_config(cfg),
             colors,
             ui,
+            chat,
             mono,
         }
     }
@@ -397,15 +443,128 @@ impl Theme {
         let (r, g, b) = self.color("sel_bg").to_rgb();
         app::set_color(Color::Selection, r, g, b);
         // The Wayland/Cairo driver passes the family list and style to Pango.
-        for (slot, family) in [(Font::Helvetica, &self.ui), (Font::Courier, &self.mono)] {
-            if app::get_font(slot) != *family {
-                Font::set_font(slot, family);
+        // Bind three distinct font families:
+        //   - Helvetica* = Interface (UI) font
+        //   - Times*     = Chat font (transcript prose + composer input)
+        //   - Courier*   = Code / Monospace font
+        let ui = with_emoji_fallback(&self.ui, "sans-serif");
+        let chat = with_emoji_fallback(&self.chat, "sans-serif");
+        let mono = with_emoji_fallback(&self.mono, "monospace");
+        for (slot, family) in [
+            (Font::Helvetica, ui.clone()),
+            (Font::HelveticaBold, format!("{ui} Bold")),
+            (Font::HelveticaItalic, format!("{ui} Italic")),
+            (Font::HelveticaBoldItalic, format!("{ui} Bold Italic")),
+            (Font::Times, chat.clone()),
+            (Font::TimesBold, format!("{chat} Bold")),
+            (Font::TimesItalic, format!("{chat} Italic")),
+            (Font::TimesBoldItalic, format!("{chat} Bold Italic")),
+            (Font::Courier, mono.clone()),
+            (Font::CourierBold, format!("{mono} Bold")),
+            (Font::CourierItalic, format!("{mono} Italic")),
+            (Font::CourierBoldItalic, format!("{mono} Bold Italic")),
+        ] {
+            if app::get_font(slot) != family {
+                Font::set_font(slot, &family);
             }
         }
         app::set_font_size(self.size);
+        // Re-bind the active graphics font descriptor after Font::set_font clears cached
+        // descriptors (avoids an upstream FLTK Cairo driver dangling-descriptor bug on theme switch).
+        fltk::draw::set_font(Font::Helvetica, self.size);
         crate::paint::install(self);
         app::redraw();
     }
+}
+
+fn looks_like_emoji_family(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("emoji") || lower.contains("twemoji") || lower.contains("symbola")
+}
+
+/// Queries Fontconfig once per pattern for its resolved concrete font family name.
+fn resolve_fc_family(pattern: &str) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(pattern).cloned() {
+        return hit;
+    }
+    let resolved = std::process::Command::new("fc-match")
+        .args(["-f", "%{family}", pattern])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    cache
+        .lock()
+        .unwrap()
+        .insert(pattern.to_string(), resolved.clone());
+    resolved
+}
+
+/// Pure helper that appends a concrete installed primary fallback (when needed) and a concrete
+/// color emoji family to a Pango font family list without duplicating entries.
+pub(crate) fn compose_font_chain(
+    spec: &str,
+    concrete_primary: Option<&str>,
+    concrete_emoji: Option<&str>,
+) -> String {
+    let mut families: Vec<String> = spec
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let push_unique = |list: &mut Vec<String>, candidate: &str| {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !list.iter().any(|f| f.eq_ignore_ascii_case(trimmed)) {
+            list.push(trimmed.to_string());
+        }
+    };
+    if let Some(primary) = concrete_primary {
+        push_unique(&mut families, primary);
+    }
+    // Only append a concrete emoji family when we know a concrete text family precedes it
+    // (otherwise Fontconfig ranks an exact emoji family match ahead of generic aliases for digits).
+    if let Some(emoji) = concrete_emoji.filter(|e| looks_like_emoji_family(e)) {
+        if concrete_primary.is_some_and(|p| !looks_like_emoji_family(p)) {
+            push_unique(&mut families, emoji);
+        }
+    }
+    // Keep the family list within 110 bytes so appending " Bold Italic" never approaches
+    // FLTK's internal 128-byte Fl_Fontdesc::fontname buffer.
+    let mut joined = families.join(", ");
+    if joined.len() > 110 {
+        let mut compact = Vec::new();
+        if let Some(primary) = concrete_primary {
+            compact.push(primary.trim().to_string());
+        } else if let Some(first) = families.first() {
+            compact.push(first.clone());
+        }
+        if let Some(emoji) = concrete_emoji.filter(|e| looks_like_emoji_family(e)) {
+            if !compact.iter().any(|f| f.eq_ignore_ascii_case(emoji.trim())) {
+                compact.push(emoji.trim().to_string());
+            }
+        }
+        joined = compact.join(", ");
+    }
+    joined
+}
+
+fn with_emoji_fallback(spec: &str, generic_fallback: &str) -> String {
+    let primary = resolve_fc_family(spec)
+        .filter(|f| !looks_like_emoji_family(f))
+        .or_else(|| resolve_fc_family(generic_fallback).filter(|f| !looks_like_emoji_family(f)));
+    let emoji = resolve_fc_family("emoji").filter(|f| looks_like_emoji_family(f));
+    compose_font_chain(spec, primary.as_deref(), emoji.as_deref())
 }
 
 pub fn is_dark(cfg: &Value) -> bool {
@@ -544,47 +703,141 @@ impl Selector {
     }
 }
 
+pub const DEFAULT_COMPOSER_MAX_WIDTH_PCT: i32 = 60;
+pub const MIN_COMPOSER_MAX_WIDTH_PCT: i32 = 35;
+pub const MAX_COMPOSER_MAX_WIDTH_PCT: i32 = 100;
+
+pub fn clamp_composer_max_width_pct(pct: i32) -> i32 {
+    pct.clamp(MIN_COMPOSER_MAX_WIDTH_PCT, MAX_COMPOSER_MAX_WIDTH_PCT)
+}
+
+pub fn composer_max_width_pct_from_config(cfg: &Value) -> i32 {
+    cfg["composer_max_width_pct"]
+        .as_i64()
+        .map(|v| clamp_composer_max_width_pct(v as i32))
+        .unwrap_or(DEFAULT_COMPOSER_MAX_WIDTH_PCT)
+}
+
 pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     forget_catalog();
     let theme = Theme::from_config(cfg);
-    let mut win = Window::new(0, 0, 424, 514, "Settings").center_screen();
-    win.make_modal(true);
-    win.set_color(theme.color("bg"));
+    let lbl_sz = (theme.size - 1).max(11);
+    let row_h = (theme.size + 15).max(28);
+    let step_y = row_h + 8;
+    let labels = [
+        "Appearance",
+        "Dark theme",
+        "Light theme",
+        "Interface font",
+        "Chat font",
+        "Code font",
+        "Composer max width (%)",
+        "Default folder",
+        "On start",
+    ];
+    let col = labels
+        .iter()
+        .map(|l| crate::paint::label_width(l, lbl_sz))
+        .max()
+        .unwrap_or(170)
+        + 22;
+    let field_w = 320;
+    let win_w = (col + field_w + 20).max(540);
+    let content_w = win_w - 36;
+    let size_spin_w = 72;
+    let font_input_w = field_w - size_spin_w - 8;
 
-    let mut heading = Frame::new(18, 12, 388, 24, "Appearance and sessions");
+    let heading_y = 14;
+    let mut y = 48;
+    let y_appearance = y;
+    y += step_y;
+    let y_dark = y;
+    y += step_y;
+    let y_light = y;
+    y += step_y + 4;
+    let y_ui_font = y;
+    y += step_y;
+    let y_chat_font = y;
+    y += step_y;
+    let y_mono_font = y;
+    y += step_y + 4;
+    let y_comp_w = y;
+    y += step_y;
+    let y_cwd = y;
+    y += step_y;
+    let y_restore = y;
+    y += step_y + 8;
+    let y_mcp_en = y;
+    y += row_h + 4;
+    let y_mcp_strict = y;
+    y += row_h + 10;
+    let y_quick_btns = y;
+    y += row_h + 16;
+    let y_footer = y;
+    let win_h = y_footer + row_h + 18;
+
+    fltk::group::Group::set_current(None::<&fltk::group::Group>);
+    let mut win = Window::new(0, 0, win_w, win_h, "Settings").center_screen();
+    win.make_modal(true);
+    win.set_color(theme.color("panel"));
+
+    let mut heading = Frame::new(
+        18,
+        heading_y,
+        content_w,
+        24,
+        "Appearance, fonts and sessions",
+    );
     heading.set_label_font(Font::HelveticaBold);
-    heading.set_label_size(15);
+    heading.set_label_size((theme.size + 1).max(14));
     heading.set_label_color(theme.color("heading"));
     heading.set_align(fltk::enums::Align::Inside | fltk::enums::Align::Left);
 
     let mut inputs = Vec::new();
-    let mut input = |x, y, key: &'static str, label: &'static str| {
-        let mut field = Input::new(x, y, 224, 28, label);
-        field.set_label_size(13);
+    let mut make_input = |x, y, w, key: &'static str, label: &'static str, tip: Option<&str>| {
+        let mut field = Input::new(x, y, w, row_h, label);
+        field.set_label_size(lbl_sz);
         field.set_label_color(theme.color("text"));
-        field.set_text_size(13);
+        field.set_text_size(lbl_sz);
         field.set_color(theme.color("field"));
         field.set_text_color(theme.color("field_fg"));
         field.set_cursor_color(theme.color("cursor"));
         field.set_frame(FrameType::ThinDownBox);
         field.set_value(cfg[key].as_str().unwrap_or(""));
+        if let Some(t) = tip {
+            field.set_tooltip(t);
+        }
         inputs.push((key, field));
     };
+    let make_spinner =
+        |x, y, w, label: &str, min: f64, max: f64, step: f64, val: f64, tip: &str| {
+            let mut sp = fltk::misc::Spinner::new(x, y, w, row_h, None);
+            if !label.is_empty() {
+                sp.set_label(label);
+            }
+            sp.set_label_size(lbl_sz);
+            sp.set_label_color(theme.color("text"));
+            sp.set_text_size(lbl_sz);
+            sp.set_color(theme.color("field"));
+            sp.set_text_color(theme.color("field_fg"));
+            sp.set_range(min, max);
+            sp.set_step(step);
+            sp.set_value(val);
+            sp.set_tooltip(tip);
+            sp
+        };
     let mut selectors = Vec::new();
     let mut select = |x, y, key: &'static str, label, entries: &[(&str, &str)], fallback: &str| {
         let selected = cfg[key].as_str().unwrap_or(fallback);
         let mut s = Selector::new(x, y, label, entries, selected);
-        s.widget.resize(x, y, 224, 28);
-        s.widget.set_label_color(theme.color("text"));
-        s.widget.set_color(theme.color("button"));
-        s.widget.set_text_color(theme.color("text"));
+        s.widget.resize(x, y, field_w, row_h);
+        crate::paint::choice(&mut s.widget, &theme);
         selectors.push((key, s));
     };
-    let col = 182;
 
     select(
         col,
-        46,
+        y_appearance,
         "appearance",
         "Appearance",
         &[
@@ -596,8 +849,14 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     );
     let themes = catalog();
     for (side, y, key, label, fallback) in [
-        ("dark", 82, "theme_dark", "Dark theme", "codex-dark"),
-        ("light", 118, "theme_light", "Light theme", "blender-light"),
+        ("dark", y_dark, "theme_dark", "Dark theme", "codex-dark"),
+        (
+            "light",
+            y_light,
+            "theme_light",
+            "Light theme",
+            "blender-light",
+        ),
     ] {
         let choices: Vec<_> = themes
             .iter()
@@ -606,40 +865,130 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
             .collect();
         select(col, y, key, label, &choices, fallback);
     }
-    let mut size = fltk::misc::Spinner::new(col, 154, 224, 28, "UI scale (text px)");
-    size.set_label_size(13);
-    size.set_label_color(theme.color("text"));
-    size.set_text_size(13);
-    size.set_color(theme.color("field"));
-    size.set_text_color(theme.color("field_fg"));
-    size.set_tooltip("Base text size and UI scale in pixels (Ctrl+= / Ctrl+- / Ctrl+0)");
-    size.set_range(MIN_FONT_SIZE as f64, MAX_FONT_SIZE as f64);
-    size.set_value(font_size_from_config(cfg) as f64);
-    input(col, 190, "ui_font", "Interface font");
-    input(col, 226, "mono_font", "Code font");
-    input(col, 262, "cwd", "Default folder");
+
+    // Paired Font Family + Font Size (px) rows
+    make_input(
+        col,
+        y_ui_font,
+        font_input_w,
+        "ui_font",
+        "Interface font",
+        Some("System/UI chrome font family (blank = theme default)"),
+    );
+    let ui_size = make_spinner(
+        col + font_input_w + 8,
+        y_ui_font,
+        size_spin_w,
+        "",
+        MIN_FONT_SIZE as f64,
+        MAX_FONT_SIZE as f64,
+        1.0,
+        font_size_from_config(cfg) as f64,
+        "Interface font size & UI scale in px (10–20; Ctrl+= / Ctrl+- / Ctrl+0)",
+    );
+
+    make_input(
+        col,
+        y_chat_font,
+        font_input_w,
+        "chat_font",
+        "Chat font",
+        Some("Font for chat transcript prose & composer input (blank = same as Interface font)"),
+    );
+    let chat_size = make_spinner(
+        col + font_input_w + 8,
+        y_chat_font,
+        size_spin_w,
+        "",
+        MIN_FONT_SIZE as f64,
+        MAX_CONTENT_FONT_SIZE as f64,
+        1.0,
+        chat_font_size_from_config(cfg) as f64,
+        "Chat transcript & composer text size in px (10–24)",
+    );
+
+    make_input(
+        col,
+        y_mono_font,
+        font_input_w,
+        "mono_font",
+        "Code font",
+        Some("Monospace font for code blocks, inline code, tables & diffs (blank = theme default)"),
+    );
+    let mono_size = make_spinner(
+        col + font_input_w + 8,
+        y_mono_font,
+        size_spin_w,
+        "",
+        MIN_FONT_SIZE as f64,
+        MAX_CONTENT_FONT_SIZE as f64,
+        1.0,
+        mono_font_size_from_config(cfg) as f64,
+        "Code / monospace font size in px (10–24)",
+    );
+
+    let comp_width = make_spinner(
+        col,
+        y_comp_w,
+        field_w,
+        "Composer max width (%)",
+        MIN_COMPOSER_MAX_WIDTH_PCT as f64,
+        MAX_COMPOSER_MAX_WIDTH_PCT as f64,
+        5.0,
+        composer_max_width_pct_from_config(cfg) as f64,
+        "Maximum width of the chat input and its buttons as a percentage of window width (35%–100%)",
+    );
+    make_input(col, y_cwd, field_w, "cwd", "Default folder", None);
     select(
         col,
-        298,
+        y_restore,
         "restore_tabs",
         "On start",
         &[("yes", "Reopen tabs"), ("no", "New tab")],
         "yes",
     );
 
-    let mut enabled = CheckButton::new(18, 342, 388, 28, "Use configured MCP servers for Claude");
-    enabled.set_label_size(13);
+    let mut enabled = CheckButton::new(
+        18,
+        y_mcp_en,
+        content_w,
+        row_h,
+        "Use configured MCP servers for Claude",
+    );
+    enabled.set_label_size(lbl_sz);
     enabled.set_label_color(theme.color("text"));
     enabled.set_value(cfg["mcp_enabled"].as_bool().unwrap_or(false));
-    let mut strict = CheckButton::new(18, 374, 388, 28, "Use only these MCP servers");
-    strict.set_label_size(13);
+    let mut strict = CheckButton::new(
+        18,
+        y_mcp_strict,
+        content_w,
+        row_h,
+        "Use only these MCP servers",
+    );
+    strict.set_label_size(lbl_sz);
     strict.set_label_color(theme.color("text"));
     strict.set_value(cfg["mcp_strict"].as_bool().unwrap_or(true));
-    let mut mcp_btn = Button::new(18, 414, 188, 28, "MCP servers…");
-    let mut conn_btn = Button::new(218, 414, 188, 28, "Connections…");
 
-    let mut cancel = Button::new(204, 466, 96, 30, "Cancel");
-    let mut save = Button::new(310, 466, 96, 30, "Save");
+    let half_w = (content_w - 10) / 2;
+    let mut mcp_btn = Button::new(18, y_quick_btns, half_w, row_h, "MCP servers…");
+    let mut conn_btn = Button::new(
+        18 + half_w + 10,
+        y_quick_btns,
+        content_w - half_w - 10,
+        row_h,
+        "Connections…",
+    );
+
+    let save_w = crate::paint::button_width("Save", &theme, true, 96);
+    let cancel_w = crate::paint::button_width("Cancel", &theme, false, 96);
+    let mut save = Button::new(win_w - 18 - save_w, y_footer, save_w, row_h + 2, "Save");
+    let mut cancel = Button::new(
+        win_w - 18 - save_w - 10 - cancel_w,
+        y_footer,
+        cancel_w,
+        row_h + 2,
+        "Cancel",
+    );
     crate::paint::button(&mut mcp_btn, &theme, false);
     crate::paint::button(&mut conn_btn, &theme, false);
     crate::paint::button(&mut save, &theme, true);
@@ -665,6 +1014,13 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     });
     cancel.set_callback(|b| b.window().unwrap().hide());
     win.set_callback(|w| w.hide());
+    win.handle(|w, ev| {
+        if ev == fltk::enums::Event::KeyDown && app::event_key() == fltk::enums::Key::Escape {
+            w.hide();
+            return true;
+        }
+        false
+    });
     win.show();
     while win.shown() {
         app::wait();
@@ -678,7 +1034,16 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
                 cfg[key] = Value::from(value);
             }
         }
-        cfg["font_size"] = Value::from(clamp_font_size(size.value().round() as i32));
+        let ui_px = clamp_font_size(ui_size.value().round() as i32);
+        let chat_px = clamp_content_font_size(chat_size.value().round() as i32);
+        let mono_px = clamp_content_font_size(mono_size.value().round() as i32);
+        cfg["font_size"] = Value::from(ui_px);
+        cfg["ui_font_size"] = Value::from(ui_px);
+        cfg["chat_font_size"] = Value::from(chat_px);
+        cfg["mono_font_size"] = Value::from(mono_px);
+        cfg["composer_max_width_pct"] = Value::from(clamp_composer_max_width_pct(
+            comp_width.value().round() as i32,
+        ));
         cfg["mcp_enabled"] = Value::Bool(enabled.value());
         cfg["mcp_strict"] = Value::Bool(strict.value());
     }
@@ -717,36 +1082,52 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
     }
     names.sort();
 
-    let mut win = Window::new(0, 0, 680, 460, "MCP servers").center_screen();
+    let lbl_sz = (theme.size - 1).max(11);
+    let en_w = crate::paint::check_width("Use configured MCP servers for Claude", lbl_sz);
+    let st_w = crate::paint::check_width("Use only these MCP servers (--strict)", lbl_sz);
+    let win_w = (14 + en_w + 16 + st_w + 14).max(700);
+    fltk::group::Group::set_current(None::<&fltk::group::Group>);
+    let mut win = Window::new(0, 0, win_w, 476, "MCP servers").center_screen();
     win.make_modal(true);
-    win.set_color(theme.color("bg"));
+    win.set_color(theme.color("panel"));
 
-    let mut enabled = CheckButton::new(14, 12, 320, 26, "Use configured MCP servers for Claude");
-    enabled.set_label_size(13);
+    let mut enabled = CheckButton::new(14, 12, en_w, 26, "Use configured MCP servers for Claude");
+    enabled.set_label_size(lbl_sz);
     enabled.set_label_color(theme.color("text"));
     enabled.set_value(cfg["mcp_enabled"].as_bool().unwrap_or(false));
 
-    let mut strict = CheckButton::new(344, 12, 320, 26, "Use only these MCP servers (--strict)");
-    strict.set_label_size(13);
+    let mut strict = CheckButton::new(
+        14 + en_w + 16,
+        12,
+        st_w,
+        26,
+        "Use only these MCP servers (--strict)",
+    );
+    strict.set_label_size(lbl_sz);
     strict.set_label_color(theme.color("text"));
     strict.set_value(cfg["mcp_strict"].as_bool().unwrap_or(true));
 
     let mut hint = Frame::new(
         14,
-        40,
-        652,
-        22,
+        42,
+        win_w - 28,
+        34,
         if share_avail {
             "Shared runs one copy behind mcp-share across sessions. Native swaps in a Rust replacement."
         } else {
             "mcp-share not found in PATH or mcp/mcp-share/target/release: sharing is disabled."
         },
     );
-    hint.set_align(fltk::enums::Align::Left | fltk::enums::Align::Inside);
-    hint.set_label_size(12);
+    hint.set_align(
+        fltk::enums::Align::Left
+            | fltk::enums::Align::Inside
+            | fltk::enums::Align::Wrap
+            | fltk::enums::Align::Clip,
+    );
+    hint.set_label_size((theme.size - 2).max(10));
     hint.set_label_color(theme.color("dim"));
 
-    let mut scroll = fltk::group::Scroll::new(14, 68, 652, 336, None);
+    let mut scroll = fltk::group::Scroll::new(14, 80, win_w - 28, 336, None);
     scroll.set_frame(FrameType::ThinDownBox);
     scroll.set_color(theme.color("panel"));
 
@@ -974,5 +1355,55 @@ mod tests {
     #[test]
     fn dialog_text_keeps_percent_and_escapes_symbols() {
         assert_eq!(safe_dialog_text("100% a@b"), "100% a@@b");
+    }
+
+    #[test]
+    fn font_chain_places_concrete_primary_before_color_emoji_and_deduplicates() {
+        assert_eq!(
+            compose_font_chain(
+                "DejaVu Sans Mono",
+                Some("Noto Sans Mono"),
+                Some("Noto Color Emoji")
+            ),
+            "DejaVu Sans Mono, Noto Sans Mono, Noto Color Emoji"
+        );
+        assert_eq!(
+            compose_font_chain(
+                "Inter, Noto Sans, DejaVu Sans",
+                Some("Noto Sans"),
+                Some("Noto Color Emoji")
+            ),
+            "Inter, Noto Sans, DejaVu Sans, Noto Color Emoji"
+        );
+        // Without a concrete non-emoji primary, do not append emoji (prevents digit shadowing).
+        assert_eq!(
+            compose_font_chain("DejaVu Sans Mono", None, Some("Noto Color Emoji")),
+            "DejaVu Sans Mono"
+        );
+        // Long font chains are compacted so appending " Bold Italic" stays under FLTK's 128-byte buffer.
+        let long = "Very Long Font Name One, Very Long Font Name Two, Very Long Font Name Three, Very Long Font Name Four, Very Long Font Name Five";
+        let compacted = compose_font_chain(long, Some("Noto Sans"), Some("Noto Color Emoji"));
+        assert!(compacted.len() <= 110);
+        assert_eq!(compacted, "Noto Sans, Noto Color Emoji");
+    }
+
+    #[test]
+    fn separate_font_sizes_fall_back_to_ui_and_legacy_font_size() {
+        let legacy = serde_json::json!({"font_size": 15});
+        assert_eq!(font_size_from_config(&legacy), 15);
+        assert_eq!(chat_font_size_from_config(&legacy), 15);
+        assert_eq!(mono_font_size_from_config(&legacy), 15);
+
+        let custom = serde_json::json!({
+            "font_size": 12,
+            "ui_font_size": 13,
+            "chat_font_size": 18,
+            "mono_font_size": 14,
+        });
+        assert_eq!(font_size_from_config(&custom), 13);
+        assert_eq!(chat_font_size_from_config(&custom), 18);
+        assert_eq!(mono_font_size_from_config(&custom), 14);
+        assert_eq!(clamp_content_font_size(30), 24);
+        assert_eq!(clamp_font_size(30), 20);
     }
 }

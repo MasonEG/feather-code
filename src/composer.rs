@@ -120,6 +120,7 @@ pub fn send_copy(
 /// characters, so the menu bar never sees them.
 pub fn field_shortcut(key: char, shift: bool) -> Option<Action> {
     match (key.to_ascii_lowercase(), shift) {
+        ('e', true) => Some(Action::InsertEmoji),
         ('j', false) => Some(Action::JumpAttention),
         ('k', false) | ('p', true) => Some(Action::Palette),
         ('k', true) => Some(Action::PickTheme),

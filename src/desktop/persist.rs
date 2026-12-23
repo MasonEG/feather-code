@@ -25,10 +25,9 @@ impl Desktop {
                 .filter(|v| v != "Default agent")
                 .unwrap_or_default();
         }
-        let model = self.ui.model.value().unwrap_or_default();
-        let model = if model == "Default" { "" } else { model.trim() };
+        let model = self.ui.model.normalized_value();
         if s.model != model {
-            s.set_model(model)?;
+            s.set_model(&model)?;
             s.set_effort("")?;
             self.ui.update_efforts(s);
         }

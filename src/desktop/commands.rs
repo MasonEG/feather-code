@@ -105,6 +105,55 @@ impl Desktop {
                 self.ui.message.take_focus().ok();
                 return Ok(());
             }
+            Action::InsertEmoji => {
+                let text = self.ui.message.value();
+                let pos = (self.ui.message.position().max(0) as usize).min(text.len());
+                let mark = (self.ui.message.mark().max(0) as usize).min(text.len());
+                let (sel_start, sel_end) = if pos <= mark {
+                    (pos, mark)
+                } else {
+                    (mark, pos)
+                };
+                let colon_token = if sel_start == sel_end {
+                    crate::emoji::extract_colon_token(&text, pos)
+                } else {
+                    None
+                };
+                let initial_query = colon_token
+                    .as_ref()
+                    .map(|(_, _, q)| q.as_str())
+                    .unwrap_or("");
+                let anchor = Some((
+                    self.ui.window.x() + self.ui.emoji_btn.x(),
+                    self.ui.window.y() + self.ui.emoji_btn.y(),
+                    self.ui.emoji_btn.w(),
+                    self.ui.emoji_btn.h(),
+                ));
+                if let Some(glyph) = crate::emoji::pick_emoji(anchor, initial_query, &self.theme) {
+                    let (replace_start, replace_end) = colon_token
+                        .map(|(s, e, _)| (s, e))
+                        .unwrap_or((sel_start, sel_end));
+                    let mut new_text = String::with_capacity(text.len() + glyph.len());
+                    new_text.push_str(&text[..replace_start]);
+                    new_text.push_str(glyph);
+                    new_text.push_str(&text[replace_end..]);
+                    let new_cursor = (replace_start + glyph.len()) as i32;
+                    self.ui.message.set_value(&new_text);
+                    let _ = self.ui.message.set_position(new_cursor);
+                    self.tabs[self.active].session.draft = new_text;
+                    if self.ui.compose_height_changed(&self.theme) {
+                        self.ui.layout(
+                            &mut self.tabs,
+                            self.active,
+                            self.peer,
+                            self.side,
+                            &self.theme,
+                        );
+                    }
+                }
+                self.ui.message.take_focus().ok();
+                return Ok(());
+            }
             Action::TabNumber(n) => {
                 if let Some(id) = n
                     .checked_sub(1)
@@ -455,6 +504,126 @@ impl Desktop {
                         .evaluate_budget(&self.cfg, &emitter(self.tx, tab_id));
                 }
             }
+            Action::OpenSystemPrompt => {
+                let backend = s.backend.clone();
+                let is_api = crate::backends::api::is_api_backend(&backend);
+                let is_live = s.live.is_some();
+                let ep_name = if is_api {
+                    crate::backends::api::endpoint_name(&self.cfg, &backend)
+                } else {
+                    backend.clone()
+                };
+                let title = format!("System Prompt — {ep_name}");
+                let initial_prompt = s.effective_custom_system_prompt(&self.cfg);
+                let inheriting_default =
+                    is_api && s.system_prompt.is_none() && !initial_prompt.trim().is_empty();
+                let backend_note = if is_api {
+                    if inheriting_default {
+                        "Showing endpoint default — edits apply live to this session (check below to also update the default)."
+                    } else {
+                        "OpenAI-compatible endpoint: edits apply live on the next turn without restarting."
+                    }
+                } else if backend == "claude" {
+                    if is_live {
+                        "Claude Code (--append-system-prompt): restart the agent for changes to take effect."
+                    } else {
+                        "Claude Code: passed via --append-system-prompt when the session starts."
+                    }
+                } else if is_live {
+                    "CLI backend: custom instructions are sent on turn 1; restart or start a new tab to apply."
+                } else {
+                    "CLI backend: custom instructions are prepended in <system_prompt> on turn 1."
+                };
+                let initial_rules = s.effective_include_workspace_rules(&self.cfg);
+                let endpoint_default_label = if is_api
+                    && crate::backends::api::find_endpoint(&self.cfg, &backend).is_some()
+                {
+                    Some(format!("Also save as default for \"{ep_name}\" endpoint"))
+                } else {
+                    None
+                };
+
+                // Build a lightweight snapshot for live preview updates while the modal is open.
+                let cfg_snap = self.cfg.clone();
+                let preview_tab_snap = self.tabs[i].session.to_snap();
+                let preview_orch_block = {
+                    // Preserve any active live orchestrator block in preview via preview helper
+                    let mut dummy = Session::restore(
+                        &serde_json::to_value(&preview_tab_snap).unwrap_or(Value::Null),
+                        &cfg_snap,
+                    );
+                    dummy.cwd = self.tabs[i].session.cwd.clone();
+                    dummy.backend = backend.clone();
+                    dummy.mode = self.tabs[i].session.mode.clone();
+                    dummy.agent = self.tabs[i].session.agent.clone();
+                    dummy.orch_prompt_block = self.tabs[i].session.orch_prompt_block.clone();
+                    dummy
+                };
+                let preview_res = inspector::system_prompt_dialog(
+                    &title,
+                    backend_note,
+                    &initial_prompt,
+                    is_api,
+                    initial_rules,
+                    endpoint_default_label.as_deref(),
+                    move |prompt, inc_rules| {
+                        preview_orch_block
+                            .preview_effective_system_prompt(&cfg_snap, prompt, inc_rules)
+                    },
+                    &self.theme,
+                );
+                if let Some(res) = preview_res {
+                    let applied_live = if res.save_as_endpoint_default && is_api {
+                        let mut eps = crate::backends::api::endpoints_from_cfg(&self.cfg);
+                        if let Some(ep) = eps.iter_mut().find(|e| e.id == backend) {
+                            ep.system_prompt = res.prompt.clone();
+                            ep.include_workspace_rules = res.include_workspace_rules;
+                            crate::backends::api::save_endpoints_to_cfg(&mut self.cfg, &eps);
+                            self.persist()?;
+                        }
+                        let applied = self.tabs[i]
+                            .session
+                            .set_system_prompt(&self.cfg, None, None)?;
+                        // Also refresh any other live tabs inheriting this endpoint's default.
+                        for (idx, t) in self.tabs.iter().enumerate() {
+                            if idx != i && t.session.backend == backend {
+                                let _ = t.session.sync_live_system_prompt(&self.cfg);
+                            }
+                        }
+                        applied
+                    } else {
+                        let ep_default = if is_api {
+                            crate::backends::api::endpoint_system_prompt(&backend, &self.cfg)
+                        } else {
+                            String::new()
+                        };
+                        let prompt_override = if res.prompt == ep_default.trim() {
+                            None
+                        } else {
+                            Some(res.prompt)
+                        };
+                        self.tabs[i].session.set_system_prompt(
+                            &self.cfg,
+                            prompt_override,
+                            if is_api {
+                                Some(res.include_workspace_rules)
+                            } else {
+                                None
+                            },
+                        )?
+                    };
+                    self.inspector_scan = None;
+                    if is_live {
+                        self.ensure_tab_log(i);
+                        let msg = if applied_live {
+                            "System prompt updated for the next turn."
+                        } else {
+                            "System prompt saved — restart the agent or open a new tab for it to take effect."
+                        };
+                        self.tabs[i].show(&json!({"kind": "note", "text": msg}));
+                    }
+                }
+            }
             Action::Stop if self.ui.nav.cancel_drag() => {}
             Action::Stop if !s.running && self.ui.in_edit_mode() => {
                 self.ui.set_edit_mode(false);
@@ -570,6 +739,9 @@ impl Desktop {
                 self.inspector_scan = None;
                 if connections::dialog(&mut self.cfg) {
                     self.persist()?;
+                    for t in &self.tabs {
+                        let _ = t.session.sync_live_system_prompt(&self.cfg);
+                    }
                     self.ui.load(&self.tabs[self.active], &self.cfg);
                     self.ensure_orchestrator(self.active);
                 }
@@ -674,18 +846,40 @@ impl Desktop {
                         self.cfg["appearance"] = json!(if dark { "light" } else { "dark" });
                     }
                     Action::ZoomIn => {
-                        let cur = theme::font_size_from_config(&self.cfg);
-                        self.cfg["font_size"] = json!(theme::clamp_font_size(cur + 1));
+                        let ui_cur = theme::font_size_from_config(&self.cfg);
+                        let ui_next = theme::clamp_font_size(ui_cur + 1);
+                        let chat_cur = theme::chat_font_size_from_config(&self.cfg);
+                        let mono_cur = theme::mono_font_size_from_config(&self.cfg);
+                        self.cfg["font_size"] = json!(ui_next);
+                        self.cfg["ui_font_size"] = json!(ui_next);
+                        self.cfg["chat_font_size"] =
+                            json!(theme::clamp_content_font_size(chat_cur + 1));
+                        self.cfg["mono_font_size"] =
+                            json!(theme::clamp_content_font_size(mono_cur + 1));
                     }
                     Action::ZoomOut => {
-                        let cur = theme::font_size_from_config(&self.cfg);
-                        self.cfg["font_size"] = json!(theme::clamp_font_size(cur - 1));
+                        let ui_cur = theme::font_size_from_config(&self.cfg);
+                        let ui_next = theme::clamp_font_size(ui_cur - 1);
+                        let chat_cur = theme::chat_font_size_from_config(&self.cfg);
+                        let mono_cur = theme::mono_font_size_from_config(&self.cfg);
+                        self.cfg["font_size"] = json!(ui_next);
+                        self.cfg["ui_font_size"] = json!(ui_next);
+                        self.cfg["chat_font_size"] =
+                            json!(theme::clamp_content_font_size(chat_cur - 1));
+                        self.cfg["mono_font_size"] =
+                            json!(theme::clamp_content_font_size(mono_cur - 1));
                     }
                     Action::ZoomReset => {
-                        self.cfg["font_size"] = json!(theme::default_font_size());
+                        let def = theme::default_font_size();
+                        self.cfg["font_size"] = json!(def);
+                        self.cfg["ui_font_size"] = json!(def);
+                        self.cfg["chat_font_size"] = json!(def);
+                        self.cfg["mono_font_size"] = json!(def);
                     }
                     _ => unreachable!(),
                 }
+                self.ui.composer_max_width_pct =
+                    theme::composer_max_width_pct_from_config(&self.cfg);
                 self.persist()?;
                 self.ensure_orchestrator(self.active);
                 self.restyle(Theme::from_config(&self.cfg));

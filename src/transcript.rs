@@ -79,12 +79,13 @@ impl Transcript {
     pub fn apply_theme(&mut self, theme: &Theme) {
         self.display.set_color(theme.color("bg"));
         self.display.set_text_color(theme.color("text"));
-        self.display.set_text_size(theme.size);
+        self.display.set_text_font(Font::Times);
+        self.display.set_text_size(theme.chat_size);
         self.display.set_selection_color(theme.color("sel_bg"));
         self.display
             .set_highlight_data_ext(self.styles.clone(), style_table(theme));
         self.display
-            .set_scrollbar_size((theme.size - 2).clamp(9, 16));
+            .set_scrollbar_size(crate::paint::scrollbar_size(theme));
         self.display.redraw();
     }
 
@@ -292,71 +293,78 @@ impl Transcript {
 }
 
 pub fn style_table(theme: &Theme) -> Vec<StyleTableEntryExt> {
-    let style = |key, font| StyleTableEntryExt {
+    let chat_style = |key, font| StyleTableEntryExt {
         bgcolor: theme.color("row_alt"),
         attr: TextAttr::None,
         color: theme.color(key),
         font,
-        size: theme.size,
+        size: theme.chat_size,
+    };
+    let mono_style = |key, font| StyleTableEntryExt {
+        bgcolor: theme.color("row_alt"),
+        attr: TextAttr::None,
+        color: theme.color(key),
+        font,
+        size: theme.mono_size,
     };
     vec![
-        style("text", Font::Helvetica),        // 'A' BODY
-        style("heading", Font::HelveticaBold), // 'B' HEADING
-        style("accent", Font::HelveticaBold),  // 'C' USER
+        chat_style("text", Font::Times),        // 'A' BODY
+        chat_style("heading", Font::TimesBold), // 'B' HEADING
+        chat_style("accent", Font::TimesBold),  // 'C' USER
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
-            ..style("code", Font::Courier)
+            ..mono_style("code", Font::Courier)
         }, // 'D' CODE
-        style("dim", Font::Helvetica),         // 'E' DIM
-        style("bad", Font::Helvetica),         // 'F' ERROR
-        style("exec", Font::CourierBold),      // 'G' TOOL
-        style("text", Font::HelveticaItalic),  // 'H' ITALIC
+        chat_style("dim", Font::Times),         // 'E' DIM
+        chat_style("bad", Font::Times),         // 'F' ERROR
+        mono_style("exec", Font::CourierBold),  // 'G' TOOL
+        chat_style("text", Font::TimesItalic),  // 'H' ITALIC
         StyleTableEntryExt {
             attr: TextAttr::StrikeThrough,
-            ..style("dim", Font::Helvetica)
+            ..chat_style("dim", Font::Times)
         }, // 'I' STRIKE
         StyleTableEntryExt {
             attr: TextAttr::Underline,
-            ..style("accent", Font::Helvetica)
+            ..chat_style("accent", Font::Times)
         }, // 'J' LINK
         StyleTableEntryExt {
             attr: TextAttr::BgColor,
-            ..style("code", Font::Courier)
+            ..mono_style("code", Font::Courier)
         }, // 'K' INLINE
-        style("good", Font::HelveticaBold),    // 'L' GOOD
-        style("text", Font::Courier),          // 'M' COLUMN
-        style("heading", Font::CourierBold),   // 'N' HEADER
+        chat_style("good", Font::TimesBold),    // 'L' GOOD
+        mono_style("text", Font::Courier),      // 'M' COLUMN
+        mono_style("heading", Font::CourierBold), // 'N' HEADER
         StyleTableEntryExt {
             attr: TextAttr::Underline,
-            ..style("accent", Font::Courier)
+            ..mono_style("accent", Font::Courier)
         }, // 'O' TABLE_LINK
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
-            ..style("accent", Font::CourierBold)
+            ..mono_style("accent", Font::CourierBold)
         }, // 'P' SYN_KEYWORD
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
-            ..style("good", Font::Courier)
+            ..mono_style("good", Font::Courier)
         }, // 'Q' SYN_STRING
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
-            ..style("dim", Font::CourierItalic)
+            ..mono_style("dim", Font::CourierItalic)
         }, // 'R' SYN_COMMENT
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
-            ..style("exec", Font::Courier)
+            ..mono_style("exec", Font::Courier)
         }, // 'S' SYN_NUMBER
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
-            ..style("good", Font::Courier)
+            ..mono_style("good", Font::Courier)
         }, // 'T' DIFF_ADD
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
-            ..style("bad", Font::Courier)
+            ..mono_style("bad", Font::Courier)
         }, // 'U' DIFF_DEL
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
-            ..style("accent", Font::CourierBold)
+            ..mono_style("accent", Font::CourierBold)
         }, // 'V' DIFF_HUNK
     ]
 }

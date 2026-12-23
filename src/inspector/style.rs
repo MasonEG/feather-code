@@ -1,7 +1,7 @@
 //! Applies the theme to every inspector widget.
 
 use super::types::InspectorTab;
-use super::widgets::{draw_choice_widget, style_browser, style_text_display};
+use super::widgets::{draw_choice_widget, draw_section_header, style_browser, style_text_display};
 use super::Inspector;
 use crate::{paint, transcript, Theme};
 use fltk::prelude::*;
@@ -20,7 +20,7 @@ impl Inspector {
         self.status_scroll.set_frame(FrameType::NoBox);
         self.status_scroll.set_color(t.color("panel"));
         self.status_scroll
-            .set_scrollbar_size((t.size - 2).clamp(9, 16));
+            .set_scrollbar_size(paint::scrollbar_size(t));
         self.subagents_group.set_frame(FrameType::NoBox);
         self.subagents_group.set_color(t.color("panel"));
         self.changes_group.set_frame(FrameType::NoBox);
@@ -53,6 +53,7 @@ impl Inspector {
             let st = self.state.clone();
             let theme = t.clone();
             btn.set_frame(FrameType::NoBox);
+            btn.super_draw(false);
             btn.handle(|w, ev| {
                 if matches!(
                     ev,
@@ -111,6 +112,7 @@ impl Inspector {
             &mut self.lbl_mode,
             &mut self.lbl_agent,
             &mut self.lbl_schema,
+            &mut self.lbl_prompt,
         ] {
             lbl.set_frame(FrameType::NoBox);
             lbl.set_label_size((t.size - 1).max(11));
@@ -124,7 +126,17 @@ impl Inspector {
             let theme = t.clone();
             ch.set_text_size(t.size - 1);
             ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::ThinUpBox);
+            ch.set_frame(FrameType::NoBox);
+            ch.super_draw(false);
+            ch.handle(|w, ev| {
+                if matches!(
+                    ev,
+                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
+                ) {
+                    w.redraw();
+                }
+                false
+            });
             ch.draw(move |w| {
                 let st = st_ref.borrow();
                 draw_choice_widget(w, &st.backend_state.labels, &theme);
@@ -136,7 +148,17 @@ impl Inspector {
             let theme = t.clone();
             ch.set_text_size(t.size - 1);
             ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::ThinUpBox);
+            ch.set_frame(FrameType::NoBox);
+            ch.super_draw(false);
+            ch.handle(|w, ev| {
+                if matches!(
+                    ev,
+                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
+                ) {
+                    w.redraw();
+                }
+                false
+            });
             ch.draw(move |w| {
                 let st = st_ref.borrow();
                 draw_choice_widget(w, &st.effort_state.labels, &theme);
@@ -148,7 +170,17 @@ impl Inspector {
             let theme = t.clone();
             ch.set_text_size(t.size - 1);
             ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::ThinUpBox);
+            ch.set_frame(FrameType::NoBox);
+            ch.super_draw(false);
+            ch.handle(|w, ev| {
+                if matches!(
+                    ev,
+                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
+                ) {
+                    w.redraw();
+                }
+                false
+            });
             ch.draw(move |w| {
                 let st = st_ref.borrow();
                 draw_choice_widget(w, &st.mode_state.labels, &theme);
@@ -160,7 +192,17 @@ impl Inspector {
             let theme = t.clone();
             ch.set_text_size(t.size - 1);
             ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::ThinUpBox);
+            ch.set_frame(FrameType::NoBox);
+            ch.super_draw(false);
+            ch.handle(|w, ev| {
+                if matches!(
+                    ev,
+                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
+                ) {
+                    w.redraw();
+                }
+                false
+            });
             ch.draw(move |w| {
                 let st = st_ref.borrow();
                 draw_choice_widget(w, &st.agent_state.labels, &theme);
@@ -172,7 +214,17 @@ impl Inspector {
             let theme = t.clone();
             ch.set_text_size(t.size - 1);
             ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::ThinUpBox);
+            ch.set_frame(FrameType::NoBox);
+            ch.super_draw(false);
+            ch.handle(|w, ev| {
+                if matches!(
+                    ev,
+                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
+                ) {
+                    w.redraw();
+                }
+                false
+            });
             ch.draw(move |w| {
                 let st = st_ref.borrow();
                 draw_choice_widget(w, &st.schema_state.labels, &theme);
@@ -184,27 +236,25 @@ impl Inspector {
             let theme = t.clone();
             ch.set_text_size(t.size - 1);
             ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::ThinUpBox);
+            ch.set_frame(FrameType::NoBox);
+            ch.super_draw(false);
+            ch.handle(|w, ev| {
+                if matches!(
+                    ev,
+                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
+                ) {
+                    w.redraw();
+                }
+                false
+            });
             ch.draw(move |w| {
                 let st = st_ref.borrow();
                 draw_choice_widget(w, &st.wt_state.labels, &theme);
             });
         }
 
-        // InputChoice (Model) & Inputs (Subagent message, Commit message)
-        self.input_model.set_frame(FrameType::ThinDownBox);
-        self.input_model.set_color(t.color("button"));
-        self.input_model.input().set_color(t.color("button"));
-        self.input_model
-            .input()
-            .set_text_color(t.color("button_fg"));
-        self.input_model.input().set_text_size((t.size - 1).max(11));
-        self.input_model
-            .menu_button()
-            .set_label_color(t.color("dim"));
-        self.input_model
-            .menu_button()
-            .set_text_size((t.size - 1).max(11));
+        // ModelField & Inputs (Subagent message, Commit message)
+        self.input_model.apply_theme(t, true);
 
         for inp in [&mut self.input_sub_msg, &mut self.input_commit_msg] {
             inp.set_frame(FrameType::ThinDownBox);
@@ -216,10 +266,10 @@ impl Inspector {
 
         // Cards
         for card in [
+            &mut self.card_controls,
             &mut self.card_session,
             &mut self.card_usage,
             &mut self.card_ext,
-            &mut self.card_perms,
             &mut self.card_checkpoints,
             &mut self.card_context,
             &mut self.card_sub_usage,
@@ -238,21 +288,55 @@ impl Inspector {
                 );
             });
         }
-
-        // Card headers
-        for hdr in [
-            &mut self.hdr_session,
-            &mut self.hdr_usage,
-            &mut self.hdr_ext,
-            &mut self.hdr_perms,
-            &mut self.hdr_checkpoints,
-            &mut self.hdr_context,
-        ] {
-            hdr.set_frame(FrameType::NoBox);
-            hdr.set_label_font(Font::HelveticaBold);
-            hdr.set_label_size((t.size - 1).max(11));
-            hdr.set_label_color(t.color("heading"));
+        // Highlight pending permissions card with an accent border so blocking approvals stand out.
+        {
+            let theme = t.clone();
+            self.card_perms.set_frame(FrameType::NoBox);
+            self.card_perms.draw(move |f| {
+                paint::surface(
+                    f.x(),
+                    f.y(),
+                    f.w(),
+                    f.h(),
+                    theme.color("bg"),
+                    theme.color("accent"),
+                    theme.radius,
+                );
+            });
         }
+
+        // Collapsible card headers
+        for (hdr, key) in [
+            (&mut self.hdr_controls, "controls"),
+            (&mut self.hdr_session, "session"),
+            (&mut self.hdr_usage, "usage"),
+            (&mut self.hdr_ext, "extensions"),
+            (&mut self.hdr_checkpoints, "checkpoints"),
+            (&mut self.hdr_context, "context"),
+        ] {
+            let st = self.state.clone();
+            let theme = t.clone();
+            let sec = key.to_string();
+            hdr.set_frame(FrameType::NoBox);
+            hdr.handle(|w, ev| {
+                if matches!(ev, Event::Enter | Event::Leave) {
+                    w.redraw();
+                }
+                false
+            });
+            hdr.draw(move |b| {
+                let s = st.borrow();
+                let folded = s.folded_sections.contains(&sec);
+                let badge = s.section_badges.get(&sec).map(String::as_str).unwrap_or("");
+                draw_section_header(b, folded, badge, &theme);
+            });
+        }
+
+        // Urgent non-collapsible header for Pending Permissions
+        self.hdr_perms.set_frame(FrameType::NoBox);
+        self.hdr_perms.set_label_font(Font::HelveticaBold);
+        self.hdr_perms.set_label_size((t.size - 1).max(11));
+        self.hdr_perms.set_label_color(t.color("accent"));
 
         // Info lines
         for lbl in [
@@ -269,7 +353,7 @@ impl Inspector {
             &mut self.lbl_mcp,
             &mut self.lbl_perms_empty,
             &mut self.lbl_checkpoints_empty,
-            &mut self.lbl_context_empty,
+            &mut self.lbl_context_summary,
             &mut self.lbl_sub_usage,
             &mut self.lbl_sub_slots,
             &mut self.lbl_sub_meta,
@@ -282,7 +366,7 @@ impl Inspector {
         }
         self.lbl_perms_empty.set_label_color(t.color("dim"));
         self.lbl_checkpoints_empty.set_label_color(t.color("dim"));
-        self.lbl_context_empty.set_label_color(t.color("dim"));
+        self.lbl_context_summary.set_label_color(t.color("dim"));
         self.lbl_sub_meta.set_label_color(t.color("dim"));
         self.lbl_chg_meta.set_label_color(t.color("dim"));
         self.lbl_sub_usage.set_label_font(Font::HelveticaBold);
@@ -292,13 +376,14 @@ impl Inspector {
         paint::button(&mut self.btn_perm_allow, t, true);
         for b in [
             &mut self.btn_manage_schemas,
+            &mut self.btn_system_prompt,
             &mut self.btn_budget,
             &mut self.btn_compact,
             &mut self.btn_clear_budget,
             &mut self.btn_perm_always,
             &mut self.btn_perm_deny,
             &mut self.btn_rewind_checkpoint,
-            &mut self.btn_ctx_edit,
+            &mut self.btn_ctx_manage,
             &mut self.btn_ctx_reveal,
             &mut self.btn_sub_msg,
             &mut self.btn_sub_stop,

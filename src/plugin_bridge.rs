@@ -80,14 +80,14 @@ pub fn format_agent_instructions(agent: &AgentDef) -> Option<String> {
     ))
 }
 
-/// Prepends `<agent_instructions>` to `text` for non-Claude backends on the first turn.
+/// Prepends `<agent_instructions>` to `text` for non-Claude, non-API backends on the first turn.
 pub fn prepend_agent_instructions(
     backend: &str,
     text: &str,
     is_first_turn: bool,
     agent: Option<&AgentDef>,
 ) -> String {
-    if backend == "claude" || !is_first_turn {
+    if backend == "claude" || crate::backends::api::is_api_backend(backend) || !is_first_turn {
         return text.to_string();
     }
     let Some(block) = agent.and_then(format_agent_instructions) else {
@@ -121,6 +121,19 @@ pub fn format_orchestrator_instructions(backend: &str, ctx: &OrchestratorContext
              - \"$FEATHER_ORCH_BIN\" --orch-ctl list\n\
              - \"$FEATHER_ORCH_BIN\" --orch-ctl stop --id <id>\n\
              - \"$FEATHER_ORCH_BIN\" --orch-ctl interview --payload '<json>' (or `--file <path|->` or `--question \"<text>\" [--title \"<t>\"] [--options a,b,c] [--multi] [--allow-other true|false]`) — open a native multi-question interactive UI modal to collect user decisions"
+                .to_string(),
+        );
+    } else if crate::backends::api::is_api_backend(backend) {
+        parts.push(
+            "Use the built-in orchestration function tools directly:\n\
+             - `list_subagent_profiles` — inspect available worker slots, limits, models, and backends\n\
+             - `spawn_subagent` — launch a subagent (`slot_id`, `prompt`, optional `label`, `worktree`)\n\
+             - `wait_subagents` — wait for completion (`ids`, `timeout_ms`, `wait_all`) and read outputs/files\n\
+             - `message_subagent` — send a follow-up message to an idle/completed subagent (`id`, `message`)\n\
+             - `list_subagents` — list active and completed subagents\n\
+             - `stop_subagent` — stop a running subagent (`id`)\n\
+             - `ask_user_interview` — open a native UI interview modal with 1..=16 `questions` (`single_choice`, `multi_choice`, or `text`), optional `title`/`description`/`timeout_ms`, and receive structured answers\n\
+             CLI fallback (if needed inside `run_command`): `\"$FEATHER_ORCH_BIN\" --orch-ctl <list-profiles|spawn|wait|message|list|stop|interview> ...` (uses `$FEATHER_ORCH_SOCK`)."
                 .to_string(),
         );
     } else {
@@ -158,14 +171,18 @@ pub fn format_orchestrator_instructions(backend: &str, ctx: &OrchestratorContext
     )
 }
 
-/// Prepends `<orchestrator_instructions>` to `text` for non-Claude backends on turn 1 when `ctx.depth < ctx.max_depth`.
+/// Prepends `<orchestrator_instructions>` to `text` for non-Claude, non-API backends on turn 1 when `ctx.depth < ctx.max_depth`.
 pub fn prepend_orchestrator_instructions(
     backend: &str,
     text: &str,
     is_first_turn: bool,
     ctx: &OrchestratorContext,
 ) -> String {
-    if backend == "claude" || !is_first_turn || ctx.depth >= ctx.max_depth {
+    if backend == "claude"
+        || crate::backends::api::is_api_backend(backend)
+        || !is_first_turn
+        || ctx.depth >= ctx.max_depth
+    {
         return text.to_string();
     }
     let block = format_orchestrator_instructions(backend, ctx);
@@ -192,6 +209,11 @@ pub fn inject_orchestrator_opts(
     set_env_var(&mut opts.env, "FEATHER_ORCH_SOCK", ctx.sock_path.clone());
     set_env_var(&mut opts.env, "FEATHER_ORCH_CALLER", ctx.token.clone());
     set_env_var(&mut opts.env, "FEATHER_ORCH_DEPTH", ctx.depth.to_string());
+    set_env_var(
+        &mut opts.env,
+        "FEATHER_ORCH_MAX_DEPTH",
+        ctx.max_depth.to_string(),
+    );
     set_env_var(&mut opts.env, "FEATHER_ORCH_BIN", exe_path.clone());
     if let Some(pid) = ctx.parent_id.as_deref().filter(|s| !s.is_empty()) {
         set_env_var(&mut opts.env, "FEATHER_ORCH_PARENT_ID", pid.to_string());
@@ -217,6 +239,17 @@ pub fn inject_orchestrator_opts(
             crate::mcp::remove_generated(&opts.mcp_config);
             opts.mcp_config = crate::mcp::write_generated(&merged, config_dir, tab_key)?;
             // Never force strict_mcp = true unless already set by user config.
+            if ctx.depth < ctx.max_depth {
+                let block = format_orchestrator_instructions(backend, ctx);
+                if !block.is_empty() {
+                    if !opts.system_prompt.trim().is_empty() {
+                        opts.system_prompt.push_str("\n\n");
+                    }
+                    opts.system_prompt.push_str(&block);
+                }
+            }
+        }
+        b if crate::backends::api::is_api_backend(b) => {
             if ctx.depth < ctx.max_depth {
                 let block = format_orchestrator_instructions(backend, ctx);
                 if !block.is_empty() {
@@ -407,8 +440,11 @@ fn matcher_names(tool: &str) -> Vec<String> {
         out.push(format!("mcp__{server}__{name}"));
     }
     match tool {
-        "shell" => out.push("Bash".into()),
-        "apply_patch" => out.push("Edit".into()),
+        "shell" | "run_command" => out.push("Bash".into()),
+        "apply_patch" | "edit_file" => out.push("Edit".into()),
+        "write_file" => out.push("Write".into()),
+        "read_file" => out.push("Read".into()),
+        "list_files" => out.push("Glob".into()),
         _ => {}
     }
     out
@@ -446,7 +482,7 @@ pub fn transform_prompt(
 
     let mut sections: Vec<String> = Vec::new();
     if is_first_turn {
-        if backend != "claude" {
+        if backend != "claude" && !crate::backends::api::is_api_backend(backend) {
             if let Some(block) = selected_agent.and_then(format_agent_instructions) {
                 sections.push(block);
             }
@@ -1060,5 +1096,59 @@ mod tests {
         assert!(gemini_block.contains("--orch-ctl interview"));
         assert!(gemini_block.contains("--payload"));
         assert!(gemini_block.contains("--question"));
+    }
+
+    #[test]
+    fn api_backends_receive_orchestrator_system_prompt_env_and_tool_matchers() {
+        let ctx = OrchestratorContext {
+            token: "secret-tok".to_string(),
+            sock_path: "/tmp/orch-api.sock".to_string(),
+            depth: 0,
+            max_depth: 2,
+            parent_id: None,
+            instructions: "Delegate coding tasks.".to_string(),
+            slot_summary: "- worker (Worker, backend=inherit, limit=4): General worker".to_string(),
+        };
+        let cfg_dir =
+            std::env::temp_dir().join(format!("feather-api-bridge-{}", std::process::id()));
+        for backend in ["openrouter", "huggingface", "api"] {
+            let mut opts = StartOpts {
+                backend: backend.into(),
+                ..Default::default()
+            };
+            inject_orchestrator_opts(backend, &mut opts, &ctx, "t1", &json!({}), &cfg_dir).unwrap();
+            assert!(opts
+                .env
+                .iter()
+                .any(|(k, v)| k == "FEATHER_ORCH_SOCK" && v == "/tmp/orch-api.sock"));
+            assert!(opts
+                .env
+                .iter()
+                .any(|(k, v)| k == "FEATHER_ORCH_CALLER" && v == "secret-tok"));
+            assert!(opts
+                .env
+                .iter()
+                .any(|(k, v)| k == "FEATHER_ORCH_DEPTH" && v == "0"));
+            assert!(opts
+                .env
+                .iter()
+                .any(|(k, v)| k == "FEATHER_ORCH_MAX_DEPTH" && v == "2"));
+            assert!(opts.env.iter().any(|(k, _)| k == "FEATHER_ORCH_BIN"));
+            assert!(opts
+                .system_prompt
+                .contains("built-in orchestration function tools"));
+            assert!(opts.system_prompt.contains("spawn_subagent"));
+            assert!(opts.system_prompt.contains("ask_user_interview"));
+            assert!(!opts.system_prompt.contains("MCP tools when available"));
+            assert_eq!(
+                prepend_orchestrator_instructions(backend, "Hello", true, &ctx),
+                "Hello"
+            );
+        }
+        assert!(matcher_names("run_command").contains(&"Bash".to_string()));
+        assert!(matcher_names("edit_file").contains(&"Edit".to_string()));
+        assert!(matcher_names("write_file").contains(&"Write".to_string()));
+        assert!(matcher_names("read_file").contains(&"Read".to_string()));
+        assert!(matcher_names("list_files").contains(&"Glob".to_string()));
     }
 }

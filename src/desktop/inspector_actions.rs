@@ -52,6 +52,9 @@ impl Desktop {
             InspectorCommand::OpenSchemas => {
                 self.open_schemas_dialog();
             }
+            InspectorCommand::OpenSystemPrompt => {
+                return self.handle(Action::OpenSystemPrompt);
+            }
             InspectorCommand::RespondPermission {
                 subagent_id,
                 request_id,
@@ -445,6 +448,18 @@ impl Desktop {
             }
             InspectorCommand::RevealContextFile(path) => {
                 sys::reveal(&path)?;
+            }
+            InspectorCommand::OpenContextManager => {
+                let entries = self.scan_for_inspector().context.clone();
+                if inspector::show_context_manager_dialog(&entries, &self.theme) {
+                    self.inspector_scan = None;
+                    self.sync_inspector_status();
+                }
+            }
+            InspectorCommand::ToggleSectionFold(key, folded) => {
+                self.cfg["inspector_folds"][key] = json!(folded);
+                self.persist()?;
+                self.ui.inspector.relayout();
             }
             InspectorCommand::WidthPreview(new_w) => {
                 self.ui.inspector_width = new_w.clamp(

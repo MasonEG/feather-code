@@ -53,6 +53,163 @@ impl Session {
         Ok(())
     }
 
+    pub fn effective_include_workspace_rules(&self, cfg: &Value) -> bool {
+        self.include_workspace_rules
+            .unwrap_or_else(|| backends::api::endpoint_includes_rules(&self.backend, cfg))
+    }
+
+    /// Returns the active custom system prompt for this session: the per-session override if set,
+    /// otherwise the endpoint's default system prompt (for API backends).
+    pub fn effective_custom_system_prompt(&self, cfg: &Value) -> String {
+        match &self.system_prompt {
+            Some(p) => p.clone(),
+            None if backends::api::is_api_backend(&self.backend) => {
+                backends::api::endpoint_system_prompt(&self.backend, cfg)
+            }
+            None => String::new(),
+        }
+    }
+
+    pub fn has_custom_system_prompt(&self, cfg: &Value) -> bool {
+        !self.effective_custom_system_prompt(cfg).trim().is_empty()
+    }
+
+    /// Composes the extra system-prompt text appended to backend instructions (excluding orchestrator instructions).
+    /// `custom_prompt` is the effective custom prompt (session override or inherited endpoint default),
+    /// so what the user sees in the editor matches 1:1 with what is sent.
+    pub(super) fn build_extra_system_prompt(
+        &self,
+        custom_prompt: &str,
+        include_rules: bool,
+        registry: Option<&crate::plugins::PluginRegistry>,
+        trusted: bool,
+    ) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if backends::api::is_api_backend(&self.backend) {
+            if include_rules {
+                let rules = backends::api::load_workspace_rules(&self.cwd, trusted);
+                if !rules.trim().is_empty() {
+                    parts.push(rules);
+                }
+            }
+            if !self.agent.is_empty() {
+                if let Some(reg) = registry {
+                    if let Some(def) = reg.find_agent(&self.cwd, &self.agent) {
+                        if let Some(block) = crate::plugin_bridge::format_agent_instructions(&def) {
+                            if !block.trim().is_empty() {
+                                parts.push(block.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !custom_prompt.trim().is_empty() {
+            parts.push(custom_prompt.trim().to_string());
+        }
+        parts.join("\n\n")
+    }
+
+    /// Renders a read-only preview of the full effective system prompt for the System Prompt dialog.
+    pub fn preview_effective_system_prompt(
+        &self,
+        cfg: &Value,
+        custom_prompt: &str,
+        include_rules: bool,
+    ) -> String {
+        let reg = self
+            .plugin_registry
+            .clone()
+            .unwrap_or_else(|| crate::plugins::PluginRegistry::discover(&self.cwd, cfg));
+        let trusted = reg.project_trusted;
+        if backends::api::is_api_backend(&self.backend) {
+            let mut extra =
+                self.build_extra_system_prompt(custom_prompt, include_rules, Some(&reg), trusted);
+            if !self.orch_prompt_block.trim().is_empty() {
+                if !extra.is_empty() {
+                    extra.push_str("\n\n");
+                }
+                extra.push_str(self.orch_prompt_block.trim());
+            }
+            let tools_enabled = self.mode != "chat";
+            backends::api::compose_api_system_prompt(&self.cwd, &extra, tools_enabled)
+        } else if self.backend == "claude" {
+            let mut out =
+                String::from("[Claude Code built-in system prompt + CLAUDE.md / plugin context]\n");
+            let mut extra_parts: Vec<String> = Vec::new();
+            if !custom_prompt.trim().is_empty() {
+                extra_parts.push(custom_prompt.trim().to_string());
+            }
+            if !self.orch_prompt_block.trim().is_empty() {
+                extra_parts.push(self.orch_prompt_block.trim().to_string());
+            }
+            if extra_parts.is_empty() {
+                out.push_str("\n(No custom system prompt appended.)");
+            } else {
+                out.push_str("\n--- Appended via --append-system-prompt ---\n\n");
+                out.push_str(&extra_parts.join("\n\n"));
+            }
+            out
+        } else {
+            let mut out = format!(
+                "[{} CLI built-in system prompt + workspace instructions]\n",
+                self.backend
+            );
+            if custom_prompt.trim().is_empty() {
+                out.push_str("\n(No custom system prompt configured.)");
+            } else {
+                out.push_str("\n--- Prepended on turn 1 (<system_prompt>) ---\n\n");
+                out.push_str(&format!(
+                    "<system_prompt>\n{}\n</system_prompt>",
+                    custom_prompt.trim()
+                ));
+            }
+            out
+        }
+    }
+
+    /// Re-pushes the current effective system prompt to a live API backend (e.g. after editing
+    /// the session prompt or updating an endpoint default in Connections Manager).
+    pub fn sync_live_system_prompt(&self, cfg: &Value) -> Result<bool, String> {
+        let Some(live) = &self.live else {
+            return Ok(true);
+        };
+        if backends::api::is_api_backend(&self.backend) {
+            let reg = self
+                .plugin_registry
+                .clone()
+                .unwrap_or_else(|| crate::plugins::PluginRegistry::discover(&self.cwd, cfg));
+            let trusted = reg.project_trusted;
+            let inc = self.effective_include_workspace_rules(cfg);
+            let custom = self.effective_custom_system_prompt(cfg);
+            let mut full = self.build_extra_system_prompt(&custom, inc, Some(&reg), trusted);
+            if !self.orch_prompt_block.trim().is_empty() {
+                if !full.is_empty() {
+                    full.push_str("\n\n");
+                }
+                full.push_str(self.orch_prompt_block.trim());
+            }
+            live.set_option("system_prompt", &full)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Updates the session's custom system prompt (and optional API workspace-rules override).
+    /// Returns `Ok(true)` if applied immediately (or session not yet started), `Ok(false)` if a
+    /// running CLI process requires restart for the change to take effect.
+    pub fn set_system_prompt(
+        &mut self,
+        cfg: &Value,
+        prompt: Option<String>,
+        include_rules: Option<bool>,
+    ) -> Result<bool, String> {
+        self.system_prompt = prompt;
+        self.include_workspace_rules = include_rules;
+        self.sync_live_system_prompt(cfg)
+    }
+
     pub(super) fn start(&mut self, cfg: &Value, emit: Emit) -> Result<(), String> {
         let folder = expand(if self.cwd.trim().is_empty() {
             "~"
@@ -67,26 +224,54 @@ impl Session {
         if !Path::new(&self.cwd).is_dir() {
             return Err(format!("Not a folder: {}", self.cwd));
         }
+        let is_api = backends::api::is_api_backend(&self.backend);
         let path_key = match self.backend.as_str() {
             "codex" => "codex_path",
             "claude" => "claude_path",
             "antigravity" => "agy_path",
             "gemini" => "gemini_path",
             "acp" => "acp_command",
+            b if backends::api::is_api_backend(b) => "",
             other => return Err(format!("Unknown backend: {other}")),
         };
-        let args = cfg[format!("{}_args", self.backend)]
-            .as_str()
-            .unwrap_or_default();
+        let args = if is_api {
+            ""
+        } else {
+            cfg[format!("{}_args", self.backend)]
+                .as_str()
+                .unwrap_or_default()
+        };
+        let config_dir = crate::config_dir();
+        if is_api && self.resume.is_empty() {
+            self.ensure_archive_key();
+        }
         let mut opts = StartOpts {
             backend: self.backend.clone(),
             cwd: self.cwd.clone(),
-            resume: self.resume.clone(),
+            resume: if is_api && self.resume.is_empty() {
+                self.archive_key.clone()
+            } else {
+                self.resume.clone()
+            },
             model: self.model.clone(),
             effort: self.effort.clone(),
-            program: expand(cfg[path_key].as_str().unwrap_or_default()),
+            program: if path_key.is_empty() {
+                String::new()
+            } else {
+                expand(cfg[path_key].as_str().unwrap_or_default())
+            },
             extra_args: shell_words::split(args)
                 .map_err(|e| format!("Invalid extra arguments: {e}"))?,
+            api_base_url: if is_api {
+                backends::api::resolve_base_url(&self.backend, cfg)
+            } else {
+                String::new()
+            },
+            api_key: if is_api {
+                backends::api::resolve_api_key_for_cfg(&config_dir, &self.backend, cfg, None)
+            } else {
+                String::new()
+            },
             ..Default::default()
         };
         // A stopped child may still be draining stdout when its replacement starts.
@@ -98,10 +283,14 @@ impl Session {
         });
         let registry = crate::plugins::PluginRegistry::discover(&self.cwd, cfg);
         let trusted = crate::plugins::is_project_trusted(cfg, &self.cwd);
+        let effective_custom = self.effective_custom_system_prompt(cfg);
         match self.backend.as_str() {
             "claude" => {
                 opts.permission_mode = self.mode.clone();
                 opts.agent = self.agent.clone();
+                if !effective_custom.trim().is_empty() {
+                    opts.system_prompt = effective_custom.trim().to_string();
+                }
                 if self.fork && !self.resume.is_empty() {
                     opts.extra_args.push("--fork-session".into());
                 }
@@ -111,9 +300,17 @@ impl Session {
             }
             _ => {
                 opts.permission_mode = self.mode.clone();
+                if is_api {
+                    let inc = self.effective_include_workspace_rules(cfg);
+                    opts.system_prompt = self.build_extra_system_prompt(
+                        &effective_custom,
+                        inc,
+                        Some(&registry),
+                        trusted,
+                    );
+                }
             }
         }
-        let config_dir = crate::config_dir();
         let warnings = crate::plugin_bridge::prepare_start_opts(
             &self.backend,
             &mut opts,
@@ -125,6 +322,8 @@ impl Session {
         for w in warnings {
             notes(json!({"kind": "note", "text": w, "generation": generation}));
         }
+        let pre_orch_prompt_len = opts.system_prompt.len();
+        self.orch_prompt_block.clear();
         if let Some(orch) = &self.orchestrator {
             orch.update_parent_context(ParentContext {
                 backend: self.backend.clone(),
@@ -147,6 +346,10 @@ impl Session {
                 &extra_servers,
                 &config_dir,
             )?;
+            if opts.system_prompt.len() > pre_orch_prompt_len {
+                self.orch_prompt_block =
+                    opts.system_prompt[pre_orch_prompt_len..].trim().to_string();
+            }
             self.mcp_file = opts.mcp_config.clone();
         }
         opts.show_replay = self.needs_agent_replay();
@@ -155,6 +358,9 @@ impl Session {
             "claude" => Arc::new(backends::claude::Claude::start(&opts, post)?),
             "codex" => Arc::new(backends::codex::Codex::start(&opts, post)?),
             "gemini" => Arc::new(backends::gemini::Gemini::start(&opts, post)?),
+            b if backends::api::is_api_backend(b) => {
+                Arc::new(backends::api::ApiBackend::start(&opts, post)?)
+            }
             _ => Arc::new(backends::acp::Acp::start(&opts, post)?),
         };
         crate::plugin_bridge::fire_session_start(

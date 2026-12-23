@@ -60,7 +60,7 @@ pub(crate) struct InspectorScan {
     mcp_names: Vec<String>,
     agents: Vec<String>,
     schemas: Vec<(String, String)>,
-    context: Vec<git_ops::ContextEntry>,
+    pub(super) context: Vec<git_ops::ContextEntry>,
 }
 
 impl InspectorScan {
@@ -183,7 +183,7 @@ impl Desktop {
         }
     }
 
-    fn scan_for_inspector(&mut self) -> std::rc::Rc<InspectorScan> {
+    pub(super) fn scan_for_inspector(&mut self) -> std::rc::Rc<InspectorScan> {
         let s = &self.tabs[self.active].session;
         if let Some(scan) = &self.inspector_scan {
             if scan.is_current(&s.cwd, &s.backend, &self.cfg, Instant::now()) {
@@ -307,6 +307,7 @@ impl Desktop {
             mode,
             plugin_agent: s.agent.clone(),
             schema_slug: s.schema.clone(),
+            has_custom_system_prompt: s.has_custom_system_prompt(&self.cfg),
             live_locked: s.live.is_some(),
             backend_choices: ui::backend_choices_for(&s.backend, &self.cfg),
             model_choices: ui::model_list_for(tab, &self.cfg),

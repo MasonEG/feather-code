@@ -144,26 +144,77 @@ impl Desktop {
             }
         }
         for dir in self.dirs() {
-            let name = if dir.is_empty() {
-                "Unknown folder".into()
-            } else {
-                let home = crate::backends::home();
-                let path = Path::new(&dir);
-                if path == home {
-                    "~".into()
-                } else if let Ok(rest) = path.strip_prefix(&home) {
-                    format!("~/{}", rest.display())
-                } else {
-                    dir.clone()
-                }
-            };
-            group(
-                Folder(dir.clone()),
-                name,
-                &dir,
-                grouped.remove(dir.as_str()).unwrap_or_default(),
-            );
+            let list = grouped.remove(dir.as_str()).unwrap_or_default();
+            if !q.is_empty() && list.is_empty() {
+                continue;
+            }
+            let (title, subtitle, tooltip) = folder_row_labels(&dir);
+            let mut header = Row::new(Folder(dir.clone()), title);
+            header.subtitle = subtitle;
+            header.tooltip = tooltip;
+            header.count = list.len();
+            header.folded = q.is_empty() && self.cfg["side_folds"][&dir] == true;
+            let open = !header.folded;
+            rows.push(header);
+            if open {
+                rows.extend(list);
+            }
         }
         self.ui.nav.rows(rows, reset);
+    }
+}
+
+/// Computes `(primary_label, dimmed_subtitle, hover_tooltip)` for a sidebar
+/// folder organizer header: the lowest-level directory name as the primary
+/// label, with the full path as the secondary text and hover tooltip.
+pub(crate) fn folder_row_labels(dir: &str) -> (String, String, String) {
+    if dir.is_empty() {
+        return ("Unknown folder".into(), String::new(), String::new());
+    }
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    let leaf = if trimmed.is_empty() {
+        dir
+    } else {
+        Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+    };
+    let subtitle = if dir == leaf {
+        String::new()
+    } else {
+        dir.to_string()
+    };
+    (leaf.to_string(), subtitle, dir.to_string())
+}
+
+#[cfg(test)]
+mod folder_label_tests {
+    use super::*;
+
+    #[test]
+    fn folder_labels_show_leaf_name_and_full_path() {
+        assert_eq!(
+            folder_row_labels("/tmp/projects/feather-code"),
+            (
+                "feather-code".into(),
+                "/tmp/projects/feather-code".into(),
+                "/tmp/projects/feather-code".into(),
+            )
+        );
+        assert_eq!(
+            folder_row_labels("/tmp/projects/feather-code/"),
+            (
+                "feather-code".into(),
+                "/tmp/projects/feather-code/".into(),
+                "/tmp/projects/feather-code/".into(),
+            )
+        );
+        assert_eq!(folder_row_labels("/"), ("/".into(), "".into(), "/".into()));
+        assert_eq!(
+            folder_row_labels(""),
+            ("Unknown folder".into(), "".into(), "".into())
+        );
     }
 }

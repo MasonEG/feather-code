@@ -1,25 +1,43 @@
 //! Status tab: shows new `InspectorStatusData`.
 
 use super::format::{
-    esc, format_budget_status_line, format_checkpoint_row, format_commas, format_context_row,
-    format_duration_ms, format_rss_kb, next_permission_selection, permission_detail,
+    esc, format_budget_status_line, format_checkpoint_row, format_commas,
+    format_context_row_compact, format_context_summary, format_duration_ms,
+    format_extensions_badge, format_rss_kb, next_permission_selection, permission_detail,
     permission_row,
 };
 use super::types::{BudgetInputValues, InspectorStatusData};
 use super::widgets::sync_choice_items;
 use super::Inspector;
-use crate::util::escape_menu_label;
 use fltk::prelude::*;
 use std::time::{Duration, Instant};
 
 impl Inspector {
     pub fn set_status(&mut self, data: &InspectorStatusData) {
-        let had_perms = !self.state.borrow().pending_permissions.is_empty();
-        let had_checkpoints = !self.state.borrow().checkpoints.is_empty();
-        let had_context = !self.state.borrow().context_entries.is_empty();
+        let (
+            had_perms,
+            had_checkpoints,
+            prev_ctx_count,
+            prev_plugins,
+            prev_mcp,
+            prev_budget,
+            prev_rates,
+            prev_ctx_sum,
+        ) = {
+            let s = self.state.borrow();
+            (
+                !s.pending_permissions.is_empty(),
+                !s.checkpoints.is_empty(),
+                s.context_entries.len(),
+                s.raw_plugins_text.clone(),
+                s.raw_mcp_text.clone(),
+                s.raw_budget_text.clone(),
+                s.raw_rate_limits_text.clone(),
+                s.raw_context_summary_text.clone(),
+            )
+        };
         let has_perms = !data.pending_permissions.is_empty();
         let has_checkpoints = !data.checkpoints.is_empty();
-        let has_context = !data.context_entries.is_empty();
 
         self.state.borrow_mut().updating = true;
 
@@ -34,21 +52,15 @@ impl Inspector {
             );
         }
 
-        // Model choices (avoid clobbering in-progress typing when focused, and only rebuild menu on change)
-        let model_focused = self.input_model.has_focus()
-            || self.input_model.input().has_focus()
-            || self.input_model.menu_button().has_focus();
+        // Model choices (avoid clobbering in-progress typing when focused)
+        let model_focused = self.input_model.has_focus();
         if !model_focused {
             let need_rebuild = {
                 let st = self.state.borrow();
                 !st.model_choices_initialized || st.model_choices != data.model_choices
             };
             if need_rebuild {
-                self.input_model.clear();
-                self.input_model.add("Default");
-                for m in &data.model_choices {
-                    self.input_model.add(&escape_menu_label(m));
-                }
+                self.input_model.set_models(data.model_choices.clone());
                 let mut st = self.state.borrow_mut();
                 st.model_choices = data.model_choices.clone();
                 st.model_choices_initialized = true;
@@ -58,7 +70,7 @@ impl Inspector {
             } else {
                 data.model.trim()
             };
-            if need_rebuild || self.input_model.value().as_deref() != Some(target_model) {
+            if need_rebuild || self.input_model.value() != target_model {
                 self.input_model.set_value(target_model);
             }
         }
@@ -129,6 +141,13 @@ impl Inspector {
             );
         }
 
+        self.btn_system_prompt
+            .set_label(if data.has_custom_system_prompt {
+                "Custom ● Edit…"
+            } else {
+                "View / Edit…"
+            });
+
         if data.live_locked {
             self.choice_backend.deactivate();
             self.choice_agent.deactivate();
@@ -176,29 +195,36 @@ impl Inspector {
             .map(|p| p.to_string())
             .unwrap_or_else(|| "—".to_string());
         let mem_str = format_rss_kb(data.rss_kb);
-        self.lbl_pid_mem
-            .set_label(&esc(&format!("PID: {pid_str}  ·  Memory: {mem_str}")));
+        let pid_mem = format!("PID: {pid_str}  ·  Memory: {mem_str}");
+        self.lbl_pid_mem.set_label(&esc(&pid_mem));
+        self.lbl_pid_mem.set_tooltip(&pid_mem);
 
         // Tokens, Cost & Rate Limits
-        self.lbl_tokens.set_label(&esc(&format!(
+        let tokens_txt = format!(
             "In: {}  ·  Out: {}",
             format_commas(data.input_tokens),
             format_commas(data.output_tokens)
-        )));
-        self.lbl_cache_tokens.set_label(&esc(&format!(
+        );
+        self.lbl_tokens.set_label(&esc(&tokens_txt));
+        self.lbl_tokens.set_tooltip(&tokens_txt);
+        let cache_txt = format!(
             "Cache R: {}  ·  W: {}",
             format_commas(data.cache_read_tokens),
             format_commas(data.cache_write_tokens)
-        )));
+        );
+        self.lbl_cache_tokens.set_label(&esc(&cache_txt));
+        self.lbl_cache_tokens.set_tooltip(&cache_txt);
         let cost_str = if data.total_cost_usd > 0.0 {
             format!("${:.4}", data.total_cost_usd)
         } else {
             "—".to_string()
         };
-        self.lbl_cost_dur.set_label(&esc(&format!(
+        let cost_dur = format!(
             "Cost: {cost_str}  ·  Last: {}",
             format_duration_ms(data.last_duration_ms)
-        )));
+        );
+        self.lbl_cost_dur.set_label(&esc(&cost_dur));
+        self.lbl_cost_dur.set_tooltip(&cost_dur);
         let context = if data.context_label.is_empty() {
             "Context: —"
         } else {
@@ -228,6 +254,7 @@ impl Inspector {
             format!("Limits: {}", data.rate_limits_summary.trim())
         };
         self.lbl_rate_limits.set_label(&esc(&rl));
+        self.lbl_rate_limits.set_tooltip(&rl);
 
         // Cost & Token Guardrails
         {
@@ -243,6 +270,7 @@ impl Inspector {
         }
         let (budget_txt, budget_color_key) = format_budget_status_line(data);
         self.lbl_budget.set_label(&esc(&budget_txt));
+        self.lbl_budget.set_tooltip(&budget_txt);
         if let Some(theme) = self.state.borrow().theme.clone() {
             self.lbl_budget
                 .set_label_color(theme.color(budget_color_key));
@@ -259,19 +287,21 @@ impl Inspector {
             self.btn_clear_budget.deactivate();
         }
 
-        // Plugins & MCP
+        // Plugins & MCP (wrapped with exact measured heights + full hover tooltips)
         let plugs = if data.plugins_summary.trim().is_empty() {
             "Plugins: None".to_string()
         } else {
             format!("Plugins: {}", data.plugins_summary.trim())
         };
         self.lbl_plugins.set_label(&esc(&plugs));
+        self.lbl_plugins.set_tooltip(&plugs);
         let mcps = if data.mcp_summary.trim().is_empty() {
             "MCP: None".to_string()
         } else {
             format!("MCP: {}", data.mcp_summary.trim())
         };
         self.lbl_mcp.set_label(&esc(&mcps));
+        self.lbl_mcp.set_tooltip(&mcps);
 
         // Pending Permissions
         let (selected, was_empty, just_emptied) = {
@@ -335,12 +365,6 @@ impl Inspector {
             let mut st = self.state.borrow_mut();
             st.checkpoints = data.checkpoints.clone();
         }
-        self.hdr_checkpoints
-            .set_label(&if data.checkpoints.is_empty() {
-                "Turn Checkpoints".to_string()
-            } else {
-                format!("Turn Checkpoints ({})", data.checkpoints.len())
-            });
         self.list_checkpoints.clear();
         for cp in &data.checkpoints {
             self.list_checkpoints.add(&esc(&format_checkpoint_row(cp)));
@@ -359,47 +383,110 @@ impl Inspector {
             self.btn_rewind_checkpoint.deactivate();
         }
 
-        // Active Context & Rules
-        {
-            let mut st = self.state.borrow_mut();
-            st.context_entries = data.context_entries.clone();
-        }
-        self.hdr_context
-            .set_label(&if data.context_entries.is_empty() {
-                "Active Context & Rules".to_string()
-            } else {
-                format!("Active Context & Rules ({})", data.context_entries.len())
-            });
+        // Active Context & Rules (sorted active-first, simplified display)
+        let mut sorted_ctx = data.context_entries.clone();
+        sorted_ctx.sort_by(|a, b| {
+            b.active_for_backend
+                .cmp(&a.active_for_backend)
+                .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+                .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+        });
+        let ctx_summary = format_context_summary(&sorted_ctx);
+        self.lbl_context_summary.set_label(&esc(&ctx_summary));
+        self.lbl_context_summary.set_tooltip(&ctx_summary);
+
         self.list_context.clear();
-        for entry in &data.context_entries {
-            self.list_context.add(&esc(&format_context_row(entry)));
+        for entry in &sorted_ctx {
+            self.list_context
+                .add(&esc(&format_context_row_compact(entry)));
         }
-        if !data.context_entries.is_empty() {
+        if !sorted_ctx.is_empty() {
             let prev_path = self.state.borrow().selected_context_path.clone();
             let idx = prev_path
-                .and_then(|p| data.context_entries.iter().position(|e| e.path == p))
+                .and_then(|p| sorted_ctx.iter().position(|e| e.path == p))
                 .unwrap_or(0);
             self.list_context.select((idx + 1) as i32);
-            self.state.borrow_mut().selected_context_path =
-                Some(data.context_entries[idx].path.clone());
-            self.btn_ctx_edit.activate();
+            self.state.borrow_mut().selected_context_path = Some(sorted_ctx[idx].path.clone());
             self.btn_ctx_reveal.activate();
         } else {
             self.state.borrow_mut().selected_context_path = None;
-            self.btn_ctx_edit.deactivate();
             self.btn_ctx_reveal.deactivate();
         }
 
-        self.state.borrow_mut().updating = false;
-
-        if had_perms != has_perms
-            || had_checkpoints != has_checkpoints
-            || had_context != has_context
+        let new_ctx_count = sorted_ctx.len();
+        let active_ctx_count = sorted_ctx.iter().filter(|e| e.active_for_backend).count();
         {
-            let (bx, by, bw, bh) = self.state.borrow().last_bounds;
-            if bw > 0 && bh > 0 {
-                self.layout(bx, by, bw, bh);
-            }
+            let mut st = self.state.borrow_mut();
+            st.context_entries = sorted_ctx;
+            st.raw_plugins_text = plugs.clone();
+            st.raw_mcp_text = mcps.clone();
+            st.raw_budget_text = budget_txt.clone();
+            st.raw_rate_limits_text = rl.clone();
+            st.raw_context_summary_text = ctx_summary.clone();
+
+            // Section header badges (shown right-aligned, especially helpful when minimized).
+            let backend_lbl = data
+                .backend_choices
+                .iter()
+                .find(|(id, _)| id == &data.backend)
+                .map(|(_, l)| l.as_str())
+                .unwrap_or(data.backend.as_str());
+            st.section_badges.insert(
+                "controls".into(),
+                if data.model.trim().is_empty() {
+                    backend_lbl.to_string()
+                } else {
+                    format!("{backend_lbl} · {}", data.model.trim())
+                },
+            );
+            st.section_badges
+                .insert("session".into(), data.state_label.clone());
+            st.section_badges.insert(
+                "usage".into(),
+                if data.total_cost_usd > 0.0 {
+                    format!("${:.4}", data.total_cost_usd)
+                } else if !data.context_label.is_empty() {
+                    data.context_label.clone()
+                } else {
+                    String::new()
+                },
+            );
+            st.section_badges.insert(
+                "extensions".into(),
+                format_extensions_badge(&data.plugins_summary, &data.mcp_summary),
+            );
+            st.section_badges.insert(
+                "checkpoints".into(),
+                if data.checkpoints.is_empty() {
+                    "0".into()
+                } else {
+                    format!("{}", data.checkpoints.len())
+                },
+            );
+            st.section_badges.insert(
+                "context".into(),
+                if new_ctx_count == 0 {
+                    "0".into()
+                } else {
+                    format!("{active_ctx_count}/{new_ctx_count}")
+                },
+            );
+            st.updating = false;
+        }
+        self.hdr_checkpoints.set_label("Turn Checkpoints");
+        self.hdr_context.set_label("Active Context & Rules");
+
+        let layout_changed = had_perms != has_perms
+            || had_checkpoints != has_checkpoints
+            || prev_ctx_count != new_ctx_count
+            || prev_plugins != plugs
+            || prev_mcp != mcps
+            || prev_budget != budget_txt
+            || prev_rates != rl
+            || prev_ctx_sum != ctx_summary;
+
+        if layout_changed {
+            self.relayout();
         }
         self.tab_status.redraw();
         self.status_scroll.redraw();

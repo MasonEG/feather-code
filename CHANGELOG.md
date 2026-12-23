@@ -7,6 +7,12 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
+- Multiple named **OpenAI-compatible API endpoints** (`Agent → Connections…`) with quick-fill presets (OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, or custom `/v1` URLs), `0600` key storage in `secrets.json`, zero-dependency HTTPS/SSE streaming via `curl`, coding tools (`Ask first`, `Accept edits`, `Auto`, `Plan`, `Chat only`), and native multi-agent orchestration tools (`list_subagent_profiles`, `spawn_subagent`, `wait_subagents`, `message_subagent`, `list_subagents`, `stop_subagent`, `ask_user_interview`).
+- **System prompt viewer/editor** (`Agent → System prompt…`, Inspector **Session Config**, composer `≡` menu, and Command Palette) with a live read-only effective prompt preview, live next-turn updates on API endpoints, per-endpoint default prompts, and optional trust-gated workspace rules (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `~/.codex/AGENTS.md`, `.feather-code/rules/*.md`).
+- **Searchable, scrollable, bounded-height model selector** (`ModelField`) across the composer bar, right inspector, Connections Manager, and Multi-Agent Schema Editor for large model catalogs (100–500+ models).
+- **Emoji support**: automatic color emoji font fallback across regular, bold, italic, and monospace text; `:shortcode:` expansion in Markdown prose/tables; emoji-safe grapheme clustering in truncation and wrapping; and a searchable emoji picker (`Ctrl+Shift+E`, floating composer button, menus, and Command Palette) with `:prefix` completion.
+- **Configurable max composer width** (default `60%` of window width, adjustable `35%–100%` in Settings), centering the input box, attachments strip, and grouped composer controls on wide windows.
+- **Active Context & Rules manager modal** (`View / Edit…` in the Inspector) to filter, preview, reveal, copy paths, and edit context/rule files.
 - The inspector and the status bar show how full the agent's context is (Claude, Codex and ACP agents that report it).
 - **Compact context** asks the agent to compact, and **Continue in a new chat** carries a summary over to a fresh one.
 - Project trust: plugins, schemas and project agents from a project folder run only after you accept their exact
@@ -24,6 +30,8 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Changed
 
+- Left sidebar folder organizers now display the lowest-level directory name in bold followed by the dimmed full path and a full-path hover tooltip.
+- Redesigned the right inspector Status tab: Pending Permissions are pinned at the top (hidden when empty), all 6 sections are collapsible with persisted fold state and summary badges, Plugins & MCP wrapped labels measure dynamically without overlap, and Active Context & Rules shows a compact summary with a dedicated View/Edit modal.
 - Dialogs have their own message queue, so an open dialog no longer drops agent events.
 - Quitting or closing asks first when agents are running, and waits briefly for them to stop.
 - Cost is counted across processes and restarts.

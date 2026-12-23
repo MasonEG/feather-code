@@ -6,7 +6,9 @@ use crate::util::escape_menu_label;
 use crate::{paint, Theme};
 use fltk::prelude::*;
 use fltk::{
+    app,
     browser::HoldBrowser,
+    button::Button,
     draw,
     enums::{Align, Font, FrameType},
     frame::Frame,
@@ -32,14 +34,112 @@ pub(super) fn make_card_header(text: &str) -> Frame {
     f
 }
 
+pub(super) fn make_section_header(text: &str) -> Button {
+    let mut b = Button::default().with_label(text);
+    b.set_frame(FrameType::NoBox);
+    b.super_draw(false);
+    b.clear_visible_focus();
+    b
+}
+
 pub(super) fn make_info_line(wrap: bool) -> Frame {
     let mut f = Frame::default();
     f.set_align(if wrap {
-        Align::Left | Align::Top | Align::Inside | Align::Wrap
+        Align::Left | Align::Top | Align::Inside | Align::Wrap | Align::Clip
     } else {
         Align::Left | Align::Inside | Align::Clip
     });
     f
+}
+
+/// Measures the wrapped height of `text` inside `max_w` using FLTK's active font metrics,
+/// bounded between 1 and `max_lines` so wrapped cards never clip or collide.
+pub(super) fn measure_wrapped_height(
+    text: &str,
+    max_w: i32,
+    font_size: i32,
+    line_h: i32,
+    max_lines: i32,
+) -> i32 {
+    if text.trim().is_empty() {
+        return line_h;
+    }
+    draw::set_font(Font::Helvetica, font_size);
+    let measured_h = draw::wrap_measure(text, (max_w - 6).max(24), false).1;
+    let max_h = max_lines * line_h + 4;
+    let min_h = line_h + 2;
+    (measured_h + 4).clamp(min_h, max_h)
+}
+
+/// Custom-drawn collapsible card header with a vector chevron (`>` / `v`), bold title,
+/// hover tint, and an optional dim right-aligned summary badge.
+pub(super) fn draw_section_header(b: &Button, folded: bool, badge: &str, theme: &Theme) {
+    let (x, y, w, h) = (b.x(), b.y(), b.w(), b.h());
+    let hovered = app::event_inside_widget(b);
+    if hovered {
+        paint::surface(
+            x,
+            y,
+            w,
+            h,
+            theme.color("section"),
+            theme.color("section"),
+            theme.radius,
+        );
+    } else {
+        draw::draw_rect_fill(x, y, w, h, theme.color("bg"));
+    }
+    // Crisp vector chevron matching the left sidebar's fold indicators.
+    let cx = x + 6;
+    let cy = y + h / 2;
+    draw::set_draw_color(theme.color("dim"));
+    if folded {
+        draw::draw_line(cx - 2, cy - 4, cx + 2, cy);
+        draw::draw_line(cx + 2, cy, cx - 2, cy + 4);
+    } else {
+        draw::draw_line(cx - 4, cy - 2, cx, cy + 2);
+        draw::draw_line(cx, cy + 2, cx + 4, cy - 2);
+    }
+
+    // Only draw summary badge when collapsed so expanded headers never clip or clutter.
+    let title_x = x + 16;
+    let title_font = (theme.size - 1).max(11);
+    let badge_font = (theme.size - 3).max(9);
+    let mut badge_reserved = 0;
+    let title_text = b.label();
+    draw::set_font(Font::HelveticaBold, title_font);
+    let title_full_w = draw::measure(&title_text, false).0;
+    let max_inner_w = (w - 18).max(24);
+    if folded && !badge.is_empty() {
+        draw::set_font(Font::Helvetica, badge_font);
+        let (bw, _) = draw::measure(badge, false);
+        let rem_w = max_inner_w - title_full_w - 8;
+        if rem_w >= 24 {
+            let draw_bw = bw.min(rem_w);
+            badge_reserved = draw_bw + 8;
+            paint::label(
+                &paint::truncate(badge, draw_bw),
+                x + w - draw_bw - 2,
+                y,
+                draw_bw,
+                h,
+                theme.color("dim"),
+                Align::Right,
+            );
+        }
+    }
+
+    let title_w = (max_inner_w - badge_reserved).max(24);
+    draw::set_font(Font::HelveticaBold, title_font);
+    paint::label(
+        &paint::truncate(&title_text, title_w),
+        title_x,
+        y,
+        title_w,
+        h,
+        theme.color("heading"),
+        Align::Left,
+    );
 }
 
 pub(super) fn style_browser(b: &mut HoldBrowser, t: &Theme) {
@@ -48,7 +148,7 @@ pub(super) fn style_browser(b: &mut HoldBrowser, t: &Theme) {
     b.set_selection_color(t.color("sel_bg"));
     b.set_text_size((t.size - 1).max(11));
     b.set_frame(FrameType::ThinDownBox);
-    b.set_scrollbar_size((t.size - 2).clamp(9, 16));
+    b.set_scrollbar_size(paint::scrollbar_size(t));
 }
 
 pub(super) fn style_text_display(d: &mut TextDisplay, t: &Theme, mono: bool) {
@@ -57,8 +157,12 @@ pub(super) fn style_text_display(d: &mut TextDisplay, t: &Theme, mono: bool) {
     d.set_text_color(t.color("field_fg"));
     d.set_selection_color(t.color("sel_bg"));
     d.set_text_font(if mono { Font::Courier } else { Font::Helvetica });
-    d.set_text_size((t.size - 1).max(11));
-    d.set_scrollbar_size((t.size - 2).clamp(9, 16));
+    d.set_text_size(if mono {
+        (t.mono_size - 1).max(10)
+    } else {
+        (t.size - 1).max(11)
+    });
+    d.set_scrollbar_size(paint::scrollbar_size(t));
 }
 
 pub(super) fn sync_choice_items(
@@ -90,17 +194,6 @@ pub(super) fn sync_choice_items(
 }
 
 pub(super) fn draw_choice_widget(w: &Choice, labels: &[String], theme: &Theme) {
-    let (x, y, width, h) = (w.x(), w.y(), w.w(), w.h());
-    paint::surface(
-        x,
-        y,
-        width,
-        h,
-        theme.color("button"),
-        theme.color(if w.has_focus() { "accent" } else { "outline" }),
-        theme.radius,
-    );
-    draw::set_font(Font::Helvetica, theme.size - 1);
     let idx = w.value();
     let text = if idx >= 0 {
         labels
@@ -111,18 +204,5 @@ pub(super) fn draw_choice_widget(w: &Choice, labels: &[String], theme: &Theme) {
     } else {
         w.choice().unwrap_or_default()
     };
-    paint::label(
-        &paint::truncate(&text, width - 26),
-        x + 8,
-        y,
-        width - 24,
-        h,
-        theme.color(if w.active() { "text" } else { "dim" }),
-        Align::Left,
-    );
-    draw::set_draw_color(theme.color("dim"));
-    let cx = x + width - 12;
-    let cy = y + h / 2;
-    draw::draw_line(cx - 4, cy - 2, cx, cy + 2);
-    draw::draw_line(cx, cy + 2, cx + 4, cy - 2);
+    paint::draw_choice_surface(w, &text, theme);
 }

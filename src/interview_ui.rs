@@ -10,7 +10,7 @@ use fltk::{
     app,
     button::{Button, CheckButton, RadioRoundButton},
     dialog, draw,
-    enums::{Align, Color, Event, Font, FrameType, Key},
+    enums::{Align, Event, Font, FrameType, Key},
     frame::Frame,
     group::{Group, Scroll, ScrollType},
     input::{Input, MultilineInput},
@@ -521,7 +521,7 @@ fn text_view(x: i32, y: i32, w: i32, h: i32, text: &str, theme: &Theme) -> TextD
     view.set_buffer(buf);
     view.wrap_mode(WrapMode::AtBounds, 0);
     view.set_frame(FrameType::FlatBox);
-    view.set_scrollbar_size(12);
+    view.set_scrollbar_size(crate::paint::scrollbar_size(theme));
     view.set_text_size(theme.size);
     view
 }
@@ -796,7 +796,7 @@ pub fn show_with_deadline(
 
     let mut err_lbl = Frame::new(18, 420, 644, 20, "");
     err_lbl.set_label_size((theme.size - 1).max(11));
-    err_lbl.set_label_color(Color::from_rgb(220, 80, 80));
+    err_lbl.set_label_color(theme.color("bad"));
     err_lbl.set_align(Align::Inside | Align::Left | Align::Clip);
 
     let mut cancel_btn = Button::new(18, 448, 96, 32, "Cancel");

@@ -5,8 +5,10 @@ use serde_json::Value;
 pub fn backend_tag(backend: &str) -> &str {
     match backend {
         "antigravity" => "agy",
+        "openrouter" => "or",
+        "huggingface" => "hf",
         "" => "claude",
-        other => other,
+        other => other.strip_prefix("api-").unwrap_or(other),
     }
 }
 
@@ -21,10 +23,11 @@ pub fn encode_saved_key(backend: &str, native_id: &str) -> String {
 
 pub fn parse_saved_key(key: &str) -> (Option<&str>, &str) {
     if let Some((prefix, rest)) = key.split_once(':') {
-        if matches!(
+        if (matches!(
             prefix,
             "claude" | "codex" | "gemini" | "antigravity" | "acp"
-        ) && !rest.is_empty()
+        ) || crate::backends::api::is_valid_api_backend_id(prefix))
+            && !rest.is_empty()
         {
             return (Some(prefix), rest);
         }

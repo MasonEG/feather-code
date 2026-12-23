@@ -271,19 +271,25 @@ fn review_dialog(
     view.set_color(theme.color("field"));
     view.set_text_color(theme.color("field_fg"));
     view.set_text_font(Font::Courier);
-    view.set_text_size((theme.size - 1).max(11));
-    view.set_scrollbar_size(12);
+    view.set_text_size((theme.mono_size - 1).max(10));
+    view.set_scrollbar_size(paint::scrollbar_size(theme));
 
-    let mut no = Button::new(
-        if accept.is_empty() { 526 } else { 378 },
-        418,
-        140,
-        30,
-        None,
-    );
+    let yes_w = if accept.is_empty() {
+        0
+    } else {
+        paint::button_width(accept, theme, true, 120)
+    };
+    let no_w = paint::button_width(reject, theme, false, 120);
+    let yes_x = 666 - yes_w;
+    let no_x = if accept.is_empty() {
+        666 - no_w
+    } else {
+        yes_x - 8 - no_w
+    };
+    let mut no = Button::new(no_x, 418, no_w, 30, None);
     no.set_label(reject);
     paint::button(&mut no, theme, false);
-    let mut yes = Button::new(526, 418, 140, 30, None);
+    let mut yes = Button::new(yes_x, 418, yes_w.max(120), 30, None);
     yes.set_label(accept);
     paint::button(&mut yes, theme, true);
     if accept.is_empty() {
@@ -487,23 +493,24 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
     hint.set_label_size(12);
     hint.set_label_color(theme.color("dim"));
 
-    let mut list = HoldBrowser::new(14, 38, 300, 436, None);
-    list.set_color(theme.color("panel"));
-    list.set_label_color(theme.color("text"));
+    let mut list = HoldBrowser::new(14, 38, 300, 420, None);
+    list.set_color(theme.color("field"));
+    list.set_label_color(theme.color("field_fg"));
     list.set_selection_color(theme.color("sel_bg"));
-    list.set_text_size(theme.size);
+    list.set_text_size((theme.size - 1).max(11));
     list.set_frame(FrameType::ThinDownBox);
+    list.set_scrollbar_size(paint::scrollbar_size(&theme));
 
     let mut buf = TextBuffer::default();
-    let mut detail = TextDisplay::new(324, 38, 542, 436, None);
+    let mut detail = TextDisplay::new(324, 38, 542, 420, None);
     detail.set_buffer(buf.clone());
     detail.wrap_mode(WrapMode::AtBounds, 0);
     detail.set_frame(FrameType::ThinDownBox);
     detail.set_color(theme.color("field"));
     detail.set_text_color(theme.color("field_fg"));
     detail.set_text_font(Font::Helvetica);
-    detail.set_text_size((theme.size - 1).max(12));
-    detail.set_scrollbar_size(12);
+    detail.set_text_size((theme.size - 1).max(11));
+    detail.set_scrollbar_size(paint::scrollbar_size(&theme));
 
     #[derive(Clone)]
     enum Msg {
@@ -526,15 +533,39 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
     let (tx, rx) = modal::channel::<Msg>();
     list.emit_to(&tx, Msg::Select);
 
-    let mut toggle_btn = Button::new(14, 492, 76, 30, "Enable");
-    let mut add_btn = Button::new(96, 492, 96, 30, "Add folder…");
-    let mut git_btn = Button::new(198, 492, 96, 30, "Install Git…");
-    let mut update_btn = Button::new(300, 492, 72, 30, "Update");
-    let mut import_btn = Button::new(378, 492, 82, 30, "Import…");
-    let mut remove_btn = Button::new(466, 492, 74, 30, "Remove");
-    let mut open_btn = Button::new(546, 492, 92, 30, "Open folder");
-    let mut reload_btn = Button::new(644, 492, 68, 30, "Reload");
-    let mut close_btn = Button::new(786, 492, 80, 30, "Close");
+    let btn_specs = [
+        ("Enable", 76),
+        ("Add folder…", 96),
+        ("Install Git…", 96),
+        ("Update", 72),
+        ("Import…", 82),
+        ("Remove", 74),
+        ("Open folder", 92),
+        ("Reload", 68),
+    ];
+    let close_w = paint::button_width("Close", &theme, true, 80);
+    let max_left_x = 866 - close_w - 10;
+    let mut bx = 14;
+    let mut by = 470;
+    let mut place = |lbl: &str, min_w: i32| {
+        let bw = paint::button_width(lbl, &theme, false, min_w);
+        if bx > 14 && bx + bw > max_left_x {
+            bx = 14;
+            by += 34;
+        }
+        let btn = Button::new(bx, by, bw, 30, lbl);
+        bx += bw + 6;
+        btn
+    };
+    let mut toggle_btn = place(btn_specs[0].0, btn_specs[0].1);
+    let mut add_btn = place(btn_specs[1].0, btn_specs[1].1);
+    let mut git_btn = place(btn_specs[2].0, btn_specs[2].1);
+    let mut update_btn = place(btn_specs[3].0, btn_specs[3].1);
+    let mut import_btn = place(btn_specs[4].0, btn_specs[4].1);
+    let mut remove_btn = place(btn_specs[5].0, btn_specs[5].1);
+    let mut open_btn = place(btn_specs[6].0, btn_specs[6].1);
+    let mut reload_btn = place(btn_specs[7].0, btn_specs[7].1);
+    let mut close_btn = Button::new(866 - close_w, 496, close_w, 30, "Close");
 
     paint::button(&mut toggle_btn, &theme, false);
     paint::button(&mut add_btn, &theme, false);
@@ -1222,9 +1253,12 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
     }
     let (tx, rx) = modal::channel::<Msg>();
 
-    let mut select_all_btn = Button::new(14, 416, 104, 30, "Select all");
-    let mut import_btn = Button::new(426, 416, 134, 30, "Import selected");
-    let mut close_btn = Button::new(570, 416, 96, 30, "Close");
+    let sel_all_w = paint::button_width("Select all", &theme, false, 104);
+    let close_w = paint::button_width("Close", &theme, false, 96);
+    let imp_w = paint::button_width("Import selected", &theme, true, 134);
+    let mut select_all_btn = Button::new(14, 416, sel_all_w, 30, "Select all");
+    let mut close_btn = Button::new(666 - close_w, 416, close_w, 30, "Close");
+    let mut import_btn = Button::new(666 - close_w - 8 - imp_w, 416, imp_w, 30, "Import selected");
     paint::button(&mut select_all_btn, &theme, false);
     paint::button(&mut import_btn, &theme, true);
     paint::button(&mut close_btn, &theme, false);

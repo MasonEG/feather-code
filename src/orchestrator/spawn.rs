@@ -64,13 +64,16 @@ impl Drop for PendingSpawnGuard {
     }
 }
 
-/// Default production backend spawner calling `Claude::start`, `Codex::start`, `Gemini::start`, or `Acp::start`.
+/// Default production backend spawner calling `Claude::start`, `Codex::start`, `Gemini::start`, `ApiBackend::start`, or `Acp::start`.
 pub fn spawn_real_backend(opts: &StartOpts, emit: Emit) -> Result<Arc<dyn Backend>, String> {
     match opts.backend.as_str() {
         "claude" => Ok(Arc::new(Claude::start(opts, emit)?)),
         "codex" => Ok(Arc::new(Codex::start(opts, emit)?)),
         "gemini" => Ok(Arc::new(Gemini::start(opts, emit)?)),
         "acp" | "antigravity" => Ok(Arc::new(Acp::start(opts, emit)?)),
+        b if crate::backends::api::is_api_backend(b) => Ok(Arc::new(
+            crate::backends::api::ApiBackend::start(opts, emit)?,
+        )),
         other => Err(format!("Unknown backend: {other}")),
     }
 }
@@ -411,17 +414,23 @@ impl OrchestratorInner {
         };
 
         // Construct StartOpts
+        let is_api = crate::backends::api::is_api_backend(&backend);
         let path_key = match backend.as_str() {
             "codex" => "codex_path",
             "claude" => "claude_path",
             "antigravity" => "agy_path",
             "gemini" => "gemini_path",
             "acp" => "acp_command",
+            b if crate::backends::api::is_api_backend(b) => "",
             _ => "claude_path",
         };
-        let extra_args_str = parent_ctx.cfg[format!("{backend}_args")]
-            .as_str()
-            .unwrap_or_default();
+        let extra_args_str = if is_api {
+            ""
+        } else {
+            parent_ctx.cfg[format!("{backend}_args")]
+                .as_str()
+                .unwrap_or_default()
+        };
         let extra_args = shell_words::split(extra_args_str).unwrap_or_default();
 
         let mut start_opts = StartOpts {
@@ -429,8 +438,27 @@ impl OrchestratorInner {
             cwd: effective_cwd.clone(),
             model: model.clone(),
             effort: effort.clone(),
-            program: crate::util::expand(parent_ctx.cfg[path_key].as_str().unwrap_or_default()),
+            program: if path_key.is_empty() {
+                String::new()
+            } else {
+                crate::util::expand(parent_ctx.cfg[path_key].as_str().unwrap_or_default())
+            },
             extra_args,
+            api_base_url: if is_api {
+                crate::backends::api::resolve_base_url(&backend, &parent_ctx.cfg)
+            } else {
+                String::new()
+            },
+            api_key: if is_api {
+                crate::backends::api::resolve_api_key_for_cfg(
+                    &parent_ctx.config_dir,
+                    &backend,
+                    &parent_ctx.cfg,
+                    None,
+                )
+            } else {
+                String::new()
+            },
             ..Default::default()
         };
         if backend == "codex" {
@@ -462,6 +490,13 @@ impl OrchestratorInner {
                 if start_opts.agent.is_empty() && !def.system_prompt.trim().is_empty() {
                     start_opts.system_prompt = def.system_prompt.clone();
                 }
+            }
+        } else if is_api {
+            if let Some(block) = agent_def
+                .as_ref()
+                .and_then(crate::plugin_bridge::format_agent_instructions)
+            {
+                start_opts.system_prompt = block;
             }
         }
 

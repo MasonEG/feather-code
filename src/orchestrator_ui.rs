@@ -23,7 +23,7 @@ use fltk::{
     group::{Group, Scroll, ScrollType},
     input::Input,
     menu::Choice,
-    misc::{InputChoice, Spinner},
+    misc::Spinner,
     prelude::*,
     text::{TextBuffer, TextEditor, WrapMode},
     window::Window,
@@ -39,6 +39,19 @@ pub const BACKENDS: &[(&str, &str)] = &[
     ("gemini", "Gemini"),
     ("acp", "ACP"),
 ];
+
+pub fn available_backends_for_cfg(cfg: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = BACKENDS
+        .iter()
+        .map(|(id, label)| ((*id).to_string(), (*label).to_string()))
+        .collect();
+    for ep in crate::backends::api::endpoints_from_cfg(cfg) {
+        if !out.iter().any(|(id, _)| id == &ep.id) {
+            out.push((ep.id, format!("{} (API)", ep.name)));
+        }
+    }
+    out
+}
 
 pub const PERMISSION_MODES: &[&str] = &[
     "inherit",
@@ -543,6 +556,16 @@ pub fn resolve_save_plan(
 
 pub fn available_models_for_backend(cfg: &Value, backend: &str) -> Vec<String> {
     let cached = connections::cached_models(cfg, backend);
+    let configured_default: Option<String> = if crate::backends::api::is_api_backend(backend) {
+        let m = crate::backends::api::default_model_for_api(backend, cfg);
+        (!m.trim().is_empty()).then_some(m)
+    } else {
+        cfg[format!("{backend}_model")]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
     let defaults: Vec<String> = match backend {
         "codex" => crate::backends::codex::models(),
         "gemini" => crate::backends::gemini::models(),
@@ -550,11 +573,14 @@ pub fn available_models_for_backend(cfg: &Value, backend: &str) -> Vec<String> {
             .into_iter()
             .map(String::from)
             .collect(),
+        b if crate::backends::api::is_api_backend(b) => {
+            crate::backends::api::default_models_for_cfg(b, cfg)
+        }
         _ => Vec::new(),
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for m in cached.into_iter().chain(defaults) {
+    for m in configured_default.into_iter().chain(cached).chain(defaults) {
         if !m.trim().is_empty() && seen.insert(m.clone()) {
             out.push(m);
         }
@@ -562,13 +588,18 @@ pub fn available_models_for_backend(cfg: &Value, backend: &str) -> Vec<String> {
     out
 }
 
-/// `model` if the newly chosen backend offers it, else empty for its default.
+/// `model` if the newly chosen backend offers it (or if the backend has no known model list yet),
+/// else empty for its default.
 pub fn model_for_backend(cfg: &Value, backend: &str, model: &str) -> String {
     let model = model.trim();
-    available_models_for_backend(cfg, backend)
-        .into_iter()
-        .find(|m| m == model)
-        .unwrap_or_default()
+    if model.is_empty() {
+        return String::new();
+    }
+    let avail = available_models_for_backend(cfg, backend);
+    if avail.is_empty() {
+        return model.to_string();
+    }
+    avail.into_iter().find(|m| m == model).unwrap_or_default()
 }
 
 /// `effort` if the newly chosen backend and model offer it, else empty for the default.
@@ -729,10 +760,7 @@ fn make_spinner(x: i32, y: i32, w: i32, h: i32, min: f64, max: f64, theme: &Them
 
 fn make_choice(x: i32, y: i32, w: i32, h: i32, theme: &Theme) -> Choice {
     let mut c = Choice::new(x, y, w, h, None);
-    c.set_frame(FrameType::ThinUpBox);
-    c.set_color(theme.color("button"));
-    c.set_text_color(theme.color("text"));
-    c.set_text_size((theme.size - 1).max(12));
+    paint::choice(&mut c, theme);
     c
 }
 
@@ -773,9 +801,10 @@ struct DialogWidgets {
     slot_purpose_inp: Input,
     inherit_cb: CheckButton,
     backend_choice: Choice,
+    backend_values: Vec<String>,
     effort_choice: Choice,
     effort_values: Vec<String>,
-    model_choice: InputChoice,
+    model_choice: crate::model_picker::ModelField,
     slot_limit_cb: CheckButton,
     slot_limit_spin: Spinner,
     slot_cap_cb: CheckButton,
@@ -806,22 +835,18 @@ fn populate_choice(
 }
 
 fn populate_models_widget(
-    widget: &mut InputChoice,
+    widget: &mut crate::model_picker::ModelField,
     cfg: &Value,
     backend: &str,
     current_model: &str,
 ) {
-    widget.clear();
-    widget.add("Default");
-    for m in available_models_for_backend(cfg, backend) {
-        widget.add(&escape_menu_label(&m));
+    let mut list = available_models_for_backend(cfg, backend);
+    let cur = current_model.trim();
+    if !cur.is_empty() && !list.iter().any(|m| m == cur) {
+        list.insert(0, cur.to_string());
     }
-    let trimmed = current_model.trim();
-    widget.set_value(if trimmed.is_empty() {
-        "Default"
-    } else {
-        trimmed
-    });
+    widget.set_models(list);
+    widget.set_value(cur);
 }
 
 fn populate_efforts_widget(
@@ -1048,9 +1073,15 @@ fn load_slot_to_ui(
         w.slot_purpose_inp.set_value(&snap.purpose);
         w.inherit_cb.set_value(snap.inherit_parent);
 
-        let b_idx = BACKENDS
+        if !snap.backend.is_empty() && !w.backend_values.iter().any(|id| id == &snap.backend) {
+            let lbl = crate::backends::api::endpoint_name(cfg, &snap.backend);
+            w.backend_choice.add_choice(&escape_menu_label(&lbl));
+            w.backend_values.push(snap.backend.clone());
+        }
+        let b_idx = w
+            .backend_values
             .iter()
-            .position(|(id, _)| *id == snap.backend)
+            .position(|id| id == &snap.backend)
             .unwrap_or(0);
         w.backend_choice.set_value(b_idx as i32);
 
@@ -1191,9 +1222,10 @@ fn flush_slot_from_ui(w: &DialogWidgets, state: &mut EditorState) {
     let Some(slot) = state.current_slot_mut() else {
         return;
     };
-    let backend = BACKENDS
+    let backend = w
+        .backend_values
         .get(w.backend_choice.value() as usize)
-        .map(|(id, _)| (*id).to_string())
+        .cloned()
         .unwrap_or_default();
     let effort = w
         .effort_values
@@ -1216,7 +1248,7 @@ fn flush_slot_from_ui(w: &DialogWidgets, state: &mut EditorState) {
         purpose: w.slot_purpose_inp.value(),
         inherit_parent: w.inherit_cb.value(),
         backend,
-        model: w.model_choice.value().unwrap_or_default(),
+        model: w.model_choice.value(),
         effort,
         override_session_limit: w.slot_limit_cb.value(),
         session_limit: w.slot_limit_spin.value().round() as usize,
@@ -1358,11 +1390,24 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let theme = Theme::from_config(cfg);
     let discovered_agents = PluginRegistry::discover(cwd, cfg).all_agents(cwd);
 
-    let mut win = Window::new(0, 0, 880, 620, "Multi-Agent Schemas").center_screen();
+    let lbl_sz = (theme.size - 1).max(11);
+    let row_h = (theme.size + 14).max(26);
+    let step_y = row_h + 6;
+    let win_w = 980;
+    let win_h = 680;
+    let right_x = 266;
+    let right_w = win_w - right_x - 14;
+    let sb_w = paint::scrollbar_size(&theme);
+    let rx = right_x + 14;
+    let rw = right_w - 28 - sb_w;
+    let r_end = rx + rw;
+
+    fltk::group::Group::set_current(None::<&fltk::group::Group>);
+    let mut win = Window::new(0, 0, win_w, win_h, "Multi-Agent Schemas").center_screen();
     win.make_modal(true);
     win.make_resizable(true);
-    win.size_range(820, 560, 0, 0);
-    win.set_color(theme.color("bg"));
+    win.size_range(840, 560, 0, 0);
+    win.set_color(theme.color("panel"));
 
     let user_dir_disp = shorten_home(&orchestrator_schema::user_schemas_dir(config_dir));
     let proj_dir_disp = if cwd.trim().is_empty() {
@@ -1370,12 +1415,12 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     } else {
         shorten_home(&orchestrator_schema::project_schemas_dir(cwd))
     };
-    let mut hint = Frame::new(14, 10, 852, 22, None);
+    let mut hint = Frame::new(14, 10, win_w - 28, 22, None);
     hint.set_label(&esc(&format!(
         "User: {user_dir_disp}   ·   Project: {proj_dir_disp}"
     )));
     hint.set_align(Align::Left | Align::Inside | Align::Clip);
-    hint.set_label_size(12);
+    hint.set_label_size((theme.size - 2).max(10));
     hint.set_label_color(theme.color("dim"));
 
     #[derive(Clone, Copy)]
@@ -1390,29 +1435,37 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         RemoveSlot,
         ToggleInherit,
         BackendChanged,
+        ModelChanged,
         ToggleSlotLimits,
         SaveUser,
         SaveProject,
         Cancel,
         UseSchema,
     }
-    let (tx, rx) = modal::channel::<Msg>();
+    let (tx, rx_msg) = modal::channel::<Msg>();
 
-    let body_group = Group::new(14, 38, 852, 524, None);
+    let body_h = win_h - 38 - 54;
+    let body_group = Group::new(14, 38, win_w - 28, body_h, None);
 
     // Left Pane: Schema browser + New / Duplicate / Delete
-    let left_group = Group::new(14, 38, 240, 524, None);
-    let mut schema_list = HoldBrowser::new(14, 38, 240, 488, None);
-    schema_list.set_color(theme.color("panel"));
-    schema_list.set_label_color(theme.color("text"));
+    let left_w = 240;
+    let left_group = Group::new(14, 38, left_w, body_h, None);
+    let mut schema_list = HoldBrowser::new(14, 38, left_w, body_h - 36, None);
+    schema_list.set_color(theme.color("field"));
+    schema_list.set_label_color(theme.color("field_fg"));
     schema_list.set_selection_color(theme.color("sel_bg"));
-    schema_list.set_text_size((theme.size - 1).max(12));
+    schema_list.set_text_size(lbl_sz);
     schema_list.set_frame(FrameType::ThinDownBox);
+    schema_list.set_scrollbar_size(sb_w);
     schema_list.emit_to(&tx, Msg::SelectSchema);
 
-    let mut new_btn = Button::new(14, 534, 74, 28, "New");
-    let mut dup_btn = Button::new(94, 534, 82, 28, "Duplicate");
-    let mut del_btn = Button::new(182, 534, 72, 28, "Delete");
+    let new_w = paint::button_width("New", &theme, false, 62);
+    let dup_w = paint::button_width("Duplicate", &theme, false, 84);
+    let del_w = (left_w - new_w - dup_w - 10).max(paint::button_width("Delete", &theme, false, 66));
+    let lby = 38 + body_h - 30;
+    let mut new_btn = Button::new(14, lby, new_w, 28, "New");
+    let mut dup_btn = Button::new(14 + new_w + 5, lby, dup_w, 28, "Duplicate");
+    let mut del_btn = Button::new(14 + new_w + 5 + dup_w + 5, lby, del_w, 28, "Delete");
     paint::button(&mut new_btn, &theme, false);
     paint::button(&mut dup_btn, &theme, false);
     paint::button(&mut del_btn, &theme, false);
@@ -1423,55 +1476,112 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     left_group.resizable(&schema_list);
 
     // Right Pane: Scrollable Schema Settings + Worker Slots Editor
-    let mut right_scroll = Scroll::new(266, 38, 600, 524, None);
+    let mut right_scroll = Scroll::new(right_x, 38, right_w, body_h, None);
     right_scroll.set_type(ScrollType::Vertical);
     right_scroll.set_frame(FrameType::ThinDownBox);
-    right_scroll.set_color(theme.color("panel"));
+    right_scroll.set_color(theme.color("bg"));
+    right_scroll.set_scrollbar_size(sb_w);
+
+    let col_w = [
+        "Name",
+        "Description",
+        "Max depth",
+        "Permission mode",
+        "Warn cost ($)",
+        "Warn tokens",
+        "Slot ID",
+        "Purpose",
+        "Backend",
+        "Model",
+        "Slot permission mode",
+        "Agent definition",
+    ]
+    .iter()
+    .map(|l| paint::label_width(l, lbl_sz))
+    .max()
+    .unwrap_or(156)
+    .max(152);
+    let field_x = rx + col_w + 6;
+    let field_w = (r_end - field_x).max(200);
 
     let mut y = 48;
-    let _hdr_schema = make_heading(280, y, 524, 22, "Schema Settings", &theme);
+    let _hdr_schema = make_heading(rx, y, rw, 22, "Schema Settings", &theme);
     y += 28;
 
-    let _lbl_name = make_label(280, y, 152, 26, "Name", &theme);
-    let name_inp = make_input(436, y, 368, 26, &theme);
-    y += 32;
+    let _lbl_name = make_label(rx, y, col_w, row_h, "Name", &theme);
+    let name_inp = make_input(field_x, y, field_w, row_h, &theme);
+    y += step_y;
 
-    let _lbl_desc = make_label(280, y, 152, 26, "Description", &theme);
-    let desc_inp = make_input(436, y, 368, 26, &theme);
-    y += 32;
+    let _lbl_desc = make_label(rx, y, col_w, row_h, "Description", &theme);
+    let desc_inp = make_input(field_x, y, field_w, row_h, &theme);
+    y += step_y;
 
-    let _lbl_depth = make_label(280, y, 152, 26, "Max depth", &theme);
-    let max_depth_spin = make_spinner(436, y, 88, 26, 1.0, 8.0, &theme);
-    let _lbl_sess = make_label(542, y, 126, 26, "Per-session limit", &theme);
-    let session_limit_spin = make_spinner(672, y, 92, 26, 1.0, 100.0, &theme);
-    y += 32;
+    let sess_lbl_w = paint::label_width("Per-session limit", lbl_sz);
+    let _lbl_depth = make_label(rx, y, col_w, row_h, "Max depth", &theme);
+    let max_depth_spin = make_spinner(field_x, y, 88, row_h, 1.0, 8.0, &theme);
+    let sess_lbl_x = field_x + 108;
+    let _lbl_sess = make_label(
+        sess_lbl_x,
+        y,
+        sess_lbl_w,
+        row_h,
+        "Per-session limit",
+        &theme,
+    );
+    let session_limit_spin = make_spinner(
+        sess_lbl_x + sess_lbl_w + 6,
+        y,
+        92,
+        row_h,
+        1.0,
+        100.0,
+        &theme,
+    );
+    y += step_y;
 
-    let mut conc_cap_cb = make_check(280, y, 224, 26, "Enable concurrent max cap", &theme);
+    let conc_cb_w = paint::check_width("Enable concurrent max cap", lbl_sz);
+    let mut conc_cap_cb = make_check(rx, y, conc_cb_w, row_h, "Enable concurrent max cap", &theme);
     conc_cap_cb.emit_to(&tx, Msg::ToggleConcurrentCap);
-    let conc_cap_spin = make_spinner(508, y, 92, 26, 1.0, 100.0, &theme);
-    y += 32;
+    let conc_cap_spin = make_spinner(rx + conc_cb_w + 10, y, 92, row_h, 1.0, 100.0, &theme);
+    y += step_y;
 
-    let _lbl_sperm = make_label(280, y, 152, 26, "Permission mode", &theme);
-    let schema_perm_choice = make_choice(436, y, 228, 26, &theme);
-    y += 32;
+    let _lbl_sperm = make_label(rx, y, col_w, row_h, "Permission mode", &theme);
+    let schema_perm_choice = make_choice(field_x, y, 250.min(field_w), row_h, &theme);
+    y += step_y;
 
-    let _lbl_wcost = make_label(280, y, 152, 26, "Warn cost ($)", &theme);
-    let warn_cost_inp = make_input(436, y, 118, 26, &theme);
-    let _lbl_mcost = make_label(566, y, 112, 26, "Max cost ($)", &theme);
-    let max_cost_inp = make_input(682, y, 122, 26, &theme);
-    y += 32;
+    let mcost_lbl_w =
+        paint::label_width("Max cost ($)", lbl_sz).max(paint::label_width("Max tokens", lbl_sz));
+    let half_pair_w = ((field_w - mcost_lbl_w - 26) / 2).max(96);
+    let _lbl_wcost = make_label(rx, y, col_w, row_h, "Warn cost ($)", &theme);
+    let warn_cost_inp = make_input(field_x, y, half_pair_w, row_h, &theme);
+    let mcost_x = field_x + half_pair_w + 14;
+    let _lbl_mcost = make_label(mcost_x, y, mcost_lbl_w, row_h, "Max cost ($)", &theme);
+    let max_cost_inp = make_input(
+        mcost_x + mcost_lbl_w + 6,
+        y,
+        (r_end - (mcost_x + mcost_lbl_w + 6)).max(96),
+        row_h,
+        &theme,
+    );
+    y += step_y;
 
-    let _lbl_wtok = make_label(280, y, 152, 26, "Warn tokens", &theme);
-    let warn_tokens_inp = make_input(436, y, 118, 26, &theme);
-    let _lbl_mtok = make_label(566, y, 112, 26, "Max tokens", &theme);
-    let max_tokens_inp = make_input(682, y, 122, 26, &theme);
-    y += 32;
+    let _lbl_wtok = make_label(rx, y, col_w, row_h, "Warn tokens", &theme);
+    let warn_tokens_inp = make_input(field_x, y, half_pair_w, row_h, &theme);
+    let _lbl_mtok = make_label(mcost_x, y, mcost_lbl_w, row_h, "Max tokens", &theme);
+    let max_tokens_inp = make_input(
+        mcost_x + mcost_lbl_w + 6,
+        y,
+        (r_end - (mcost_x + mcost_lbl_w + 6)).max(96),
+        row_h,
+        &theme,
+    );
+    y += step_y;
 
-    let _lbl_instr = make_label(280, y, 524, 20, "Orchestrator instructions", &theme);
-    y += 22;
+    let _lbl_instr = make_label(rx, y, rw, 22, "Orchestrator instructions", &theme);
+    y += 24;
 
     let instr_buf = TextBuffer::default();
-    let mut instr_editor = TextEditor::new(280, y, 524, 86, None);
+    let mut instr_editor = TextEditor::new(rx, y, rw, 86, None);
     instr_editor.set_buffer(instr_buf.clone());
     instr_editor.wrap_mode(WrapMode::AtBounds, 0);
     instr_editor.set_frame(FrameType::ThinDownBox);
@@ -1479,108 +1589,167 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     instr_editor.set_text_color(theme.color("field_fg"));
     instr_editor.set_cursor_color(theme.color("cursor"));
     instr_editor.set_text_font(Font::Helvetica);
-    instr_editor.set_text_size((theme.size - 1).max(12));
-    instr_editor.set_scrollbar_size(12);
+    instr_editor.set_text_size(lbl_sz);
+    instr_editor.set_scrollbar_size(sb_w);
     y += 98;
 
-    let _hdr_slots = make_heading(280, y, 340, 24, "Worker Slots", &theme);
-    let mut add_slot_btn = Button::new(648, y - 1, 74, 26, "+ Slot");
-    let mut rem_slot_btn = Button::new(730, y - 1, 74, 26, "- Slot");
+    let rem_slot_w = paint::button_width("- Slot", &theme, false, 78);
+    let add_slot_w = paint::button_width("+ Slot", &theme, false, 78);
+    let _hdr_slots = make_heading(
+        rx,
+        y,
+        (rw - rem_slot_w - add_slot_w - 16).max(120),
+        24,
+        "Worker Slots",
+        &theme,
+    );
+    let mut rem_slot_btn = Button::new(r_end - rem_slot_w, y - 1, rem_slot_w, row_h, "- Slot");
+    let mut add_slot_btn = Button::new(
+        r_end - rem_slot_w - 8 - add_slot_w,
+        y - 1,
+        add_slot_w,
+        row_h,
+        "+ Slot",
+    );
     paint::button(&mut add_slot_btn, &theme, false);
     paint::button(&mut rem_slot_btn, &theme, false);
     add_slot_btn.emit_to(&tx, Msg::AddSlot);
     rem_slot_btn.emit_to(&tx, Msg::RemoveSlot);
-    y += 30;
+    y += row_h + 6;
 
-    let mut slot_list = HoldBrowser::new(280, y, 524, 88, None);
+    let mut slot_list = HoldBrowser::new(rx, y, rw, 88, None);
     slot_list.set_color(theme.color("field"));
     slot_list.set_label_color(theme.color("field_fg"));
     slot_list.set_selection_color(theme.color("sel_bg"));
-    slot_list.set_text_size((theme.size - 1).max(12));
+    slot_list.set_text_size(lbl_sz);
     slot_list.set_frame(FrameType::ThinDownBox);
+    slot_list.set_scrollbar_size(sb_w);
     slot_list.emit_to(&tx, Msg::SelectSlot);
     y += 96;
 
-    let _lbl_sid = make_label(280, y, 152, 26, "Slot ID", &theme);
-    let slot_id_inp = make_input(436, y, 158, 26, &theme);
-    let _lbl_slbl = make_label(604, y, 48, 26, "Label", &theme);
-    let slot_label_inp = make_input(656, y, 148, 26, &theme);
-    y += 32;
-
-    let _lbl_spurp = make_label(280, y, 152, 26, "Purpose", &theme);
-    let slot_purpose_inp = make_input(436, y, 368, 26, &theme);
-    y += 32;
-
-    let mut inherit_cb = make_check(
-        280,
+    let slbl_w = paint::label_width("Label", lbl_sz);
+    let sid_w = ((field_w - slbl_w - 22) / 2).max(110);
+    let _lbl_sid = make_label(rx, y, col_w, row_h, "Slot ID", &theme);
+    let slot_id_inp = make_input(field_x, y, sid_w, row_h, &theme);
+    let slbl_x = field_x + sid_w + 12;
+    let _lbl_slbl = make_label(slbl_x, y, slbl_w, row_h, "Label", &theme);
+    let slot_label_inp = make_input(
+        slbl_x + slbl_w + 6,
         y,
-        460,
-        26,
+        (r_end - (slbl_x + slbl_w + 6)).max(110),
+        row_h,
+        &theme,
+    );
+    y += step_y;
+
+    let _lbl_spurp = make_label(rx, y, col_w, row_h, "Purpose", &theme);
+    let slot_purpose_inp = make_input(field_x, y, field_w, row_h, &theme);
+    y += step_y;
+
+    let inh_w =
+        paint::check_width("Inherit parent session backend, model & effort", lbl_sz).min(rw);
+    let mut inherit_cb = make_check(
+        rx,
+        y,
+        inh_w,
+        row_h,
         "Inherit parent session backend, model & effort",
         &theme,
     );
     inherit_cb.emit_to(&tx, Msg::ToggleInherit);
-    y += 32;
+    y += step_y;
 
-    let _lbl_backend = make_label(280, y, 152, 26, "Backend", &theme);
-    let mut backend_choice = make_choice(436, y, 174, 26, &theme);
-    for (_, label) in BACKENDS {
-        backend_choice.add_choice(label);
+    let eff_lbl_w = paint::label_width("Effort", lbl_sz);
+    let back_w = (field_w - eff_lbl_w - 156).max(150);
+    let _lbl_backend = make_label(rx, y, col_w, row_h, "Backend", &theme);
+    let mut backend_choice = make_choice(field_x, y, back_w, row_h, &theme);
+    let backend_opts = available_backends_for_cfg(cfg);
+    let mut backend_values = Vec::with_capacity(backend_opts.len());
+    for (id, label) in backend_opts {
+        backend_choice.add_choice(&escape_menu_label(&label));
+        backend_values.push(id);
     }
     backend_choice.emit_to(&tx, Msg::BackendChanged);
 
-    let _lbl_effort = make_label(620, y, 46, 26, "Effort", &theme);
-    let effort_choice = make_choice(670, y, 134, 26, &theme);
-    y += 32;
+    let eff_x = field_x + back_w + 12;
+    let _lbl_effort = make_label(eff_x, y, eff_lbl_w, row_h, "Effort", &theme);
+    let effort_choice = make_choice(
+        eff_x + eff_lbl_w + 6,
+        y,
+        (r_end - (eff_x + eff_lbl_w + 6)).max(110),
+        row_h,
+        &theme,
+    );
+    y += step_y;
 
-    let _lbl_model = make_label(280, y, 152, 26, "Model", &theme);
-    let mut model_choice = InputChoice::new(436, y, 368, 26, None);
-    model_choice.set_frame(FrameType::ThinDownBox);
-    model_choice.set_color(theme.color("button"));
-    model_choice.input().set_text_size((theme.size - 1).max(12));
-    model_choice.input().set_color(theme.color("field"));
-    model_choice.input().set_text_color(theme.color("field_fg"));
-    model_choice.input().set_cursor_color(theme.color("cursor"));
-    model_choice
-        .menu_button()
-        .set_text_size((theme.size - 1).max(12));
-    y += 32;
+    let _lbl_model = make_label(rx, y, col_w, row_h, "Model", &theme);
+    let mut model_choice = crate::model_picker::ModelField::new(field_x, y, field_w, row_h, None);
+    model_choice.apply_dialog_theme(&theme);
+    model_choice.set_tooltip("Model ID (blank or Default for backend default; ↓ to search)");
+    {
+        let tx_m = tx.clone();
+        model_choice.set_on_change(move |_| tx_m.send(Msg::ModelChanged));
+    }
+    y += step_y;
 
-    let mut slot_limit_cb = make_check(280, y, 174, 26, "Override session limit", &theme);
+    // Place per-slot limit & concurrent cap checkboxes on separate rows so spinners never clip labels.
+    let slot_lim_w = paint::check_width("Override session limit", lbl_sz);
+    let mut slot_limit_cb = make_check(rx, y, slot_lim_w, row_h, "Override session limit", &theme);
     slot_limit_cb.emit_to(&tx, Msg::ToggleSlotLimits);
-    let slot_limit_spin = make_spinner(458, y, 78, 26, 1.0, 100.0, &theme);
+    let slot_limit_spin = make_spinner(rx + slot_lim_w + 10, y, 92, row_h, 1.0, 100.0, &theme);
+    y += step_y;
 
-    let mut slot_cap_cb = make_check(548, y, 174, 26, "Per-slot concurrent cap", &theme);
+    let slot_cap_w = paint::check_width("Per-slot concurrent cap", lbl_sz);
+    let mut slot_cap_cb = make_check(rx, y, slot_cap_w, row_h, "Per-slot concurrent cap", &theme);
     slot_cap_cb.emit_to(&tx, Msg::ToggleSlotLimits);
-    let slot_cap_spin = make_spinner(726, y, 78, 26, 1.0, 100.0, &theme);
-    y += 32;
+    let slot_cap_spin = make_spinner(rx + slot_cap_w + 10, y, 92, row_h, 1.0, 100.0, &theme);
+    y += step_y;
 
-    let _lbl_slot_perm = make_label(280, y, 152, 26, "Slot permission mode", &theme);
-    let slot_perm_choice = make_choice(436, y, 192, 26, &theme);
-    let worktree_cb = make_check(640, y, 170, 26, "Isolate in git worktree", &theme);
-    y += 32;
+    let wt_w = paint::check_width("Isolate in git worktree", lbl_sz);
+    let _lbl_slot_perm = make_label(rx, y, col_w, row_h, "Slot permission mode", &theme);
+    let perm_w = (field_w - wt_w - 12).max(160);
+    let slot_perm_choice = make_choice(field_x, y, perm_w, row_h, &theme);
+    let worktree_cb = make_check(
+        field_x + perm_w + 12,
+        y,
+        wt_w,
+        row_h,
+        "Isolate in git worktree",
+        &theme,
+    );
+    y += step_y;
 
-    let _lbl_agent = make_label(280, y, 152, 26, "Agent definition", &theme);
-    let agent_choice = make_choice(436, y, 368, 26, &theme);
-    y += 36;
+    let _lbl_agent = make_label(rx, y, col_w, row_h, "Agent definition", &theme);
+    let agent_choice = make_choice(field_x, y, field_w, row_h, &theme);
+    y += step_y + 6;
 
-    let _pad = Frame::new(280, y, 10, 12, None);
+    let _pad = Frame::new(rx, y, 10, 12, None);
 
     right_scroll.end();
     body_group.end();
     body_group.resizable(&right_scroll);
 
-    // Footer bar
-    let footer_group = Group::new(14, 574, 852, 32, None);
-    let mut status_frame = Frame::new(14, 574, 368, 30, None);
+    // Footer bar (right-to-left measured button widths)
+    let footer_y = win_h - 44;
+    let footer_group = Group::new(14, footer_y, win_w - 28, 32, None);
+    let use_w = paint::button_width("Use Schema", &theme, true, 118);
+    let cancel_w = paint::button_width("Cancel", &theme, false, 92);
+    let save_proj_w = paint::button_width("Save to Project", &theme, false, 128);
+    let save_user_w = paint::button_width("Save to User", &theme, false, 116);
+    let use_x = win_w - 14 - use_w;
+    let cancel_x = use_x - 8 - cancel_w;
+    let save_proj_x = cancel_x - 8 - save_proj_w;
+    let save_user_x = save_proj_x - 8 - save_user_w;
+
+    let mut status_frame = Frame::new(14, footer_y, (save_user_x - 22).max(120), 30, None);
     status_frame.set_align(Align::Left | Align::Inside | Align::Clip);
-    status_frame.set_label_size(12);
+    status_frame.set_label_size((theme.size - 2).max(10));
     status_frame.set_label_color(theme.color("dim"));
 
-    let mut save_user_btn = Button::new(390, 574, 114, 30, "Save to User");
-    let mut save_proj_btn = Button::new(512, 574, 124, 30, "Save to Project");
-    let mut cancel_btn = Button::new(644, 574, 96, 30, "Cancel");
-    let mut use_btn = Button::new(748, 574, 118, 30, "Use Schema");
+    let mut save_user_btn = Button::new(save_user_x, footer_y, save_user_w, 30, "Save to User");
+    let mut save_proj_btn = Button::new(save_proj_x, footer_y, save_proj_w, 30, "Save to Project");
+    let mut cancel_btn = Button::new(cancel_x, footer_y, cancel_w, 30, "Cancel");
+    let mut use_btn = Button::new(use_x, footer_y, use_w, 30, "Use Schema");
 
     paint::button(&mut save_user_btn, &theme, false);
     paint::button(&mut save_proj_btn, &theme, false);
@@ -1602,6 +1771,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     win.resizable(&body_group);
 
     win.set_callback(|w| w.hide());
+    let rx = rx_msg;
     win.handle(|w, ev| {
         if ev == Event::KeyDown && app::event_key() == Key::Escape {
             w.hide();
@@ -1637,6 +1807,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         slot_purpose_inp,
         inherit_cb,
         backend_choice,
+        backend_values,
         effort_choice,
         effort_values: Vec::new(),
         model_choice,
@@ -1789,13 +1960,19 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                 }
                 Msg::ToggleInherit => {
                     sync_enablement(&mut widgets, &state);
+                    flush_ui_to_state(&widgets, &mut state);
+                    if let Some(entry) = state.current_entry() {
+                        repopulate_slot_list(&mut widgets.slot_list, entry, state.selected_slot);
+                    }
+                    win.redraw();
                 }
                 Msg::BackendChanged => {
-                    let backend = BACKENDS
+                    let backend = widgets
+                        .backend_values
                         .get(widgets.backend_choice.value() as usize)
-                        .map(|(id, _)| *id)
+                        .map(String::as_str)
                         .unwrap_or("claude");
-                    let cur_model = widgets.model_choice.value().unwrap_or_default();
+                    let cur_model = widgets.model_choice.normalized_value();
                     let cur_effort = widgets
                         .effort_values
                         .get(widgets.effort_choice.value() as usize)
@@ -1810,6 +1987,35 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                         &cur_model,
                         &cur_effort,
                     );
+                    flush_ui_to_state(&widgets, &mut state);
+                    if let Some(entry) = state.current_entry() {
+                        repopulate_slot_list(&mut widgets.slot_list, entry, state.selected_slot);
+                    }
+                    win.redraw();
+                }
+                Msg::ModelChanged => {
+                    let backend = widgets
+                        .backend_values
+                        .get(widgets.backend_choice.value() as usize)
+                        .map(String::as_str)
+                        .unwrap_or("claude");
+                    let cur_model = widgets.model_choice.normalized_value();
+                    let cur_effort = widgets
+                        .effort_values
+                        .get(widgets.effort_choice.value() as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    let cur_effort = effort_for_backend(backend, &cur_model, &cur_effort);
+                    widgets.effort_values = populate_efforts_widget(
+                        &mut widgets.effort_choice,
+                        backend,
+                        &cur_model,
+                        &cur_effort,
+                    );
+                    flush_ui_to_state(&widgets, &mut state);
+                    if let Some(entry) = state.current_entry() {
+                        repopulate_slot_list(&mut widgets.slot_list, entry, state.selected_slot);
+                    }
                     win.redraw();
                 }
                 Msg::ToggleSlotLimits => {

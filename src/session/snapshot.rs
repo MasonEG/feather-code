@@ -38,6 +38,10 @@ pub struct SessionSnap {
     #[serde(default = "default_schema_slug")]
     pub schema: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_workspace_rules: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare_group: Option<String>,
     #[serde(default)]
     pub broadcast: bool,
@@ -87,6 +91,8 @@ impl Session {
             fork_context: self.fork_context.clone(),
             attachments,
             schema,
+            system_prompt: self.system_prompt.clone(),
+            include_workspace_rules: self.include_workspace_rules,
             compare_group: self.compare_group.clone(),
             broadcast: self.broadcast,
             budget: self.budget.clone(),
@@ -122,14 +128,28 @@ mod tests {
         let mut tab = Session::new(&cfg);
         assert_eq!(tab.schema, DEFAULT_SCHEMA_SLUG);
         tab.schema = "custom-team".to_string();
+        tab.system_prompt = Some("Be terse and show diffs.".to_string());
+        tab.include_workspace_rules = Some(false);
         let snap_val = tab.snapshot();
         assert_eq!(snap_val["schema"], "custom-team");
+        assert_eq!(snap_val["system_prompt"], "Be terse and show diffs.");
+        assert_eq!(snap_val["include_workspace_rules"], false);
 
         let snap_struct: SessionSnap = serde_json::from_value(snap_val.clone()).unwrap();
         assert_eq!(snap_struct.schema, "custom-team");
+        assert_eq!(
+            snap_struct.system_prompt.as_deref(),
+            Some("Be terse and show diffs.")
+        );
+        assert_eq!(snap_struct.include_workspace_rules, Some(false));
 
         let restored = Session::restore(&snap_val, &cfg);
         assert_eq!(restored.schema, "custom-team");
+        assert_eq!(
+            restored.system_prompt.as_deref(),
+            Some("Be terse and show diffs.")
+        );
+        assert_eq!(restored.include_workspace_rules, Some(false));
 
         // 2. Legacy snapshot without `schema` field deserializes cleanly with default-same-model
         let legacy = json!({
@@ -153,5 +173,43 @@ mod tests {
         let restored_legacy = Session::restore(&legacy, &cfg);
         assert_eq!(restored_legacy.schema, DEFAULT_SCHEMA_SLUG);
         assert_eq!(restored_legacy.resume, "abc-123");
+    }
+
+    #[test]
+    fn system_prompt_inherits_endpoint_default_and_supports_override_and_clear() {
+        let cfg = json!({
+            "api_endpoints": [{
+                "id": "api-test",
+                "name": "Test API",
+                "base_url": "http://127.0.0.1:8080/v1",
+                "system_prompt": "Endpoint default prompt.",
+                "include_workspace_rules": false
+            }]
+        });
+        let mut s = Session::new(&cfg);
+        s.switch_backend("api-test", &cfg);
+
+        // Inheriting endpoint default: editor sees it and preview includes it once.
+        assert_eq!(s.system_prompt, None);
+        assert_eq!(
+            s.effective_custom_system_prompt(&cfg),
+            "Endpoint default prompt."
+        );
+        assert!(s.has_custom_system_prompt(&cfg));
+        let prev =
+            s.preview_effective_system_prompt(&cfg, &s.effective_custom_system_prompt(&cfg), false);
+        assert_eq!(prev.matches("Endpoint default prompt.").count(), 1);
+
+        // Per-session override replaces the endpoint default cleanly without duplication.
+        s.system_prompt = Some("Session override.".into());
+        assert_eq!(s.effective_custom_system_prompt(&cfg), "Session override.");
+        let prev2 = s.preview_effective_system_prompt(&cfg, "Session override.", false);
+        assert!(prev2.contains("Session override."));
+        assert!(!prev2.contains("Endpoint default prompt."));
+
+        // Explicit per-session clear (Some("")) overrides the endpoint default to empty.
+        s.system_prompt = Some(String::new());
+        assert_eq!(s.effective_custom_system_prompt(&cfg), "");
+        assert!(!s.has_custom_system_prompt(&cfg));
     }
 }

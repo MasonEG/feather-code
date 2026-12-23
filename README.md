@@ -4,7 +4,7 @@
 
 # feather-code
 
-**A dense, ultra-low-memory native Linux desktop front end for coding-agent CLIs.**
+**A dense, ultra-low-memory native Linux desktop front end for coding-agent CLIs and OpenAI-compatible APIs.**
 
 [![Status: Alpha](https://img.shields.io/badge/Status-Alpha%20Development-f59e0b)](#status)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
@@ -36,10 +36,11 @@ It is a **wrapper, not a re-implementation**. Every feature of the CLI underneat
 ## Highlights
 
 - **Native FLTK-rs Desktop App (~8.6 MiB PSS)** — Pure Rust + native Wayland/X11 rendering with zero WebView, Electron, or JS runtime overhead.
-- **Five Agent Backends, One Workspace** — Run **Claude Code**, **OpenAI Codex**, **Antigravity (`agy`)**, **Gemini CLI**, and **OpenClaw / any ACP agent** side-by-side in tabs.
-- **Live Connection Manager (`Agent → Connections…`)** — Auto-detect installed CLIs, run live connection & ACP handshake tests, auto-populate available models, and surface clear warnings.
-- **Per-Tab Model, Reasoning Effort & Permission Mode** — Switch models, reasoning effort (`low` / `medium` / `high` / `xhigh` / `max`), and approval/sandbox modes directly from the composer bar, with bounded scrollable permission dialogs for large diffs.
-- **Streaming Markdown & Foldable Transcripts** — Assistant replies render Markdown as tokens arrive, with clickable **Copy code** headers, collapsible thinking/tool/subagent rows (auto-expanding on errors), and bounded tool payloads (first 6 KiB + last 2 KiB) so memory stays flat.
+- **CLI & OpenAI-Compatible API Backends, One Workspace** — Run **Claude Code**, **OpenAI Codex**, **Antigravity (`agy`)**, **Gemini CLI**, **OpenClaw / ACP agents**, and as many named **OpenAI-compatible endpoints** as you like (OpenRouter, Hugging Face Inference Providers, OpenAI, Ollama, LM Studio, vLLM, etc.) side-by-side in tabs, with full native multi-agent orchestration support on both CLI and API backends.
+- **Live Connection Manager (`Agent → Connections…`)** — Auto-detect installed CLIs, add/remove multiple OpenAI-compatible endpoints (with quick-fill presets, per-endpoint default system prompts, and `0600` key storage in `secrets.json` or env var fallbacks), run live connection & model discovery tests, and surface clear warnings.
+- **Searchable Model Selector & System Prompt Editor** — Bounded, scrollable, live-searchable model pickers across the composer bar, right inspector, Connections Manager, and Schema Editor (built for 100–500+ model lists), plus a **System Prompt** viewer/editor (`Agent → System prompt…`) with a live read-only effective prompt preview, live API updates, and trust-gated workspace rule injection (`AGENTS.md`, `CLAUDE.md`, `.feather-code/rules/*.md`).
+- **Collapsible Right Inspector & Centered Composer** — Minimizable Status sections (Pending Permissions, Session Config, Live Session, Usage & Budget, Plugins & MCP, Turn Checkpoints, Active Context & Rules with a full View/Edit modal), plus a centered composer with configurable max width (default **60%** of window width, adjustable in Settings) and sidebar folder organizers showing the folder name, dimmed full path, and hover tooltip.
+- **Streaming Markdown, Color Emoji & Foldable Transcripts** — Assistant replies render Markdown and `:shortcode:` emojis as tokens arrive with full color emoji rendering, a searchable emoji picker (`Ctrl+Shift+E`), clickable **Copy code** headers, collapsible thinking/tool/subagent rows (auto-expanding on errors), and bounded tool payloads (first 6 KiB + last 2 KiB) so memory stays flat.
 - **Split View, Drag & Drop, and Image Gallery** — Split panes (`Ctrl+\`), drag tabs/chats/folders to reorder or pin, drop files or paste clipboard images (`Ctrl+V`) with inline thumbnails, and inspect images in a native zoom/pan preview gallery.
 - **60 Built-In Themes + Custom `.theme` Files** — Live-preview theme picker (`Ctrl+Shift+K`) over Codex Dark/Light, Claude Dark, all 19 [feather-fm](https://github.com/MasonEG/feather-fm) themes and 38 from [gpui-kit](https://github.com/longbridge/gpui-kit). Also loads `.theme` files from `~/.config/feather-code/themes` and `~/.config/feather-fm/themes`.
 - **MCP Memory Multiplexer (`mcp-share`) & Native `pdf-mcp`** — Share heavy local MCP servers across sessions or swap in native Rust replacements to reclaim hundreds of megabytes of RAM.
@@ -77,6 +78,7 @@ Sample themes — **Fjord**, **Synthwave**, **Bloomberg**, and **Salmon Press**.
 | **Antigravity (`agy`)** | `agy acp` (Agent Client Protocol over stdio) | Yes | Auto-loads available models, reasoning effort (`thought_level`), and approval modes (`default`, `accept-edits`, `auto`, `plan`) |
 | **Gemini CLI** | `gemini --output-format stream-json` (`--resume <id>` after turn 1) | Approval mode | Uses `--approval-mode` (`auto_edit`, `default`, `yolo`, `plan`) |
 | **OpenClaw / Custom ACP** | `openclaw acp` or any JSON-RPC 2.0 ACP agent command | Yes | Configure any ACP-compliant CLI in **Agent → Connections…** |
+| **OpenAI-compatible endpoints** | HTTPS/HTTP SSE (`/chat/completions` & `/models`) via `curl` | Yes | Add multiple named endpoints in **Agent → Connections…** (presets for OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, or custom `/v1` URLs); API keys stored `0600` in `secrets.json` or read from configurable env vars; supports streaming reasoning/text, image attachments, built-in coding tools (`Ask first`, `Accept edits`, `Auto`, `Plan`, `Chat only`), and native multi-agent orchestration tools |
 
 ---
 
@@ -94,6 +96,17 @@ sudo apt install build-essential cmake pkg-config \
   libxrender-dev libxfixes-dev libpango1.0-dev libgl1-mesa-dev \
   libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev libdecor-0-dev
 ```
+
+On Fedora:
+
+```bash
+sudo dnf install gcc-c++ cmake pkgconf-pkg-config \
+  libX11-devel libXext-devel libXft-devel libXinerama-devel libXcursor-devel \
+  libXrender-devel libXfixes-devel pango-devel mesa-libGL-devel \
+  wayland-devel wayland-protocols-devel libxkbcommon-devel dbus-devel libdecor-devel
+```
+
+> **Color emoji note:** `wayland-protocols` (`wayland-protocols-devel` on Fedora) is required for `fltk-sys` to enable its native Wayland backend. If it was missing during an earlier build, CMake silently falls back to X11/XWayland, which cannot render COLRv1-only color emoji fonts (such as Fedora's `Noto-COLRv1.ttf`). After installing it, run `cargo clean -p fltk-sys && cargo build --release --locked`.
 
 ### Build & launch
 
@@ -146,10 +159,12 @@ Run `update-desktop-database ~/.local/share/applications` if your desktop does n
 
 ### Configuration & state
 
-- **Settings:** `~/.config/feather-code/config.json`
+- **Settings:** `~/.config/feather-code/config.json` (including `composer_max_width_pct`, `api_endpoints`, and `inspector_folds`)
+- **API keys:** `~/.config/feather-code/secrets.json` (written `0600` from the first byte; never stored in `config.json`)
 - **Session state:** `~/.config/feather-code/native-state.json` (unsent queued messages reopen as drafts)
-- **Connections:** **Agent → Connections…** to configure CLI paths, test connections live, and auto-load models
-- **Appearance & defaults:** **Agent → Settings and themes** (`Ctrl+,`)
+- **Connections:** **Agent → Connections…** to configure CLI paths, manage OpenAI-compatible endpoints and their default system prompts, test connections live, and auto-load models
+- **System prompt:** **Agent → System prompt…** (or Inspector **Session Config → Prompt**) to view the effective prompt and edit per-session or endpoint-default instructions
+- **Appearance & defaults:** **Agent → Settings and themes** (`Ctrl+,`) to configure themes, UI scale, fonts, default folder, and composer max width (`35%–100%`, default `60%`)
 - **MCP servers:** **Agent → MCP servers…** to enable/disable, share via `mcp-share`, or use native Rust replacements
 
 ---
@@ -200,6 +215,7 @@ Most actions are also in the menu bar.
 | `Ctrl+K` or `Ctrl+Shift+P` | Command palette (`/` in an empty composer also opens it) |
 | `↑` / `↓` (first / last line of composer) | Cycle through previously sent messages |
 | `Ctrl+Space` | Complete the `@file` reference at the cursor |
+| `Ctrl+Shift+E` | Insert emoji (also completes a `:shortcode` prefix at the cursor) |
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
 | `Ctrl+Shift+T` | Reopen last closed tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
@@ -267,7 +283,8 @@ Claude Code spawns a private copy of every local MCP server for every open sessi
 
 `feather-code` is in **alpha development**. What has been exercised so far:
 
-- **Native FLTK-rs app:** Unit tests (`cargo test --locked`) cover Markdown rendering, transcript folding/clipping, session state/drafts, navigation/drag-and-drop, command palette filtering, and connection probes.
+- **Native FLTK-rs app:** Unit tests (`cargo test --locked`) cover Markdown & `:shortcode:` emoji rendering, emoji grapheme clustering, searchable model pickers, composer width layout, sidebar folder labels, transcript folding/clipping, session state/system prompt inheritance, navigation/drag-and-drop, command palette filtering, and connection probes.
+- **OpenAI-compatible API endpoints:** Unit tests cover SSE streaming, coding tools and approval modes, native multi-agent orchestration RPCs over `FEATHER_ORCH_SOCK`, multi-endpoint configuration, and trust-gated workspace rule loading with symlink containment.
 - **Claude Code:** Tested end-to-end (streaming, tool rows, permission round trips, subagent replay, and results).
 - **Antigravity (`agy`):** Live ACP `initialize` + `session/new` handshake, model discovery, reasoning effort (`thought_level`), and approval mode switching verified against `agy acp`.
 - **Codex:** Fresh prompts and CLI thread resume tested end-to-end.

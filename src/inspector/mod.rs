@@ -25,7 +25,10 @@ mod types;
 mod widgets;
 
 pub use attribution::{extract_tool_file_paths, AgentAttribution};
-pub use dialogs::{edit_context_file_dialog, prompt_budget_dialog, show_recent_commits_dialog};
+pub use dialogs::{
+    edit_context_file_dialog, prompt_budget_dialog, show_context_manager_dialog,
+    show_recent_commits_dialog, system_prompt_dialog,
+};
 pub(crate) use diff::show_commit_capped;
 pub use revert::{is_entry_staged, revert_changed_file};
 pub use snapshot::collect_changes_snapshot_with_base;
@@ -46,7 +49,6 @@ use fltk::{
     group::{Group, Scroll},
     input::Input,
     menu::Choice,
-    misc::InputChoice,
     text::{TextBuffer, TextDisplay},
 };
 use std::{
@@ -94,6 +96,13 @@ struct SharedState {
     selected_checkpoint_turn: Option<usize>,
     context_entries: Vec<ContextEntry>,
     selected_context_path: Option<PathBuf>,
+    folded_sections: std::collections::HashSet<String>,
+    section_badges: std::collections::HashMap<String, String>,
+    raw_plugins_text: String,
+    raw_mcp_text: String,
+    raw_budget_text: String,
+    raw_rate_limits_text: String,
+    raw_context_summary_text: String,
 
     // Subagents tab state
     subagents: Vec<SubagentListItem>,
@@ -152,6 +161,13 @@ impl Default for SharedState {
             selected_checkpoint_turn: None,
             context_entries: Vec::new(),
             selected_context_path: None,
+            folded_sections: std::collections::HashSet::new(),
+            section_badges: std::collections::HashMap::new(),
+            raw_plugins_text: String::new(),
+            raw_mcp_text: String::new(),
+            raw_budget_text: String::new(),
+            raw_rate_limits_text: String::new(),
+            raw_context_summary_text: String::new(),
             subagents: Vec::new(),
             selected_subagent_key: None,
             last_subagent_text: String::new(),
@@ -184,10 +200,12 @@ pub struct Inspector {
 
     // Status tab widgets
     status_scroll: Scroll,
+    card_controls: Frame,
+    hdr_controls: Button,
     lbl_backend: Frame,
     choice_backend: Choice,
     lbl_model: Frame,
-    input_model: InputChoice,
+    input_model: crate::model_picker::ModelField,
     lbl_effort: Frame,
     choice_effort: Choice,
     lbl_mode: Frame,
@@ -197,15 +215,17 @@ pub struct Inspector {
     lbl_schema: Frame,
     choice_schema: Choice,
     btn_manage_schemas: Button,
+    lbl_prompt: Frame,
+    btn_system_prompt: Button,
 
     card_session: Frame,
-    hdr_session: Frame,
+    hdr_session: Button,
     lbl_state: Frame,
     lbl_session_id: Frame,
     lbl_pid_mem: Frame,
 
     card_usage: Frame,
-    hdr_usage: Frame,
+    hdr_usage: Button,
     lbl_tokens: Frame,
     lbl_cache_tokens: Frame,
     lbl_cost_dur: Frame,
@@ -217,7 +237,7 @@ pub struct Inspector {
     lbl_rate_limits: Frame,
 
     card_ext: Frame,
-    hdr_ext: Frame,
+    hdr_ext: Button,
     lbl_plugins: Frame,
     lbl_mcp: Frame,
 
@@ -232,17 +252,18 @@ pub struct Inspector {
     btn_perm_deny: Button,
 
     card_checkpoints: Frame,
-    hdr_checkpoints: Frame,
+    hdr_checkpoints: Button,
     lbl_checkpoints_empty: Frame,
     list_checkpoints: HoldBrowser,
     btn_rewind_checkpoint: Button,
 
     card_context: Frame,
-    hdr_context: Frame,
-    lbl_context_empty: Frame,
+    hdr_context: Button,
+    lbl_context_summary: Frame,
     list_context: HoldBrowser,
-    btn_ctx_edit: Button,
+    btn_ctx_manage: Button,
     btn_ctx_reveal: Button,
+    status_bottom_spacer: Frame,
 
     // Subagents tab widgets
     subagents_group: Group,
@@ -434,6 +455,18 @@ impl Inspector {
         self.tab_changes.redraw();
     }
 
+    pub fn set_folded_sections(&mut self, folds: std::collections::HashSet<String>) {
+        self.state.borrow_mut().folded_sections = folds;
+        self.relayout();
+    }
+
+    pub fn relayout(&mut self) {
+        let (x, y, w, h) = self.state.borrow().last_bounds;
+        if w > 0 && h > 0 {
+            self.layout(x, y, w, h);
+        }
+    }
+
     pub fn layout(&mut self, x: i32, y: i32, w: i32, h: i32) {
         self.state.borrow_mut().last_bounds = (x, y, w, h);
         if w <= 0 || h <= 0 {
@@ -457,17 +490,32 @@ impl Inspector {
         let cy = y + 4;
         let tab_h = (t_size + 13).max(26);
         let gap = 4;
-        let tab_w = ((cw - gap * 2) / 3).max(40);
+        let tab_font = (t_size - 1).max(11);
+        let wt0 = crate::paint::measure_text(
+            &self.tab_status.label(),
+            fltk::enums::Font::Helvetica,
+            tab_font,
+        ) + 16;
+        let wt1 = crate::paint::measure_text(
+            &self.tab_subagents.label(),
+            fltk::enums::Font::Helvetica,
+            tab_font,
+        ) + 16;
+        let wt2 = crate::paint::measure_text(
+            &self.tab_changes.label(),
+            fltk::enums::Font::Helvetica,
+            tab_font,
+        ) + 16;
+        let wtotal = (wt0 + wt1 + wt2).max(1);
+        let tavail = (cw - gap * 2).max(120);
+        let tw0 = (tavail * wt0 / wtotal).max(40);
+        let tw1 = (tavail * wt1 / wtotal).max(40);
+        let tw2 = (tavail - tw0 - tw1).max(40);
 
-        self.tab_status.resize(cx, cy, tab_w, tab_h);
-        self.tab_subagents
-            .resize(cx + tab_w + gap, cy, tab_w, tab_h);
-        self.tab_changes.resize(
-            cx + (tab_w + gap) * 2,
-            cy,
-            (cw - (tab_w + gap) * 2).max(40),
-            tab_h,
-        );
+        self.tab_status.resize(cx, cy, tw0, tab_h);
+        self.tab_subagents.resize(cx + tw0 + gap, cy, tw1, tab_h);
+        self.tab_changes
+            .resize(cx + tw0 + tw1 + gap * 2, cy, tw2, tab_h);
 
         let body_y = cy + tab_h + 6;
         let body_h = (y + h - body_y - 4).max(80);

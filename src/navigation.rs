@@ -6,11 +6,32 @@ use crate::{
 };
 use fltk::{
     draw::*,
-    enums::{Align, Event, Font, Key},
+    enums::{Align, Cursor, Event, Font, FrameType, Key},
     frame::Frame,
     prelude::*,
+    valuator::{Scrollbar, ScrollbarType},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::{CStr, CString},
+    rc::Rc,
+};
+
+/// Interns dynamic tooltip text into a `&'static CStr` for `Fl_Tooltip::enter_area`,
+/// bounded to avoid unbounded growth if many transient paths are ever hovered.
+fn intern_tooltip(cache: &mut HashMap<String, &'static CStr>, text: &str) -> Option<&'static CStr> {
+    if let Some(&c) = cache.get(text) {
+        return Some(c);
+    }
+    if cache.len() >= 512 {
+        return None;
+    }
+    let clean: String = text.chars().filter(|&c| c != '\0').collect();
+    let cstr: &'static CStr = Box::leak(CString::new(clean).ok()?.into_boxed_c_str());
+    cache.insert(text.to_string(), cstr);
+    Some(cstr)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -43,6 +64,8 @@ pub enum Gesture {
 pub struct Row {
     pub target: Target,
     pub title: String,
+    pub subtitle: String,
+    pub tooltip: String,
     pub count: usize,
     pub folded: bool,
     pub active: bool,
@@ -55,6 +78,8 @@ impl Row {
         Self {
             target,
             title,
+            subtitle: String::new(),
+            tooltip: String::new(),
             count: 0,
             folded: false,
             active: false,
@@ -119,8 +144,10 @@ struct State {
     pressed: Option<(Target, i32, i32)>,
     dragging: bool,
     marker: Option<(Target, bool, Rect)>,
-    scrolling: bool,
     resizing: bool,
+    resize_hover: bool,
+    side_total_w: i32,
+    sb_w: i32,
 }
 
 impl State {
@@ -143,6 +170,21 @@ impl State {
                 .min(self.tabs.len().saturating_sub(self.capacity()))
         }
     }
+    fn side_row_at(&self, x: i32, y: i32) -> Option<(&Row, Rect)> {
+        if !self.side.contains(x, y) {
+            return None;
+        }
+        let row_h = self.row.max(1);
+        let idx = (y - self.side.y) / row_h;
+        let row = self.rows.get(self.offset + idx as usize)?;
+        let rect = Rect {
+            y: self.side.y + idx * row_h,
+            h: row_h,
+            ..self.side
+        };
+        Some((row, rect))
+    }
+
     fn hit(&self, x: i32, y: i32) -> (Target, Rect) {
         if self.side.contains(x, y) {
             let idx = (y - self.side.y) / self.row;
@@ -316,8 +358,9 @@ impl State {
     fn draw(&self, side: bool, t: &Theme) {
         let area = if side { self.side } else { self.strip };
         let Rect { x, y, w, h } = area;
-        push_clip(x, y, w, h);
-        draw_rect_fill(x, y, w, h, t.color("panel"));
+        let clip_w = if side { self.side_total_w.max(w) } else { w };
+        push_clip(x, y, clip_w, h);
+        draw_rect_fill(x, y, clip_w, h, t.color("panel"));
         if side {
             for (index, r) in self
                 .rows
@@ -344,15 +387,35 @@ impl State {
                         draw_line(x + 8, cy - 2, x + 12, cy + 2);
                         draw_line(x + 12, cy + 2, x + 16, cy - 2)
                     }
+                    let avail_w = (w - 68).max(20);
+                    let title_text = truncate(&r.title, avail_w);
                     label(
-                        &truncate(&r.title, w - 67),
+                        &title_text,
                         x + 23,
                         top,
-                        w - 60,
+                        avail_w,
                         height,
                         t.color(if hovered { "accent" } else { "heading" }),
                         Align::Left,
                     );
+                    if !r.subtitle.is_empty() {
+                        let title_w = width(&title_text).ceil() as i32;
+                        let gap = 6;
+                        let rem_w = avail_w - title_w - gap;
+                        if rem_w > 24 {
+                            set_font(Font::Helvetica, t.size - 2);
+                            let sub_text = truncate(&r.subtitle, rem_w);
+                            label(
+                                &sub_text,
+                                x + 23 + title_w + gap,
+                                top,
+                                rem_w,
+                                height,
+                                t.color("faint"),
+                                Align::Left,
+                            );
+                        }
+                    }
                     set_font(Font::Helvetica, t.size - 2);
                     label(
                         &r.count.to_string(),
@@ -403,13 +466,12 @@ impl State {
                     );
                 }
             }
-            let count = self.rows.len();
-            if count > self.visible() {
-                let thumb = (h * self.visible() as i32 / count as i32).max(15);
-                let top = (h - thumb) * self.offset as i32 / (count - self.visible()) as i32;
-                draw_rect_fill(x + w - 10, y + top, 4, thumb, t.color("scroll"));
+            let total_w = self.side_total_w.max(w);
+            if self.resize_hover || self.resizing {
+                draw_rect_fill(x + total_w - 2, y, 2, h, t.color("accent"));
+            } else {
+                draw_rect_fill(x + total_w - 1, y, 1, h, t.color("grid"));
             }
-            draw_rect_fill(x + w - 1, y, 1, h, t.color("grid"));
         } else {
             let mut left = x;
             for r in self.tabs.iter().skip(self.first).take(self.capacity()) {
@@ -478,8 +540,27 @@ impl State {
     }
 }
 
+fn sync_side_scrollbar(scroll: &mut Scrollbar, s: &mut State) {
+    let count = s.rows.len();
+    let vis = s.visible();
+    let total_w = s.side_total_w;
+    if total_w <= 0 || s.side.h <= 0 || count <= vis {
+        scroll.hide();
+        s.side.w = total_w;
+        return;
+    }
+    let sb_w = s.sb_w.max(10);
+    let edge_gap = 4;
+    let sx = (total_w - sb_w - edge_gap).max(0);
+    s.side.w = sx;
+    scroll.resize(sx, s.side.y, sb_w, s.side.h);
+    scroll.scroll_value(s.offset as i32, vis as i32, 0, count as i32);
+    scroll.show();
+}
+
 pub struct Navigation {
     side: Frame,
+    side_scroll: Scrollbar,
     strip: Frame,
     state: Rc<RefCell<State>>,
 }
@@ -487,10 +568,29 @@ impl Navigation {
     pub fn new(tx: Sender) -> Self {
         let state = Rc::new(RefCell::new(State::default()));
         let mut side = Frame::default();
+        let mut side_scroll = Scrollbar::default();
+        side_scroll.set_type(ScrollbarType::Vertical);
+        side_scroll.set_frame(FrameType::NoBox);
+        side_scroll.clear_visible_focus();
+        side_scroll.hide();
+        {
+            let data = state.clone();
+            let mut side_ref = side.clone();
+            side_scroll.set_callback(move |sb| {
+                let mut s = data.borrow_mut();
+                let max_off = s.rows.len().saturating_sub(s.visible());
+                s.offset = (sb.value().max(0.0) as usize).min(max_off);
+                drop(s);
+                side_ref.redraw();
+            });
+        }
         let mut strip = Frame::default();
         for (is_side, frame) in [(true, &mut side), (false, &mut strip)] {
             let data = state.clone();
+            let mut sb_ref = side_scroll.clone();
             let mut files = crate::ui::file_drop(tx);
+            let mut last_tip: Option<(Target, String)> = None;
+            let mut tip_cache: HashMap<String, &'static CStr> = HashMap::new();
             frame.handle(move |f, e| {
                 if files(e) {
                     return true;
@@ -500,18 +600,94 @@ impl Navigation {
                 let (target, _) = s.hit(x, y);
                 let send = |g| tx.send(Action::Navigate(g));
                 match e {
-                    Event::Enter | Event::Move => s.hovered = Some((is_side, target)),
-                    Event::Leave => s.hovered = None,
+                    Event::Enter | Event::Move => {
+                        if is_side {
+                            let on_edge = s.side_total_w > 0 && x >= s.side_total_w - 5;
+                            if on_edge != s.resize_hover {
+                                s.resize_hover = on_edge;
+                                if !s.resizing {
+                                    if let Some(mut w) = f.window() {
+                                        w.set_cursor(if on_edge {
+                                            Cursor::WE
+                                        } else {
+                                            Cursor::Default
+                                        });
+                                    }
+                                }
+                                f.redraw();
+                            }
+                            let tip_entry = s
+                                .side_row_at(x, y)
+                                .filter(|(row, _)| !row.tooltip.is_empty())
+                                .map(|(row, rect)| (row.target.clone(), row.tooltip.clone(), rect));
+                            if let Some((tgt, tip, rect)) = tip_entry {
+                                let key = (tgt, tip);
+                                if last_tip.as_ref() != Some(&key) {
+                                    if let Some(cstr) = intern_tooltip(&mut tip_cache, &key.1) {
+                                        fltk::misc::Tooltip::enter_area(
+                                            f,
+                                            rect.x - f.x(),
+                                            rect.y - f.y(),
+                                            rect.w,
+                                            rect.h,
+                                            cstr,
+                                        );
+                                    } else {
+                                        f.set_tooltip(&key.1);
+                                    }
+                                    last_tip = Some(key);
+                                }
+                            } else if last_tip.take().is_some() {
+                                fltk::misc::Tooltip::enter_area(f, 0, 0, 0, 0, c"");
+                                f.set_tooltip("");
+                            }
+                        }
+                        let next_hover = Some((is_side, target));
+                        if e == Event::Move && s.hovered == next_hover {
+                            return true;
+                        }
+                        s.hovered = next_hover;
+                    }
+                    Event::Leave => {
+                        if is_side && s.resize_hover {
+                            s.resize_hover = false;
+                            if !s.resizing {
+                                if let Some(mut w) = f.window() {
+                                    w.set_cursor(Cursor::Default);
+                                }
+                            }
+                        }
+                        if last_tip.take().is_some() {
+                            fltk::misc::Tooltip::enter_area(f, 0, 0, 0, 0, c"");
+                            f.set_tooltip("");
+                        }
+                        s.hovered = None;
+                    }
                     Event::MouseWheel => {
-                        s.scroll(is_side, app::event_dy_value() * if is_side { 3 } else { 1 })
+                        if last_tip.take().is_some() {
+                            fltk::misc::Tooltip::enter_area(f, 0, 0, 0, 0, c"");
+                            f.set_tooltip("");
+                        }
+                        s.scroll(is_side, app::event_dy_value() * if is_side { 3 } else { 1 });
+                        if is_side {
+                            sync_side_scrollbar(&mut sb_ref, &mut s);
+                        }
                     }
                     Event::Push => {
+                        if last_tip.take().is_some() {
+                            fltk::misc::Tooltip::enter_area(f, 0, 0, 0, 0, c"");
+                            f.set_tooltip("");
+                        }
                         s.cursor = None;
                         match app::event_button() {
                             3 => send(Gesture::Menu(target)),
                             2 => send(Gesture::Middle(target)),
-                            _ if is_side && x >= s.side.w - 5 => s.resizing = true,
-                            _ if is_side && x >= s.side.w - 13 => s.scrolling = true,
+                            _ if is_side && x >= s.side_total_w - 5 => {
+                                s.resizing = true;
+                                if let Some(mut w) = f.window() {
+                                    w.set_cursor(Cursor::WE);
+                                }
+                            }
                             _ if app::event_clicks() => send(Gesture::Double(target)),
                             _ => s.pressed = Some((target, x, y)),
                         }
@@ -519,12 +695,12 @@ impl Navigation {
                     Event::Drag if s.resizing => send(Gesture::ResizeSide(x, false)),
                     Event::Released if s.resizing => {
                         s.resizing = false;
+                        if !s.resize_hover {
+                            if let Some(mut w) = f.window() {
+                                w.set_cursor(Cursor::Default);
+                            }
+                        }
                         send(Gesture::ResizeSide(x, true));
-                    }
-                    Event::Drag if s.scrolling => {
-                        let n = s.rows.len().saturating_sub(s.visible());
-                        s.offset = (n as i32 * (y - s.side.y).clamp(0, s.side.h) / s.side.h.max(1))
-                            as usize;
                     }
                     Event::Drag => {
                         if let Some((ref source, px, py)) = s.pressed {
@@ -537,9 +713,11 @@ impl Navigation {
                         if s.dragging {
                             if s.side.contains(x, y) {
                                 if y < s.side.y + 14 {
-                                    s.scroll(true, -1)
+                                    s.scroll(true, -1);
+                                    sync_side_scrollbar(&mut sb_ref, &mut s);
                                 } else if y > s.side.y + s.side.h - 14 {
-                                    s.scroll(true, 1)
+                                    s.scroll(true, 1);
+                                    sync_side_scrollbar(&mut sb_ref, &mut s);
                                 }
                             } else if s.strip.contains(x, y) {
                                 if x < s.strip.x + 14 {
@@ -563,7 +741,6 @@ impl Navigation {
                                 send(Gesture::Click(target));
                             }
                         }
-                        s.scrolling = false;
                         s.dragging = false;
                         s.marker = None;
                         f.window().unwrap().redraw();
@@ -581,16 +758,20 @@ impl Navigation {
                 true
             });
         }
-        Self { side, strip, state }
+        Self {
+            side,
+            side_scroll,
+            strip,
+            state,
+        }
     }
 
     pub fn cancel_drag(&mut self) -> bool {
         let mut s = self.state.borrow_mut();
-        if s.pressed.take().is_none() && !s.scrolling && !s.resizing {
+        if s.pressed.take().is_none() && !s.resizing {
             return false;
         }
         s.dragging = false;
-        s.scrolling = false;
         s.resizing = false;
         s.marker = None;
         self.side.redraw();
@@ -599,6 +780,9 @@ impl Navigation {
     }
 
     pub fn style(&mut self, t: &Theme) {
+        self.state.borrow_mut().sb_w = crate::paint::scrollbar_size(t);
+        self.side_scroll.set_color(t.color("panel"));
+        self.side_scroll.set_selection_color(t.color("scroll"));
         for (side, f) in [(true, &mut self.side), (false, &mut self.strip)] {
             let data = self.state.clone();
             let theme = t.clone();
@@ -613,6 +797,7 @@ impl Navigation {
             s.offset = 0
         }
         s.scroll(true, 0);
+        sync_side_scrollbar(&mut self.side_scroll, &mut s);
         self.side.redraw();
     }
     pub fn filter_target(&mut self, key: Key) -> Option<Target> {
@@ -636,6 +821,7 @@ impl Navigation {
             .offset
             .min(next)
             .max((next + 1).saturating_sub(s.visible()));
+        sync_side_scrollbar(&mut self.side_scroll, &mut s);
         self.side.redraw();
         Some(s.rows[next].target.clone())
     }
@@ -650,13 +836,16 @@ impl Navigation {
     ) {
         let bar = t.size + 15;
         if x == 0 {
-            self.side.hide()
+            self.side.hide();
+            self.side_scroll.hide();
         } else {
             self.side.show();
             self.side.resize(0, y + bar, x, h - bar);
         }
         self.strip.resize(x, y, w - x, bar);
         let mut s = self.state.borrow_mut();
+        s.sb_w = crate::paint::scrollbar_size(t);
+        s.side_total_w = x;
         s.strip = Rect::of(&self.strip);
         s.side = Rect {
             x: 0,
@@ -689,6 +878,7 @@ impl Navigation {
         s.active = tabs[active].id;
         s.scroll(false, 0);
         s.scroll(true, 0);
+        sync_side_scrollbar(&mut self.side_scroll, &mut s);
     }
     pub fn target(&self, x: i32, y: i32) -> Target {
         self.state.borrow().hit(x, y).0

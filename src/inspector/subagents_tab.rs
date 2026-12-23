@@ -208,19 +208,20 @@ impl Inspector {
         self.subagents_group.resize(cx, body_y, cw, body_h);
         let row_h = (t_size + 11).max(24);
         let line_h = (t_size + 5).max(17);
+        let info_font = (t_size - 2).max(10);
         let pad = 6;
+        let inner_w = (cw - pad * 2).max(40);
         let mut sy = body_y;
 
-        let usage_h = line_h * 2 + pad * 2 + 6;
+        let slots_txt = self.lbl_sub_slots.label();
+        let slots_h =
+            super::widgets::measure_wrapped_height(&slots_txt, inner_w, info_font, line_h, 3);
+        let usage_h = line_h + slots_h + pad * 2 + 4;
         self.card_sub_usage.resize(cx, sy, cw, usage_h);
         self.lbl_sub_usage
-            .resize(cx + pad, sy + pad - 1, (cw - pad * 2).max(40), line_h);
-        self.lbl_sub_slots.resize(
-            cx + pad,
-            sy + pad + line_h,
-            (cw - pad * 2).max(40),
-            line_h + 6,
-        );
+            .resize(cx + pad, sy + pad - 1, inner_w, line_h);
+        self.lbl_sub_slots
+            .resize(cx + pad, sy + pad + line_h + 1, inner_w, slots_h);
         sy += usage_h + 6;
 
         let list_h = ((body_h - usage_h - row_h * 2 - line_h - 32) * 35 / 100).clamp(70, 170);
@@ -242,11 +243,31 @@ impl Inspector {
             .resize(cx + cw - msg_btn_w, sy, msg_btn_w, row_h);
         sy += row_h + 4;
 
-        let bw = ((cw - 8) / 3).max(48);
-        self.btn_sub_stop.resize(cx, sy, bw, row_h);
-        self.btn_sub_copy.resize(cx + bw + 4, sy, bw, row_h);
+        let btn_font = (t_size - 1).max(11);
+        let w_stop = crate::paint::measure_text(
+            &self.btn_sub_stop.label(),
+            fltk::enums::Font::Helvetica,
+            btn_font,
+        ) + 14;
+        let w_copy = crate::paint::measure_text(
+            &self.btn_sub_copy.label(),
+            fltk::enums::Font::Helvetica,
+            btn_font,
+        ) + 14;
+        let w_open = crate::paint::measure_text(
+            &self.btn_sub_open.label(),
+            fltk::enums::Font::Helvetica,
+            btn_font,
+        ) + 14;
+        let total = (w_stop + w_copy + w_open).max(1);
+        let avail = (cw - 8).max(90);
+        let b0_w = (avail * w_stop / total).max(36);
+        let b1_w = (avail * w_copy / total).max(36);
+        let b2_w = (avail - b0_w - b1_w).max(36);
+        self.btn_sub_stop.resize(cx, sy, b0_w, row_h);
+        self.btn_sub_copy.resize(cx + b0_w + 4, sy, b1_w, row_h);
         self.btn_sub_open
-            .resize(cx + (bw + 4) * 2, sy, (cw - (bw + 4) * 2).max(48), row_h);
+            .resize(cx + b0_w + b1_w + 8, sy, b2_w, row_h);
     }
 
     pub fn set_subagents(&mut self, data: &SubagentsViewData) {

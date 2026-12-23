@@ -20,6 +20,7 @@ pub(crate) enum Action {
     Palette,
     BackgroundWork,
     PasteImage,
+    InsertEmoji,
     RemoveAttachment(usize),
     RemoveLastAttachment,
     PreviewAttachment(usize),
@@ -94,6 +95,7 @@ pub(crate) enum Action {
     ToggleBroadcast,
     SendBroadcastSplit,
     OpenBudget,
+    OpenSystemPrompt,
     Compact,
     ContinueInNewChat,
 }

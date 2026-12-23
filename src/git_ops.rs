@@ -1052,7 +1052,8 @@ pub fn discover_active_context_with_home(
     let b = backend.trim().to_ascii_lowercase();
 
     let is_claude = b == "claude";
-    let is_agents_md = matches!(b.as_str(), "codex" | "acp");
+    let is_agents_md =
+        matches!(b.as_str(), "codex" | "acp") || crate::backends::api::is_api_backend(&b);
     let is_gemini = matches!(b.as_str(), "gemini" | "antigravity");
 
     let canon_home = home_dir

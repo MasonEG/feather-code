@@ -118,7 +118,7 @@ impl Desktop {
                 options.push(if is_pinned { "Unpin" } else { "Pin to top" });
             }
             options.push("Copy session ID");
-            if backend != "acp" {
+            if backend != "acp" && !crate::backends::api::is_api_backend(&backend) {
                 options.push("Copy resume command");
             }
         }
@@ -196,6 +196,8 @@ impl Desktop {
                 s.mode = original.mode.clone();
                 s.agent = original.agent.clone();
                 s.schema = original.schema.clone();
+                s.system_prompt = original.system_prompt.clone();
+                s.include_workspace_rules = original.include_workspace_rules;
                 self.open(s);
                 self.reorder(self.tabs.len() - 1, Some(self.tabs[idx].id), true);
             }
@@ -392,6 +394,8 @@ impl Desktop {
         if has_commands {
             options.push(("slash", "Slash commands…".into(), false));
         }
+        options.push(("emoji", "Insert emoji…".into(), false));
+        options.push(("system-prompt", "System prompt…".into(), false));
         options.push(("plugins", "Plugins…".into(), false));
         options.push(("mcp", "MCP servers…".into(), false));
         options.push(("compare", "Compare in parallel…".into(), false));
@@ -463,6 +467,8 @@ impl Desktop {
             "paste-img" => self.handle(Action::PasteImage)?,
             "clear-atts" => self.handle(Action::Clear)?,
             "slash" => self.handle(Action::Palette)?,
+            "emoji" => self.handle(Action::InsertEmoji)?,
+            "system-prompt" => self.handle(Action::OpenSystemPrompt)?,
             "plugins" => self.handle(Action::Plugins)?,
             "mcp" => self.handle(Action::McpSettings)?,
             "compare" => self.handle(Action::Compare)?,

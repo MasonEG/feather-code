@@ -45,9 +45,17 @@ impl Session {
             .iter()
             .position(|p| p.request_id == request_id)
             .ok_or_else(|| format!("Unknown permission request: {request_id}"))?;
-        live.respond(request_id, decision)?;
-        self.pending_main_perms.remove(idx);
-        Ok(())
+        match live.respond(request_id, decision) {
+            Ok(()) => {
+                self.pending_main_perms.remove(idx);
+                Ok(())
+            }
+            Err(e) if e == crate::backends::NOT_WAITING => {
+                self.pending_main_perms.remove(idx);
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

@@ -1,1 +1,73 @@
-See [CLAUDE.md](CLAUDE.md).
+# feather-code: notes for coding agents
+
+This file is the authoritative engineering reference for coding agents working in this repository. `README.md` is the user guide. The retired Tauri front end is described in `docs/design/history/tauri-handoff.md`; ignore it for current work.
+
+## What it is
+
+feather-code is a dense, low-memory native desktop front end (FLTK-rs) for coding-agent CLIs — Claude Code, OpenAI Codex, Antigravity (`agy`), Gemini CLI and ACP agents — as well as multiple named OpenAI-compatible HTTP API endpoints (OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, vLLM, etc.). Tight rows, keyboard-first navigation, themes in feather-fm's `.theme` format.
+
+## Crates
+
+| Crate | Path | Notes |
+|---|---|---|
+| `feather-code` (desktop app) | `/` | GPL-3.0-only. Single crate, no Cargo workspace. |
+| `mcp-share` | `mcp/mcp-share/` | MIT. Standalone crate with its own empty `[workspace]`. Shares one MCP server across sessions. |
+| `pdf-mcp` | `mcp/pdf-mcp/` | MIT. Standalone crate with its own empty `[workspace]`. Native Rust port of the Node PDF MCP server. |
+
+## Module map
+
+- `src/` (flat files): core UI (`ui.rs`, `navigation.rs`, `paint.rs`, `palette.rs`, `model_picker.rs`, `emoji.rs`, `theme.rs`, `transcript.rs`, `markdown.rs`, `thumbs.rs`, `preview.rs`), dialogs (`connections.rs`, `plugins_ui.rs`, `orchestrator_ui.rs`, `interview_ui.rs`, `modal.rs`), and shared services (`git_ops.rs`, `history.rs`, `checkpoint.rs`, `trust.rs`, `hooks.rs`, `mcp.rs`, `agents.rs`, `plugin_bridge.rs`, `orch_mcp.rs`, `store.rs`, `sys.rs`, `worktrees.rs`).
+- `src/backends/`: one driver per agent (`claude`, `codex`, `gemini`, `acp`, and `api.rs` for OpenAI-compatible HTTPS/SSE endpoints via `curl`) plus shared process/event types (`mod.rs`).
+- `src/inspector/`: the right-hand inspector (`Status` with collapsible cards & system prompt/context dialogs, `Subagents`, `Changes` with git status/diffs/staging/revert).
+- `src/orchestrator/`: multi-agent orchestration (spawning, waiting, permissions, worktrees, Unix-socket RPC server).
+- `src/desktop/`: window state and action dispatch (`commands.rs` handles `Action`), tabs, sending, menus, sidebar, palette, inspector sync/actions, rewind and saved chats. `src/main.rs` only starts the app (and routes `--orch-mcp` / `--orch-ctl`).
+- `src/session/`: one chat tab's agent: starting, sending and queueing, live system prompts, events, usage and budget caps, checkpoints and local archive.
+- `src/plugins/`: plugin discovery, manifests, components, installs and imports. `src/trust.rs` decides what a project may load.
+- `mcp/`: the two companion crates and `mcp/README.md` (architecture and limits of sharing).
+- `assets/`: app icon and generated theme catalogues (`themes*.js`).
+- `tools/`: theme generators (`gen-themes.py`, `gen-gpui-themes.py`).
+- `packaging/`: desktop entry for installation (see `README.md`).
+- `docs/design/`: specs and plans. `docs/design/history/` holds retired material.
+- `.feather-code/plugins/teamwork/`: a bundled project plugin (compiled in).
+
+## Build and test
+
+```bash
+cargo build --release --locked
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo fmt --check
+
+cargo test --release --manifest-path mcp/mcp-share/Cargo.toml   # needs python3
+cargo test --manifest-path mcp/pdf-mcp/Cargo.toml               # needs curl (loopback only)
+```
+
+- FLTK is built from source with CMake 3.28 or newer (`fltk-sys` checks `cfltk/CMakeLists.txt`). If CMake is missing, use `--features fltk/fltk-bundled` or the container route in `README.md`.
+- Native Wayland (required for COLRv1 color emoji rendering on modern distros like Fedora) requires `wayland-protocols-devel` (Fedora) or `wayland-protocols` (Debian/Ubuntu) at `fltk-sys` build time; otherwise CMake silently falls back to X11. After installing it, rebuild with `cargo clean -p fltk-sys && cargo build --release --locked`.
+- `mcp/mcp-share` and `mcp/pdf-mcp` are separate crates with their own `Cargo.lock`. Run clippy and fmt with `--manifest-path` too. Do not add a root Cargo workspace.
+- CI (`.github/workflows/ci.yml`) runs the same checks on each crate.
+
+## Rules that the code and tests enforce
+
+- Dialogs use `crate::modal::channel` (or local `Rc<RefCell<...>>` with `app::wait()`), never `fltk::app::channel`. A test in `src/modal.rs` fails on `app::channel` outside `Action`, because the global queue drops agent events while a dialog is open.
+- Write files through `sys::write_atomic`. Write private data (for example per-session MCP configs in `src/mcp.rs`, `secrets.json`, and temporary `curl -K` config files in `src/backends/api.rs`) through `sys::write_atomic_private`, which creates the file `0600` from the first byte. Never pass secrets on command lines or store API keys in `config.json`.
+- Run git only through `git_ops::git_cmd`. Pass paths literally, never as patterns.
+- Tests never touch the real home. `config_dir()` in `src/main.rs` points at a temp folder under `cfg(test)`, and `sys::trash` moves into a temp folder in test builds. Use `crate::util::temp_dir(...)` for any new test state.
+- Project content (`.feather-code/plugins`, `.feather-code/schemas`, `.feather-code/rules`, project agents, `.claude/agents`) reaches a session only through the trust gate in `src/trust.rs`, with `trust::is_inside` symlink containment. Do not read or load it around that gate.
+- Subagent worktrees are removed automatically only when git proves them clean; otherwise they are kept and listed under **Kept worktrees…**.
+- Rewind never loses files: the current state is saved first and can be undone with **Undo last rewind (files)**.
+
+## Conventions
+
+- Memory is the product: no new dependencies or long-lived timers/threads without a clear reason.
+- MSRV is Rust 1.91 (`rust-version` in `Cargo.toml`): `File::try_lock` needs 1.89, `str::floor_char_boundary` 1.91.
+- User-facing docs go in `README.md`; release notes go in `CHANGELOG.md`; design history goes in `docs/design/` (Tauri-era files are marked historical).
+- Never put personal paths (home folders, usernames) in code, tests, docs or commit messages.
+
+## Known gaps
+
+- `mcp-share` has not been tested end to end inside a real `claude` session (see `mcp/README.md`). Sharing one server makes its state (Blender scene, ComfyUI workflow, log level) global to all sessions.
+- `pdf-mcp` does not port the Node HTTP transport, and its form probe is a re-implementation, not `pdf.js`.
+- Codex's context use is read from its session file and has not been checked against a real Codex. An ACP agent's Compact command is known only once the agent runs; until then the button continues in a new chat.
+- Live UI behaviour is only partly exercised by automated tests (see the Status section of `README.md`). Run the app by hand before a release.
+- `src/backends/api.rs`, `src/orchestrator_ui.rs`, `src/orch_mcp.rs`, `src/history.rs` and `src/checkpoint.rs` are large modules (>1,700 lines) and good candidates for future splitting.

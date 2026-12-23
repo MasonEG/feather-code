@@ -5,11 +5,41 @@ use super::format::permission_detail;
 use super::types::{
     InspectorCommand, PERM_BEHAVIOR_ALLOW, PERM_BEHAVIOR_ALWAYS, PERM_BEHAVIOR_DENY,
 };
+use super::widgets::measure_wrapped_height;
 use super::Inspector;
+use fltk::app;
 use fltk::prelude::*;
 
 impl Inspector {
     pub(super) fn wire_status_callbacks(&mut self) {
+        // Collapsible section header toggles
+        for (hdr, key) in [
+            (&mut self.hdr_controls, "controls"),
+            (&mut self.hdr_session, "session"),
+            (&mut self.hdr_usage, "usage"),
+            (&mut self.hdr_ext, "extensions"),
+            (&mut self.hdr_checkpoints, "checkpoints"),
+            (&mut self.hdr_context, "context"),
+        ] {
+            let st = self.state.clone();
+            let cmd_cb = self.on_cmd.clone();
+            let sec = key.to_string();
+            hdr.set_callback(move |_| {
+                let now_folded = {
+                    let mut s = st.borrow_mut();
+                    if !s.folded_sections.remove(&sec) {
+                        s.folded_sections.insert(sec.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(InspectorCommand::ToggleSectionFold(sec.clone(), now_folded));
+                }
+            });
+        }
+
         // 3. Status Tab controls
         {
             let st = self.state.clone();
@@ -30,17 +60,10 @@ impl Inspector {
         {
             let st = self.state.clone();
             let cmd_cb = self.on_cmd.clone();
-            self.input_model.set_callback(move |ic| {
+            self.input_model.set_on_change(move |val| {
                 if st.borrow().updating {
                     return;
                 }
-                let raw = ic.value().unwrap_or_default();
-                let trimmed = raw.trim();
-                let val = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-                    String::new()
-                } else {
-                    trimmed.to_string()
-                };
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                     (cb)(InspectorCommand::SetModel(val));
                 }
@@ -115,6 +138,14 @@ impl Inspector {
             self.btn_manage_schemas.set_callback(move |_| {
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                     (cb)(InspectorCommand::OpenSchemas);
+                }
+            });
+        }
+        {
+            let cmd_cb = self.on_cmd.clone();
+            self.btn_system_prompt.set_callback(move |_| {
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(InspectorCommand::OpenSystemPrompt);
                 }
             });
         }
@@ -201,44 +232,42 @@ impl Inspector {
         }
         {
             let st = self.state.clone();
-            let mut btn_edit = self.btn_ctx_edit.clone();
+            let cmd_cb = self.on_cmd.clone();
             let mut btn_reveal = self.btn_ctx_reveal.clone();
             self.list_context.set_callback(move |br| {
                 let line = br.value();
-                let mut s = st.borrow_mut();
-                if line > 0 {
-                    if let Some(entry) = s.context_entries.get((line - 1) as usize).cloned() {
-                        s.selected_context_path = Some(entry.path);
-                        btn_edit.activate();
-                        btn_reveal.activate();
-                        return;
+                let picked = {
+                    let mut s = st.borrow_mut();
+                    if line > 0 {
+                        if let Some(entry) = s.context_entries.get((line - 1) as usize).cloned() {
+                            s.selected_context_path = Some(entry.path.clone());
+                            btn_reveal.activate();
+                            Some(entry.path)
+                        } else {
+                            s.selected_context_path = None;
+                            btn_reveal.deactivate();
+                            None
+                        }
+                    } else {
+                        s.selected_context_path = None;
+                        btn_reveal.deactivate();
+                        None
+                    }
+                };
+                if app::event_clicks() {
+                    if let Some(p) = picked {
+                        if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                            (cb)(InspectorCommand::EditContextFile(p));
+                        }
                     }
                 }
-                s.selected_context_path = None;
-                btn_edit.deactivate();
-                btn_reveal.deactivate();
             });
         }
         {
-            let st = self.state.clone();
             let cmd_cb = self.on_cmd.clone();
-            let list = self.list_context.clone();
-            self.btn_ctx_edit.set_callback(move |_| {
-                let line = list.value();
-                let path = {
-                    let s = st.borrow();
-                    if line > 0 {
-                        s.context_entries
-                            .get((line - 1) as usize)
-                            .map(|e| e.path.clone())
-                    } else {
-                        s.selected_context_path.clone()
-                    }
-                };
-                if let Some(p) = path {
-                    if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
-                        (cb)(InspectorCommand::EditContextFile(p));
-                    }
+            self.btn_ctx_manage.set_callback(move |_| {
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(InspectorCommand::OpenContextManager);
                 }
             });
         }
@@ -335,130 +364,74 @@ impl Inspector {
         self.status_scroll.scroll_to(0, 0);
         self.status_scroll.resize(cx, body_y, cw, body_h);
 
-        let sw = (cw - 14).max(60);
+        let sb_w = self
+            .state
+            .borrow()
+            .theme
+            .as_ref()
+            .map(crate::paint::scrollbar_size)
+            .unwrap_or_else(|| (t_size - 2).clamp(9, 16))
+            + 2;
+        let sw = (cw - sb_w).max(60);
         let row_h = (t_size + 11).max(24);
         let line_h = (t_size + 5).max(17);
-        let lbl_w = (t_size * 5 + 4).min(sw / 3).max(52);
-        let ctrl_x = cx + lbl_w + 4;
-        let ctrl_w = (sw - lbl_w - 4).max(54);
-        let mut sy = body_y;
-
-        {
-            let (lbl, ch) = (&mut self.lbl_backend, &mut self.choice_backend);
-            lbl.resize(cx, sy, lbl_w, row_h);
-            ch.resize(ctrl_x, sy, ctrl_w, row_h);
-            sy += row_h + 4;
-        }
-        self.lbl_model.resize(cx, sy, lbl_w, row_h);
-        self.input_model.resize(ctrl_x, sy, ctrl_w, row_h);
-        sy += row_h + 4;
-
-        for (lbl, ch) in [
-            (&mut self.lbl_effort, &mut self.choice_effort),
-            (&mut self.lbl_mode, &mut self.choice_mode),
-            (&mut self.lbl_agent, &mut self.choice_agent),
-        ] {
-            lbl.resize(cx, sy, lbl_w, row_h);
-            ch.resize(ctrl_x, sy, ctrl_w, row_h);
-            sy += row_h + 4;
-        }
-
-        let manage_w = (t_size * 5 + 10).min(ctrl_w / 2).max(60);
-        self.lbl_schema.resize(cx, sy, lbl_w, row_h);
-        self.choice_schema
-            .resize(ctrl_x, sy, (ctrl_w - manage_w - 4).max(40), row_h);
-        self.btn_manage_schemas
-            .resize(ctrl_x + ctrl_w - manage_w, sy, manage_w, row_h);
-        sy += row_h + 8;
-
-        // Card 1: Session
+        let info_font = (t_size - 2).max(10);
+        let hdr_h = (line_h + 4).max(22);
         let card_pad = 8;
         let inner_w = (sw - card_pad * 2).max(40);
-        let session_h = card_pad * 2 + line_h * 4 + 4;
-        self.card_session.resize(cx, sy, sw, session_h);
-        self.hdr_session
-            .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
-        self.lbl_state
-            .resize(cx + card_pad, sy + card_pad + line_h, inner_w, line_h);
-        self.lbl_session_id
-            .resize(cx + card_pad, sy + card_pad + line_h * 2, inner_w, line_h);
-        self.lbl_pid_mem
-            .resize(cx + card_pad, sy + card_pad + line_h * 3, inner_w, line_h);
-        sy += session_h + 6;
+        let card_gap = 6;
+        let mut sy = body_y;
 
-        // Card 2: Usage, Budget & Rate Limits
-        let budget_lbl_h = line_h * 2;
-        let rate_h = line_h * 2;
-        let usage_h = card_pad * 2 + line_h * 4 + budget_lbl_h + row_h * 2 + rate_h + 16;
-        self.card_usage.resize(cx, sy, sw, usage_h);
-        self.hdr_usage
-            .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
-        self.lbl_tokens
-            .resize(cx + card_pad, sy + card_pad + line_h, inner_w, line_h);
-        self.lbl_cache_tokens
-            .resize(cx + card_pad, sy + card_pad + line_h * 2, inner_w, line_h);
-        self.lbl_cost_dur
-            .resize(cx + card_pad, sy + card_pad + line_h * 3, inner_w, line_h);
-        let context_y = sy + card_pad + line_h * 4 + 2;
-        let compact_w = (t_size * 6 + 10).min(inner_w / 2).max(66);
-        self.lbl_context.resize(
-            cx + card_pad,
-            context_y,
-            (inner_w - compact_w - 4).max(40),
-            row_h,
-        );
-        self.btn_compact.resize(
-            cx + card_pad + inner_w - compact_w,
-            context_y,
-            compact_w,
-            row_h,
-        );
-        let budget_y = context_y + row_h + 4;
-        self.lbl_budget
-            .resize(cx + card_pad, budget_y, inner_w, budget_lbl_h);
-        let bbtn_y = budget_y + budget_lbl_h + 2;
-        let bud_w = (t_size * 6 + 10).min((inner_w - 4) / 2).max(66);
-        self.btn_budget.resize(cx + card_pad, bbtn_y, bud_w, row_h);
-        self.btn_clear_budget.resize(
-            cx + card_pad + bud_w + 4,
-            bbtn_y,
-            (inner_w - bud_w - 4).max(76),
-            row_h,
-        );
-        self.lbl_rate_limits
-            .resize(cx + card_pad, bbtn_y + row_h + 4, inner_w, rate_h);
-        sy += usage_h + 6;
+        let (
+            has_perms,
+            has_checkpoints,
+            ctx_count,
+            fold_controls,
+            fold_session,
+            fold_usage,
+            fold_ext,
+            fold_checkpoints,
+            fold_context,
+            raw_plugins,
+            raw_mcp,
+            raw_budget,
+            raw_rates,
+            raw_ctx_summary,
+        ) = {
+            let s = self.state.borrow();
+            (
+                !s.pending_permissions.is_empty(),
+                !s.checkpoints.is_empty(),
+                s.context_entries.len(),
+                s.folded_sections.contains("controls"),
+                s.folded_sections.contains("session"),
+                s.folded_sections.contains("usage"),
+                s.folded_sections.contains("extensions"),
+                s.folded_sections.contains("checkpoints"),
+                s.folded_sections.contains("context"),
+                s.raw_plugins_text.clone(),
+                s.raw_mcp_text.clone(),
+                s.raw_budget_text.clone(),
+                s.raw_rate_limits_text.clone(),
+                s.raw_context_summary_text.clone(),
+            )
+        };
 
-        // Card 3: Plugins & MCP
-        let ext_line_h = line_h * 2;
-        let ext_h = card_pad * 2 + line_h + ext_line_h * 2 + 4;
-        self.card_ext.resize(cx, sy, sw, ext_h);
-        self.hdr_ext
-            .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
-        self.lbl_plugins
-            .resize(cx + card_pad, sy + card_pad + line_h, inner_w, ext_line_h);
-        self.lbl_mcp.resize(
-            cx + card_pad,
-            sy + card_pad + line_h + ext_line_h,
-            inner_w,
-            ext_line_h,
-        );
-        sy += ext_h + 6;
-
-        // Card 4: Pending Permissions
-        let has_perms = !self.state.borrow().pending_permissions.is_empty();
+        // 1. Urgent Pending Permissions — surfaced at the very top when active, hidden when empty.
         if has_perms {
             let list_h = (line_h * 3 + 4).max(56);
             let detail_h = line_h * 6 + 4;
-            let perms_h = card_pad * 2 + line_h + list_h + detail_h + row_h + 12;
+            let perms_h = card_pad * 2 + hdr_h + list_h + detail_h + row_h + 14;
             self.card_perms.resize(cx, sy, sw, perms_h);
+            self.card_perms.show();
             self.hdr_perms
-                .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            self.hdr_perms.show();
             self.lbl_perms_empty.hide();
             self.list_perms
-                .resize(cx + card_pad, sy + card_pad + line_h + 2, inner_w, list_h);
+                .resize(cx + card_pad, sy + card_pad + hdr_h + 2, inner_w, list_h);
             self.list_perms.show();
-            let det_y = sy + card_pad + line_h + list_h + 6;
+            let det_y = sy + card_pad + hdr_h + list_h + 6;
             self.perm_detail
                 .resize(cx + card_pad, det_y, inner_w, detail_h);
             self.perm_detail.show();
@@ -476,98 +449,355 @@ impl Inspector {
             self.btn_perm_allow.show();
             self.btn_perm_always.show();
             self.btn_perm_deny.show();
-            sy += perms_h + 6;
+            sy += perms_h + card_gap;
         } else {
-            let perms_h = card_pad * 2 + line_h * 2 + 4;
-            self.card_perms.resize(cx, sy, sw, perms_h);
-            self.hdr_perms
-                .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
-            self.lbl_perms_empty
-                .resize(cx + card_pad, sy + card_pad + line_h, inner_w, line_h);
-            self.lbl_perms_empty.show();
+            self.card_perms.hide();
+            self.hdr_perms.hide();
+            self.lbl_perms_empty.hide();
             self.list_perms.hide();
             self.perm_detail.hide();
             self.btn_perm_allow.hide();
             self.btn_perm_always.hide();
             self.btn_perm_deny.hide();
-            sy += perms_h + 6;
         }
 
-        // Card 5: Turn Checkpoints
-        let has_checkpoints = !self.state.borrow().checkpoints.is_empty();
-        if has_checkpoints {
-            let list_h = (line_h * 4 + 4).clamp(64, 110);
-            let cp_h = card_pad * 2 + line_h + list_h + row_h + 10;
+        // 2. Session Config (collapsible card)
+        if fold_controls {
+            let h = card_pad * 2 + hdr_h - 4;
+            self.card_controls.resize(cx, sy, sw, h);
+            self.hdr_controls
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            self.lbl_backend.hide();
+            self.choice_backend.hide();
+            self.lbl_model.hide();
+            self.input_model.hide();
+            self.lbl_effort.hide();
+            self.choice_effort.hide();
+            self.lbl_mode.hide();
+            self.choice_mode.hide();
+            self.lbl_agent.hide();
+            self.choice_agent.hide();
+            self.lbl_schema.hide();
+            self.choice_schema.hide();
+            self.btn_manage_schemas.hide();
+            self.lbl_prompt.hide();
+            self.btn_system_prompt.hide();
+            sy += h + card_gap;
+        } else {
+            let lbl_w = (t_size * 5 + 2).min(inner_w / 3).max(48);
+            let ctrl_x = cx + card_pad + lbl_w + 4;
+            let ctrl_w = (inner_w - lbl_w - 4).max(54);
+            let body_rows_h = row_h * 7 + 4 * 6;
+            let h = card_pad * 2 + hdr_h + 4 + body_rows_h;
+            self.card_controls.resize(cx, sy, sw, h);
+            self.hdr_controls
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+
+            let mut ry = sy + card_pad + hdr_h + 4;
+            self.lbl_backend.resize(cx + card_pad, ry, lbl_w, row_h);
+            self.choice_backend.resize(ctrl_x, ry, ctrl_w, row_h);
+            self.lbl_backend.show();
+            self.choice_backend.show();
+            ry += row_h + 4;
+
+            self.lbl_model.resize(cx + card_pad, ry, lbl_w, row_h);
+            self.input_model.resize(ctrl_x, ry, ctrl_w, row_h);
+            self.lbl_model.show();
+            self.input_model.show();
+            ry += row_h + 4;
+
+            for (lbl, ch) in [
+                (&mut self.lbl_effort, &mut self.choice_effort),
+                (&mut self.lbl_mode, &mut self.choice_mode),
+                (&mut self.lbl_agent, &mut self.choice_agent),
+            ] {
+                lbl.resize(cx + card_pad, ry, lbl_w, row_h);
+                ch.resize(ctrl_x, ry, ctrl_w, row_h);
+                lbl.show();
+                ch.show();
+                ry += row_h + 4;
+            }
+
+            let manage_w = (t_size * 5 + 8).min(ctrl_w / 2).max(58);
+            self.lbl_schema.resize(cx + card_pad, ry, lbl_w, row_h);
+            self.choice_schema
+                .resize(ctrl_x, ry, (ctrl_w - manage_w - 4).max(40), row_h);
+            self.btn_manage_schemas
+                .resize(ctrl_x + ctrl_w - manage_w, ry, manage_w, row_h);
+            self.lbl_schema.show();
+            self.choice_schema.show();
+            self.btn_manage_schemas.show();
+            ry += row_h + 4;
+
+            self.lbl_prompt.resize(cx + card_pad, ry, lbl_w, row_h);
+            self.btn_system_prompt.resize(ctrl_x, ry, ctrl_w, row_h);
+            self.lbl_prompt.show();
+            self.btn_system_prompt.show();
+            sy += h + card_gap;
+        }
+
+        // 3. Live Session (collapsible card)
+        if fold_session {
+            let h = card_pad * 2 + hdr_h - 4;
+            self.card_session.resize(cx, sy, sw, h);
+            self.hdr_session
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            self.lbl_state.hide();
+            self.lbl_session_id.hide();
+            self.lbl_pid_mem.hide();
+            sy += h + card_gap;
+        } else {
+            let session_h = card_pad * 2 + hdr_h + line_h * 3 + 4;
+            self.card_session.resize(cx, sy, sw, session_h);
+            self.hdr_session
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            let mut ry = sy + card_pad + hdr_h + 2;
+            self.lbl_state.resize(cx + card_pad, ry, inner_w, line_h);
+            self.lbl_state.show();
+            ry += line_h;
+            self.lbl_session_id
+                .resize(cx + card_pad, ry, inner_w, line_h);
+            self.lbl_session_id.show();
+            ry += line_h;
+            self.lbl_pid_mem.resize(cx + card_pad, ry, inner_w, line_h);
+            self.lbl_pid_mem.show();
+            sy += session_h + card_gap;
+        }
+
+        // 4. Usage & Budget (collapsible card with dynamic wrapped heights)
+        if fold_usage {
+            let h = card_pad * 2 + hdr_h - 4;
+            self.card_usage.resize(cx, sy, sw, h);
+            self.hdr_usage
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            self.lbl_tokens.hide();
+            self.lbl_cache_tokens.hide();
+            self.lbl_cost_dur.hide();
+            self.lbl_context.hide();
+            self.btn_compact.hide();
+            self.lbl_budget.hide();
+            self.btn_budget.hide();
+            self.btn_clear_budget.hide();
+            self.lbl_rate_limits.hide();
+            sy += h + card_gap;
+        } else {
+            let budget_lbl_h = measure_wrapped_height(&raw_budget, inner_w, info_font, line_h, 4);
+            let has_rates = !raw_rates.trim().is_empty() && raw_rates.trim() != "Limits: —";
+            let rate_h = if has_rates {
+                measure_wrapped_height(&raw_rates, inner_w, info_font, line_h, 3)
+            } else {
+                0
+            };
+            let rate_extra = if has_rates { rate_h + 6 } else { 0 };
+            let stack_context = inner_w < 210;
+            let ctx_row_h = if stack_context { row_h * 2 + 4 } else { row_h };
+            let usage_h = card_pad * 2
+                + hdr_h
+                + line_h * 3
+                + ctx_row_h
+                + row_h
+                + budget_lbl_h
+                + rate_extra
+                + 16;
+            self.card_usage.resize(cx, sy, sw, usage_h);
+            self.hdr_usage
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+
+            let mut ry = sy + card_pad + hdr_h + 2;
+            self.lbl_tokens.resize(cx + card_pad, ry, inner_w, line_h);
+            self.lbl_tokens.show();
+            ry += line_h;
+            self.lbl_cache_tokens
+                .resize(cx + card_pad, ry, inner_w, line_h);
+            self.lbl_cache_tokens.show();
+            ry += line_h;
+            self.lbl_cost_dur.resize(cx + card_pad, ry, inner_w, line_h);
+            self.lbl_cost_dur.show();
+            ry += line_h + 4;
+
+            if stack_context {
+                self.lbl_context.resize(cx + card_pad, ry, inner_w, row_h);
+                self.btn_compact
+                    .resize(cx + card_pad, ry + row_h + 4, inner_w, row_h);
+                self.lbl_context.show();
+                self.btn_compact.show();
+                ry += ctx_row_h + 4;
+            } else {
+                let compact_w = (t_size * 6 + 10).min(inner_w / 2).max(66);
+                self.lbl_context.resize(
+                    cx + card_pad,
+                    ry,
+                    (inner_w - compact_w - 4).max(40),
+                    row_h,
+                );
+                self.btn_compact
+                    .resize(cx + card_pad + inner_w - compact_w, ry, compact_w, row_h);
+                self.lbl_context.show();
+                self.btn_compact.show();
+                ry += row_h + 4;
+            }
+
+            self.lbl_budget
+                .resize(cx + card_pad, ry, inner_w, budget_lbl_h);
+            self.lbl_budget.show();
+            ry += budget_lbl_h + 4;
+
+            let bud_w = ((inner_w - 4) / 2).max(62);
+            self.btn_budget.resize(cx + card_pad, ry, bud_w, row_h);
+            self.btn_clear_budget.resize(
+                cx + card_pad + bud_w + 4,
+                ry,
+                (inner_w - bud_w - 4).max(62),
+                row_h,
+            );
+            self.btn_budget.show();
+            self.btn_clear_budget.show();
+            ry += row_h;
+
+            if has_rates {
+                self.lbl_rate_limits
+                    .resize(cx + card_pad, ry + 6, inner_w, rate_h);
+                self.lbl_rate_limits.show();
+            } else {
+                self.lbl_rate_limits.hide();
+            }
+            sy += usage_h + card_gap;
+        }
+
+        // 5. Plugins & MCP (minimizable + dynamically measured wrapped rows with gap — zero overlap!)
+        if fold_ext {
+            let h = card_pad * 2 + hdr_h - 4;
+            self.card_ext.resize(cx, sy, sw, h);
+            self.hdr_ext
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            self.lbl_plugins.hide();
+            self.lbl_mcp.hide();
+            sy += h + card_gap;
+        } else {
+            let plugins_h = measure_wrapped_height(&raw_plugins, inner_w, info_font, line_h, 4);
+            let mcp_h = measure_wrapped_height(&raw_mcp, inner_w, info_font, line_h, 4);
+            let ext_gap = 6;
+            let ext_h = card_pad * 2 + hdr_h + plugins_h + ext_gap + mcp_h + 4;
+            self.card_ext.resize(cx, sy, sw, ext_h);
+            self.hdr_ext
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            let py = sy + card_pad + hdr_h + 2;
+            self.lbl_plugins
+                .resize(cx + card_pad, py, inner_w, plugins_h);
+            self.lbl_plugins.show();
+            self.lbl_mcp
+                .resize(cx + card_pad, py + plugins_h + ext_gap, inner_w, mcp_h);
+            self.lbl_mcp.show();
+            sy += ext_h + card_gap;
+        }
+
+        // 6. Turn Checkpoints (collapsible card)
+        if fold_checkpoints {
+            let h = card_pad * 2 + hdr_h - 4;
+            self.card_checkpoints.resize(cx, sy, sw, h);
+            self.hdr_checkpoints
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            self.lbl_checkpoints_empty.hide();
+            self.list_checkpoints.hide();
+            self.btn_rewind_checkpoint.hide();
+            sy += h + card_gap;
+        } else if has_checkpoints {
+            let list_h = (line_h * 4 + 4).clamp(64, 108);
+            let cp_h = card_pad * 2 + hdr_h + list_h + row_h + 12;
             self.card_checkpoints.resize(cx, sy, sw, cp_h);
             self.hdr_checkpoints
-                .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
             self.lbl_checkpoints_empty.hide();
-            self.list_checkpoints.resize(
-                cx + card_pad,
-                sy + card_pad + line_h + 2,
-                inner_w,
-                list_h,
-            );
+            self.list_checkpoints
+                .resize(cx + card_pad, sy + card_pad + hdr_h + 4, inner_w, list_h);
             self.list_checkpoints.show();
-            let btn_y = sy + card_pad + line_h + list_h + 6;
+            let btn_y = sy + card_pad + hdr_h + list_h + 8;
             self.btn_rewind_checkpoint
                 .resize(cx + card_pad, btn_y, inner_w, row_h);
             self.btn_rewind_checkpoint.show();
-            sy += cp_h + 6;
+            sy += cp_h + card_gap;
         } else {
-            let cp_h = card_pad * 2 + line_h * 2 + 4;
+            let cp_h = card_pad * 2 + hdr_h + line_h + 4;
             self.card_checkpoints.resize(cx, sy, sw, cp_h);
             self.hdr_checkpoints
-                .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
             self.lbl_checkpoints_empty.resize(
                 cx + card_pad,
-                sy + card_pad + line_h,
+                sy + card_pad + hdr_h + 2,
                 inner_w,
                 line_h,
             );
             self.lbl_checkpoints_empty.show();
             self.list_checkpoints.hide();
             self.btn_rewind_checkpoint.hide();
-            sy += cp_h + 6;
+            sy += cp_h + card_gap;
         }
 
-        // Card 6: Active Context & Rules
-        let has_context = !self.state.borrow().context_entries.is_empty();
-        if has_context {
-            let list_h = (line_h * 4 + 4).clamp(64, 120);
-            let ctx_h = card_pad * 2 + line_h + list_h + row_h + 10;
+        // 7. Active Context & Rules (simplified summary + compact list + View/Edit modal button)
+        if fold_context {
+            let h = card_pad * 2 + hdr_h - 4;
+            self.card_context.resize(cx, sy, sw, h);
+            self.hdr_context
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            self.lbl_context_summary.hide();
+            self.list_context.hide();
+            self.btn_ctx_manage.hide();
+            self.btn_ctx_reveal.hide();
+            sy += h + card_gap;
+        } else if ctx_count > 0 {
+            let sum_h = measure_wrapped_height(&raw_ctx_summary, inner_w, info_font, line_h, 3);
+            let rows = (ctx_count as i32).clamp(1, 4);
+            let list_h = (rows * (line_h + 1) + 6).clamp(40, 88);
+            let ctx_h = card_pad * 2 + hdr_h + sum_h + list_h + row_h + 16;
             self.card_context.resize(cx, sy, sw, ctx_h);
             self.hdr_context
-                .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
-            self.lbl_context_empty.hide();
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            let sum_y = sy + card_pad + hdr_h + 2;
+            self.lbl_context_summary
+                .resize(cx + card_pad, sum_y, inner_w, sum_h);
+            self.lbl_context_summary.show();
+            let list_y = sum_y + sum_h + 4;
             self.list_context
-                .resize(cx + card_pad, sy + card_pad + line_h + 2, inner_w, list_h);
+                .resize(cx + card_pad, list_y, inner_w, list_h);
             self.list_context.show();
-            let btn_y = sy + card_pad + line_h + list_h + 6;
-            let bw = ((inner_w - 4) / 2).max(50);
-            self.btn_ctx_edit.resize(cx + card_pad, btn_y, bw, row_h);
-            self.btn_ctx_reveal.resize(
-                cx + card_pad + bw + 4,
+            let btn_y = list_y + list_h + 6;
+            let reveal_w = (t_size * 5 + 8).min(inner_w / 2).max(58);
+            self.btn_ctx_manage.resize(
+                cx + card_pad,
                 btn_y,
-                (inner_w - bw - 4).max(50),
+                (inner_w - reveal_w - 4).max(60),
                 row_h,
             );
-            self.btn_ctx_edit.show();
+            self.btn_ctx_reveal
+                .resize(cx + card_pad + inner_w - reveal_w, btn_y, reveal_w, row_h);
+            self.btn_ctx_manage.show();
             self.btn_ctx_reveal.show();
+            sy += ctx_h + card_gap;
         } else {
-            let ctx_h = card_pad * 2 + line_h * 2 + 4;
+            let sum_h = measure_wrapped_height(&raw_ctx_summary, inner_w, info_font, line_h, 3);
+            let ctx_h = card_pad * 2 + hdr_h + sum_h + 4;
             self.card_context.resize(cx, sy, sw, ctx_h);
             self.hdr_context
-                .resize(cx + card_pad, sy + card_pad - 2, inner_w, line_h);
-            self.lbl_context_empty
-                .resize(cx + card_pad, sy + card_pad + line_h, inner_w, line_h);
-            self.lbl_context_empty.show();
+                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
+            self.lbl_context_summary.resize(
+                cx + card_pad,
+                sy + card_pad + hdr_h + 2,
+                inner_w,
+                sum_h,
+            );
+            self.lbl_context_summary.show();
             self.list_context.hide();
-            self.btn_ctx_edit.hide();
+            self.btn_ctx_manage.hide();
             self.btn_ctx_reveal.hide();
+            sy += ctx_h + card_gap;
         }
 
-        self.status_scroll.scroll_to(0, prev_scroll.max(0));
+        // Small bottom spacer so the last card isn't flush with the viewport edge.
+        self.status_bottom_spacer.resize(cx, sy, 4, 6);
+        let content_h = (sy + 6) - body_y;
+        let max_scroll = (content_h - body_h).max(0);
+        self.status_scroll
+            .scroll_to(0, prev_scroll.clamp(0, max_scroll));
     }
 
     /// Synchronize only the dropdown selections and lock states (e.g. when composer options change).
@@ -614,16 +844,14 @@ impl Inspector {
             }
         }
 
-        let model_focused = self.input_model.has_focus()
-            || self.input_model.input().has_focus()
-            || self.input_model.menu_button().has_focus();
+        let model_focused = self.input_model.has_focus();
         if !model_focused {
             let target_model = if model.trim().is_empty() {
                 "Default"
             } else {
                 model.trim()
             };
-            if self.input_model.value().as_deref() != Some(target_model) {
+            if self.input_model.value() != target_model {
                 self.input_model.set_value(target_model);
             }
         }

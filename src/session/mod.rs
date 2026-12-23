@@ -77,6 +77,13 @@ pub struct Session {
     pub mode: String,
     pub agent: String,
     pub schema: String,
+    /// Per-session custom system prompt override (`None` inherits endpoint default on API backends;
+    /// `Some("")` explicitly clears the prompt for this session).
+    pub system_prompt: Option<String>,
+    /// Per-session override for auto-including workspace rules on API backends (`None` inherits endpoint default).
+    pub include_workspace_rules: Option<bool>,
+    /// Cached orchestrator system-prompt suffix so live system-prompt updates preserve it.
+    pub(crate) orch_prompt_block: String,
     pub resume: String,
     pub history_path: String,
     pub title: String,
@@ -202,6 +209,12 @@ impl Session {
                 .into(),
             agent: s["agent"].as_str().unwrap_or_default().into(),
             schema,
+            system_prompt: s
+                .get("system_prompt")
+                .and_then(Value::as_str)
+                .map(String::from),
+            include_workspace_rules: s.get("include_workspace_rules").and_then(Value::as_bool),
+            orch_prompt_block: String::new(),
             selections: s["selections"]
                 .as_object()
                 .cloned()
@@ -320,18 +333,38 @@ impl Session {
     fn select(&mut self, backend: &str, saved: &Value, cfg: &Value) {
         self.backend = backend.into();
         let mode = match backend {
-            "codex" => cfg["sandbox"].as_str().unwrap_or("workspace-write"),
-            "claude" => cfg["permission_mode"].as_str().unwrap_or("default"),
-            "gemini" => cfg["gemini_mode"].as_str().unwrap_or("auto_edit"),
-            "antigravity" => cfg["antigravity_mode"].as_str().unwrap_or("default"),
-            _ => "default",
+            "codex" => cfg["sandbox"]
+                .as_str()
+                .unwrap_or("workspace-write")
+                .to_string(),
+            "claude" => cfg["permission_mode"]
+                .as_str()
+                .unwrap_or("default")
+                .to_string(),
+            "gemini" => cfg["gemini_mode"]
+                .as_str()
+                .unwrap_or("auto_edit")
+                .to_string(),
+            "antigravity" => cfg["antigravity_mode"]
+                .as_str()
+                .unwrap_or("default")
+                .to_string(),
+            b if backends::api::is_api_backend(b) => backends::api::default_mode_for_api(b, cfg),
+            _ => "default".to_string(),
         };
-        self.mode = saved["mode"].as_str().unwrap_or(mode).into();
+        self.mode = saved["mode"].as_str().map(String::from).unwrap_or(mode);
+        let default_model = if backends::api::is_api_backend(backend) {
+            backends::api::default_model_for_api(backend, cfg)
+        } else {
+            cfg[format!("{backend}_model")]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
         self.model = saved["model"]
             .as_str()
-            .or(cfg[format!("{backend}_model")].as_str())
-            .unwrap_or_default()
-            .into();
+            .map(String::from)
+            .unwrap_or(default_model);
         self.effort = saved["effort"].as_str().unwrap_or_default().into();
         self.resume = saved["resume"]
             .as_str()

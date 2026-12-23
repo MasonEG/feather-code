@@ -4,7 +4,16 @@ use super::*;
 
 /// Whether a backend reports what a turn cost in USD. For the others a USD budget cap cannot be enforced.
 pub fn reports_cost(backend: &str) -> bool {
-    backend == "claude"
+    backend == "claude" || backend == "openrouter" || backend.contains("openrouter")
+}
+
+/// Config-aware version of `reports_cost` (checks endpoint URL for OpenRouter).
+pub fn reports_cost_for(backend: &str, cfg: &Value) -> bool {
+    reports_cost(backend)
+        || (crate::backends::api::is_api_backend(backend)
+            && crate::backends::api::looks_like_openrouter(
+                &crate::backends::api::resolve_base_url(backend, cfg),
+            ))
 }
 
 pub(super) fn format_slot_summary(schema: &MultiAgentSchema) -> String {
@@ -135,7 +144,7 @@ impl OrchestratorInner {
                     "permission_mode": eff_perm,
                     "worktree_isolation": w.worktree_isolation,
                     "agent_def": w.agent_def,
-                    "usd_cap_enforced": reports_cost(&eff_backend),
+                    "usd_cap_enforced": reports_cost_for(&eff_backend, &st.parent_ctx.cfg),
                 })
             })
             .collect();

@@ -170,6 +170,87 @@ impl OrchClient {
     }
 }
 
+/// Direct cancellable NDJSON RPC call to the orchestrator Unix socket (used by API backends).
+/// Registers the connected `UnixStream` in `cancel_slot` so `interrupt()`/`stop()` can shut it down.
+pub fn call_orchestrator_rpc(
+    sock_path: &Path,
+    token: &str,
+    method: &str,
+    params: &Value,
+    cancel_slot: &Arc<Mutex<Option<UnixStream>>>,
+    cancelled: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Result<Value, String>, String> {
+    use std::sync::atomic::Ordering;
+
+    struct ClearSlot<'a>(&'a Arc<Mutex<Option<UnixStream>>>);
+    impl Drop for ClearSlot<'_> {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap() = None;
+        }
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Interrupted".to_string());
+    }
+    let stream = UnixStream::connect(sock_path).map_err(|e| {
+        format!(
+            "Failed to connect to orchestrator socket {}: {e}",
+            sock_path.display()
+        )
+    })?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("Failed to clone UnixStream: {e}"))?;
+    {
+        let mut slot = cancel_slot.lock().unwrap();
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Interrupted".to_string());
+        }
+        *slot = stream.try_clone().ok();
+    }
+    let _clear = ClearSlot(cancel_slot);
+
+    let mut encoded = serde_json::to_string(&json!({
+        "id": 1,
+        "token": token,
+        "method": method,
+        "params": params,
+    }))
+    .map_err(|e| format!("Failed to encode orchestrator request: {e}"))?;
+    encoded.push('\n');
+    writer
+        .write_all(encoded.as_bytes())
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("Failed to write to orchestrator socket: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| {
+            if cancelled.load(Ordering::Acquire) {
+                "Interrupted".to_string()
+            } else {
+                format!("Failed to read from orchestrator socket: {e}")
+            }
+        })?;
+        if n == 0 {
+            return Err(if cancelled.load(Ordering::Acquire) {
+                "Interrupted".to_string()
+            } else {
+                "Orchestrator socket closed unexpectedly (EOF)".to_string()
+            });
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = serde_json::from_str::<Value>(trimmed)
+            .map_err(|e| format!("Invalid JSON response from orchestrator socket: {e}"))?;
+        return OrchClient::decode_response(resp);
+    }
+}
+
 /// The token the app gave this agent. Taken only from the environment: arguments show up in process lists.
 fn env_token() -> String {
     std::env::var("FEATHER_ORCH_CALLER").unwrap_or_default()

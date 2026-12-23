@@ -5,6 +5,7 @@ mod checkpoint;
 mod composer;
 mod connections;
 mod desktop;
+mod emoji;
 mod files;
 mod git_ops;
 mod handoff;
@@ -15,6 +16,7 @@ mod interview_ui;
 mod markdown;
 mod mcp;
 mod modal;
+mod model_picker;
 mod navigation;
 mod orch_mcp;
 mod orchestrator;
@@ -113,6 +115,7 @@ fn main() {
     let state = store.load_state();
     let mut ui = Ui::new(tx);
     ui.sidebar_width = cfg["side_width"].as_i64().map(|v| v.clamp(150, 520) as i32);
+    ui.composer_max_width_pct = theme::composer_max_width_pct_from_config(&cfg);
     ui.inspector_width = cfg["inspector_width"]
         .as_i64()
         .unwrap_or(inspector::DEFAULT_INSPECTOR_WIDTH as i64)
@@ -123,6 +126,14 @@ fn main() {
     ui.inspector_open = state["inspector"]
         .as_bool()
         .unwrap_or(ui.window.w() >= 1050);
+    if let Some(folds) = cfg["inspector_folds"].as_object() {
+        let set: std::collections::HashSet<String> = folds
+            .iter()
+            .filter(|(_, v)| *v == true)
+            .map(|(k, _)| k.clone())
+            .collect();
+        ui.inspector.set_folded_sections(set);
+    }
     ui.style(&theme);
     let mut desktop = Desktop {
         ui,

@@ -30,21 +30,25 @@ fn expand_btn_size(t: &Theme) -> i32 {
 }
 
 fn expand_right_inset(t: &Theme) -> i32 {
-    expand_btn_size(t) + 6
+    expand_btn_size(t) * 2 + 10
 }
 
 fn compose_line_height(t: &Theme) -> i32 {
-    draw::set_font(Font::Helvetica, t.size);
+    draw::set_font(Font::Times, t.chat_size);
     let h = draw::height();
-    if h >= t.size {
+    if h >= t.chat_size {
         h
     } else {
-        t.size + 4
+        t.chat_size + 4
     }
 }
 
 /// Counts visual rows after both hard newlines and word-wrapping against `max_width`.
-fn count_wrapped_lines(text: &str, max_width: f64, measure: impl Fn(&str) -> f64) -> usize {
+pub(crate) fn count_wrapped_lines(
+    text: &str,
+    max_width: f64,
+    measure: impl Fn(&str) -> f64,
+) -> usize {
     if text.is_empty() {
         return 1;
     }
@@ -77,9 +81,8 @@ fn count_wrapped_lines(text: &str, max_width: f64, measure: impl Fn(&str) -> f64
                 }
             }
             if tok_w > max_width {
-                for ch in tok.chars() {
-                    let mut buf = [0u8; 4];
-                    let cw = measure(ch.encode_utf8(&mut buf));
+                for cluster in crate::emoji::clusters(tok) {
+                    let cw = measure(cluster);
                     if cur_w > 0.0 && cur_w + cw > max_width {
                         rows += 1;
                         cur_w = cw;
@@ -96,7 +99,7 @@ fn count_wrapped_lines(text: &str, max_width: f64, measure: impl Fn(&str) -> f64
     total.max(1)
 }
 
-const ALL_BACKENDS: [(&str, &str); 5] = [
+const CLI_BACKENDS: [(&str, &str); 5] = [
     ("claude", "Claude"),
     ("codex", "Codex"),
     ("antigravity", "Antigravity"),
@@ -105,11 +108,26 @@ const ALL_BACKENDS: [(&str, &str); 5] = [
 ];
 
 pub fn backend_choices_for(current: &str, cfg: &serde_json::Value) -> Vec<(String, String)> {
-    ALL_BACKENDS
+    let mut out: Vec<(String, String)> = CLI_BACKENDS
         .iter()
         .filter(|(id, _)| *id == current || crate::connections::quick_warning(id, cfg).is_none())
         .map(|(id, label)| ((*id).to_string(), (*label).to_string()))
-        .collect()
+        .collect();
+    for ep in backends::api::endpoints_from_cfg(cfg) {
+        if !out.iter().any(|(id, _)| id == &ep.id) {
+            out.push((ep.id, ep.name));
+        }
+    }
+    if !current.is_empty()
+        && backends::api::is_api_backend(current)
+        && !out.iter().any(|(id, _)| id == current)
+    {
+        out.push((
+            current.to_string(),
+            backends::api::endpoint_name(cfg, current),
+        ));
+    }
+    out
 }
 
 pub fn model_list_for(tab: &Tab, cfg: &serde_json::Value) -> Vec<String> {
@@ -129,13 +147,14 @@ pub fn model_list_for(tab: &Tab, cfg: &serde_json::Value) -> Vec<String> {
                 "haiku".into(),
                 "fable".into(),
             ],
+            b if backends::api::is_api_backend(b) => backends::api::default_models_for_cfg(b, cfg),
             _ => vec![],
         }
     }
 }
 
 pub fn effort_choices_for(s: &crate::session::Session, model: &str) -> Vec<(String, String)> {
-    if s.backend == "gemini" {
+    if s.backend == "gemini" || backends::api::is_api_backend(&s.backend) {
         Vec::new()
     } else if matches!(s.backend.as_str(), "acp" | "antigravity") {
         let live_choices: Vec<(String, String)> = s.acp_effort["choices"]
@@ -215,6 +234,13 @@ pub fn mode_choices_for(s: &crate::session::Session) -> Vec<(String, String)> {
             ("plan".into(), "Plan".into()),
             ("bypassPermissions".into(), "Bypass".into()),
         ],
+        b if backends::api::is_api_backend(b) => vec![
+            ("default".into(), "Ask first".into()),
+            ("accept-edits".into(), "Accept edits".into()),
+            ("auto".into(), "Auto".into()),
+            ("plan".into(), "Plan (read-only)".into()),
+            ("chat".into(), "Chat only".into()),
+        ],
         _ => {
             let live_choices: Vec<(String, String)> = s.acp_modes["choices"]
                 .as_array()
@@ -252,7 +278,7 @@ pub struct Ui {
     pub message: MultilineInput,
     pub cwd: Input,
     pub agent: InputChoice,
-    pub model: InputChoice,
+    pub model: crate::model_picker::ModelField,
     pub backend: Choice,
     backend_values: Vec<String>,
     pub mode: Choice,
@@ -268,11 +294,11 @@ pub struct Ui {
     pub toggle_inspector: Button,
     pub last_schema_slug: String,
     pub sidebar_width: Option<i32>,
+    pub composer_max_width_pct: i32,
     pub right: Option<usize>,
     pub window_focused: bool,
     pub attention_perms: usize,
     pub attention_unread: usize,
-    tx: Sender,
     memory: Frame,
     menu: MenuBar,
     filter_label: Frame,
@@ -280,6 +306,7 @@ pub struct Ui {
     toggle: Button,
     compose_drag: Frame,
     compose_box: Frame,
+    pub emoji_btn: Button,
     expand: Button,
     edit_mode: Rc<Cell<bool>>,
     drag_state: Rc<Cell<(bool, bool)>>,
@@ -424,6 +451,7 @@ impl Ui {
                 Shortcut::None,
                 Action::PasteImage,
             ),
+            ("Session/Insert emoji…", shift | 'e', Action::InsertEmoji),
             ("Session/Clear attachments", Shortcut::None, Action::Clear),
             ("Session/Copy transcript", Shortcut::None, Action::Copy),
             ("Session/Save transcript", ctrl | 's', Action::Save),
@@ -482,6 +510,11 @@ impl Ui {
                 Action::ContinueInNewChat,
             ),
             ("Agent/Restart", Shortcut::None, Action::Restart),
+            (
+                "Agent/System prompt…",
+                Shortcut::None,
+                Action::OpenSystemPrompt,
+            ),
             (
                 "Agent/Multi-agent schemas…",
                 Shortcut::None,
@@ -601,6 +634,8 @@ impl Ui {
         message.set_trigger(CallbackTrigger::Changed);
         message.emit(tx, Action::ComposeChanged);
 
+        let mut emoji_btn = button("", "Insert emoji (Ctrl+Shift+E)", tx, Action::InsertEmoji);
+        emoji_btn.clear_visible_focus();
         let mut expand = button("", "Text edit mode", tx, Action::ToggleEditMode);
         expand.clear_visible_focus();
 
@@ -620,6 +655,7 @@ impl Ui {
         let mut message_drop = file_drop(tx);
         let edit_mode_key = edit_mode.clone();
         let mut box_focus = compose_box.clone();
+        let mut emoji_focus = emoji_btn.clone();
         let mut expand_focus = expand.clone();
         let mut backspace_held = false;
         message.handle(move |inp, ev| {
@@ -632,6 +668,7 @@ impl Ui {
             if matches!(ev, Event::Focus | Event::Unfocus) {
                 box_focus.redraw();
                 inp.redraw();
+                emoji_focus.redraw();
                 expand_focus.redraw();
             }
             if ev == Event::KeyDown {
@@ -708,13 +745,11 @@ impl Ui {
         cwd.set_tooltip("Working folder");
         let mut agent = InputChoice::default();
         agent.set_tooltip("Claude agent");
-        let mut model = InputChoice::default();
-        model.set_tooltip("Model ID (blank for default)");
-        model.set_trigger(CallbackTrigger::Release | CallbackTrigger::EnterKey);
-        model
-            .input()
-            .set_trigger(CallbackTrigger::Release | CallbackTrigger::EnterKey);
-        model.emit(tx, Action::Model);
+        let mut model = crate::model_picker::ModelField::default();
+        model.set_tooltip("Model ID (blank for default; press ↓ or click ▾ to search)");
+        model.set_on_change(move |val| {
+            tx.send(Action::ModelEffort(val, String::new()));
+        });
         let mut effort = Choice::default();
         effort.set_tooltip("Reasoning effort");
         effort.emit(tx, Action::Effort);
@@ -768,11 +803,11 @@ impl Ui {
             toggle_inspector,
             last_schema_slug: DEFAULT_SCHEMA_SLUG.to_string(),
             sidebar_width: None,
+            composer_max_width_pct: crate::theme::DEFAULT_COMPOSER_MAX_WIDTH_PCT,
             right: None,
             window_focused: true,
             attention_perms: 0,
             attention_unread: 0,
-            tx,
             memory,
             menu,
             filter_label,
@@ -780,6 +815,7 @@ impl Ui {
             toggle,
             compose_drag,
             compose_box,
+            emoji_btn,
             expand,
             edit_mode,
             drag_state,
@@ -818,6 +854,7 @@ impl Ui {
             paint::button(b, t, false);
         }
         paint::button(&mut self.send, t, true);
+        paint::emoji_button(&mut self.emoji_btn, t);
         paint::expand_button(&mut self.expand, t, self.edit_mode.clone());
         {
             let theme = t.clone();
@@ -866,17 +903,17 @@ impl Ui {
             field.set_color(t.color("field"));
             field.set_cursor_color(t.color("cursor"));
         }
-        for pick in [&mut self.model, &mut self.agent] {
-            pick.set_frame(FrameType::ThinDownBox);
-            pick.set_color(t.color("button"));
-            pick.input().set_color(t.color("button"));
-            pick.input().set_text_color(t.color("button_fg"));
-            pick.input().set_text_size(t.size - 1);
-            pick.menu_button().set_label_color(t.color("dim"));
-            pick.menu_button().set_text_size(t.size - 1);
-        }
+        self.model.apply_theme(t, true);
+        self.agent.set_frame(FrameType::ThinDownBox);
+        self.agent.set_color(t.color("button"));
+        self.agent.input().set_color(t.color("button"));
+        self.agent.input().set_text_color(t.color("button_fg"));
+        self.agent.input().set_text_size(t.size - 1);
+        self.agent.menu_button().set_label_color(t.color("dim"));
+        self.agent.menu_button().set_text_size(t.size - 1);
         self.message.set_frame(FrameType::FlatBox);
-        self.message.set_text_size(t.size);
+        self.message.set_text_font(Font::Times);
+        self.message.set_text_size(t.chat_size);
         self.message.set_color(t.color("field"));
         self.message.set_cursor_color(t.color("cursor"));
         self.message.set_text_color(t.color("field_fg"));
@@ -893,22 +930,21 @@ impl Ui {
         self.menu.set_text_size(t.size - 1);
         self.menu.set_text_color(t.color("text"));
         for choice in [&mut self.backend, &mut self.mode, &mut self.effort] {
-            choice.set_text_size(t.size - 1);
+            choice.set_text_size((t.size - 1).max(11));
             choice.set_text_color(t.color("text"));
-            choice.set_frame(FrameType::ThinUpBox);
+            choice.set_frame(FrameType::NoBox);
+            choice.super_draw(false);
+            choice.handle(|w, e| {
+                if matches!(
+                    e,
+                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
+                ) {
+                    w.redraw();
+                }
+                false
+            });
             let theme = t.clone();
             choice.draw(move |w| {
-                let (x, y, width, h) = (w.x(), w.y(), w.w(), w.h());
-                paint::surface(
-                    x,
-                    y,
-                    width,
-                    h,
-                    theme.color("button"),
-                    theme.color(if w.has_focus() { "accent" } else { "outline" }),
-                    theme.radius,
-                );
-                draw::set_font(fltk::enums::Font::Helvetica, theme.size - 1);
                 let value = w.choice().unwrap_or_default();
                 let text = match value.as_str() {
                     "workspace-write" => "Workspace write",
@@ -923,20 +959,7 @@ impl Ui {
                     "plan" => "Plan",
                     _ => &value,
                 };
-                paint::label(
-                    &paint::truncate(text, width - 28),
-                    x + 8,
-                    y,
-                    width - 26,
-                    h,
-                    theme.color(if w.active() { "text" } else { "dim" }),
-                    Align::Left,
-                );
-                draw::set_draw_color(theme.color("dim"));
-                let cx = x + width - 12;
-                let cy = y + h / 2;
-                draw::draw_line(cx - 4, cy - 2, cx, cy + 2);
-                draw::draw_line(cx, cy + 2, cx + 4, cy - 2);
+                paint::draw_choice_surface(w, text, &theme);
             });
         }
     }
@@ -975,45 +998,8 @@ impl Ui {
     }
 
     pub fn update_models(&mut self, tab: &Tab, cfg: &serde_json::Value) {
-        let s = &tab.session;
-        let selected = self.model.value().unwrap_or_default();
-        self.model.clear();
         let names = model_list_for(tab, cfg);
-        let tx = self.tx;
-        let mut menu = self.model.menu_button();
-        let mut add_model = |model_id: String, model_label: &str| {
-            let mut efforts = effort_choices_for(s, &model_id);
-            if efforts.is_empty() {
-                let path = escape_menu_label(model_label);
-                menu.add_emit(
-                    &path,
-                    Shortcut::None,
-                    MenuFlag::Normal,
-                    tx,
-                    Action::ModelEffort(model_id, String::new()),
-                );
-            } else {
-                if !efforts.iter().any(|(v, _)| v.is_empty()) {
-                    efforts.insert(0, (String::new(), "Default".into()));
-                }
-                let escaped_model = escape_menu_label(model_label);
-                for (val, label) in efforts {
-                    let path = format!("{}/{}", escaped_model, escape_menu_label(&label));
-                    menu.add_emit(
-                        &path,
-                        Shortcut::None,
-                        MenuFlag::Normal,
-                        tx,
-                        Action::ModelEffort(model_id.clone(), val),
-                    );
-                }
-            }
-        };
-        add_model(String::new(), "Default");
-        for name in names {
-            add_model(name.clone(), &name);
-        }
-        self.model.set_value(&selected);
+        self.model.set_models(names);
     }
 
     pub fn update_efforts(&mut self, s: &crate::session::Session) {
@@ -1148,12 +1134,7 @@ impl Ui {
             }
         }
         let backend = self.backend_value().unwrap_or("").to_string();
-        let model_raw = self.model.value().unwrap_or_default();
-        let model = if model_raw == "Default" {
-            String::new()
-        } else {
-            model_raw.trim().to_string()
-        };
+        let model = self.model.normalized_value();
         let effort = self.effort_value().unwrap_or("").to_string();
         let mode = self.mode_value().unwrap_or("").to_string();
         let agent_raw = self.agent.value().unwrap_or_default();
@@ -1218,7 +1199,7 @@ impl Ui {
         let line_h = compose_line_height(t);
         let draft = self.message.value();
         let inner_w = (text_w - 8).max(40) as f64;
-        draw::set_font(Font::Helvetica, t.size);
+        draw::set_font(Font::Times, t.chat_size);
         let lines = count_wrapped_lines(&draft, inner_w, draw::width)
             .clamp(1, MAX_AUTO_COMPOSE_ROWS) as i32;
         (line_h * lines + 12)
@@ -1442,6 +1423,8 @@ impl Ui {
         }
         let left = x + 9;
         let space = (main_right - left - 9).max(80);
+        let (comp_left, comp_w) = composer_span(left, space, w, self.composer_max_width_pct);
+        let comp_right = comp_left + comp_w;
         let options = h - status_h - row - 6;
         let mut y = top + bar + 7;
         let title_h = t.size + 5;
@@ -1456,7 +1439,7 @@ impl Ui {
         let thumb_h = if has_atts { 52 } else { 0 };
         let expand_sz = expand_btn_size(t);
         let compose_bottom = options - 4;
-        let text_w = (space - 6 - expand_right_inset(t)).max(60);
+        let text_w = (comp_w - 6 - expand_right_inset(t)).max(60);
         let log_top_for_bounds = y + thumb_h + COMPOSE_DRAG_H;
         self.compose_bounds = (compose_bottom, log_top_for_bounds, text_w);
         let compose_h = self.target_compose_height(compose_bottom, log_top_for_bounds, text_w, t);
@@ -1466,7 +1449,7 @@ impl Ui {
         let log_bottom = if has_atts {
             self.thumbs.update(&tabs[active].session.attachments);
             let ty = drag_y - thumb_h;
-            self.thumbs.frame.resize(left, ty, space, thumb_h);
+            self.thumbs.frame.resize(comp_left, ty, comp_w, thumb_h);
             self.thumbs.frame.show();
             ty - 2
         } else {
@@ -1520,32 +1503,40 @@ impl Ui {
             log.display.show();
         }
         self.compose_drag
-            .resize(left, drag_y, space, COMPOSE_DRAG_H);
-        self.compose_box.resize(left, compose, space, compose_h);
+            .resize(comp_left, drag_y, comp_w, COMPOSE_DRAG_H);
+        self.compose_box
+            .resize(comp_left, compose, comp_w, compose_h);
         self.message
-            .resize(left + 6, compose + 4, text_w, (compose_h - 8).max(16));
+            .resize(comp_left + 6, compose + 4, text_w, (compose_h - 8).max(16));
+        self.emoji_btn.resize(
+            comp_right - expand_sz * 2 - 7,
+            compose + 3,
+            expand_sz,
+            expand_sz,
+        );
         self.expand.resize(
-            left + space - expand_sz - 4,
+            comp_right - expand_sz - 4,
             compose + 3,
             expand_sz,
             expand_sz,
         );
         let tab = &tabs[active];
         let gap = 4;
-        let bw = (t.size * 5).min(83);
-        let send_width = bw + 4;
+        let bw = paint::button_width("Stop", t, false, (t.size * 5).min(72));
+        let send_width = paint::button_width("Queue", t, true, bw + 4);
         self.send
-            .resize(main_right - 9 - send_width, options, send_width, row);
-        let mut end = main_right - 9 - send_width - gap;
+            .resize(comp_right - send_width, options, send_width, row);
+        let mut end = comp_right - send_width - gap;
         if tab.session.compare_group.is_some() {
-            let cmp_w = (t.size * 5 + 4).max(56);
-            end -= cmp_w;
-            self.compare_toggle.resize(end, options, cmp_w, row);
-            self.compare_toggle.set_label(if tab.session.broadcast {
+            let cmp_lbl = if tab.session.broadcast {
                 "⇄ All"
             } else {
                 "⇄ This"
-            });
+            };
+            let cmp_w = paint::button_width(cmp_lbl, t, false, 60);
+            end -= cmp_w;
+            self.compare_toggle.resize(end, options, cmp_w, row);
+            self.compare_toggle.set_label(cmp_lbl);
             self.compare_toggle.show();
             end -= gap;
         } else {
@@ -1560,8 +1551,8 @@ impl Ui {
             self.stop.hide();
         }
         let menu_btn_w = icon_w;
-        self.chat_menu.resize(left, options, menu_btn_w, row);
-        let mut pos = left + menu_btn_w + gap;
+        self.chat_menu.resize(comp_left, options, menu_btn_w, row);
+        let mut pos = comp_left + menu_btn_w + gap;
         let show_agent = tab.session.backend == "claude" && end - pos > t.size * 44;
         let show_effort = !self.effort_values.is_empty();
         let slots = 2 + i32::from(show_agent) + i32::from(show_effort);
@@ -1597,9 +1588,37 @@ impl Ui {
     }
 }
 
+/// Computes `(composer_left, composer_width)` centered within `[left .. left + space]`,
+/// capped to `max_pct` of the total `window_w` (with a sensible minimum so controls fit).
+pub(crate) fn composer_span(left: i32, space: i32, window_w: i32, max_pct: i32) -> (i32, i32) {
+    let pct = crate::theme::clamp_composer_max_width_pct(max_pct);
+    if pct >= 100 {
+        return (left, space);
+    }
+    let max_w = ((window_w * pct) / 100).max(420);
+    let comp_w = space.min(max_w);
+    let comp_left = left + (space - comp_w) / 2;
+    (comp_left, comp_w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_span_caps_and_centers_when_wide() {
+        // Wide window with sidebars closed: 60% of 1600 = 960, centered in [9..1591] (space 1582)
+        assert_eq!(
+            composer_span(9, 1582, 1600, 60),
+            (9 + (1582 - 960) / 2, 960)
+        );
+        // Sidebars open so available space (700) is smaller than 60% of 1600 (960)
+        assert_eq!(composer_span(260, 700, 1600, 60), (260, 700));
+        // 100% disables the cap
+        assert_eq!(composer_span(9, 1582, 1600, 100), (9, 1582));
+        // Minimum readable floor prevents collapsing too narrowly
+        assert_eq!(composer_span(9, 600, 800, 35), (9 + (600 - 420) / 2, 420));
+    }
 
     fn mono(s: &str) -> f64 {
         s.chars().count() as f64 * 10.0

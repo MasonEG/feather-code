@@ -20,17 +20,19 @@ const MAX_INSTRUCTIONS: usize = 64 << 10;
 fn known_mode(backend: &str, raw: &str) -> Option<(&'static str, u8)> {
     let raw = raw.trim().to_ascii_lowercase();
     let level = match raw.as_str() {
-        "plan" | "read-only" | "readonly" => 0,
-        "dontask" | "dont_ask" => 1,
-        "default" | "ask" => 2,
+        "chat" => 0,
+        "plan" | "read-only" | "readonly" => 1,
+        "dontask" | "dont_ask" => 2,
+        "default" | "ask" => 3,
         "acceptedits" | "accept-edits" | "accept_edits" | "auto_edit" | "autoedit"
-        | "workspace-write" => 3,
-        "auto" => 4,
-        "bypasspermissions" | "bypass" | "yolo" | "danger-full-access" | "full-access" => 5,
+        | "workspace-write" => 4,
+        "auto" => 5,
+        "bypasspermissions" | "bypass" | "yolo" | "danger-full-access" | "full-access" => 6,
         _ => return None,
     };
-    let names: [&'static str; 6] = match backend.trim().to_ascii_lowercase().as_str() {
+    let names: [&'static str; 7] = match backend.trim().to_ascii_lowercase().as_str() {
         "codex" => [
+            "read-only",
             "read-only",
             "workspace-write",
             "workspace-write",
@@ -40,14 +42,33 @@ fn known_mode(backend: &str, raw: &str) -> Option<(&'static str, u8)> {
         ],
         "gemini" => [
             "plan",
+            "plan",
             "default",
             "default",
             "auto_edit",
             "auto_edit",
             "yolo",
         ],
-        "acp" | "antigravity" => ["plan", "default", "default", "accept-edits", "auto", "auto"],
+        "acp" | "antigravity" => [
+            "plan",
+            "plan",
+            "default",
+            "default",
+            "accept-edits",
+            "auto",
+            "auto",
+        ],
+        b if crate::backends::api::is_api_backend(b) => [
+            "chat",
+            "plan",
+            "default",
+            "default",
+            "accept-edits",
+            "auto",
+            "auto",
+        ],
         _ => [
+            "plan",
             "plan",
             "dontAsk",
             "default",
@@ -158,10 +179,12 @@ pub fn check_loaded(mut s: MultiAgentSchema, slug: &str) -> Result<MultiAgentSch
         if id.is_empty() || id.contains(char::is_whitespace) {
             return Err(format!("worker id '{}' is empty or has spaces", w.id));
         }
+        let wb = w.backend.trim();
         if !matches!(
-            w.backend.trim(),
+            wb,
             "" | "claude" | "codex" | "gemini" | "antigravity" | "acp"
-        ) {
+        ) && !crate::backends::api::is_valid_api_backend_id(wb)
+        {
             return Err(format!("worker '{id}' has unknown backend '{}'", w.backend));
         }
         w.session_limit = w.session_limit.map(|v| v.clamp(1, MAX_LIMIT));

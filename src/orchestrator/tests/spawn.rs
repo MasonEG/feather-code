@@ -8,6 +8,7 @@ fn nested_workers_use_the_callers_profile_and_custom_prompt() {
     let dir = temp_dir("worker-prompt");
     let mut schema = default_same_model();
     schema.max_depth = 3;
+    schema.peer_messaging = false; // It adds to the prompt.
     schema.workers = vec![
         WorkerSlot {
             id: "lead".into(),

@@ -188,6 +188,7 @@ Run `update-desktop-database ~/.local/share/applications` if your desktop does n
 - **System prompt:** **Agent → System prompt…** (or Inspector **Session Config → Prompt**) to view the effective prompt and edit per-session or endpoint-default instructions
 - **Appearance & defaults:** **Agent → Settings and themes** (`Ctrl+,`) to configure themes, UI scale, fonts, default folder, and composer max width (`35%–100%`, default `60%`)
 - **MCP servers:** **Agent → MCP servers…** to enable/disable, share via `mcp-share`, or use native Rust replacements
+- **Run records:** `~/.config/feather-code/orchestrator-runs/` holds one private JSON-lines file per session that starts workers. The newest 200 are kept. Turn them off with `"orch_run_records": false` in `config.json`
 
 ---
 
@@ -219,6 +220,17 @@ The inspector's Status tab and the status bar show how full the agent's context 
 ### Kept worktrees
 
 A subagent runs in its own git worktree. When the tab closes, the worktree is removed only if git proves it holds nothing you have not kept. Files that git ignores count too, except build output such as `target` or `node_modules`. Otherwise it stays on disk, is announced when the app closes, and is listed under **Kept worktrees…** in the palette. From there you can open it in your file manager or discard it.
+
+### Workers
+
+Workers are subagents that a chat starts. Each one can be limited, checked and followed.
+
+- **Messages.** A worker can message its parent, its siblings (workers started by the same parent) and its own subagents, with `send_message` and `read_messages`. Scripts and Gemini use `--orch-ctl send` and `inbox`. A busy worker gets a message when it reads its messages or when its turn ends. An idle one starts a new turn for it. Messages to the main chat end its `wait_subagents`, show as a note, and go along with your next prompt. Agents can start at most 10 turns of one worker before its parent has to give it work again.
+- **Trust.** Messages are marked as coming from an agent, not from you. A worker with fewer permissions can still influence one with more, so keep that in mind. The schema switch **Workers can message each other and their parent** is on by default.
+- **Tools.** Each worker slot has **Allowed tools** and **Blocked tools**. They are enforced for Claude and API workers. Other agents refuse to start with limits set. A worker never gets a tool that the worker which started it lacks. An allowlist also limits MCP servers (`mcp__server`). The orchestrator's own tools always stay available. Allowing Bash allows everything a shell can do.
+- **Checks.** Each slot can have a **Check command** and **retries** (default 2, max 5). The check runs in the worker's folder with your own rights, outside the agent's sandbox, for up to 10 minutes. If it fails, its output goes back to the worker. When the retries run out, the worker fails.
+- **Run records.** Each session that starts workers keeps a record of prompts, tool calls, permission answers, messages, checks, results and cost. Open it with **Show run record** in the Subagents tab. It stays on this computer. It is not tamper-proof: an agent with shell access could change it.
+- **Subagents tab.** It shows each worker's cost (where the backend reports it), its check result and its unread messages.
 
 ### Multiple app instances
 

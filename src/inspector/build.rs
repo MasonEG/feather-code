@@ -153,6 +153,9 @@ impl Inspector {
         let card_sub_usage = make_card();
         let lbl_sub_usage = make_info_line(false);
         let lbl_sub_slots = make_info_line(true);
+        let mut btn_sub_run_log = Button::default().with_label("Show run record");
+        btn_sub_run_log.set_tooltip("Show the file that records this run");
+        btn_sub_run_log.hide();
         let list_subagents = HoldBrowser::default();
         let lbl_sub_meta = make_info_line(false);
 
@@ -304,6 +307,7 @@ impl Inspector {
             card_sub_usage,
             lbl_sub_usage,
             lbl_sub_slots,
+            btn_sub_run_log,
             list_subagents,
             lbl_sub_meta,
             sub_display,

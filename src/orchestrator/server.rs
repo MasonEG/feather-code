@@ -45,7 +45,7 @@ pub(super) fn handle_connection(inner: Arc<OrchestratorInner>, stream: UnixStrea
                         let token = req.get("token").and_then(Value::as_str).unwrap_or("");
                         let result = inner.authenticate(token).and_then(|caller| {
                             let result = inner.dispatch_rpc(&caller, method, &params)?;
-                            if method == "wait_subagents" {
+                            if matches!(method, "wait_subagents" | "read_messages") {
                                 waited = Some((caller, result.clone()));
                             }
                             Ok(result)
@@ -91,6 +91,8 @@ impl OrchestratorInner {
             "spawn_subagent" => self.spawn_subagent(caller, params),
             "wait_subagents" => self.wait_subagents(caller, params),
             "message_subagent" => self.message_subagent(caller, params),
+            "send_message" => self.send_message(caller, params),
+            "read_messages" => self.read_messages(caller, params),
             "list_subagents" => self.list_subagents(caller, params),
             "stop_subagent" => self.stop_subagent(caller, params),
             "ask_user_interview" => self.ask_user_interview(caller, params),

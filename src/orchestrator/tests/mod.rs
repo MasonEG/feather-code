@@ -4,6 +4,7 @@ mod control;
 mod events;
 mod identity;
 mod interview;
+mod messaging;
 mod spawn;
 mod worktree;
 

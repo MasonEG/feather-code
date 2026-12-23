@@ -928,6 +928,7 @@ mod tests {
             concurrent_cap: 12,
             session_limit: 15,
             permission_mode: PermissionModePolicy::Override("acceptEdits".into()),
+            peer_messaging: true,
             warn_cost_usd: Some(1.5),
             max_cost_usd: Some(5.0),
             warn_tokens: Some(100_000),

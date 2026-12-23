@@ -92,13 +92,16 @@ impl OrchestratorInner {
         Arc::new(move |ev| inner.on_child_event(&id, gen, ev))
     }
 
-    fn on_child_event(&self, subagent_id: &str, gen: u64, ev: Value) {
+    fn on_child_event(self: &Arc<Self>, subagent_id: &str, gen: u64, ev: Value) {
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
         let mut stop_hook_payload: Option<StopHookPayload> = None;
         let mut sub_snapshot: Option<SubagentSnapshot> = None;
         let mut perm_event: Option<Value> = None;
         let mut cancelled_perm: Option<String> = None;
         let mut should_notify = false;
+        let mut first_end = false;
+        let mut start_finishing = false;
+        let mut record: Option<(&str, Value)> = None;
         let mut total_cost = None;
         let mut stale = false;
 
@@ -189,6 +192,10 @@ impl OrchestratorInner {
                             rec.add_touched_file(&p);
                         }
                         rec.push_live_line(format!("[tool] {name}"));
+                        record = Some((
+                            "tool",
+                            json!({"id": rec.id, "tool": name, "input": super::run_log::clip(input)}),
+                        ));
                     }
                     "tool_result" => {
                         let is_err = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
@@ -253,6 +260,11 @@ impl OrchestratorInner {
                             input,
                             options,
                         };
+                        record = Some((
+                            "permission_request",
+                            json!({"id": rec.id, "request_id": perm.request_id, "tool": perm.tool,
+                                "reason": perm.reason, "input": super::run_log::clip(&perm.input)}),
+                        ));
                         perm_event = Some(json!({
                             "kind": "orch_permission",
                             "subagent_id": rec.id,
@@ -266,7 +278,7 @@ impl OrchestratorInner {
                             .and_then(Value::as_str)
                             .map(String::from);
                     }
-                    "result" => {
+                    "result" if !rec.finishing => {
                         rec.streaming_delta = false;
                         let is_err = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         if let Some(ms) = ev.get("duration_ms").and_then(Value::as_u64) {
@@ -283,13 +295,13 @@ impl OrchestratorInner {
                             rec.error = Some(err_text);
                             rec.status = "failed".to_string();
                         } else {
-                            if rec.output.is_empty() {
+                            if rec.output.len() == rec.turn_start {
                                 if let Some(t) = ev
                                     .get("text")
                                     .and_then(Value::as_str)
                                     .filter(|s| !s.is_empty())
                                 {
-                                    rec.output = t.to_string();
+                                    rec.output.push_str(t);
                                 }
                             }
                             rec.status = "completed".to_string();
@@ -300,9 +312,13 @@ impl OrchestratorInner {
                         let state_str = ev.get("state").and_then(Value::as_str).unwrap_or("");
                         match state_str {
                             "idle" => {
+                                if ev.get("program").is_none() {
+                                    rec.settled = true;
+                                }
                                 // Ignore initial startup `state: idle` emitted before turn 1.
                                 if rec.turns_sent >= 1
                                     && rec.status == "running"
+                                    && !rec.finishing
                                     && ev.get("program").is_none()
                                 {
                                     let failed =
@@ -321,12 +337,17 @@ impl OrchestratorInner {
                             "exited" => {
                                 rec.live = None;
                                 rec.bg_tasks = 0;
+                                rec.settled = true;
                                 if ev.get("resume_lost") == Some(&Value::Bool(true)) {
                                     rec.native_id.clear();
                                 }
                                 let code = ev.get("code").and_then(Value::as_i64);
                                 let nonzero = code.is_some_and(|c| c != 0);
-                                if rec.status != "stopped" && (rec.status == "running" || nonzero) {
+                                // While finishing, the turn itself has ended well.
+                                if rec.status != "stopped"
+                                    && !rec.finishing
+                                    && (rec.status == "running" || nonzero)
+                                {
                                     // No code means a signal ended it, here before it gave a result.
                                     if code != Some(0) || rec.error.is_some() {
                                         if rec.error.is_none() {
@@ -345,7 +366,7 @@ impl OrchestratorInner {
                                         rec.status = "exited".to_string();
                                     }
                                 }
-                                became_inactive = true;
+                                became_inactive = !rec.finishing;
                             }
                             _ => {}
                         }
@@ -353,22 +374,21 @@ impl OrchestratorInner {
                     _ => {}
                 }
 
+                if became_inactive
+                    && rec.status == "completed"
+                    && rec.active_counted
+                    && rec.needs_finishing()
+                {
+                    rec.status = "running".to_string();
+                    rec.finishing = true;
+                    became_inactive = false;
+                    start_finishing = true;
+                }
                 if became_inactive {
-                    if rec.active_counted {
-                        rec.active_counted = false;
-                        self.global_active.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    if rec.finished_at.is_none() {
-                        rec.finished_at = Some(Instant::now());
-                    }
-                    if rec.duration_ms == 0 {
-                        rec.duration_ms = rec.started_at.elapsed().as_millis() as u64;
-                    }
+                    // A repeated end, such as idle after the result, is not worth another record.
                     should_notify = true;
-                    if !rec.stop_hook_fired {
-                        rec.stop_hook_fired = true;
-                        stop_hook_payload = Some(rec.stop_hook_payload());
-                    }
+                    first_end = rec.active_counted;
+                    stop_hook_payload = self.retire(rec);
                 }
             }
 
@@ -400,13 +420,23 @@ impl OrchestratorInner {
             }
         }
 
+        if let Some((kind, fields)) = record {
+            self.log(kind, fields);
+        }
+        if first_end {
+            self.log_end(subagent_id);
+        }
         if let Some(payload) = stop_hook_payload {
             run_stop_hook(payload, &self.parent_emit);
         }
+        if should_notify || kind == "state" {
+            self.state.1.notify_all();
+        }
         if should_notify {
-            let (_, cvar) = &*self.state;
-            cvar.notify_all();
             self.unload_idle();
+        }
+        if start_finishing {
+            self.start_finishing(subagent_id, gen);
         }
         if let Some(pev) = perm_event {
             (self.parent_emit)(pev);

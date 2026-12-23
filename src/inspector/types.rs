@@ -1,6 +1,7 @@
 //! View-model structs, `InspectorCommand` callbacks and permission behaviour values.
 
 use crate::git_ops::ContextEntry;
+use crate::orchestrator::CheckResult;
 use std::path::PathBuf;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
@@ -168,6 +169,10 @@ pub struct SubagentListItem {
     pub error: Option<String>,
     pub duration_ms: u64,
     pub files_touched: Vec<String>,
+    /// Preformatted, since costs are floats and this type is `Eq`.
+    pub cost: Option<String>,
+    pub check: Option<CheckResult>,
+    pub unread: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -177,6 +182,8 @@ pub struct SubagentsViewData {
     pub usage_summary: String,
     pub slot_usage: Vec<(String, usize, usize)>,
     pub items: Vec<SubagentListItem>,
+    /// The orchestrator's run record, when it writes one.
+    pub run_log: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

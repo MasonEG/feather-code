@@ -302,7 +302,12 @@ pub fn parse_frontmatter(text: &str) -> (BTreeMap<String, String>, String) {
 const MAX_AGENTS_ARG: usize = 120 << 10;
 
 /// Serialize custom/plugin agents into Claude Code's `--agents <json>` map shape:
-/// `{ "<qualified_name>": { "description": ..., "prompt": ..., "tools"?: [...], "model"?: ... } }`
+/// `{ "<qualified_name>": { "description": ..., "prompt": ..., "tools"?: [...], "disallowedTools"?: [...],
+/// "model"?: ..., "maxTurns"?: n, "permissionMode"?: "plan" } }`
+///
+/// `--agents` replaces agent files of the same name, so the limits set in an agent file are passed along here.
+/// `permissionMode` is only sent as `"plan"` for non-selected agents: the app sets the selected agent's mode itself
+/// with `--permission-mode` (capped), and plugin agents must not be able to pass a broader mode.
 ///
 /// Returns `None` if `agents` is empty. Leaves out agents that do not fit, see [`claude_agents_arg`].
 #[cfg(test)]
@@ -336,8 +341,17 @@ pub fn claude_agents_arg(agents: &[AgentDef], selected: &str) -> (Option<String>
         if !a.tools.is_empty() {
             entry.insert("tools".into(), json!(a.tools));
         }
+        if !a.disallowed_tools.is_empty() {
+            entry.insert("disallowedTools".into(), json!(a.disallowed_tools));
+        }
         if !a.model.is_empty() {
             entry.insert("model".into(), json!(a.model));
+        }
+        if let Some(turns) = a.max_turns {
+            entry.insert("maxTurns".into(), json!(turns));
+        }
+        if key != selected && a.permission_mode.trim().eq_ignore_ascii_case("plan") {
+            entry.insert("permissionMode".into(), json!("plan"));
         }
         let entry = Value::Object(entry);
         let len = json!(key).to_string().len() + entry.to_string().len() + 2;
@@ -613,5 +627,57 @@ Focus on correctness first.
         assert_eq!(v["qa:reviewer"]["tools"], json!(["Read", "Grep"]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_json_passes_limits_and_plan_mode_only_when_safe() {
+        let limited = AgentDef {
+            name: "limited".into(),
+            system_prompt: "p".into(),
+            disallowed_tools: vec!["Write".into(), "Edit".into()],
+            max_turns: Some(7),
+            permission_mode: " Plan ".into(),
+            ..Default::default()
+        };
+        let plain = AgentDef {
+            name: "plain".into(),
+            system_prompt: "p".into(),
+            ..Default::default()
+        };
+        let bypass = AgentDef {
+            name: "bypass".into(),
+            system_prompt: "p".into(),
+            permission_mode: "bypassPermissions".into(),
+            ..Default::default()
+        };
+        let selected_plan = AgentDef {
+            name: "chosen".into(),
+            system_prompt: "p".into(),
+            permission_mode: "plan".into(),
+            ..Default::default()
+        };
+
+        let (json, left) = claude_agents_arg(
+            &[limited.clone(), plain, bypass, selected_plan.clone()],
+            "chosen",
+        );
+        assert!(left.is_empty());
+        let v: Value = serde_json::from_str(&json.unwrap()).unwrap();
+
+        assert_eq!(v["limited"]["disallowedTools"], json!(["Write", "Edit"]));
+        assert_eq!(v["limited"]["maxTurns"], json!(7));
+        assert_eq!(v["limited"]["permissionMode"], "plan");
+
+        assert!(v["plain"].get("disallowedTools").is_none());
+        assert!(v["plain"].get("maxTurns").is_none());
+        assert!(v["plain"].get("permissionMode").is_none());
+
+        assert!(v["bypass"].get("permissionMode").is_none());
+        // The selected agent gets its mode from --permission-mode, not from the agents map.
+        assert!(v["chosen"].get("permissionMode").is_none());
+
+        let (json, _) = claude_agents_arg(&[selected_plan], "chosen");
+        let v: Value = serde_json::from_str(&json.unwrap()).unwrap();
+        assert!(v["chosen"].get("permissionMode").is_none());
     }
 }

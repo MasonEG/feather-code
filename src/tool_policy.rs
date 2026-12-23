@@ -23,12 +23,6 @@ pub fn is_mcp(name: &str) -> bool {
     name.starts_with("mcp__")
 }
 
-/// `mcp__server` or `mcp__server__tool` -> `server`.
-pub fn mcp_server(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix("mcp__")?;
-    Some(rest.split_once("__").map_or(rest, |(server, _)| server))
-}
-
 /// Refuses lists that could not be enforced exactly.
 pub fn check_names(allow: &[String], deny: &[String]) -> Result<(), String> {
     for t in allow.iter().chain(deny) {
@@ -103,7 +97,6 @@ mod tests {
         assert!(allowed(&[], &[], "anything"));
         assert!(!allowed(&v(&["Read"]), &[], "write_file"));
         assert!(!allowed(&v(&["Read"]), &v(&["read_file"]), "Read"));
-        assert_eq!(mcp_server("mcp__git__log"), Some("git"));
     }
 
     #[test]

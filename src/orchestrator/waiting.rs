@@ -17,6 +17,12 @@ impl OrchestratorInner {
             }
         }
         cvar.notify_all();
+        drop(st);
+        let messages: Vec<AgentMessage> =
+            serde_json::from_value(result["messages"].clone()).unwrap_or_default();
+        if !messages.is_empty() {
+            self.put_back(caller.key(), messages);
+        }
     }
 
     pub(super) fn wait_subagents(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
@@ -73,7 +79,11 @@ impl OrchestratorInner {
         // A day at most: a larger number of milliseconds could overflow the clock.
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(86_400_000));
         let timed_out = loop {
-            if running(&st).is_empty() || (!wait_all && st.subagents.iter().any(&is_ready)) {
+            // A subagent may wait for an answer to its message, so that ends the wait too.
+            if running(&st).is_empty()
+                || !st.inbox(caller.key()).is_empty()
+                || (!wait_all && st.subagents.iter().any(&is_ready))
+            {
                 break false;
             }
             let now = Instant::now();
@@ -94,11 +104,16 @@ impl OrchestratorInner {
             }
         }
 
-        Ok(json!({
+        let mut res = json!({
             "timed_out": timed_out,
             "completed": completed,
             "still_running": still_running,
-        }))
+        });
+        let messages = std::mem::take(st.inbox(caller.key()));
+        if !messages.is_empty() {
+            res["messages"] = json!(messages);
+        }
+        Ok(res)
     }
 
     pub(super) fn list_subagents(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
@@ -121,7 +136,7 @@ impl OrchestratorInner {
             .filter(|r| include_completed || r.status == "running")
             .map(SubagentRecord::summary_json)
             .collect();
-        Ok(json!({
+        let mut res = json!({
             "active_count": active_count,
             "global_active": self.global_active.load(Ordering::Acquire),
             "session_count": permitted.len(),
@@ -129,6 +144,17 @@ impl OrchestratorInner {
             "concurrent_cap": st.schema.concurrent_cap,
             "session_limit": st.schema.session_limit.max(1),
             "subagents": subagents,
-        }))
+        });
+        if let Some(id) = caller.id.as_deref().filter(|_| st.schema.peer_messaging) {
+            res["you"] = json!(id);
+            res["peers"] = st
+                .siblings(id)
+                .iter()
+                .map(|r| {
+                    json!({"id": r.id, "label": r.label, "slot_id": r.slot_id, "status": r.status})
+                })
+                .collect();
+        }
+        Ok(res)
     }
 }

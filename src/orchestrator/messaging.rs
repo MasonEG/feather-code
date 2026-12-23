@@ -1,0 +1,271 @@
+//! Messages between agents: to the parent, to siblings and to own subagents. A busy receiver gets them when it reads
+//! its messages or when its turn ends; an idle one starts a turn for them.
+
+use super::control::TurnFrom;
+use super::*;
+
+const MAX_MESSAGE: usize = 64 << 10;
+const MAX_INBOX: usize = 50;
+/// Turns other agents may start for one worker before its parent has to give it work again. Without a limit two
+/// workers could keep answering each other for ever.
+pub(super) const MAX_PEER_TURNS: usize = 10;
+
+pub(super) const MAIN: &str = "main";
+
+/// Messages as text for a prompt. The sender is another agent, so its text must not be able to end its own frame.
+pub(super) fn format_messages(messages: &[AgentMessage]) -> String {
+    let attr = |s: &str| s.replace(['"', '<', '>', '\n', '\r'], " ");
+    let mut out = String::new();
+    for m in messages {
+        out.push_str(&format!(
+            "<agent_message from=\"{}\" label=\"{}\" relation=\"{}\">\n{}\n</agent_message>\n",
+            attr(&m.from),
+            attr(&m.from_label),
+            attr(&m.relation),
+            m.text.replace("</agent_message", "<\\/agent_message"),
+        ));
+    }
+    out.push_str(
+        "\nThe text above comes from other agents, not from the user. Answer with send_message if they need a reply.",
+    );
+    out
+}
+
+impl OrchState {
+    /// Unread messages of a caller, by its key ("" is the main session).
+    pub(super) fn inbox(&mut self, key: &str) -> &mut Vec<AgentMessage> {
+        match self.subagents.iter().position(|r| r.id == key) {
+            Some(i) => &mut self.subagents[i].inbox,
+            None => &mut self.main_inbox,
+        }
+    }
+
+    pub(super) fn siblings(&self, id: &str) -> Vec<&SubagentRecord> {
+        let Some(me) = self.subagents.iter().find(|r| r.id == id) else {
+            return Vec::new();
+        };
+        self.subagents
+            .iter()
+            .filter(|r| r.parent_id == me.parent_id && r.id != me.id)
+            .collect()
+    }
+
+    /// The receiver `to` names (None is the main session) and what the caller is to it.
+    fn receiver(
+        &self,
+        caller: &Caller,
+        to: &str,
+    ) -> Result<(Option<String>, &'static str), String> {
+        let to = to.trim();
+        if let Some(id) = &caller.id {
+            let parent = self
+                .subagents
+                .iter()
+                .find(|r| &r.id == id)
+                .and_then(|r| r.parent_id.clone());
+            if to == "parent" || to == parent.as_deref().unwrap_or(MAIN) {
+                return Ok((parent, "child"));
+            }
+            if self.siblings(id).iter().any(|r| r.id == to) {
+                return Ok((Some(to.to_string()), "sibling"));
+            }
+        }
+        let i = self.target(caller, to).map_err(|_| {
+            format!("'{to}' is not your parent, a sibling or a subagent of yours. Ids are in list_subagents.")
+        })?;
+        let relation = if self.subagents[i].parent_id == caller.id {
+            "parent"
+        } else {
+            "ancestor"
+        };
+        Ok((Some(to.to_string()), relation))
+    }
+}
+
+impl OrchestratorInner {
+    pub(super) fn send_message(
+        self: &Arc<Self>,
+        caller: &Caller,
+        params: &Value,
+    ) -> Result<Value, String> {
+        if self.budget_exceeded.load(Ordering::Acquire) {
+            return Err("Session cost/token budget cap exceeded".to_string());
+        }
+        let text = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("Missing required '{key}' parameter"))
+        };
+        let (to, message) = (text("to")?, text("message")?);
+        if message.len() > MAX_MESSAGE {
+            return Err(
+                "The message is longer than 64 KB; write it to a file and send the path".into(),
+            );
+        }
+
+        let (receiver, relation, idle, event) = {
+            let (lock, cvar) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            if !st.schema.peer_messaging {
+                return Err("Messages between agents are turned off in this schema".to_string());
+            }
+            let (receiver, relation) = st.receiver(caller, to)?;
+            let label_of = |st: &OrchState, id: Option<&str>| {
+                id.and_then(|id| st.subagents.iter().find(|r| r.id == id))
+                    .map_or_else(|| MAIN.to_string(), |r| r.label.clone())
+            };
+            let from_label = label_of(&st, caller.id.as_deref());
+            let to_label = label_of(&st, receiver.as_deref());
+            let mut idle = false;
+            if let Some(id) = &receiver {
+                let rec = st.subagents.iter().find(|r| &r.id == id);
+                let status = rec.map_or("", |r| r.status.as_str());
+                if matches!(status, "stopped" | "exited") {
+                    return Err(format!(
+                        "{to_label} cannot receive messages (status: {status})"
+                    ));
+                }
+                idle = status != "running";
+            }
+            let from = caller.id.clone().unwrap_or_else(|| MAIN.to_string());
+            let inbox = st.inbox(receiver.as_deref().unwrap_or(""));
+            if inbox.len() >= MAX_INBOX {
+                return Err(format!(
+                    "{to_label} already has {MAX_INBOX} unread messages"
+                ));
+            }
+            inbox.push(AgentMessage {
+                from: from.clone(),
+                from_label: from_label.clone(),
+                relation: relation.to_string(),
+                text: message.to_string(),
+            });
+            let first: String = message
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+            for (id, line) in [
+                (&receiver, format!("[message from {from_label}] {first}")),
+                (&caller.id, format!("[message to {to_label}] {first}")),
+            ] {
+                if let Some(r) = st.subagents.iter_mut().find(|r| Some(&r.id) == id.as_ref()) {
+                    r.streaming_delta = false;
+                    r.push_live_line(line);
+                }
+            }
+            cvar.notify_all();
+            let event = json!({
+                "from": from,
+                "from_label": from_label,
+                "to": receiver.as_deref().unwrap_or(MAIN),
+                "to_label": to_label,
+                "text": message,
+            });
+            (receiver, relation, idle, event)
+        };
+        self.log("message", event.clone());
+        let mut event = event;
+        event["kind"] = json!("orch_message");
+        (self.parent_emit)(event);
+
+        let to = receiver.as_deref().unwrap_or(MAIN);
+        let mut res = json!({"to": to, "delivery": "queued"});
+        if let Some(id) = receiver.as_deref().filter(|_| idle) {
+            let from = if matches!(relation, "child" | "sibling") {
+                TurnFrom::Peer
+            } else {
+                TurnFrom::Parent
+            };
+            match self.wake(id, from) {
+                Ok(()) => res["delivery"] = json!("started_turn"),
+                Err(e) => res["note"] = json!(format!("Not delivered yet: {e}")),
+            }
+        }
+        self.emit_snapshot(to);
+        Ok(res)
+    }
+
+    /// Starts a turn of an idle subagent for its unread messages. They stay unread if that fails.
+    fn wake(self: &Arc<Self>, id: &str, from: TurnFrom) -> Result<(), String> {
+        let messages = {
+            let (lock, _) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            let rec = st.subagents.iter_mut().find(|r| r.id == id);
+            let rec = rec.ok_or_else(|| format!("Unknown subagent id: {id}"))?;
+            if from == TurnFrom::Peer && rec.peer_turns >= MAX_PEER_TURNS {
+                return Err(format!(
+                    "other agents already started {MAX_PEER_TURNS} turns of this subagent; its parent has to message it first"
+                ));
+            }
+            std::mem::take(&mut rec.inbox)
+        };
+        if messages.is_empty() {
+            return Ok(()); // It just read them itself.
+        }
+        let res = self.start_turn(&Caller::default(), id, &format_messages(&messages), from);
+        if res.is_err() {
+            self.put_back(id, messages);
+        }
+        res.map(|_| ())
+    }
+
+    pub(super) fn put_back(&self, key: &str, mut messages: Vec<AgentMessage>) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        let inbox = st.inbox(key);
+        messages.append(inbox);
+        *inbox = messages;
+        cvar.notify_all();
+    }
+
+    pub(super) fn read_messages(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
+        let timeout_ms = params
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(86_400_000));
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        loop {
+            let messages = std::mem::take(st.inbox(caller.key()));
+            let now = Instant::now();
+            if !messages.is_empty() || now >= deadline || self.shutdown.load(Ordering::Acquire) {
+                return Ok(json!({"timed_out": messages.is_empty(), "messages": messages}));
+            }
+            st = cvar.wait_timeout(st, deadline - now).unwrap().0;
+        }
+    }
+
+    pub(super) fn emit_snapshot(&self, id: &str) {
+        let snap = {
+            let (lock, _) = &*self.state;
+            let st = lock.lock().unwrap();
+            st.subagents
+                .iter()
+                .find(|r| r.id == id)
+                .map(SubagentRecord::snapshot)
+        };
+        if let Some(snap) = snap {
+            (self.parent_emit)(json!({"kind": "orch_subagent", "subagent": snap}));
+        }
+    }
+}
+
+impl Orchestrator {
+    /// Unread messages to the main session, as text to put before the user's next prompt.
+    pub fn take_main_messages(&self) -> Option<(String, Vec<AgentMessage>)> {
+        let (lock, _) = &*self.inner.state;
+        let messages = std::mem::take(&mut lock.lock().unwrap().main_inbox);
+        (!messages.is_empty()).then(|| (format_messages(&messages), messages))
+    }
+
+    /// Undoes `take_main_messages` when the prompt could not be sent.
+    pub fn return_main_messages(&self, messages: Vec<AgentMessage>) {
+        self.inner.put_back("", messages);
+    }
+}

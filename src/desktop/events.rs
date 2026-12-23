@@ -20,7 +20,11 @@ impl Desktop {
         }
         if !matches!(
             kind,
-            "orch_subagent" | "orch_event" | "orch_permission" | "orch_permission_resolved"
+            "orch_subagent"
+                | "orch_event"
+                | "orch_message"
+                | "orch_permission"
+                | "orch_permission_resolved"
         ) {
             if kind == "user" {
                 if let Some(turn_idx) = ev.get("turn_index").and_then(Value::as_u64) {
@@ -72,6 +76,29 @@ impl Desktop {
             if i == self.active {
                 self.ui.status(&self.tabs[i], &self.memory, &self.cfg);
                 self.sync_inspector_status();
+            }
+            return;
+        }
+        if kind == "orch_message" {
+            if ev["to"].as_str() == Some("main") {
+                let from = ev["from_label"].as_str().unwrap_or("Subagent");
+                let text = ev["text"].as_str().unwrap_or("");
+                let mut short: String = text.chars().take(500).collect();
+                if short.len() < text.len() {
+                    short.push('…');
+                }
+                self.tabs[i].show(&json!({
+                    "kind": "note",
+                    "text": format!("Message from {from}: {short}"),
+                }));
+                let fg_active = self.ui.window_focused && i == self.active;
+                if should_notify_attention_event(&self.cfg, fg_active) {
+                    let title = self.tabs[i].title();
+                    let _ = sys::desktop_notify(&format!("Message from {from}: {title}"), &short);
+                }
+            }
+            if i == self.active {
+                self.sync_inspector_subagents();
             }
             return;
         }

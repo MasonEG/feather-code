@@ -120,36 +120,31 @@ jobs:
           ! ldd /usr/bin/feather-code | grep "not found"
 
   macos:
-    name: macOS ${{ matrix.arch }}
     needs: version
-    # Intel machines build both: the Apple silicon ones are often all taken, which would hold up a release.
+    # One Intel machine builds both images: GitHub often has no Apple silicon machine free, or only one Mac at a time,
+    # and a missing image holds up the release.
     runs-on: macos-15-intel
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: arm64, target: aarch64-apple-darwin }
-          - { arch: x86_64, target: x86_64-apple-darwin }
+    timeout-minutes: 45
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      TARGET: ${{ matrix.target }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal && rustup target add --toolchain stable "$TARGET"
-      - run: cargo build --release --locked --target "$TARGET"
-      - run: cargo build --release --locked --target "$TARGET" --manifest-path mcp/mcp-share/Cargo.toml
-      - if: matrix.arch == 'x86_64'
-        run: cargo test --release --locked --target "$TARGET" --test platform
-      - run: bash packaging/macos/package.sh "$VERSION" "$TARGET" dist
+      - run: rustup toolchain install stable --profile minimal && rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build and package
+        run: |
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo build --release --locked --target "$target"
+            cargo build --release --locked --target "$target" --manifest-path mcp/mcp-share/Cargo.toml
+            bash packaging/macos/package.sh "$VERSION" "$target" dist
+          done
+      - run: cargo test --release --locked --target x86_64-apple-darwin --test platform
       - name: Start it
-        if: matrix.arch == 'x86_64'
-        run: bash packaging/macos/smoke.sh dist/*.dmg
+        run: bash packaging/macos/smoke.sh dist/*-x86_64.dmg
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: macos-${{ matrix.arch }}
+          name: macos
           path: dist/*
           if-no-files-found: error
 

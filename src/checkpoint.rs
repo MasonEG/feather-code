@@ -2494,10 +2494,11 @@ mod tests {
     #[test]
     fn git_lossless_filters_stay_in_charge() {
         let lab = Lab::new("lfs");
-        // Stands in for LFS: the repository only gets a changed form.
-        lab.git(&["config", "filter.lfs.clean", "tr a-z A-Z"]);
-        lab.git(&["config", "filter.lfs.smudge", "tr A-Z a-z"]);
-        lab.write(".gitattributes", "*.bin filter=lfs\n");
+        // The repository only gets a changed form. Not named "lfs": a machine with Git LFS installed
+        // sets filter.lfs.process system-wide, which wins over the clean and smudge set here.
+        lab.git(&["config", "filter.git-crypt.clean", "tr a-z A-Z"]);
+        lab.git(&["config", "filter.git-crypt.smudge", "tr A-Z a-z"]);
+        lab.write(".gitattributes", "*.bin filter=git-crypt\n");
         lab.write("x.bin", "secret\n");
         lab.git(&["add", "-A"]);
         lab.git(&["commit", "-qm", "lfs"]);

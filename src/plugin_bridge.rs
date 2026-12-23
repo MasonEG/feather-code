@@ -48,6 +48,12 @@ pub struct OrchestratorContext {
     pub slot_summary: String,
     /// The worker may message its parent and siblings.
     pub peer_messaging: bool,
+    /// The worker may message every agent of the session.
+    pub contacts_everyone: bool,
+    /// The worker is in a group chat with its siblings.
+    pub siblings_chat: bool,
+    /// All agents, the main chat included, share a group chat.
+    pub global_chat: bool,
 }
 
 fn current_exe_string() -> String {
@@ -963,6 +969,9 @@ mod tests {
             instructions: "Delegate code reviews.".to_string(),
             slot_summary: "- worker: General purpose".to_string(),
             peer_messaging: false,
+            contacts_everyone: false,
+            siblings_chat: false,
+            global_chat: false,
         };
 
         let mut claude_opts = StartOpts {
@@ -1069,6 +1078,9 @@ mod tests {
             instructions: "Use worker slot.".to_string(),
             slot_summary: "- worker: default".to_string(),
             peer_messaging: false,
+            contacts_everyone: false,
+            siblings_chat: false,
+            global_chat: false,
         };
 
         let codex_t1 = prepend_orchestrator_instructions("codex", "Fix the bug", true, &ctx);
@@ -1108,6 +1120,9 @@ mod tests {
             instructions: String::new(),
             slot_summary: String::new(),
             peer_messaging: false,
+            contacts_everyone: false,
+            siblings_chat: false,
+            global_chat: false,
         };
 
         for backend in ["claude", "codex", "antigravity", "acp"] {
@@ -1143,6 +1158,9 @@ mod tests {
             instructions: "Delegate coding tasks.".to_string(),
             slot_summary: "- worker (Worker, backend=inherit, limit=4): General worker".to_string(),
             peer_messaging: false,
+            contacts_everyone: false,
+            siblings_chat: false,
+            global_chat: false,
         };
         let cfg_dir =
             std::env::temp_dir().join(format!("feather-api-bridge-{}", std::process::id()));
@@ -1194,6 +1212,9 @@ mod tests {
             max_depth: 2,
             parent_id: Some("sub-3".into()),
             peer_messaging: true,
+            contacts_everyone: false,
+            siblings_chat: false,
+            global_chat: false,
             ..Default::default()
         };
         let block = format_peer_instructions("codex", &ctx);
@@ -1220,6 +1241,9 @@ mod tests {
         assert!(format_peer_instructions("codex", &main).is_empty());
         let off = OrchestratorContext {
             peer_messaging: false,
+            contacts_everyone: false,
+            siblings_chat: false,
+            global_chat: false,
             ..ctx
         };
         assert!(format_peer_instructions("codex", &off).is_empty());

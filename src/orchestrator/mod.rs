@@ -11,7 +11,7 @@ use crate::backends::gemini::Gemini;
 use crate::backends::{Backend, Emit, StartOpts};
 use crate::hooks;
 use crate::mcp;
-use crate::orchestrator_schema::{MultiAgentSchema, WorkerSlot};
+use crate::orchestrator_schema::{ContactScope, MultiAgentSchema, WorkerSlot};
 use crate::platform::{set_mode, UnixListener, UnixStream};
 use crate::plugin_bridge::{
     inject_orchestrator_opts, prepend_agent_instructions, prepend_orchestrator_instructions,
@@ -29,6 +29,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod chat;
 mod control;
 mod events;
 mod finishing;
@@ -65,8 +66,9 @@ pub use server::socket_path;
 use spawn::reserve_global_slot;
 pub use spawn::spawn_real_backend;
 pub use types::{
-    AgentMessage, BackendSpawner, CheckResult, OrchestratorOptions, ParentContext,
-    PendingPermission, SlotUsageSnapshot, SubagentSnapshot, WorktreeRecord,
+    AgentMessage, BackendSpawner, ChatPost, ChatView, CheckResult, OrchestratorOptions,
+    ParentContext, PendingPermission, SlotUsageSnapshot, SubagentSnapshot, WorktreeRecord,
+    GLOBAL_CHAT, SIBLINGS_CHAT,
 };
 use worktree::{create_git_worktree, WorktreeGuard};
 
@@ -439,6 +441,9 @@ impl Orchestrator {
             instructions: st.schema.orchestrator_instructions.clone(),
             slot_summary: format_slot_summary(&st.schema),
             peer_messaging: st.schema.peer_messaging,
+            contacts_everyone: false,
+            siblings_chat: false,
+            global_chat: st.schema.peer_messaging && st.schema.global_chat,
         }
     }
 

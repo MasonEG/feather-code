@@ -125,6 +125,40 @@ pub struct AgentMessage {
     pub text: String,
 }
 
+/// The names agents use for the group chats, as `to` of `send_message`.
+pub const SIBLINGS_CHAT: &str = "#siblings";
+pub const GLOBAL_CHAT: &str = "#global";
+
+/// A post in a group chat. Posts start no turns; a mention (`@sub-3`, `@main`) also goes to that agent's inbox.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPost {
+    /// Position in the session's log of all chats, from 1.
+    pub seq: u64,
+    /// `SIBLINGS_CHAT` or `GLOBAL_CHAT`.
+    pub channel: String,
+    /// Whose workers a siblings chat belongs to: a subagent id or "main". Empty for the global chat.
+    pub group: String,
+    /// A subagent id, "main", or "user" for the person at the keyboard.
+    pub from: String,
+    pub from_label: String,
+    pub text: String,
+    /// Ids of the members it mentions.
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    /// Unix time in milliseconds.
+    pub ms: u64,
+}
+
+/// One group chat, for the Inspector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatView {
+    pub channel: String,
+    pub group: String,
+    /// "Everyone", or "Workers of <label>".
+    pub title: String,
+    pub posts: Vec<ChatPost>,
+}
+
 /// Per-slot active/limit usage summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct SlotUsageSnapshot {

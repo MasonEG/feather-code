@@ -206,6 +206,8 @@ impl EditorState {
             session_limit: 10,
             permission_mode: PermissionModePolicy::Inherit,
             peer_messaging: true,
+            siblings_chat: false,
+            global_chat: false,
             warn_cost_usd: None,
             max_cost_usd: None,
             warn_tokens: None,

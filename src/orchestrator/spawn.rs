@@ -582,6 +582,10 @@ impl OrchestratorInner {
             },
             slot_summary: format_slot_summary(&schema_snapshot),
             peer_messaging: schema_snapshot.peer_messaging,
+            contacts_everyone: schema_snapshot.peer_messaging
+                && slot.contacts == ContactScope::Everyone,
+            siblings_chat: schema_snapshot.peer_messaging && schema_snapshot.siblings_chat,
+            global_chat: schema_snapshot.peer_messaging && schema_snapshot.global_chat,
         };
         let mut extra_servers = mcp::merged_servers_for_session(&registry, &parent_ctx.cfg);
         keep_allowed_servers(

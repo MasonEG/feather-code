@@ -5,6 +5,8 @@ All notable changes to feather-code are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
 ### Added
 
 - Worker slots can inherit, replace or extend their parent’s system prompt. Clear **Inherit orchestrator instructions** to disable nested spawning for a worker.

@@ -14,9 +14,23 @@ All notable changes to feather-code are documented here. The format follows
 - The Subagents tab shows each worker's cost (where the backend reports it), check result and unread messages.
 - Worker slots have **Contacts**: **Parent, siblings and own subagents** (default) or **Every agent in the session**, which also lets `list_subagents` list everyone under `contacts`.
 - Two optional group chats, both off by default: **Group chat for workers of the same parent** (`#siblings`) and **Group chat for all agents** (`#global`, within one tab). Agents post and read with `send_message` and `read_messages`, and an @mention notifies the agent it names. You can read and post in them from the Subagents tab.
+- Syntax highlighting in the theme's colours for code blocks, JSON, tool calls and their output, diffs, permission requests, and context and rule files. Diffs keep their red and green tint behind the code. A `.theme` file can set its own colours with `syn_keyword`, `syn_string` and so on.
+- The Subagents tab shows logs and group chats like the main chat: Markdown, highlighted code and JSON, coloured tool, error and check lines, links, **Copy code**, and @mentions.
+- Empty fields say what they are for.
+
+### Changed
+
+- All themes share one set of controls. A theme sets colours only, so `radius`, `caps`, `mono`, `lines` and `font` in `.theme` files are ignored. Bloomberg, for example, no longer has square corners and its own font.
+- Buttons, fields, dropdowns, lists, scrollbars, tabs, menus and tooltips look the same everywhere, and dialogs size themselves from the interface font.
+- Questions and alerts use the app's theme and answer to Enter and Escape.
+- Tool calls show the command, file content or edit itself instead of raw JSON.
 
 ### Fixed
 
+- Status tab content stopped short of the right edge of the tab buttons.
+- Text with `@` was drawn as `@@` in chat titles and other places.
+- Turning the mouse wheel over a short chat scrolled the inspector.
+- Picking an agent in the composer only took effect with the next message.
 - Limits in an agent definition (`disallowedTools`, `maxTurns`, plan mode) were lost when the app passed agents to Claude Code.
 
 ## [0.1.0] - 2026-12-23

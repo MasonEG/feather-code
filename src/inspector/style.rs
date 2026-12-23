@@ -1,7 +1,7 @@
 //! Applies the theme to every inspector widget.
 
 use super::types::InspectorTab;
-use super::widgets::{draw_choice_widget, draw_section_header, style_browser, style_text_display};
+use super::widgets::{choice_text, draw_section_header};
 use super::Inspector;
 use crate::{paint, transcript, Theme};
 use fltk::prelude::*;
@@ -17,10 +17,7 @@ impl Inspector {
         self.root.set_frame(FrameType::FlatBox);
         self.root.set_color(t.color("panel"));
 
-        self.status_scroll.set_frame(FrameType::NoBox);
-        self.status_scroll.set_color(t.color("panel"));
-        self.status_scroll
-            .set_scrollbar_size(paint::scrollbar_size(t));
+        paint::scroll(&mut self.status_scroll, t, false);
         self.subagents_group.set_frame(FrameType::NoBox);
         self.subagents_group.set_color(t.color("panel"));
         self.changes_group.set_frame(FrameType::NoBox);
@@ -67,23 +64,7 @@ impl Inspector {
                 let (x, y, w, h) = (b.x(), b.y(), b.w(), b.h());
                 let active = st.borrow().active_tab == tab_kind;
                 let hover = app::event_inside_widget(b);
-                let bg = if active {
-                    theme.color("bg")
-                } else if hover {
-                    theme.color("section")
-                } else {
-                    theme.color("panel")
-                };
-                paint::surface(x, y, w, h, bg, theme.color("outline"), theme.radius);
-                if active {
-                    draw::draw_rect_fill(
-                        x + 2,
-                        y + h - 2,
-                        (w - 4).max(1),
-                        2,
-                        theme.color("accent"),
-                    );
-                }
+                paint::tab(x, y, w, h, active, hover, &theme);
                 draw::set_font(
                     if active {
                         Font::HelveticaBold
@@ -93,7 +74,7 @@ impl Inspector {
                     (theme.size - 1).max(11),
                 );
                 paint::label(
-                    &b.label(),
+                    &paint::label_of(b),
                     x + 2,
                     y,
                     w - 4,
@@ -119,173 +100,31 @@ impl Inspector {
             lbl.set_label_color(t.color("dim"));
         }
 
-        // Keep Choice labels dynamically synced with SharedState inside draw callbacks
-        {
-            let st_ref = self.state.clone();
-            let mut ch = self.choice_backend.clone();
-            let theme = t.clone();
-            ch.set_text_size(t.size - 1);
-            ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::NoBox);
-            ch.super_draw(false);
-            ch.handle(|w, ev| {
-                if matches!(
-                    ev,
-                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
-                ) {
-                    w.redraw();
-                }
-                false
-            });
-            ch.draw(move |w| {
-                let st = st_ref.borrow();
-                draw_choice_widget(w, &st.backend_state.labels, &theme);
-            });
+        // The menu holds escaped labels; show the originals.
+        macro_rules! synced_choice {
+            ($widget:ident, $($field:ident).+) => {{
+                let state = self.state.clone();
+                paint::choice_with(&mut self.$widget, t, move |w| {
+                    choice_text(w, &state.borrow().$($field).+.labels)
+                });
+            }};
         }
-        {
-            let st_ref = self.state.clone();
-            let mut ch = self.choice_effort.clone();
-            let theme = t.clone();
-            ch.set_text_size(t.size - 1);
-            ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::NoBox);
-            ch.super_draw(false);
-            ch.handle(|w, ev| {
-                if matches!(
-                    ev,
-                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
-                ) {
-                    w.redraw();
-                }
-                false
-            });
-            ch.draw(move |w| {
-                let st = st_ref.borrow();
-                draw_choice_widget(w, &st.effort_state.labels, &theme);
-            });
-        }
-        {
-            let st_ref = self.state.clone();
-            let mut ch = self.choice_mode.clone();
-            let theme = t.clone();
-            ch.set_text_size(t.size - 1);
-            ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::NoBox);
-            ch.super_draw(false);
-            ch.handle(|w, ev| {
-                if matches!(
-                    ev,
-                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
-                ) {
-                    w.redraw();
-                }
-                false
-            });
-            ch.draw(move |w| {
-                let st = st_ref.borrow();
-                draw_choice_widget(w, &st.mode_state.labels, &theme);
-            });
-        }
-        {
-            let st_ref = self.state.clone();
-            let mut ch = self.choice_agent.clone();
-            let theme = t.clone();
-            ch.set_text_size(t.size - 1);
-            ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::NoBox);
-            ch.super_draw(false);
-            ch.handle(|w, ev| {
-                if matches!(
-                    ev,
-                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
-                ) {
-                    w.redraw();
-                }
-                false
-            });
-            ch.draw(move |w| {
-                let st = st_ref.borrow();
-                draw_choice_widget(w, &st.agent_state.labels, &theme);
-            });
-        }
-        {
-            let st_ref = self.state.clone();
-            let mut ch = self.choice_schema.clone();
-            let theme = t.clone();
-            ch.set_text_size(t.size - 1);
-            ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::NoBox);
-            ch.super_draw(false);
-            ch.handle(|w, ev| {
-                if matches!(
-                    ev,
-                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
-                ) {
-                    w.redraw();
-                }
-                false
-            });
-            ch.draw(move |w| {
-                let st = st_ref.borrow();
-                draw_choice_widget(w, &st.schema_state.labels, &theme);
-            });
-        }
-        {
-            let st_ref = self.state.clone();
-            let mut ch = self.choice_wt.clone();
-            let theme = t.clone();
-            ch.set_text_size(t.size - 1);
-            ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::NoBox);
-            ch.super_draw(false);
-            ch.handle(|w, ev| {
-                if matches!(
-                    ev,
-                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
-                ) {
-                    w.redraw();
-                }
-                false
-            });
-            ch.draw(move |w| {
-                let st = st_ref.borrow();
-                draw_choice_widget(w, &st.wt_state.labels, &theme);
-            });
-        }
-
-        {
-            let st_ref = self.state.clone();
-            let mut ch = self.choice_sub_chat.clone();
-            let theme = t.clone();
-            ch.set_text_size(t.size - 1);
-            ch.set_text_color(t.color("text"));
-            ch.set_frame(FrameType::NoBox);
-            ch.super_draw(false);
-            ch.handle(|w, ev| {
-                if matches!(
-                    ev,
-                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
-                ) {
-                    w.redraw();
-                }
-                false
-            });
-            ch.draw(move |w| {
-                let st = st_ref.borrow();
-                draw_choice_widget(w, &st.chat.choice.labels, &theme);
-            });
-        }
+        synced_choice!(choice_backend, backend_state);
+        synced_choice!(choice_effort, effort_state);
+        synced_choice!(choice_mode, mode_state);
+        synced_choice!(choice_agent, agent_state);
+        synced_choice!(choice_schema, schema_state);
+        synced_choice!(choice_wt, wt_state);
+        synced_choice!(choice_sub_chat, chat.choice);
 
         // ModelField & Inputs (Subagent message, Commit message)
-        self.input_model.apply_theme(t, true);
+        self.input_model.apply_theme(t);
 
         for inp in [&mut self.input_sub_msg, &mut self.input_commit_msg] {
-            inp.set_frame(FrameType::ThinDownBox);
-            inp.set_color(t.color("field"));
-            inp.set_text_color(t.color("field_fg"));
-            inp.set_cursor_color(t.color("cursor"));
-            inp.set_text_size((t.size - 1).max(11));
+            paint::restyle_input(inp, t);
         }
+        paint::placeholder(&mut self.input_sub_msg, t, "Message");
+        paint::placeholder(&mut self.input_commit_msg, t, "Commit message");
 
         // Cards
         for card in [
@@ -432,16 +271,26 @@ impl Inspector {
         }
 
         // Browsers & TextDisplays
-        style_browser(&mut self.list_perms, t);
-        style_browser(&mut self.list_checkpoints, t);
-        style_browser(&mut self.list_context, t);
-        style_browser(&mut self.list_subagents, t);
-        style_browser(&mut self.list_changes, t);
-        style_text_display(&mut self.perm_detail, t, true);
-        style_text_display(&mut self.sub_display, t, false);
-        style_text_display(&mut self.chg_display, t, true);
-        self.chg_display
-            .set_highlight_data_ext(self.chg_styles.clone(), transcript::style_table(t));
+        paint::list(&mut self.list_perms, t);
+        paint::list(&mut self.list_checkpoints, t);
+        paint::list(&mut self.list_context, t);
+        paint::list(&mut self.list_subagents, t);
+        paint::list(&mut self.list_changes, t);
+        paint::text_view(&mut self.perm_detail, t, true);
+        paint::text_view(&mut self.sub_feed.display, t, false);
+        paint::text_view(&mut self.chg_display, t, true);
+        self.chg_display.set_highlight_data_ext(
+            self.chg_styles.clone(),
+            transcript::style_table_on(t, "field"),
+        );
+        self.sub_feed.display.set_highlight_data_ext(
+            self.sub_feed.styles.clone(),
+            transcript::panel_style_table(t),
+        );
+        self.perm_detail.set_highlight_data_ext(
+            self.perm_styles.clone(),
+            transcript::style_table_on(t, "field"),
+        );
 
         self.root.redraw();
     }

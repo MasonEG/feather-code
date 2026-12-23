@@ -42,6 +42,7 @@ It is a **wrapper, not a re-implementation**. Every feature of the CLI underneat
 - **Collapsible Right Inspector & Centered Composer** — Minimizable Status sections (Pending Permissions, Session Config, Live Session, Usage & Budget, Plugins & MCP, Turn Checkpoints, Active Context & Rules with a full View/Edit modal), plus a centered composer with configurable max width (default **60%** of window width, adjustable in Settings) and sidebar folder organizers showing the folder name, dimmed full path, and hover tooltip.
 - **Streaming Markdown, Color Emoji & Foldable Transcripts** — Assistant replies render Markdown and `:shortcode:` emojis as tokens arrive with full color emoji rendering, a searchable emoji picker (`Ctrl+Shift+E`), clickable **Copy code** headers, collapsible thinking/tool/subagent rows (auto-expanding on errors), and bounded tool payloads (first 6 KiB + last 2 KiB) so memory stays flat.
 - **Split View, Drag & Drop, and Image Gallery** — Split panes (`Ctrl+\`), drag tabs/chats/folders to reorder or pin, drop files or paste clipboard images (`Ctrl+V`) with inline thumbnails, and inspect images in a native zoom/pan preview gallery.
+- **Syntax Highlighting in Theme Colours** — Code blocks, JSON, tool calls and their output, diffs, subagent logs and group chats, permission requests and context files, with no extra dependency.
 - **60 Built-In Themes + Custom `.theme` Files** — Live-preview theme picker (`Ctrl+Shift+K`) over Codex Dark/Light, Claude Dark, all 19 [feather-fm](https://github.com/MasonEG/feather-fm) themes and 38 from [gpui-kit](https://github.com/longbridge/gpui-kit). Also loads `.theme` files from `~/.config/feather-code/themes` and `~/.config/feather-fm/themes`.
 - **MCP Memory Multiplexer (`mcp-share`) & Native `pdf-mcp`** — Share heavy local MCP servers across sessions or swap in native Rust replacements to reclaim hundreds of megabytes of RAM.
 
@@ -282,7 +283,8 @@ Most actions are also in the menu bar.
 Press `Ctrl+Shift+K` (**View → Choose theme…**) to search them with a live preview. `Enter` keeps the highlighted theme and `Esc` restores the previous one.
 
 - Custom themes live in `~/.config/feather-code/themes/NAME.theme` (and `~/.config/feather-fm/themes` is read automatically so themes work in both apps).
-- Theme format documentation: [feather-fm `docs/theming.md`](https://github.com/MasonEG/feather-fm/blob/main/docs/theming.md).
+- Theme format documentation: [feather-fm `docs/theming.md`](https://github.com/MasonEG/feather-fm/blob/main/docs/theming.md). `feather-code` uses a theme's colours only: `radius`, `caps`, `mono`, `lines` and `font` are ignored, so every theme has the same controls.
+- Syntax colours come from the theme's palette and are adjusted until they are readable. Set your own in a `.theme` file with `syn_keyword`, `syn_string`, `syn_comment` and so on.
 - Run `python3 tools/gen-themes.py` to regenerate `assets/themes.js` from `feather-fm` sources.
 - Run `python3 tools/gen-gpui-themes.py [path-to-gpui-kit]` to regenerate `assets/themes-gpui.js` (defaults to `../gpui-kit`).
 

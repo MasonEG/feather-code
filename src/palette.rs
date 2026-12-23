@@ -5,7 +5,7 @@ use crate::{paint, theme::Theme};
 use fltk::{
     app,
     draw::*,
-    enums::{Align, CallbackTrigger, Color, Event, Font, FrameType, Key},
+    enums::{Align, CallbackTrigger, Color, Event, Font, Key},
     frame::Frame,
     input::Input,
     prelude::*,
@@ -170,10 +170,11 @@ impl State {
         let t = &self.theme;
         let size = t.size;
         push_clip(x, y, w, h);
-        draw_rect_fill(x, y, w, h, t.color("bg"));
+        draw_rect_fill(x, y, w, h, t.color("panel"));
         paint::surface(x, y, w, h, t.color("menu"), t.color("outline"), t.radius);
         let scrolls = self.lines.len() > self.visible;
-        let right = x + w - if scrolls { 14 } else { 6 };
+        let bar = paint::scrollbar_size(t);
+        let right = x + w - if scrolls { bar + 6 } else { 6 };
         let shown = self.lines.iter().enumerate().skip(self.offset);
         for (slot, (index, line)) in shown.take(self.visible).enumerate() {
             let top = y + 4 + slot as i32 * row;
@@ -267,22 +268,20 @@ impl State {
         if scrolls {
             let track = h - 8;
             let count = self.lines.len() as i32;
-            let thumb = (track * self.visible as i32 / count).max(20);
+            let thumb = (track * self.visible as i32 / count).max(24);
             let max = count - self.visible as i32;
             let at = (track - thumb) * self.offset as i32 / max.max(1);
-            draw_rect_fill(x + w - 9, y + 4 + at, 4, thumb, t.color("scroll"));
+            paint::thumb(x + w - bar - 2, y + 4 + at, bar, thumb);
         }
         pop_clip();
     }
 }
 
 fn style_window(win: &mut Window, input: &mut Input, theme: &Theme) {
-    win.set_color(theme.color("bg"));
+    paint::popup(win, theme);
+    paint::restyle_input(input, theme);
     input.set_text_size(theme.size);
-    input.set_color(theme.color("field"));
-    input.set_text_color(theme.color("field_fg"));
-    input.set_cursor_color(theme.color("cursor"));
-    input.set_selection_color(theme.color("sel_bg"));
+    paint::placeholder(input, theme, "Type to search");
     win.redraw();
 }
 
@@ -299,12 +298,9 @@ pub fn pick_with(
     options: Options,
     highlight: &mut dyn FnMut(&str) -> Option<Theme>,
 ) -> Option<String> {
-    let mut win = Window::new(0, 0, 580, 440, None).center_screen();
-    win.set_label(title);
-    win.make_modal(true);
+    let mut win = paint::dialog(580, 440, title, theme);
 
     let mut input = Input::new(10, 10, 560, theme.size + 19, None);
-    input.set_frame(FrameType::ThinDownBox);
     input.set_trigger(CallbackTrigger::Changed);
 
     let top = 10 + theme.size + 19 + 8;
@@ -358,7 +354,10 @@ pub fn pick_with(
         let state = state.clone();
         let mut list = list.clone();
         let mut win = win.clone();
-        input.handle(move |_, ev| {
+        input.handle(move |input, ev| {
+            if matches!(ev, Event::Focus | Event::Unfocus) {
+                input.redraw();
+            }
             if ev != Event::KeyDown {
                 return false;
             }
@@ -387,7 +386,8 @@ pub fn pick_with(
         list.handle(move |f, ev| {
             let mut s = state.borrow_mut();
             let (x, y) = app::event_coords();
-            let scrollbar = x >= f.x() + f.w() - 14 && s.lines.len() > s.visible;
+            let scrollbar = x >= f.x() + f.w() - paint::scrollbar_size(&s.theme) - 4
+                && s.lines.len() > s.visible;
             let jump = |s: &mut State| {
                 let max = s.lines.len().saturating_sub(s.visible) as i32;
                 s.offset = (max * (y - f.y()).clamp(0, f.h()) / f.h().max(1)) as usize;

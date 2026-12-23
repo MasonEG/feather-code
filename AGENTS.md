@@ -16,7 +16,7 @@ feather-code is a dense, low-memory native desktop front end (FLTK-rs) for codin
 
 ## Module map
 
-- `src/` (flat files): core UI (`ui.rs`, `navigation.rs`, `paint.rs`, `palette.rs`, `model_picker.rs`, `emoji.rs`, `theme.rs`, `transcript.rs`, `markdown.rs`, `thumbs.rs`, `preview.rs`), dialogs (`connections.rs`, `plugins_ui.rs`, `orchestrator_ui.rs`, `interview_ui.rs`, `modal.rs`), and shared services (`git_ops.rs`, `history.rs`, `checkpoint.rs`, `trust.rs`, `hooks.rs`, `mcp.rs`, `agents.rs`, `plugin_bridge.rs`, `orch_mcp.rs`, `store.rs`, `sys.rs`, `worktrees.rs`).
+- `src/` (flat files): core UI (`ui.rs`, `navigation.rs`, `paint.rs` (the shared widget kit), `palette.rs`, `model_picker.rs`, `emoji.rs`, `theme.rs`, `transcript.rs`, `markdown.rs`, `highlight.rs`, `thumbs.rs`, `preview.rs`), dialogs (`connections.rs`, `plugins_ui.rs`, `orchestrator_ui.rs`, `interview_ui.rs`, `prompt.rs`, `modal.rs`), and shared services (`git_ops.rs`, `history.rs`, `checkpoint.rs`, `trust.rs`, `hooks.rs`, `mcp.rs`, `agents.rs`, `plugin_bridge.rs`, `orch_mcp.rs`, `store.rs`, `sys.rs`, `worktrees.rs`).
 - `src/backends/`: one driver per agent (`claude`, `codex`, `gemini`, `acp`, and `api.rs` for OpenAI-compatible HTTPS/SSE endpoints via `curl`) plus shared process/event types (`mod.rs`).
 - `src/inspector/`: the right-hand inspector (`Status` with collapsible cards & system prompt/context dialogs, `Subagents`, `Changes` with git status/diffs/staging/revert).
 - `src/orchestrator/`: multi-agent orchestration (spawning, waiting, permissions, worktrees, Unix-socket RPC server). `messaging.rs` routes messages between agents (parent, siblings, own subagents). `finishing.rs` runs the end of a turn: unread messages, the slot's check command and follow-up turns. `run_log.rs` writes the per-session run records. `chat.rs` holds the group chats.
@@ -59,6 +59,8 @@ cargo test --manifest-path mcp/pdf-mcp/Cargo.toml               # needs curl (lo
 ## Rules that the code and tests enforce
 
 - Dialogs use `crate::modal::channel` (or local `Rc<RefCell<...>>` with `app::wait()`), never `fltk::app::channel`. A test in `src/modal.rs` fails on `app::channel` outside `Action`, because the global queue drops agent events while a dialog is open.
+- Style every widget with the kit in `src/paint.rs` (`button`, `input`, `choice`, `list`, `scroll`, `text_view`, `dialog`, ...) and size it from the theme's font (`row_height`, `button_width`). Ask and alert with `crate::prompt`; a test in `src/modal.rs` rejects FLTK's own alerts. A theme supplies colours only: never branch on its name or give it its own shapes.
+- Views that show styled text take their table from `transcript::style_table_on`, since `src/highlight.rs` and `src/markdown.rs` share one set of style characters. Styles have one byte per byte of text.
 - Write files through `sys::write_atomic`. Write private data (for example per-session MCP configs in `src/mcp.rs`, `secrets.json`, and temporary `curl -K` config files in `src/backends/api.rs`) through `sys::write_atomic_private`, which creates the file `0600` from the first byte. Never pass secrets on command lines or store API keys in `config.json`.
 - Outside `src/platform/`, use no `std::os::unix`, `extern "C"` process calls or `Path::canonicalize` in shipped code: use `crate::platform` (`command`, `shell`, `RealPath`, `signal_group`, ...). Never open a file with the system handler on macOS or Windows, since that can run it; use `sys::reveal`.
 - Run git only through `git_ops::git_cmd`. Pass paths literally, never as patterns.

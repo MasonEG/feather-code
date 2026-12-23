@@ -2,12 +2,11 @@
 use fltk::{
     app,
     button::{Button, CheckButton},
-    enums::{Color, Font, FrameType},
+    enums::{Color, Font},
     frame::Frame,
     input::Input,
     menu::Choice,
     prelude::*,
-    window::Window,
 };
 use serde_json::Value;
 use std::{
@@ -201,44 +200,6 @@ fn rgb(value: &str) -> Option<Color> {
     }
 }
 
-/// Wraps and bounds text for FLTK's built-in alert/choice dialogs so an unwrapped
-/// multi-kilobyte line can never create an oversized Wayland surface. `@` is doubled
-/// because FLTK labels read it as a symbol name. `%` needs nothing: the text is
-/// passed to FLTK as an argument, not as the format.
-pub fn safe_dialog_text(s: &str) -> String {
-    const MAX_LINE: usize = 76;
-    const MAX_LINES: usize = 14;
-    let mut lines: Vec<String> = Vec::new();
-    let mut truncated = false;
-    'outer: for raw in s.lines() {
-        let mut cur = String::new();
-        let mut len = 0usize;
-        for ch in raw.chars() {
-            if len >= MAX_LINE {
-                lines.push(std::mem::take(&mut cur));
-                len = 0;
-                if lines.len() >= MAX_LINES {
-                    truncated = true;
-                    break 'outer;
-                }
-            }
-            cur.push(ch);
-            len += 1;
-        }
-        lines.push(cur);
-        if lines.len() >= MAX_LINES {
-            truncated = true;
-            break;
-        }
-    }
-    if truncated {
-        if let Some(last) = lines.last_mut() {
-            last.push('…');
-        }
-    }
-    lines.join("\n").replace('@', "@@")
-}
-
 /// Bounded, themed, scrollable permission prompt window. Prevents huge tool inputs
 /// (such as full file writes) from creating giant unwrapped FLTK alert surfaces.
 /// Returns the decision, or `None` when `withdrawn` says that nobody waits for it any more.
@@ -250,37 +211,32 @@ pub fn permission_dialog(
     theme: &Theme,
     withdrawn: &dyn Fn() -> bool,
 ) -> Option<&'static str> {
-    let mut win = Window::new(0, 0, 620, 390, "Permission required").center_screen();
-    win.make_modal(true);
+    use crate::paint;
+    const PAD: i32 = 18;
+    let row = paint::row_height(theme);
+    let line = theme.size + 10;
+    let reason: String = reason.trim().chars().take(240).collect();
+    let reason_h = if reason.is_empty() { 0 } else { line * 2 };
+    let (win_w, inner) = (640, 640 - 2 * PAD);
+    let view_y = PAD + line + reason_h + 8;
+    let view_h = 260;
+    let win_h = view_y + view_h + 16 + row + PAD;
+    let mut win = paint::dialog(win_w, win_h, "Permission required", theme);
     win.make_resizable(true);
-    win.size_range(420, 260, 960, 720);
-    win.set_color(theme.color("panel"));
+    win.size_range(420, 260, 1000, 800);
 
     let header_text = format!(
         "{} requests {}",
         title.chars().take(60).collect::<String>(),
         tool.chars().take(60).collect::<String>()
     );
-    let mut header = Frame::new(16, 12, 588, 24, "");
-    header.set_label(&header_text.replace('@', "@@"));
-    header.set_label_font(Font::HelveticaBold);
-    header.set_label_size(theme.size);
-    header.set_label_color(theme.color("heading"));
-    header.set_align(
-        fltk::enums::Align::Inside | fltk::enums::Align::Left | fltk::enums::Align::Clip,
-    );
-
-    let mut body_y = 40;
-    if !reason.trim().is_empty() {
-        let mut sub = Frame::new(16, 38, 588, 22, "");
-        let r_txt: String = reason.trim().chars().take(120).collect();
-        sub.set_label(&r_txt.replace('@', "@@"));
-        sub.set_label_size(theme.size - 1);
-        sub.set_label_color(theme.color("dim"));
-        sub.set_align(
-            fltk::enums::Align::Inside | fltk::enums::Align::Left | fltk::enums::Align::Clip,
-        );
-        body_y = 64;
+    let mut header = Frame::new(PAD, PAD, inner, line, "");
+    header.set_label(&crate::util::escape_label(&header_text));
+    paint::heading(&mut header, theme);
+    if !reason.is_empty() {
+        let mut sub = Frame::new(PAD, PAD + line, inner, reason_h, "");
+        sub.set_label(&crate::util::escape_label(&reason));
+        paint::hint(&mut sub, theme);
     }
 
     let mut buf = fltk::text::TextBuffer::default();
@@ -306,29 +262,28 @@ pub fn permission_dialog(
         buf.set_text(&pretty);
     }
 
-    let mut view = fltk::text::TextDisplay::new(16, body_y, 588, 332 - body_y, "");
+    let mut styles = fltk::text::TextBuffer::default();
+    styles.set_text(&crate::highlight::tool_input(tool, input, &buf.text()));
+    let mut view = fltk::text::TextDisplay::new(PAD, view_y, inner, view_h, "");
     view.set_buffer(buf);
     view.wrap_mode(fltk::text::WrapMode::AtBounds, 0);
-    view.set_frame(FrameType::ThinDownBox);
-    view.set_color(theme.color("field"));
-    view.set_text_color(theme.color("field_fg"));
-    view.set_text_font(Font::Courier);
-    view.set_text_size((theme.mono_size - 1).max(10));
-    view.set_scrollbar_size(crate::paint::scrollbar_size(theme));
+    paint::text_view(&mut view, theme, true);
+    view.set_highlight_data_ext(styles, crate::transcript::style_table_on(theme, "field"));
     win.resizable(&view);
 
-    let always_w = crate::paint::button_width("Always allow", theme, false, 112);
-    let allow_w = crate::paint::button_width("Allow once", theme, true, 108);
-    let deny_w = crate::paint::button_width("Deny", theme, false, 92);
-    let always_x = 604 - always_w;
-    let allow_x = always_x - 8 - allow_w;
-    let deny_x = allow_x - 8 - deny_w;
-    let mut deny = Button::new(deny_x, 344, deny_w, 32, "Deny");
-    let mut allow = Button::new(allow_x, 344, allow_w, 32, "Allow once");
-    let mut always = Button::new(always_x, 344, always_w, 32, "Always allow");
-    crate::paint::button(&mut deny, theme, false);
-    crate::paint::button(&mut allow, theme, true);
-    crate::paint::button(&mut always, theme, false);
+    let mut x = win_w - PAD;
+    let mut add = |label: &str, primary: bool| {
+        let w = paint::button_width(label, theme, primary, 92);
+        x -= w;
+        let mut b = Button::new(x, win_h - PAD - row, w, row, None);
+        b.set_label(label);
+        paint::button(&mut b, theme, primary);
+        x -= 8;
+        b
+    };
+    let mut allow = add("Allow once", true);
+    let mut always = add("Always allow", false);
+    let mut deny = add("Deny", false);
     win.end();
     win.handle(|w, ev| {
         if ev == fltk::enums::Event::KeyDown && app::event_key() == fltk::enums::Key::Escape {
@@ -363,6 +318,58 @@ pub fn permission_dialog(
     result
 }
 
+/// Corner radius of every control, card and field.
+pub const RADIUS: i32 = 4;
+
+thread_local! {
+    static CURRENT: RefCell<Option<Theme>> = const { RefCell::new(None) };
+}
+
+fn luminance(c: Color) -> f64 {
+    let (r, g, b) = c.to_rgb();
+    let lin = |v: u8| {
+        let v = v as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+/// WCAG contrast ratio of two colors.
+pub fn contrast(a: Color, b: Color) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `a` with `weight` of 1, blending towards `b` as it falls to 0. Unlike FLTK's own average this
+/// needs no color map, so it works before a window exists.
+pub fn mix(a: Color, b: Color, weight: f64) -> Color {
+    let ((r1, g1, b1), (r2, g2, b2)) = (a.to_rgb(), b.to_rgb());
+    let m = |x: u8, y: u8| (x as f64 * weight + y as f64 * (1.0 - weight)).round() as u8;
+    match (m(r1, r2), m(g1, g2), m(b1, b2)) {
+        (0, 0, 0) => Color::from_rgb(1, 1, 1),
+        (r, g, b) => Color::from_rgb(r, g, b),
+    }
+}
+
+/// The syntax roles, the theme colors they come from and their lowest contrast on code blocks.
+/// A theme can set `syn_<role>` to choose its own.
+pub const SYNTAX: [(&str, &str, f64); 10] = [
+    ("plain", "text", 4.5),
+    ("keyword", "image", 4.5),
+    ("string", "exec", 4.5),
+    ("comment", "dim", 3.4),
+    ("number", "archive", 4.5),
+    ("function", "media", 4.5),
+    ("type", "dir", 4.5),
+    ("property", "link", 4.5),
+    ("attribute", "doc", 4.5),
+    ("punctuation", "dim", 4.0),
+];
+
 #[derive(Clone)]
 pub struct Theme {
     pub size: i32,
@@ -386,26 +393,18 @@ impl Theme {
     }
 
     fn build(cfg: &Value, values: &Palette, fallback: &Palette) -> Self {
-        let font = |key: &str, theme_key: &str, default: &str| {
+        // A theme only supplies colors. Shape, spacing and fonts are the same for every theme, so
+        // the `radius`, `mono`, `caps`, `lines` and font keys of the shared format are not read.
+        let font = |key: &str, default: &str| {
             cfg[key]
                 .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| values.get(theme_key).map(String::as_str))
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or(default)
                 .to_owned()
         };
-        let mono = font("mono_font", "mono_font", "DejaVu Sans Mono");
-        let ui = if values.get("mono").is_some_and(|v| v == "yes") {
-            mono.clone()
-        } else {
-            font("ui_font", "font", "Inter, Noto Sans, DejaVu Sans")
-        };
-        let chat = cfg["chat_font"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| values.get("chat_font").map(String::as_str))
-            .map(str::to_owned)
-            .unwrap_or_else(|| ui.clone());
+        let mono = font("mono_font", "DejaVu Sans Mono");
+        let ui = font("ui_font", "Inter, Noto Sans, DejaVu Sans");
+        let chat = font("chat_font", &ui);
         let mut colors: BTreeMap<String, Color> = fallback
             .iter()
             .chain(values)
@@ -418,11 +417,7 @@ impl Theme {
             }
         }
         Self {
-            radius: values
-                .get("radius")
-                .and_then(|n| n.parse::<i32>().ok())
-                .unwrap_or(3)
-                .clamp(0, 6),
+            radius: RADIUS,
             size: font_size_from_config(cfg),
             chat_size: chat_font_size_from_config(cfg),
             mono_size: mono_font_size_from_config(cfg),
@@ -437,7 +432,31 @@ impl Theme {
         self.colors.get(key).copied().unwrap_or(Color::Foreground)
     }
 
+    /// The color of one syntax role (see [`SYNTAX`]), moved towards the text color until it is
+    /// readable on a code block.
+    pub fn syntax(&self, role: &str) -> Color {
+        let (_, key, least) = SYNTAX
+            .into_iter()
+            .find(|(name, ..)| *name == role)
+            .unwrap_or(SYNTAX[0]);
+        let own = self.colors.get(&format!("syn_{role}")).copied();
+        let base = own.unwrap_or_else(|| self.color(key));
+        let (back, text) = (self.color("row_alt"), self.color("text"));
+        (0..=10)
+            .map(|step| mix(base, text, 1.0 - step as f64 / 10.0))
+            .find(|c| contrast(*c, back) >= least)
+            .unwrap_or(text)
+    }
+
+    /// The theme in use, for dialogs opened where none is at hand.
+    pub fn current() -> Self {
+        CURRENT
+            .with_borrow(Clone::clone)
+            .unwrap_or_else(|| Self::from_config(&Value::Null))
+    }
+
     pub fn apply(&self) {
+        CURRENT.set(Some(self.clone()));
         let (r, g, b) = self.color("panel").to_rgb();
         app::background(r, g, b);
         let (r, g, b) = self.color("field").to_rgb();
@@ -690,9 +709,6 @@ struct Selector {
 impl Selector {
     fn new(x: i32, y: i32, label: &'static str, entries: &[(&str, &str)], selected: &str) -> Self {
         let mut widget = Choice::new(x, y, 186, 28, label);
-        widget.set_frame(FrameType::ThinUpBox);
-        widget.set_label_size(13);
-        widget.set_text_size(13);
         let mut ids = Vec::new();
         for (&(id, _), title) in entries.iter().zip(menu_titles(entries)) {
             widget.add_choice(&title);
@@ -724,11 +740,28 @@ pub fn composer_max_width_pct_from_config(cfg: &Value) -> i32 {
         .unwrap_or(DEFAULT_COMPOSER_MAX_WIDTH_PCT)
 }
 
+/// The Cancel and main button at the bottom right of a dialog.
+fn footer(win_w: i32, y: i32, main: &str, theme: &Theme) -> (Button, Button) {
+    use crate::paint;
+    let h = paint::row_height(theme);
+    let main_w = paint::button_width(main, theme, true, 96);
+    let cancel_w = paint::button_width("Cancel", theme, false, 96);
+    let x = win_w - 18 - main_w;
+    let mut cancel = Button::new(x - 8 - cancel_w, y, cancel_w, h, "Cancel");
+    let mut ok = Button::new(x, y, main_w, h, None);
+    ok.set_label(main);
+    paint::button(&mut cancel, theme, false);
+    paint::button(&mut ok, theme, true);
+    (cancel, ok)
+}
+
 pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     forget_catalog();
     let theme = Theme::from_config(cfg);
-    let lbl_sz = (theme.size - 1).max(11);
-    let row_h = (theme.size + 15).max(28);
+    use crate::paint;
+    const PAD: i32 = 18;
+    let lbl_sz = paint::control_size(&theme);
+    let row_h = paint::row_height(&theme);
     let step_y = row_h + 8;
     let labels = [
         "Appearance",
@@ -746,15 +779,16 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
         .map(|l| crate::paint::label_width(l, lbl_sz))
         .max()
         .unwrap_or(170)
-        + 22;
-    let field_w = 320;
-    let win_w = (col + field_w + 20).max(540);
-    let content_w = win_w - 36;
-    let size_spin_w = 72;
+        + PAD
+        + 4;
+    let field_w = 340;
+    let win_w = col + field_w + PAD;
+    let content_w = win_w - 2 * PAD;
+    let size_spin_w = theme.size * 2 + 46;
     let font_input_w = field_w - size_spin_w - 8;
 
-    let heading_y = 14;
-    let mut y = 48;
+    let heading_y = PAD;
+    let mut y = PAD + theme.size + 22;
     let y_appearance = y;
     y += step_y;
     let y_dark = y;
@@ -778,37 +812,25 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     let y_mcp_strict = y;
     y += row_h + 10;
     let y_quick_btns = y;
-    y += row_h + 16;
+    y += row_h + 18;
     let y_footer = y;
-    let win_h = y_footer + row_h + 18;
+    let win_h = y_footer + row_h + PAD;
 
-    fltk::group::Group::set_current(None::<&fltk::group::Group>);
-    let mut win = Window::new(0, 0, win_w, win_h, "Settings").center_screen();
-    win.make_modal(true);
-    win.set_color(theme.color("panel"));
+    let mut win = paint::dialog(win_w, win_h, "Settings", &theme);
 
     let mut heading = Frame::new(
-        18,
+        PAD,
         heading_y,
         content_w,
-        24,
+        theme.size + 10,
         "Appearance, fonts and sessions",
     );
-    heading.set_label_font(Font::HelveticaBold);
-    heading.set_label_size((theme.size + 1).max(14));
-    heading.set_label_color(theme.color("heading"));
-    heading.set_align(fltk::enums::Align::Inside | fltk::enums::Align::Left);
+    paint::heading(&mut heading, &theme);
 
     let mut inputs = Vec::new();
     let mut make_input = |x, y, w, key: &'static str, label: &'static str, tip: Option<&str>| {
         let mut field = Input::new(x, y, w, row_h, label);
-        field.set_label_size(lbl_sz);
-        field.set_label_color(theme.color("text"));
-        field.set_text_size(lbl_sz);
-        field.set_color(theme.color("field"));
-        field.set_text_color(theme.color("field_fg"));
-        field.set_cursor_color(theme.color("cursor"));
-        field.set_frame(FrameType::ThinDownBox);
+        paint::input(&mut field, &theme);
         field.set_value(cfg[key].as_str().unwrap_or(""));
         if let Some(t) = tip {
             field.set_tooltip(t);
@@ -821,11 +843,7 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
             if !label.is_empty() {
                 sp.set_label(label);
             }
-            sp.set_label_size(lbl_sz);
-            sp.set_label_color(theme.color("text"));
-            sp.set_text_size(lbl_sz);
-            sp.set_color(theme.color("field"));
-            sp.set_text_color(theme.color("field_fg"));
+            paint::spinner(&mut sp, &theme);
             sp.set_range(min, max);
             sp.set_step(step);
             sp.set_value(val);
@@ -837,7 +855,7 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
         let selected = cfg[key].as_str().unwrap_or(fallback);
         let mut s = Selector::new(x, y, label, entries, selected);
         s.widget.resize(x, y, field_w, row_h);
-        crate::paint::choice(&mut s.widget, &theme);
+        paint::choice(&mut s.widget, &theme);
         selectors.push((key, s));
     };
 
@@ -955,50 +973,36 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     );
 
     let mut enabled = CheckButton::new(
-        18,
+        PAD,
         y_mcp_en,
         content_w,
         row_h,
         "Use configured MCP servers for Claude",
     );
-    enabled.set_label_size(lbl_sz);
-    enabled.set_label_color(theme.color("text"));
+    paint::check(&mut enabled, &theme);
     enabled.set_value(cfg["mcp_enabled"].as_bool().unwrap_or(false));
     let mut strict = CheckButton::new(
-        18,
+        PAD,
         y_mcp_strict,
         content_w,
         row_h,
         "Use only these MCP servers",
     );
-    strict.set_label_size(lbl_sz);
-    strict.set_label_color(theme.color("text"));
+    paint::check(&mut strict, &theme);
     strict.set_value(cfg["mcp_strict"].as_bool().unwrap_or(true));
 
-    let half_w = (content_w - 10) / 2;
-    let mut mcp_btn = Button::new(18, y_quick_btns, half_w, row_h, "MCP servers…");
+    let half_w = (content_w - 8) / 2;
+    let mut mcp_btn = Button::new(PAD, y_quick_btns, half_w, row_h, "MCP servers…");
     let mut conn_btn = Button::new(
-        18 + half_w + 10,
+        PAD + half_w + 8,
         y_quick_btns,
-        content_w - half_w - 10,
+        content_w - half_w - 8,
         row_h,
         "Connections…",
     );
-
-    let save_w = crate::paint::button_width("Save", &theme, true, 96);
-    let cancel_w = crate::paint::button_width("Cancel", &theme, false, 96);
-    let mut save = Button::new(win_w - 18 - save_w, y_footer, save_w, row_h + 2, "Save");
-    let mut cancel = Button::new(
-        win_w - 18 - save_w - 10 - cancel_w,
-        y_footer,
-        cancel_w,
-        row_h + 2,
-        "Cancel",
-    );
-    crate::paint::button(&mut mcp_btn, &theme, false);
-    crate::paint::button(&mut conn_btn, &theme, false);
-    crate::paint::button(&mut save, &theme, true);
-    crate::paint::button(&mut cancel, &theme, false);
+    paint::button(&mut mcp_btn, &theme, false);
+    paint::button(&mut conn_btn, &theme, false);
+    let (mut cancel, mut save) = footer(win_w, y_footer, "Save", &theme);
     win.end();
     let accepted = std::rc::Rc::new(std::cell::Cell::new(false));
     let open_mcp = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -1088,54 +1092,61 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
     }
     names.sort();
 
-    let lbl_sz = (theme.size - 1).max(11);
-    let en_w = crate::paint::check_width("Use configured MCP servers for Claude", lbl_sz);
-    let st_w = crate::paint::check_width("Use only these MCP servers (--strict)", lbl_sz);
-    let win_w = (14 + en_w + 16 + st_w + 14).max(700);
-    fltk::group::Group::set_current(None::<&fltk::group::Group>);
-    let mut win = Window::new(0, 0, win_w, 476, "MCP servers").center_screen();
-    win.make_modal(true);
-    win.set_color(theme.color("panel"));
+    use crate::paint;
+    const PAD: i32 = 18;
+    let lbl_sz = paint::control_size(&theme);
+    let row_h = paint::row_height(&theme);
+    let en_w = paint::check_width("Use configured MCP servers for Claude", lbl_sz);
+    let st_w = paint::check_width("Use only these MCP servers (--strict)", lbl_sz);
+    let win_w = (2 * PAD + en_w + 16 + st_w).max(720);
+    let inner = win_w - 2 * PAD;
+    let hint_y = PAD + row_h + 4;
+    let hint_text = if share_avail {
+        "Shared runs one copy behind mcp-share across sessions. Native swaps in a Rust replacement."
+    } else {
+        "mcp-share not found in PATH or mcp/mcp-share/target/release: sharing is disabled."
+    };
+    fltk::draw::set_font(fltk::enums::Font::Helvetica, paint::hint_size(&theme));
+    let hint_h = fltk::draw::wrap_measure(hint_text, inner - 8, true).1 + 10;
+    let list_y = hint_y + hint_h + 8;
+    let list_h = 320;
+    let y_footer = list_y + list_h + 16;
+    let win_h = y_footer + row_h + PAD;
+    let mut win = paint::dialog(win_w, win_h, "MCP servers", &theme);
 
-    let mut enabled = CheckButton::new(14, 12, en_w, 26, "Use configured MCP servers for Claude");
-    enabled.set_label_size(lbl_sz);
-    enabled.set_label_color(theme.color("text"));
+    let mut enabled = CheckButton::new(
+        PAD,
+        PAD,
+        en_w,
+        row_h,
+        "Use configured MCP servers for Claude",
+    );
+    paint::check(&mut enabled, &theme);
     enabled.set_value(cfg["mcp_enabled"].as_bool().unwrap_or(false));
 
     let mut strict = CheckButton::new(
-        14 + en_w + 16,
-        12,
+        PAD + en_w + 16,
+        PAD,
         st_w,
-        26,
+        row_h,
         "Use only these MCP servers (--strict)",
     );
-    strict.set_label_size(lbl_sz);
-    strict.set_label_color(theme.color("text"));
+    paint::check(&mut strict, &theme);
     strict.set_value(cfg["mcp_strict"].as_bool().unwrap_or(true));
 
-    let mut hint = Frame::new(
-        14,
-        42,
-        win_w - 28,
-        34,
-        if share_avail {
-            "Shared runs one copy behind mcp-share across sessions. Native swaps in a Rust replacement."
-        } else {
-            "mcp-share not found in PATH or mcp/mcp-share/target/release: sharing is disabled."
-        },
-    );
-    hint.set_align(
-        fltk::enums::Align::Left
-            | fltk::enums::Align::Inside
-            | fltk::enums::Align::Wrap
-            | fltk::enums::Align::Clip,
-    );
-    hint.set_label_size((theme.size - 2).max(10));
-    hint.set_label_color(theme.color("dim"));
+    let mut hint = Frame::new(PAD, hint_y, inner, hint_h, hint_text);
+    paint::hint(&mut hint, &theme);
 
-    let mut scroll = fltk::group::Scroll::new(14, 80, win_w - 28, 336, None);
-    scroll.set_frame(FrameType::ThinDownBox);
-    scroll.set_color(theme.color("panel"));
+    let mut scroll = fltk::group::Scroll::new(PAD, list_y, inner, list_h, None);
+    paint::scroll(&mut scroll, &theme, true);
+    // Name and source share what the two fixed columns leave.
+    let shared_w = paint::check_width("Shared", lbl_sz) + 8;
+    let native_w = paint::check_width("Native", lbl_sz) + 8;
+    let left = PAD + 12;
+    let native_x = PAD + inner - paint::scrollbar_size(&theme) - 12 - native_w;
+    let shared_x = native_x - shared_w;
+    let name_w = (shared_x - left) * 6 / 10;
+    let source_x = left + name_w + 8;
 
     struct ServerRow {
         name: String,
@@ -1148,18 +1159,16 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
     let mut rows = Vec::new();
     if names.is_empty() {
         let mut empty = Frame::new(
-            24,
-            84,
-            620,
-            28,
+            left,
+            list_y + 8,
+            inner - 24,
+            row_h,
             "No MCP servers found in ~/.claude.json or ~/.claude/plugins.",
         );
-        empty.set_align(fltk::enums::Align::Left | fltk::enums::Align::Inside);
-        empty.set_label_color(theme.color("dim"));
-        empty.set_label_size(13);
+        paint::hint(&mut empty, &theme);
     } else {
         for (idx, name) in names.iter().enumerate() {
-            let y = 76 + idx as i32 * 34;
+            let y = list_y + 8 + idx as i32 * (row_h + 4);
             let info = scanned.get(name);
             let prev = saved.get(name);
             let config = info
@@ -1173,24 +1182,18 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
             let has_native = info.and_then(|v| v["native"].as_str()).is_some();
             let source = info.and_then(|v| v["source"].as_str()).unwrap_or("saved");
 
-            let mut en = CheckButton::new(22, y, 220, 26, None);
-            en.set_label(&name.replace('@', "@@"));
-            en.set_label_size(13);
-            en.set_label_color(theme.color("text"));
+            let mut en = CheckButton::new(left, y, name_w, row_h, None);
+            en.set_label(&crate::util::escape_label(name));
+            paint::check(&mut en, &theme);
             en.set_value(prev.and_then(|v| v["enabled"].as_bool()).unwrap_or(true));
 
-            let mut src = Frame::new(248, y, 180, 26, None);
-            src.set_label(&source.replace('@', "@@"));
-            src.set_align(
-                fltk::enums::Align::Left | fltk::enums::Align::Inside | fltk::enums::Align::Clip,
-            );
-            src.set_label_size(12);
-            src.set_label_color(theme.color("dim"));
+            let mut src = Frame::new(source_x, y, shared_x - source_x - 8, row_h, None);
+            src.set_label(&crate::util::escape_label(source));
+            paint::hint(&mut src, &theme);
 
             let shared = if local {
-                let mut cb = CheckButton::new(436, y, 96, 26, "Shared");
-                cb.set_label_size(12);
-                cb.set_label_color(theme.color("text"));
+                let mut cb = CheckButton::new(shared_x, y, shared_w - 8, row_h, "Shared");
+                paint::check(&mut cb, &theme);
                 cb.set_value(
                     prev.and_then(|v| v["shared"].as_bool())
                         .unwrap_or(share_avail),
@@ -1200,17 +1203,14 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
                 }
                 Some(cb)
             } else {
-                let mut rem = Frame::new(436, y, 96, 26, "remote");
-                rem.set_align(fltk::enums::Align::Left | fltk::enums::Align::Inside);
-                rem.set_label_size(12);
-                rem.set_label_color(theme.color("dim"));
+                let mut rem = Frame::new(shared_x, y, shared_w - 8, row_h, "remote");
+                paint::hint(&mut rem, &theme);
                 None
             };
 
             let native = if has_native {
-                let mut cb = CheckButton::new(540, y, 100, 26, "Native");
-                cb.set_label_size(12);
-                cb.set_label_color(theme.color("text"));
+                let mut cb = CheckButton::new(native_x, y, native_w - 8, row_h, "Native");
+                paint::check(&mut cb, &theme);
                 cb.set_value(prev.and_then(|v| v["native"].as_bool()).unwrap_or(true));
                 Some(cb)
             } else {
@@ -1229,10 +1229,7 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
     }
     scroll.end();
 
-    let mut cancel = Button::new(464, 416, 96, 30, "Cancel");
-    let mut save = Button::new(570, 416, 96, 30, "Save");
-    crate::paint::button(&mut cancel, &theme, false);
-    crate::paint::button(&mut save, &theme, true);
+    let (mut cancel, mut save) = footer(win_w, y_footer, "Save", &theme);
     win.end();
 
     let accepted = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -1274,20 +1271,30 @@ mod tests {
     use super::*;
 
     fn ratio(a: &str, b: &str) -> f64 {
-        let luminance = |hex: &str| {
-            let (r, g, b) = rgb(hex).unwrap().to_rgb();
-            let lin = |v: u8| {
-                let v = v as f64 / 255.0;
-                if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
+        contrast(rgb(a).unwrap(), rgb(b).unwrap())
+    }
+
+    #[test]
+    fn every_theme_shares_one_shape_and_has_readable_syntax_colors() {
+        let themes = catalog();
+        let fonts = |t: &Theme| (t.ui.clone(), t.chat.clone(), t.mono.clone());
+        let cfg = Value::Null;
+        let base = Theme::build(&cfg, &themes["blender-dark"], &themes["blender-dark"]);
+        for (id, values) in themes.iter() {
+            let fallback = if values.get("appearance").is_some_and(|v| v == "light") {
+                &themes["blender-light"]
+            } else {
+                &themes["blender-dark"]
             };
-            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
-        };
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+            let t = Theme::build(&cfg, values, fallback);
+            assert_eq!(t.radius, RADIUS, "{id}");
+            assert_eq!(fonts(&t), fonts(&base), "{id}");
+            for (role, _, least) in SYNTAX {
+                let got = contrast(t.syntax(role), t.color("row_alt"));
+                let best = contrast(t.color("text"), t.color("row_alt"));
+                assert!(got >= least.min(best), "{id}: {role} is {got:.2}");
+            }
+        }
     }
 
     #[test]
@@ -1356,11 +1363,6 @@ mod tests {
             ("e", ""),
         ]);
         assert_eq!(titles, ["Night", "Night (2)", "Night (2) (2)", "A B", "e"]);
-    }
-
-    #[test]
-    fn dialog_text_keeps_percent_and_escapes_symbols() {
-        assert_eq!(safe_dialog_text("100% a@b"), "100% a@@b");
     }
 
     #[test]

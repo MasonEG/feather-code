@@ -1,7 +1,8 @@
 //! The group chat view of the Subagents tab. It borrows the tab's detail display, message input and button.
 
 use super::drafts::SubagentDraftKey;
-use super::format::{esc, format_chat_posts};
+use super::format::esc;
+use super::subagents_feed;
 use super::types::{InspectorCommand, SubagentsViewData};
 use super::widgets::sync_choice_items;
 use super::{ChoiceState, CommandSink, Inspector, SharedState};
@@ -153,7 +154,7 @@ impl Inspector {
 
     /// Puts the selected chat into the detail area, following new posts unless the user scrolled up.
     pub(super) fn render_chat(&mut self) {
-        let (items, selected, title, text, switched) = {
+        let (items, selected, title, posts, offset, id, switched) = {
             let mut s = self.state.borrow_mut();
             let panel = &mut s.chat;
             let id = panel.current_id();
@@ -172,7 +173,9 @@ impl Inspector {
                 items,
                 format!("{}:{}", chat.channel, chat.group),
                 chat.title.clone(),
-                format_chat_posts(&chat.posts, panel.utc_offset_min),
+                chat.posts.clone(),
+                panel.utc_offset_min,
+                (chat.channel.clone(), chat.group.clone()),
                 switched,
             )
         };
@@ -187,21 +190,10 @@ impl Inspector {
         self.lbl_sub_meta.set_label(&esc(&title));
         self.lbl_sub_meta.set_tooltip("");
 
-        let old = self.sub_buf.text();
-        if switched || old != text {
-            let at_bottom = self.sub_buf.length() == 0
-                || !self.sub_display.visible_r()
-                || self.sub_display.position_to_xy(self.sub_buf.length()) != (0, 0);
-            // Appending keeps the scroll position of a reader further up.
-            match text.strip_prefix(old.as_str()) {
-                Some(new) if !switched => self.sub_buf.append(new),
-                _ => self.sub_buf.set_text(&text),
-            }
-            if switched || at_bottom {
-                self.sub_display.set_insert_position(self.sub_buf.length());
-                self.sub_display.show_insert_position();
-            }
-        }
+        let key = subagents_feed::chat_key(&id.0, &id.1, &posts, offset);
+        self.sub_feed.show(key, switched, "", true, || {
+            subagents_feed::chat(&posts, offset)
+        });
 
         self.input_sub_msg
             .set_tooltip(&esc("@sub-3 or @main notifies that agent"));
@@ -210,7 +202,7 @@ impl Inspector {
         self.btn_sub_msg
             .set_tooltip("Post to this chat as yourself");
         self.btn_sub_msg.activate();
-        self.sub_display.redraw();
+        self.sub_feed.display.redraw();
     }
 
     /// Gives the input and its button back to the selected subagent.

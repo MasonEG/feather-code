@@ -6,7 +6,7 @@ use crate::{
     navigation::{Target, Target::*},
     sys, Desktop, Session,
 };
-use fltk::{dialog, prelude::*};
+use fltk::prelude::*;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -479,7 +479,7 @@ impl Desktop {
         } else {
             encode_saved_key(&backend, &id)
         };
-        let Some(value) = dialog::input_default("Chat title (clear to restore)", &title) else {
+        let Some(value) = crate::prompt::input("Chat title (clear to restore)", &title) else {
             return Ok(());
         };
         let value = value.trim();

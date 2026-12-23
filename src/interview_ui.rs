@@ -5,18 +5,18 @@ use crate::orchestrator::{
     build_interview_summary, InterviewAnswer, InterviewOption, InterviewQuestion, InterviewRequest,
     InterviewResponse, QuestionKind,
 };
+use crate::paint;
 use crate::theme::Theme;
 use fltk::{
     app,
     button::{Button, CheckButton, RadioRoundButton},
-    dialog, draw,
-    enums::{Align, Event, Font, FrameType, Key},
+    draw,
+    enums::{Align, Color, Event, Font, FrameType, Key},
     frame::Frame,
     group::{Group, Scroll, ScrollType},
     input::{Input, MultilineInput},
     prelude::*,
     text::{TextBuffer, TextDisplay, WrapMode},
-    window::Window,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -513,16 +513,22 @@ fn wrapped_height(text: &str, font: Font, size: i32, width: i32) -> i32 {
     draw::wrap_measure(text, width, false).1.max(size + 4)
 }
 
-/// Read-only wrapped text that scrolls when it is taller than its box.
-fn text_view(x: i32, y: i32, w: i32, h: i32, text: &str, theme: &Theme) -> TextDisplay {
+/// Read-only wrapped text on `back` that scrolls when it is taller than its box.
+fn text_view(
+    (x, y, w, h): (i32, i32, i32, i32),
+    text: &str,
+    back: Color,
+    theme: &Theme,
+) -> TextDisplay {
     let mut buf = TextBuffer::default();
     buf.set_text(&text.replace('\0', "?"));
     let mut view = TextDisplay::new(x, y, w, h, "");
     view.set_buffer(buf);
     view.wrap_mode(WrapMode::AtBounds, 0);
+    paint::text_view(&mut view, theme, false);
     view.set_frame(FrameType::FlatBox);
-    view.set_scrollbar_size(crate::paint::scrollbar_size(theme));
-    view.set_text_size(theme.size);
+    view.set_color(back);
+    paint::text_scrollbars(&mut view, theme, back);
     view
 }
 
@@ -576,14 +582,21 @@ pub fn show_with_deadline(
         req.title.trim().chars().take(80).collect()
     };
 
-    let mut win = Window::new(0, 0, 680, 500, "").center_screen();
-    win.set_label(&win_title);
-    win.make_modal(true);
+    const PAD: i32 = 18;
+    /// Padding of the question card.
+    const INSET: i32 = 14;
+    let row = paint::row_height(theme);
+    let line_h = theme.size + 8;
+    let size = paint::control_size(theme);
+    let w = (theme.size * 40).max(680);
+    let h = 600.min(app::screen_size().1 as i32 - 80);
+    let inner = w - 2 * PAD;
+    let mut win = paint::dialog(w, h, &win_title, theme);
     win.make_resizable(true);
-    win.size_range(520, 400, 980, 780);
-    win.set_color(theme.color("panel"));
+    win.size_range(520, 400.min(h), w.max(980), h.max(780));
 
-    let mut title_lbl = Frame::new(18, 12, 460, 26, "");
+    let progress_w = paint::label_width("Question 99 of 99 · 99m 59s", paint::hint_size(theme));
+    let mut title_lbl = Frame::new(PAD, 12, inner - progress_w - 8, line_h, "");
     title_lbl.set_label(&bound_label(
         if req.title.trim().is_empty() {
             "User Input Requested"
@@ -592,14 +605,10 @@ pub fn show_with_deadline(
         },
         90,
     ));
-    title_lbl.set_label_font(Font::HelveticaBold);
-    title_lbl.set_label_size((theme.size + 2).min(20));
-    title_lbl.set_label_color(theme.color("heading"));
-    title_lbl.set_align(Align::Inside | Align::Left | Align::Clip);
+    paint::heading(&mut title_lbl, theme);
 
-    let mut progress_lbl = Frame::new(486, 12, 176, 26, "");
-    progress_lbl.set_label_size((theme.size - 1).max(11));
-    progress_lbl.set_label_color(theme.color("dim"));
+    let mut progress_lbl = Frame::new(w - PAD - progress_w, 12, progress_w, line_h, "");
+    paint::hint(&mut progress_lbl, theme);
     progress_lbl.set_align(Align::Inside | Align::Right | Align::Clip);
 
     let caller_text = format!(
@@ -615,26 +624,27 @@ pub fn show_with_deadline(
             tab_title.trim()
         }
     );
-    let mut caller_lbl = Frame::new(18, 38, 644, 20, "");
+    let mut caller_lbl = Frame::new(PAD, 12 + line_h, inner, line_h, "");
     caller_lbl.set_label(&bound_label(&caller_text, 120));
-    caller_lbl.set_label_size((theme.size - 2).max(10));
+    paint::hint(&mut caller_lbl, theme);
     caller_lbl.set_label_color(theme.color("accent"));
     caller_lbl.set_align(Align::Inside | Align::Left | Align::Clip);
 
-    let mut body_y = 64;
+    let mut body_y = 12 + 2 * line_h + 8;
     if !req.description.trim().is_empty() {
         let text = req.description.trim();
-        let size = (theme.size - 1).max(11);
-        let h = (wrapped_height(text, Font::Helvetica, size, 616) + 8).min(84);
-        let mut desc = text_view(18, 60, 644, h, text, theme);
-        desc.set_color(theme.color("panel"));
-        desc.set_text_size(size);
+        let text_h = wrapped_height(text, Font::Helvetica, size, inner - 28) + 8;
+        let desc_h = text_h.min(line_h * 4);
+        let back = theme.color("panel");
+        let mut desc = text_view((PAD, body_y, inner, desc_h), text, back, theme);
         desc.set_text_color(theme.color("dim"));
-        body_y = 60 + h + 4;
+        body_y += desc_h + 8;
     }
 
-    let body_h = 414 - body_y;
-    let body_container = Group::new(18, body_y, 644, body_h, None);
+    let btn_y = h - PAD - row;
+    let err_y = btn_y - line_h - 8;
+    let body_h = err_y - 4 - body_y;
+    let body_container = Group::new(PAD, body_y, inner, body_h, None);
     win.resizable(&body_container);
 
     let (tx, rx) = modal::channel::<ModalMsg>();
@@ -642,42 +652,43 @@ pub fn show_with_deadline(
     let mut pages = Vec::with_capacity(state.len());
     for (qi, q) in state.request.questions.iter().enumerate() {
         let ans = &state.answers[qi];
-        let mut page = Group::new(18, body_y, 644, body_h, None);
+        let back = theme.color("bg");
+        let mut page = Group::new(PAD, body_y, inner, body_h, None);
         page.set_frame(FrameType::ThinDownBox);
-        page.set_color(theme.color("bg"));
+        page.set_color(back);
 
-        let mut header_y = body_y + 12;
+        // Everything in the card shares these edges.
+        let (cx, cw) = (PAD + INSET, inner - 2 * INSET);
+        let bottom = body_y + body_h - INSET;
+        let mut header_y = body_y + INSET;
         if !q.header.trim().is_empty() {
-            let mut badge = Frame::new(32, header_y, 616, 20, "");
+            let mut badge = Frame::new(cx, header_y, cw, line_h, "");
             badge.set_label(&bound_label(&q.header, 80));
+            paint::hint(&mut badge, theme);
             badge.set_label_font(Font::HelveticaBold);
-            badge.set_label_size((theme.size - 2).max(10));
             badge.set_label_color(theme.color("accent"));
-            badge.set_align(Align::Inside | Align::Left | Align::Clip);
-            header_y += 22;
+            header_y += line_h + 4;
         }
 
         let prompt_suffix = if q.required { " *" } else { " (optional)" };
         let prompt_full = format!("{}{}", q.prompt.trim(), prompt_suffix);
-        let prompt_h = (wrapped_height(&prompt_full, Font::HelveticaBold, theme.size, 588) + 8)
-            .min((body_y + body_h - header_y - 124).max(48));
-        let mut prompt = text_view(32, header_y, 616, prompt_h, &prompt_full, theme);
-        prompt.set_color(theme.color("bg"));
+        let text_w = cw - paint::scrollbar_size(theme) - 8;
+        let prompt_h = (wrapped_height(&prompt_full, Font::HelveticaBold, theme.size, text_w) + 8)
+            .min((bottom - header_y - 3 * row).max(line_h * 2));
+        let rect = (cx, header_y, cw, prompt_h);
+        let mut prompt = text_view(rect, &prompt_full, back, theme);
         prompt.set_text_font(Font::HelveticaBold);
+        prompt.set_text_size(theme.size);
         prompt.set_text_color(theme.color("heading"));
 
-        let content_y = header_y + prompt_h + 6;
-        let content_h = (body_y + body_h - 12 - content_y).max(100);
+        let content_y = header_y + prompt_h + 8;
+        let content_h = (bottom - content_y).max(row * 2);
         let mut other_input_opt: Option<Input> = None;
 
         match q.kind {
             QuestionKind::Text => {
-                let mut ml = MultilineInput::new(32, content_y, 616, content_h, "");
-                ml.set_frame(FrameType::ThinDownBox);
-                ml.set_color(theme.color("field"));
-                ml.set_text_color(theme.color("field_fg"));
-                ml.set_cursor_color(theme.color("cursor"));
-                ml.set_text_size(theme.size);
+                let mut ml = MultilineInput::new(cx, content_y, cw, content_h, "");
+                paint::restyle_input(&mut ml, theme);
                 ml.set_value(&ans.free_text);
                 ml.set_trigger(fltk::enums::CallbackTrigger::Changed);
                 let t = tx.clone();
@@ -686,38 +697,42 @@ pub fn show_with_deadline(
                 });
                 // A multi-line field would insert a line instead of submitting.
                 let t = tx.clone();
-                ml.handle(move |_, ev| submit_key(ev, &t));
+                ml.handle(move |w, ev| {
+                    if matches!(ev, Event::Focus | Event::Unfocus) {
+                        w.redraw();
+                    }
+                    submit_key(ev, &t)
+                });
             }
             QuestionKind::SingleChoice | QuestionKind::MultiChoice => {
-                let mut scroll = Scroll::new(32, content_y, 616, content_h, None);
+                let mut scroll = Scroll::new(cx, content_y, cw, content_h, None);
                 scroll.set_type(ScrollType::Vertical);
-                scroll.set_frame(FrameType::NoBox);
-                scroll.set_color(theme.color("bg"));
+                paint::scroll(&mut scroll, theme, false);
+                scroll.set_color(back);
+                paint::scrollbar(&mut scroll.scrollbar(), back);
 
-                let mut cy = content_y + 4;
+                let opt_w = cw - paint::scrollbar_size(theme) - 8;
+                // Where the text of an option starts, right of its box.
+                let indent = theme.size + 14;
+                let text_w = opt_w - indent - 6;
+                let mut cy = content_y;
                 for (oi, opt) in q.options.iter().enumerate() {
                     let row_lbl = bound_label(&opt.label, 1000);
                     let label_h =
-                        (wrapped_height(&row_lbl, Font::Helvetica, theme.size, 560) + 6).max(24);
+                        (wrapped_height(&row_lbl, Font::Helvetica, size, text_w) + 8).max(row);
                     if q.kind == QuestionKind::SingleChoice {
-                        let mut rb = RadioRoundButton::new(38, cy, 592, label_h, "");
+                        let mut rb = RadioRoundButton::new(cx, cy, opt_w, label_h, "");
                         rb.set_label(&row_lbl);
-                        rb.set_align(Align::Inside | Align::Left | Align::Wrap);
-                        rb.set_label_size(theme.size);
-                        rb.set_label_color(theme.color("text"));
-                        rb.set_selection_color(theme.color("accent"));
+                        paint::radio(&mut rb, theme);
                         rb.set_value(ans.selected_indices.contains(&oi));
                         let t = tx.clone();
                         rb.set_callback(move |_| {
                             t.send(ModalMsg::SelectSingle(qi, oi));
                         });
                     } else {
-                        let mut cb = CheckButton::new(38, cy, 592, label_h, "");
+                        let mut cb = CheckButton::new(cx, cy, opt_w, label_h, "");
                         cb.set_label(&row_lbl);
-                        cb.set_align(Align::Inside | Align::Left | Align::Wrap);
-                        cb.set_label_size(theme.size);
-                        cb.set_label_color(theme.color("text"));
-                        cb.set_selection_color(theme.color("accent"));
+                        paint::check(&mut cb, theme);
                         cb.set_value(ans.selected_indices.contains(&oi));
                         let t = tx.clone();
                         cb.set_callback(move |w| {
@@ -727,46 +742,38 @@ pub fn show_with_deadline(
                     cy += label_h;
                     if !opt.description.trim().is_empty() {
                         let text = bound_label(&opt.description, 2000);
-                        let size = (theme.size - 2).max(10);
-                        let h = wrapped_height(&text, Font::Helvetica, size, 550) + 4;
-                        let mut d = Frame::new(62, cy, 568, h, "");
+                        let hint_size = paint::hint_size(theme);
+                        let dh = wrapped_height(&text, Font::Helvetica, hint_size, text_w) + 4;
+                        let mut d = Frame::new(cx + indent, cy, opt_w - indent, dh, "");
                         d.set_label(&text);
-                        d.set_label_size(size);
-                        d.set_label_color(theme.color("dim"));
+                        paint::hint(&mut d, theme);
                         d.set_align(Align::Inside | Align::TopLeft | Align::Wrap);
-                        cy += h;
+                        cy += dh;
                     }
-                    cy += 4;
+                    cy += 8;
                 }
 
                 if q.allow_other {
+                    let other_w = paint::check_width("Other:", size);
                     if q.kind == QuestionKind::SingleChoice {
-                        let mut orb = RadioRoundButton::new(38, cy, 130, 26, "Other:");
-                        orb.set_label_size(theme.size);
-                        orb.set_label_color(theme.color("text"));
-                        orb.set_selection_color(theme.color("accent"));
+                        let mut orb = RadioRoundButton::new(cx, cy, other_w, row, "Other:");
+                        paint::radio(&mut orb, theme);
                         orb.set_value(ans.other_selected);
                         let t = tx.clone();
                         orb.set_callback(move |_| {
                             t.send(ModalMsg::SelectOtherSingle(qi));
                         });
                     } else {
-                        let mut ocb = CheckButton::new(38, cy, 130, 26, "Other:");
-                        ocb.set_label_size(theme.size);
-                        ocb.set_label_color(theme.color("text"));
-                        ocb.set_selection_color(theme.color("accent"));
+                        let mut ocb = CheckButton::new(cx, cy, other_w, row, "Other:");
+                        paint::check(&mut ocb, theme);
                         ocb.set_value(ans.other_selected);
                         let t = tx.clone();
                         ocb.set_callback(move |w| {
                             t.send(ModalMsg::ToggleOtherMulti(qi, w.value()));
                         });
                     }
-                    let mut oin = Input::new(172, cy, 456, 26, "");
-                    oin.set_frame(FrameType::ThinDownBox);
-                    oin.set_color(theme.color("field"));
-                    oin.set_text_color(theme.color("field_fg"));
-                    oin.set_cursor_color(theme.color("cursor"));
-                    oin.set_text_size(theme.size);
+                    let mut oin = Input::new(cx + other_w + 8, cy, opt_w - other_w - 8, row, "");
+                    paint::input(&mut oin, theme);
                     oin.set_value(&ans.other_text);
                     if !ans.other_selected {
                         oin.deactivate();
@@ -794,19 +801,22 @@ pub fn show_with_deadline(
     }
     body_container.end();
 
-    let mut err_lbl = Frame::new(18, 420, 644, 20, "");
-    err_lbl.set_label_size((theme.size - 1).max(11));
+    let mut err_lbl = Frame::new(PAD, err_y, inner, line_h, "");
+    paint::caption(&mut err_lbl, theme);
     err_lbl.set_label_color(theme.color("bad"));
-    err_lbl.set_align(Align::Inside | Align::Left | Align::Clip);
 
-    let mut cancel_btn = Button::new(18, 448, 96, 32, "Cancel");
-    let mut back_btn = Button::new(354, 448, 96, 32, "Back");
-    let mut next_btn = Button::new(458, 448, 96, 32, "Next");
-    let mut submit_btn = Button::new(562, 448, 100, 32, "Submit");
-    crate::paint::button(&mut cancel_btn, theme, false);
-    crate::paint::button(&mut back_btn, theme, false);
-    crate::paint::button(&mut next_btn, theme, false);
-    crate::paint::button(&mut submit_btn, theme, true);
+    let [back_w, next_w, cancel_w] =
+        ["Back", "Next", "Cancel"].map(|l| paint::button_width(l, theme, false, 96));
+    let submit_w = paint::button_width("Submit", theme, true, 100);
+    let submit_x = w - PAD - submit_w;
+    let mut back_btn = Button::new(PAD, btn_y, back_w, row, "Back");
+    let mut next_btn = Button::new(PAD + back_w + 8, btn_y, next_w, row, "Next");
+    let mut cancel_btn = Button::new(submit_x - 8 - cancel_w, btn_y, cancel_w, row, "Cancel");
+    let mut submit_btn = Button::new(submit_x, btn_y, submit_w, row, "Submit");
+    paint::button(&mut cancel_btn, theme, false);
+    paint::button(&mut back_btn, theme, false);
+    paint::button(&mut next_btn, theme, false);
+    paint::button(&mut submit_btn, theme, true);
     submit_btn.set_tooltip("Submit (Ctrl+Enter)");
 
     win.end();
@@ -1031,12 +1041,11 @@ pub fn show_with_deadline(
                 }
                 ModalMsg::Cancel => {
                     if state.is_answered()
-                        && dialog::choice2_default(
+                        && !crate::prompt::confirm(
                             "Discard your answers?\nThe agent will continue without them.",
                             "Keep answering",
                             "Discard",
-                            "",
-                        ) != Some(1)
+                        )
                     {
                         continue;
                     }

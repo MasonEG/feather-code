@@ -7,13 +7,11 @@ use crate::{paint, Theme};
 use fltk::prelude::*;
 use fltk::{
     app,
-    browser::HoldBrowser,
     button::Button,
     draw,
     enums::{Align, Font, FrameType},
     frame::Frame,
     menu::Choice,
-    text::TextDisplay,
 };
 
 pub(super) fn make_row_label(text: &str) -> Frame {
@@ -106,7 +104,7 @@ pub(super) fn draw_section_header(b: &Button, folded: bool, badge: &str, theme: 
     let title_font = (theme.size - 1).max(11);
     let badge_font = (theme.size - 3).max(9);
     let mut badge_reserved = 0;
-    let title_text = b.label();
+    let title_text = paint::label_of(b);
     draw::set_font(Font::HelveticaBold, title_font);
     let title_full_w = draw::measure(&title_text, false).0;
     let max_inner_w = (w - 18).max(24);
@@ -140,29 +138,6 @@ pub(super) fn draw_section_header(b: &Button, folded: bool, badge: &str, theme: 
         theme.color("heading"),
         Align::Left,
     );
-}
-
-pub(super) fn style_browser(b: &mut HoldBrowser, t: &Theme) {
-    b.set_color(t.color("field"));
-    b.set_label_color(t.color("field_fg"));
-    b.set_selection_color(t.color("sel_bg"));
-    b.set_text_size((t.size - 1).max(11));
-    b.set_frame(FrameType::ThinDownBox);
-    b.set_scrollbar_size(paint::scrollbar_size(t));
-}
-
-pub(super) fn style_text_display(d: &mut TextDisplay, t: &Theme, mono: bool) {
-    d.set_frame(FrameType::ThinDownBox);
-    d.set_color(t.color("field"));
-    d.set_text_color(t.color("field_fg"));
-    d.set_selection_color(t.color("sel_bg"));
-    d.set_text_font(if mono { Font::Courier } else { Font::Helvetica });
-    d.set_text_size(if mono {
-        (t.mono_size - 1).max(10)
-    } else {
-        (t.size - 1).max(11)
-    });
-    d.set_scrollbar_size(paint::scrollbar_size(t));
 }
 
 /// Publish labels and return an owned menu only when FLTK needs a rebuild.
@@ -213,9 +188,10 @@ pub(super) fn sync_choice_items(
     }
 }
 
-pub(super) fn draw_choice_widget(w: &Choice, labels: &[String], theme: &Theme) {
+/// The unescaped label of the picked entry.
+pub(super) fn choice_text(w: &Choice, labels: &[String]) -> String {
     let idx = w.value();
-    let text = if idx >= 0 {
+    if idx >= 0 {
         labels
             .get(idx as usize)
             .cloned()
@@ -223,8 +199,7 @@ pub(super) fn draw_choice_widget(w: &Choice, labels: &[String], theme: &Theme) {
             .unwrap_or_default()
     } else {
         w.choice().unwrap_or_default()
-    };
-    paint::draw_choice_surface(w, &text, theme);
+    }
 }
 
 #[cfg(test)]

@@ -1,13 +1,13 @@
 //! Workspace file listing and `@file` fuzzy autocomplete.
 
+use crate::paint;
 use crate::theme::Theme;
 use fltk::{
     app,
     browser::HoldBrowser,
-    enums::{CallbackTrigger, Event, FrameType, Key},
+    enums::{CallbackTrigger, Event, Key},
     input::Input,
     prelude::*,
-    window::Window,
 };
 use std::{cell::RefCell, collections::HashSet, fs, path::Path, rc::Rc};
 
@@ -518,26 +518,21 @@ pub fn extract_at_token(text: &str, cursor_byte: usize) -> Option<(usize, usize,
 /// Modal FLTK fuzzy file picker reusing `palette.rs` styling and key handling.
 pub fn pick_file(cwd: &str, initial_query: &str, theme: &Theme) -> Option<String> {
     let files = list_workspace_files(cwd, 10_000);
-    let mut win = Window::new(0, 0, 580, 420, "Attach workspace file (@)").center_screen();
-    win.make_modal(true);
-    win.set_color(theme.color("bg"));
+    let (screen_w, screen_h) = app::screen_size();
+    let win_w = (theme.size * 34).max(580).min(screen_w as i32 - 40);
+    let win_h = (theme.size * 28).max(420).min(screen_h as i32 - 80);
+    let row = paint::row_height(theme);
+    let mut win = paint::dialog(win_w, win_h, "Attach workspace file (@)", theme);
 
-    let mut input = Input::new(10, 10, 560, 30, None);
-    input.set_text_size(theme.size);
-    input.set_color(theme.color("field"));
-    input.set_text_color(theme.color("field_fg"));
-    input.set_cursor_color(theme.color("cursor"));
-    input.set_frame(FrameType::ThinDownBox);
+    let mut input = Input::new(18, 18, win_w - 36, row, None);
+    paint::restyle_input(&mut input, theme);
     input.set_trigger(CallbackTrigger::Changed);
     input.set_value(initial_query);
     let _ = input.set_position(initial_query.len() as i32);
 
-    let mut list = HoldBrowser::new(10, 48, 560, 362, None);
-    list.set_color(theme.color("panel"));
-    list.set_label_color(theme.color("text"));
-    list.set_selection_color(theme.color("sel_bg"));
-    list.set_text_size(theme.size);
-    list.set_frame(FrameType::ThinDownBox);
+    let list_y = 18 + row + 8;
+    let mut list = HoldBrowser::new(18, list_y, win_w - 36, win_h - 18 - list_y, None);
+    paint::list(&mut list, theme);
 
     win.end();
 
@@ -589,7 +584,10 @@ pub fn pick_file(cwd: &str, initial_query: &str, theme: &Theme) -> Option<String
         let mut list_nav = list.clone();
         let mut confirm = confirm.clone();
         let mut win_esc = win.clone();
-        input.handle(move |_, ev| {
+        input.handle(move |i, ev| {
+            if matches!(ev, Event::Focus | Event::Unfocus) {
+                i.redraw();
+            }
             if ev == Event::KeyDown {
                 match app::event_key() {
                     Key::Down => {

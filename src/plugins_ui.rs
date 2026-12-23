@@ -7,20 +7,19 @@ use crate::platform::RealPath;
 use crate::plugins::{
     self, ImportCandidate, Plugin, PluginRegistry, PluginScope, PluginUpdate, StagedPlugin,
 };
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::util::shorten_home;
 use fltk::{
     app,
     browser::HoldBrowser,
     button::{Button, CheckButton},
     dialog,
-    enums::{Align, Event, Font, FrameType, Key},
+    enums::{Align, Event, Font, Key},
     frame::Frame,
     group::Scroll,
     input::Input,
     prelude::*,
     text::{TextBuffer, TextDisplay, WrapMode},
-    window::Window,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -243,6 +242,32 @@ fn empty_plugins_message(cwd: &str) -> String {
     )
 }
 
+/// Window size that grows with the font, at least `min` and no larger than the screen allows.
+fn window_size(theme: &Theme, per_size: (i32, i32), min: (i32, i32)) -> (i32, i32) {
+    let (screen_w, screen_h) = app::screen_size();
+    (
+        (theme.size * per_size.0)
+            .max(min.0)
+            .min(screen_w as i32 - 40),
+        (theme.size * per_size.1)
+            .max(min.1)
+            .min(screen_h as i32 - 80),
+    )
+}
+
+/// Height `text` takes when wrapped to `width` as a hint or caption of size `size`.
+fn wrapped_height(text: &str, width: i32, size: i32) -> i32 {
+    fltk::draw::set_font(Font::Helvetica, size);
+    fltk::draw::wrap_measure(text, width - 6, true).1 + 6
+}
+
+fn button(x: i32, y: i32, w: i32, label: &str, primary: bool, theme: &Theme) -> Button {
+    let mut b = Button::new(x, y, w, paint::row_height(theme), None);
+    b.set_label(label);
+    paint::button(&mut b, theme, primary);
+    b
+}
+
 /// Shows what plugins or a project would run and asks for a decision. Closing the window or Escape means no.
 fn review_dialog(
     theme: &Theme,
@@ -252,47 +277,37 @@ fn review_dialog(
     accept: &str,
     reject: &str,
 ) -> bool {
-    let mut win = Window::new(0, 0, 680, 460, None).center_screen();
-    win.set_label(title);
-    win.make_modal(true);
-    win.set_color(theme.color("bg"));
+    let (win_w, win_h) = window_size(theme, (40, 32), (680, 460));
+    let row = paint::row_height(theme);
+    let inner = win_w - 36;
+    let intro = esc(intro);
+    let intro_h = wrapped_height(&intro, inner, paint::control_size(theme)).min(win_h / 3);
+    let mut win = paint::dialog(win_w, win_h, &esc(title), theme);
 
-    let mut top = Frame::new(14, 10, 652, 74, None);
-    top.set_label(&esc(intro));
+    let mut top = Frame::new(18, 18, inner, intro_h, None);
+    top.set_label(&intro);
+    paint::caption(&mut top, theme);
     top.set_align(Align::Left | Align::Top | Align::Inside | Align::Wrap | Align::Clip);
-    top.set_label_size(theme.size.min(15));
-    top.set_label_color(theme.color("text"));
 
     let mut buf = TextBuffer::default();
     buf.set_text(body.trim_end());
-    let mut view = TextDisplay::new(14, 90, 652, 316, None);
+    let view_y = 18 + intro_h + 8;
+    let foot_y = win_h - 18 - row;
+    let mut view = TextDisplay::new(18, view_y, inner, foot_y - 14 - view_y, None);
     view.set_buffer(buf);
     view.wrap_mode(WrapMode::AtBounds, 0);
-    view.set_frame(FrameType::ThinDownBox);
-    view.set_color(theme.color("field"));
-    view.set_text_color(theme.color("field_fg"));
-    view.set_text_font(Font::Courier);
-    view.set_text_size((theme.mono_size - 1).max(10));
-    view.set_scrollbar_size(paint::scrollbar_size(theme));
+    paint::text_view(&mut view, theme, true);
 
-    let yes_w = if accept.is_empty() {
-        0
-    } else {
-        paint::button_width(accept, theme, true, 120)
-    };
+    let yes_w = paint::button_width(accept, theme, true, 120);
     let no_w = paint::button_width(reject, theme, false, 120);
-    let yes_x = 666 - yes_w;
+    let yes_x = win_w - 18 - yes_w;
     let no_x = if accept.is_empty() {
-        666 - no_w
+        win_w - 18 - no_w
     } else {
         yes_x - 8 - no_w
     };
-    let mut no = Button::new(no_x, 418, no_w, 30, None);
-    no.set_label(reject);
-    paint::button(&mut no, theme, false);
-    let mut yes = Button::new(yes_x, 418, yes_w.max(120), 30, None);
-    yes.set_label(accept);
-    paint::button(&mut yes, theme, true);
+    let mut no = button(no_x, foot_y, no_w, reject, false, theme);
+    let mut yes = button(yes_x, foot_y, yes_w, accept, true, theme);
     if accept.is_empty() {
         yes.hide();
     }
@@ -397,32 +412,36 @@ fn take<T>(h: &Handed<T>) -> Option<T> {
 }
 
 fn prompt_git_url(theme: &Theme) -> Option<String> {
-    let mut win = Window::new(0, 0, 520, 148, "Install Plugin from Git").center_screen();
-    win.make_modal(true);
-    win.set_color(theme.color("bg"));
+    let row = paint::row_height(theme);
+    let win_w = (theme.size * 32).max(520);
+    let inner = win_w - 36;
+    let text = "Git repository URL (https://, ssh://, git@host:path, file://):";
+    let text = esc(text);
+    let text_h = wrapped_height(&text, inner, paint::control_size(theme));
+    let win_h = 18 + text_h + 8 + row + 14 + row + 18;
+    let mut win = paint::dialog(win_w, win_h, "Install Plugin from Git", theme);
 
-    let mut lbl = Frame::new(
-        14,
-        12,
-        492,
-        22,
-        "Git repository URL (https://, ssh://, git@host:path, file://):",
+    let mut lbl = Frame::new(18, 18, inner, text_h, None);
+    lbl.set_label(&text);
+    paint::caption(&mut lbl, theme);
+    lbl.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Clip);
+
+    let mut inp = Input::new(18, 18 + text_h + 8, inner, row, None);
+    paint::input(&mut inp, theme);
+
+    let foot_y = win_h - 18 - row;
+    let ok_w = paint::button_width("Install", theme, true, 96);
+    let cancel_w = paint::button_width("Cancel", theme, false, 96);
+    let ok_x = win_w - 18 - ok_w;
+    let mut cancel_btn = button(
+        ok_x - 8 - cancel_w,
+        foot_y,
+        cancel_w,
+        "Cancel",
+        false,
+        theme,
     );
-    lbl.set_align(Align::Left | Align::Inside | Align::Clip);
-    lbl.set_label_size((theme.size - 1).max(12));
-    lbl.set_label_color(theme.color("text"));
-
-    let mut inp = Input::new(14, 40, 492, 30, None);
-    inp.set_frame(FrameType::ThinDownBox);
-    inp.set_color(theme.color("field"));
-    inp.set_text_color(theme.color("field_fg"));
-    inp.set_cursor_color(theme.color("cursor"));
-    inp.set_text_size(theme.size);
-
-    let mut cancel_btn = Button::new(306, 98, 96, 30, "Cancel");
-    let mut ok_btn = Button::new(410, 98, 96, 30, "Install");
-    paint::button(&mut cancel_btn, theme, false);
-    paint::button(&mut ok_btn, theme, true);
+    let mut ok_btn = button(ok_x, foot_y, ok_w, "Install", true, theme);
 
     win.end();
 
@@ -481,37 +500,65 @@ fn prompt_git_url(theme: &Theme) -> Option<String> {
 /// Returns `true` if plugin configuration or installed plugins changed.
 pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
     let theme = Theme::from_config(cfg);
-    let mut win = Window::new(0, 0, 880, 540, "Plugins").center_screen();
-    win.make_modal(true);
-    win.set_color(theme.color("bg"));
+    let (win_w, win_h) = window_size(&theme, (52, 34), (880, 540));
+    let row = paint::row_height(&theme);
+    let inner = win_w - 36;
+
+    // Lay out the bottom buttons first: the list and the details fill what is left above them.
+    let labels = [
+        "Enable",
+        "Add folder…",
+        "Install Git…",
+        "Update",
+        "Import…",
+        "Remove",
+        "Open folder",
+        "Reload",
+    ];
+    let width = |l: &str| paint::button_width(l, &theme, false, 68);
+    let mut spots = Vec::new();
+    let (mut bx, mut line) = (0, 0);
+    for (i, label) in labels.into_iter().enumerate() {
+        // The first button is relabelled with the selection.
+        let w = if i == 0 {
+            width("Disable").max(width("Trust…")).max(width(label))
+        } else {
+            width(label)
+        };
+        if bx > 0 && bx + w > inner {
+            (bx, line) = (0, line + 1);
+        }
+        spots.push((18 + bx, line, w));
+        bx += w + 8;
+    }
+    let close_w = paint::button_width("Close", &theme, true, 80);
+    if bx + close_w > inner {
+        line += 1;
+    }
+    let foot_y = win_h - 18 - row;
+    let line_y = |n: i32| foot_y - (line - n) * (row + 8);
+
+    let mut win = paint::dialog(win_w, win_h, "Plugins", &theme);
 
     let user_dir_disp = shorten_home(&plugins::user_plugins_dir());
     let proj_dir_disp = shorten_home(&Path::new(cwd).join(".feather-code/plugins"));
     let hint_text = format!("User: {user_dir_disp}   ·   Project: {proj_dir_disp}");
-    let mut hint = Frame::new(14, 10, 852, 22, None);
+    let hint_h = wrapped_height(&esc(&hint_text), inner, paint::hint_size(&theme));
+    let mut hint = Frame::new(18, 18, inner, hint_h, None);
     hint.set_label(&esc(&hint_text));
-    hint.set_align(Align::Left | Align::Inside | Align::Clip);
-    hint.set_label_size(12);
-    hint.set_label_color(theme.color("dim"));
+    paint::hint(&mut hint, &theme);
 
-    let mut list = HoldBrowser::new(14, 38, 300, 420, None);
-    list.set_color(theme.color("field"));
-    list.set_label_color(theme.color("field_fg"));
-    list.set_selection_color(theme.color("sel_bg"));
-    list.set_text_size((theme.size - 1).max(11));
-    list.set_frame(FrameType::ThinDownBox);
-    list.set_scrollbar_size(paint::scrollbar_size(&theme));
+    let top = 18 + hint_h + 8;
+    let body_h = line_y(0) - 14 - top;
+    let list_w = inner * 34 / 100;
+    let mut list = HoldBrowser::new(18, top, list_w, body_h, None);
+    paint::list(&mut list, &theme);
 
     let mut buf = TextBuffer::default();
-    let mut detail = TextDisplay::new(324, 38, 542, 420, None);
+    let mut detail = TextDisplay::new(18 + list_w + 8, top, inner - list_w - 8, body_h, None);
     detail.set_buffer(buf.clone());
     detail.wrap_mode(WrapMode::AtBounds, 0);
-    detail.set_frame(FrameType::ThinDownBox);
-    detail.set_color(theme.color("field"));
-    detail.set_text_color(theme.color("field_fg"));
-    detail.set_text_font(Font::Helvetica);
-    detail.set_text_size((theme.size - 1).max(11));
-    detail.set_scrollbar_size(paint::scrollbar_size(&theme));
+    paint::text_view(&mut detail, &theme, false);
 
     #[derive(Clone)]
     enum Msg {
@@ -534,49 +581,20 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
     let (tx, rx) = modal::channel::<Msg>();
     list.emit_to(&tx, Msg::Select);
 
-    let btn_specs = [
-        ("Enable", 76),
-        ("Add folder…", 96),
-        ("Install Git…", 96),
-        ("Update", 72),
-        ("Import…", 82),
-        ("Remove", 74),
-        ("Open folder", 92),
-        ("Reload", 68),
-    ];
-    let close_w = paint::button_width("Close", &theme, true, 80);
-    let max_left_x = 866 - close_w - 10;
-    let mut bx = 14;
-    let mut by = 470;
-    let mut place = |lbl: &str, min_w: i32| {
-        let bw = paint::button_width(lbl, &theme, false, min_w);
-        if bx > 14 && bx + bw > max_left_x {
-            bx = 14;
-            by += 34;
-        }
-        let btn = Button::new(bx, by, bw, 30, lbl);
-        bx += bw + 6;
-        btn
-    };
-    let mut toggle_btn = place(btn_specs[0].0, btn_specs[0].1);
-    let mut add_btn = place(btn_specs[1].0, btn_specs[1].1);
-    let mut git_btn = place(btn_specs[2].0, btn_specs[2].1);
-    let mut update_btn = place(btn_specs[3].0, btn_specs[3].1);
-    let mut import_btn = place(btn_specs[4].0, btn_specs[4].1);
-    let mut remove_btn = place(btn_specs[5].0, btn_specs[5].1);
-    let mut open_btn = place(btn_specs[6].0, btn_specs[6].1);
-    let mut reload_btn = place(btn_specs[7].0, btn_specs[7].1);
-    let mut close_btn = Button::new(866 - close_w, 496, close_w, 30, "Close");
-
-    paint::button(&mut toggle_btn, &theme, false);
-    paint::button(&mut add_btn, &theme, false);
-    paint::button(&mut git_btn, &theme, false);
-    paint::button(&mut update_btn, &theme, false);
-    paint::button(&mut import_btn, &theme, false);
-    paint::button(&mut remove_btn, &theme, false);
-    paint::button(&mut open_btn, &theme, false);
-    paint::button(&mut reload_btn, &theme, false);
-    paint::button(&mut close_btn, &theme, true);
+    let mut buttons = labels
+        .into_iter()
+        .zip(spots)
+        .map(|(label, (x, n, w))| button(x, line_y(n), w, label, false, &theme));
+    let mut next = || buttons.next().expect("one button per label");
+    let mut toggle_btn = next();
+    let mut add_btn = next();
+    let mut git_btn = next();
+    let mut update_btn = next();
+    let mut import_btn = next();
+    let mut remove_btn = next();
+    let mut open_btn = next();
+    let mut reload_btn = next();
+    let mut close_btn = button(win_w - 18 - close_w, foot_y, close_w, "Close", true, &theme);
 
     toggle_btn.emit_to(&tx, Msg::Toggle);
     add_btn.emit_to(&tx, Msg::AddFolder);
@@ -749,11 +767,11 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                     let p = chooser.filename();
                     if !p.as_os_str().is_empty() {
                         if !p.join(".feather-code").join("plugin.json").is_file() {
-                            dialog::alert_default(&theme::safe_dialog_text(&format!(
+                            crate::prompt::alert(&format!(
                                 "Selected folder is not a feather-code plugin:\n{}\n\n\
                                  Missing .feather-code/plugin.json.",
                                 p.display()
-                            )));
+                            ));
                         } else {
                             match plugins::load_plugin(&p, PluginScope::Custom, true) {
                                 Ok(new) => {
@@ -763,7 +781,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                     }
                                 }
                                 Err(e) => {
-                                    dialog::alert_default(&theme::safe_dialog_text(&e));
+                                    crate::prompt::alert(&e);
                                     continue;
                                 }
                             }
@@ -786,7 +804,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                     win.redraw();
                                 }
                                 Err(e) => {
-                                    dialog::alert_default(&theme::safe_dialog_text(&e));
+                                    crate::prompt::alert(&e);
                                 }
                             }
                         }
@@ -798,7 +816,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                     }
                     if let Some(url) = prompt_git_url(&theme) {
                         if let Err(e) = plugins::validate_git_url(&url) {
-                            dialog::alert_default(&theme::safe_dialog_text(&e));
+                            crate::prompt::alert(&e);
                             continue;
                         }
                         git_busy = true;
@@ -865,9 +883,9 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                 git_busy,
                             );
                             win.redraw();
-                            dialog::message_default(&theme::safe_dialog_text(&format!(
+                            crate::prompt::message(&format!(
                                 "Installed plugin '{plugin_id}' from Git."
-                            )));
+                            ));
                         }
                         Err(e) => {
                             refresh_detail(
@@ -882,7 +900,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                 git_busy,
                             );
                             win.redraw();
-                            dialog::alert_default(&theme::safe_dialog_text(&e));
+                            crate::prompt::alert(&e);
                         }
                     }
                 }
@@ -893,7 +911,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                     if let Some(idx) = selected_idx(&list, &registry) {
                         let p = registry.plugins[idx].clone();
                         if p.scope != PluginScope::User {
-                            dialog::alert_default(
+                            crate::prompt::alert(
                                 "Only user-installed git plugins can be updated here.",
                             );
                             continue;
@@ -955,9 +973,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                 git_busy,
                             );
                             win.redraw();
-                            dialog::message_default(&theme::safe_dialog_text(&format!(
-                                "{id}: {status_msg}"
-                            )));
+                            crate::prompt::message(&format!("{id}: {status_msg}"));
                         }
                         Err(e) => {
                             refresh_detail(
@@ -972,7 +988,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                 git_busy,
                             );
                             win.redraw();
-                            dialog::alert_default(&theme::safe_dialog_text(&e));
+                            crate::prompt::alert(&e);
                         }
                     }
                 }
@@ -1005,19 +1021,19 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                 if !plugins::remove_plugin_dir(cfg, &p.root.to_string_lossy()) {
                                     // Found in a folder that holds several plugins.
                                     let Some(dir) = plugins::registered_dir_of(cfg, &p.root) else {
-                                        dialog::alert_default(&theme::safe_dialog_text(&format!(
+                                        crate::prompt::alert(&format!(
                                             "'{}' is no longer in the list of plugin folders. Click Reload.",
                                             p.id
-                                        )));
+                                        ));
                                         continue;
                                     };
-                                    let prompt = theme::safe_dialog_text(&format!(
+                                    let prompt = format!(
                                         "'{}' was found in this folder, which can hold more plugins:\n{dir}\n\n\
                                          Turn off only this plugin, or remove the folder with all its plugins from \
                                          the list? No files are deleted.",
                                         p.id
-                                    ));
-                                    match dialog::choice2_default(
+                                    );
+                                    match crate::prompt::choose(
                                         &prompt,
                                         "Cancel",
                                         "Disable plugin",
@@ -1047,14 +1063,12 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                 win.redraw();
                             }
                             PluginScope::User => {
-                                let prompt = theme::safe_dialog_text(&format!(
+                                let prompt = format!(
                                     "Remove user plugin '{}'?\n\nThis will delete the folder:\n{}",
                                     p.id,
                                     p.root.display()
-                                ));
-                                if dialog::choice2_default(&prompt, "Cancel", "Remove", "")
-                                    == Some(1)
-                                {
+                                );
+                                if crate::prompt::confirm(&prompt, "Cancel", "Remove") {
                                     let user_dir = plugins::user_plugins_dir();
                                     let canon_user =
                                         user_dir.real_path().unwrap_or_else(|_| user_dir.clone());
@@ -1082,28 +1096,28 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                                 win.redraw();
                                             }
                                             Err(e) => {
-                                                dialog::alert_default(&theme::safe_dialog_text(
-                                                    &format!("Failed to remove plugin folder: {e}"),
+                                                crate::prompt::alert(&format!(
+                                                    "Failed to remove plugin folder: {e}"
                                                 ));
                                             }
                                         }
                                     } else {
-                                        dialog::alert_default(&theme::safe_dialog_text(&format!(
+                                        crate::prompt::alert(&format!(
                                             "Refusing to delete path outside {}:\n{}",
                                             canon_user.display(),
                                             canon_root.display()
-                                        )));
+                                        ));
                                     }
                                 }
                             }
                             PluginScope::Builtin => {}
                             PluginScope::Project => {
-                                dialog::alert_default(&theme::safe_dialog_text(&format!(
+                                crate::prompt::alert(&format!(
                                     "Project plugin '{}' lives in the repository:\n{}\n\n\
                                      Remove it from your repository files, or click Disable to turn it off.",
                                     p.id,
                                     p.root.display()
-                                )));
+                                ));
                             }
                         }
                     }
@@ -1111,7 +1125,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                 Msg::OpenFolder => {
                     if let Some(idx) = selected_idx(&list, &registry) {
                         if let Err(e) = crate::sys::reveal(&registry.plugins[idx].root) {
-                            dialog::alert_default(&theme::safe_dialog_text(&e));
+                            crate::prompt::alert(&e);
                         }
                     }
                 }
@@ -1177,36 +1191,41 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
         Some(b) => format!("Import {} plugins", backend_display_name(b)),
         None => "Import plugins".to_string(),
     };
-    let mut win = Window::new(0, 0, 680, 460, None).center_screen();
-    win.set_label(&esc(&title));
-    win.make_modal(true);
-    win.set_color(theme.color("bg"));
+    let (win_w, win_h) = window_size(&theme, (40, 32), (680, 460));
+    let row = paint::row_height(&theme);
+    let inner = win_w - 36;
+    let mut win = paint::dialog(win_w, win_h, &esc(&title), &theme);
 
     let dest_disp = shorten_home(&plugins::user_plugins_dir());
-    let mut hint = Frame::new(14, 10, 652, 22, None);
-    hint.set_label(&esc(&format!(
+    let text = esc(&format!(
         "Copy selected plugins, skills, or extensions into {dest_disp}."
-    )));
-    hint.set_align(Align::Left | Align::Inside | Align::Clip);
-    hint.set_label_size(12);
-    hint.set_label_color(theme.color("dim"));
+    ));
+    let hint_h = wrapped_height(&text, inner, paint::hint_size(&theme));
+    let mut hint = Frame::new(18, 18, inner, hint_h, None);
+    hint.set_label(&text);
+    paint::hint(&mut hint, &theme);
 
     let candidates: Vec<ImportCandidate> = plugins::scan_importable(backend_filter);
 
-    let mut scroll = Scroll::new(14, 38, 652, 366, None);
-    scroll.set_frame(FrameType::ThinDownBox);
-    scroll.set_color(theme.color("panel"));
+    let top = 18 + hint_h + 8;
+    let foot_y = win_h - 18 - row;
+    let mut scroll = Scroll::new(18, top, inner, foot_y - 14 - top, None);
+    paint::scroll(&mut scroll, &theme, true);
+    let item_x = 18 + 5 + 8;
+    let item_w = inner - 10 - 16 - paint::scrollbar_size(&theme);
 
     let mut checkboxes: Vec<CheckButton> = Vec::with_capacity(candidates.len());
     if candidates.is_empty() {
-        let mut empty = Frame::new(26, 52, 624, 240, None);
+        let mut empty = Frame::new(item_x, top + 13, item_w, foot_y - top - 40, None);
         empty.set_label(&esc(&checked_dirs_message(backend_filter)));
+        paint::hint(&mut empty, &theme);
         empty.set_align(Align::Left | Align::Top | Align::Inside | Align::Wrap);
-        empty.set_label_size(13);
-        empty.set_label_color(theme.color("dim"));
     } else {
+        let sub_h = paint::hint_size(&theme) + 6;
+        // Where a checkbox's own label starts.
+        let indent = theme.size + 14;
         for (idx, cand) in candidates.iter().enumerate() {
-            let y = 46 + idx as i32 * 52;
+            let y = top + 13 + idx as i32 * (row + sub_h + 8);
             let ver = if cand.version.trim().is_empty() {
                 String::new()
             } else {
@@ -1219,14 +1238,9 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
             };
             let label = format!("[{}] {}{}{}", cand.backend, cand.name, ver, installed_hint);
 
-            let mut cb = CheckButton::new(22, y, 620, 24, None);
+            let mut cb = CheckButton::new(item_x, y, item_w, row, None);
             cb.set_label(&esc(&label));
-            cb.set_label_size(13);
-            cb.set_label_color(if cand.already_installed {
-                theme.color("dim")
-            } else {
-                theme.color("text")
-            });
+            paint::check(&mut cb, &theme);
             cb.set_value(!cand.already_installed);
             checkboxes.push(cb);
 
@@ -1236,11 +1250,11 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
             } else {
                 format!("{}  ·  {}", cand.summary.trim(), src_short)
             };
-            let mut sub = Frame::new(44, y + 23, 598, 20, None);
+            let mut sub = Frame::new(item_x + indent, y + row, item_w - indent, sub_h, None);
             sub.set_label(&esc(&sub_text));
+            sub.set_tooltip(&esc(&sub_text));
+            paint::hint(&mut sub, &theme);
             sub.set_align(Align::Left | Align::Inside | Align::Clip);
-            sub.set_label_size(11);
-            sub.set_label_color(theme.color("dim"));
         }
     }
     scroll.end();
@@ -1256,12 +1270,10 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
     let sel_all_w = paint::button_width("Select all", &theme, false, 104);
     let close_w = paint::button_width("Close", &theme, false, 96);
     let imp_w = paint::button_width("Import selected", &theme, true, 134);
-    let mut select_all_btn = Button::new(14, 416, sel_all_w, 30, "Select all");
-    let mut close_btn = Button::new(666 - close_w, 416, close_w, 30, "Close");
-    let mut import_btn = Button::new(666 - close_w - 8 - imp_w, 416, imp_w, 30, "Import selected");
-    paint::button(&mut select_all_btn, &theme, false);
-    paint::button(&mut import_btn, &theme, true);
-    paint::button(&mut close_btn, &theme, false);
+    let imp_x = win_w - 18 - imp_w;
+    let mut select_all_btn = button(18, foot_y, sel_all_w, "Select all", false, &theme);
+    let mut close_btn = button(imp_x - 8 - close_w, foot_y, close_w, "Close", false, &theme);
+    let mut import_btn = button(imp_x, foot_y, imp_w, "Import selected", true, &theme);
 
     if candidates.is_empty() {
         select_all_btn.deactivate();
@@ -1301,7 +1313,7 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
                         .filter_map(|(c, cb)| if cb.value() { Some(c) } else { None })
                         .collect();
                     if selected.is_empty() {
-                        dialog::alert_default("Select at least one plugin to import.");
+                        crate::prompt::alert("Select at least one plugin to import.");
                         continue;
                     }
                     let mut ok_count = 0usize;
@@ -1351,9 +1363,9 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
                         }
                     }
                     if ok_count == 0 && !errors.is_empty() {
-                        dialog::alert_default(&theme::safe_dialog_text(&summary));
+                        crate::prompt::alert(&summary);
                     } else {
-                        dialog::message_default(&theme::safe_dialog_text(&summary));
+                        crate::prompt::message(&summary);
                     }
 
                     if ok_count > 0 {

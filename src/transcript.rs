@@ -1,5 +1,6 @@
 //! One selectable text buffer per transcript. FLTK draws the visible lines and
 //! keeps selection and search offsets in UTF-8 bytes, as it does for styles.
+use crate::highlight;
 use crate::theme::Theme;
 use fltk::{
     enums::{Font, FrameType},
@@ -84,8 +85,7 @@ impl Transcript {
         self.display.set_selection_color(theme.color("sel_bg"));
         self.display
             .set_highlight_data_ext(self.styles.clone(), style_table(theme));
-        self.display
-            .set_scrollbar_size(crate::paint::scrollbar_size(theme));
+        crate::paint::text_scrollbars(&mut self.display, theme, theme.color("bg"));
         self.display.redraw();
     }
 
@@ -293,21 +293,28 @@ impl Transcript {
 }
 
 pub fn style_table(theme: &Theme) -> Vec<StyleTableEntryExt> {
+    style_table_on(theme, "row_alt")
+}
+
+/// The style table for a view whose code sits on the theme color `back`.
+pub fn style_table_on(theme: &Theme, back: &str) -> Vec<StyleTableEntryExt> {
+    let code_bg = theme.color(back);
     let chat_style = |key, font| StyleTableEntryExt {
-        bgcolor: theme.color("row_alt"),
+        bgcolor: code_bg,
         attr: TextAttr::None,
         color: theme.color(key),
         font,
         size: theme.chat_size,
     };
     let mono_style = |key, font| StyleTableEntryExt {
-        bgcolor: theme.color("row_alt"),
+        bgcolor: code_bg,
         attr: TextAttr::None,
         color: theme.color(key),
         font,
         size: theme.mono_size,
     };
-    vec![
+    let tint = |key| fltk::enums::Color::color_average(theme.color(key), code_bg, 0.16);
+    let mut table = vec![
         chat_style("text", Font::Times),        // 'A' BODY
         chat_style("heading", Font::TimesBold), // 'B' HEADING
         chat_style("accent", Font::TimesBold),  // 'C' USER
@@ -356,17 +363,58 @@ pub fn style_table(theme: &Theme) -> Vec<StyleTableEntryExt> {
         }, // 'S' SYN_NUMBER
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
+            bgcolor: tint("good"),
             ..mono_style("good", Font::Courier)
         }, // 'T' DIFF_ADD
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
+            bgcolor: tint("bad"),
             ..mono_style("bad", Font::Courier)
         }, // 'U' DIFF_DEL
         StyleTableEntryExt {
             attr: TextAttr::BgColorExt,
             ..mono_style("accent", Font::CourierBold)
         }, // 'V' DIFF_HUNK
-    ]
+    ];
+    // 'W' on: the syntax roles on the plain, added and removed backgrounds.
+    for bgcolor in [code_bg, tint("good"), tint("bad")] {
+        table.extend(highlight::ROLES.iter().map(|&role| StyleTableEntryExt {
+            color: theme.syntax(role),
+            font: match role {
+                "keyword" => Font::CourierBold,
+                "comment" => Font::CourierItalic,
+                _ => Font::Courier,
+            },
+            size: theme.mono_size,
+            attr: TextAttr::BgColorExt,
+            bgcolor,
+        }));
+    }
+    table
+}
+
+/// The same styles for a side panel's field, in the interface font and at its size.
+pub fn panel_style_table(theme: &Theme) -> Vec<StyleTableEntryExt> {
+    let mut table = style_table_on(theme, "field");
+    for entry in &mut table {
+        let font = match entry.font {
+            Font::Times => Font::Helvetica,
+            Font::TimesBold => Font::HelveticaBold,
+            Font::TimesItalic => Font::HelveticaItalic,
+            _ => {
+                entry.size = (theme.mono_size - 1).max(10);
+                continue;
+            }
+        };
+        entry.font = font;
+        entry.size = crate::paint::control_size(theme);
+    }
+    table[0].color = theme.color("field_fg");
+    // Tool lines line up with the other lines of a log.
+    let tool = &mut table[(TOOL as u8 - b'A') as usize];
+    tool.font = Font::HelveticaBold;
+    tool.size = crate::paint::control_size(theme);
+    table
 }
 
 /// Keeps a path from being read as a command-line option.
@@ -432,7 +480,7 @@ fn search(text: &str, query: &str, from: usize, backward: bool) -> Option<Range<
     }
 }
 
-fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
+pub(crate) fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
     use std::path::Path;
     if url.starts_with('-') {
         return Err(format!(
@@ -440,13 +488,7 @@ fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
         ));
     }
     if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
-        if fltk::dialog::choice2_default(
-            &crate::theme::safe_dialog_text(&format!("Open this link?\n{url}")),
-            "Cancel",
-            "Open",
-            "",
-        ) == Some(1)
-        {
+        if crate::prompt::confirm(&format!("Open this link?\n{url}"), "Cancel", "Open") {
             crate::sys::spawn_detached(crate::platform::open_command(url))
                 .map_err(|e| e.to_string())?;
         }
@@ -486,7 +528,7 @@ fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
 
 /// Removes terminal escape sequences and lets `\r` overwrite the line, as progress
 /// bars expect.
-fn clean(text: &str) -> Cow<'_, str> {
+pub(crate) fn clean(text: &str) -> Cow<'_, str> {
     if !text.contains(['\x1b', '\r']) {
         return text.into();
     }
@@ -592,7 +634,25 @@ struct Block {
     cut: bool,
     end: i32,
     hits: Vec<(Range<usize>, Hit)>,
+    /// How to colour `raw`, for tool calls and their results.
+    code: Option<Code>,
 }
+
+/// The parts of a tool block's `raw`, in order: a heading such as the file's
+/// path, the call's input, then its output.
+#[derive(Default)]
+struct Code {
+    head: usize,
+    input_lang: &'static str,
+    /// The input is `-`/`+` lines of `input_lang`.
+    input_diff: bool,
+    /// Where the output starts, once there is one.
+    output_at: Option<usize>,
+    /// The language of the file the call reads, or `""`.
+    output_lang: &'static str,
+}
+
+const OUTPUT_RULE: &str = "\n────────\n";
 
 impl Block {
     fn append(&mut self, text: &str, max: usize) {
@@ -607,6 +667,41 @@ impl Block {
                 .lane_children
                 .iter()
                 .any(|c| found(&c.name) || found(&c.raw) || c.images.iter().any(|i| found(i)))
+    }
+
+    /// One style per byte of `raw`, when it is shown as code.
+    fn code_styles(&self) -> Option<String> {
+        let code = self.code.as_ref()?;
+        let len = self.raw.len();
+        let cut = |i: usize| self.raw.floor_char_boundary(i.min(len));
+        let output = code.output_at.map_or(len, cut);
+        // The rule between input and output, when there is any input.
+        let input_end = if self.raw[..output].ends_with(OUTPUT_RULE) {
+            output - OUTPUT_RULE.len()
+        } else {
+            output
+        };
+        let head = cut(code.head).min(input_end);
+        let dim = |n: usize| std::iter::repeat_n(DIM, n);
+        let mut styles = String::with_capacity(len);
+        styles.extend(dim(head));
+        let input = &self.raw[head..input_end];
+        styles.push_str(&if code.input_diff {
+            highlight::diff_lang(code.input_lang, input)
+        } else {
+            highlight::code(code.input_lang, input)
+        });
+        styles.extend(dim(output - input_end));
+        let result = &self.raw[output..];
+        if self.style == ERROR {
+            styles.extend(std::iter::repeat_n(ERROR, result.len()));
+        } else {
+            let path = (!code.output_lang.is_empty()).then_some(code.output_lang);
+            // `auto` takes a path, and an extension alone names the language.
+            let path = path.map(|lang| format!(".{lang}"));
+            styles.push_str(&highlight::auto(result, path.as_deref()));
+        }
+        Some(styles)
     }
 
     /// What goes into the buffer: the rendered block and the gap before it.
@@ -688,6 +783,14 @@ impl Block {
             }
             if self.markdown {
                 r.markdown(&self.raw);
+            } else if let Some(styles) = self.code_styles() {
+                r.push_styled(&self.raw, &styles);
+            } else if self.name == "Plan" {
+                for line in self.raw.split_inclusive('\n') {
+                    let (mark, rest) = line.split_at(line.find(' ').unwrap_or(0));
+                    r.push(mark, if mark == "✓" { GOOD } else { self.style });
+                    r.push(rest, self.style);
+                }
             } else {
                 r.push(
                     &self.raw,
@@ -714,18 +817,26 @@ impl Block {
                     r.push(CUT_NOTE, DIM);
                 }
                 if !child.raw.is_empty() {
-                    for line in child.raw.lines() {
+                    let styles = child.code_styles().filter(|_| child.style != ERROR);
+                    let mut at = 0;
+                    for whole in child.raw.split_inclusive('\n') {
+                        let line = whole.trim_end_matches(['\n', '\r']);
                         r.push("\n  │   ", DIM);
-                        r.push(
-                            line,
-                            if child.style == ERROR {
-                                ERROR
-                            } else if child.style == TOOL || child.style == GOOD {
-                                CODE
-                            } else {
-                                BODY
-                            },
-                        );
+                        if let Some(styles) = &styles {
+                            r.push_styled(line, &styles[at..at + line.len()]);
+                        } else {
+                            r.push(
+                                line,
+                                if child.style == ERROR {
+                                    ERROR
+                                } else if child.style == TOOL || child.style == GOOD {
+                                    CODE
+                                } else {
+                                    BODY
+                                },
+                            );
+                        }
+                        at += whole.len();
                     }
                 }
                 for path in &child.images {
@@ -800,28 +911,20 @@ impl Block {
                     .trim_start_matches("mcp__")
                     .replace("__", ":");
                 let input = &ev["input"];
-                let raw = value_text(input);
-                let arg = [
-                    "command",
-                    "file_path",
-                    "path",
-                    "pattern",
-                    "url",
-                    "query",
-                    "description",
-                    "prompt",
-                ]
-                .iter()
-                .find_map(|k| input[*k].as_str())
-                .unwrap_or(&raw);
+                let (shown, mut code) = tool_input(&name, input);
+                // A lane shows one line of each call: the first after any heading.
+                let line = summary(shown[code.head..].trim_start_matches('\n'));
+                code.head = 0;
+                let arg = argument(input).unwrap_or(&line).to_string();
                 let idx = self.lane_children.len();
                 if !id.is_empty() {
                     self.lane_tool_map
                         .insert(id.into(), self.lane_dropped + idx);
                 }
                 self.lane_children.push(Block {
-                    name: format!("{name}  {}", summary(arg)),
-                    raw: summary(&raw),
+                    name: format!("{name}  {}", summary(&arg)),
+                    raw: line,
+                    code: Some(code),
                     style: TOOL,
                     ..Default::default()
                 });
@@ -834,6 +937,7 @@ impl Block {
                     c.name = format!("{}  {}", if failed { "Failed ·" } else { "✓" }, c.name);
                     if failed && !content.is_empty() {
                         c.raw = summary(&content);
+                        c.code = None;
                     }
                     c.images.extend(
                         ev["images"]
@@ -880,6 +984,148 @@ fn value_text(v: &Value) -> String {
         preview(&serde_json::to_string_pretty(v).unwrap_or_default()).into_owned()
     }
 }
+/// The part of a tool call's input that names what it works on.
+fn argument(input: &Value) -> Option<&str> {
+    [
+        "command",
+        "file_path",
+        "path",
+        "pattern",
+        "url",
+        "query",
+        "description",
+        "prompt",
+    ]
+    .iter()
+    .find_map(|k| input[*k].as_str())
+}
+
+/// The file a simple command such as `cat src/main.rs` prints.
+fn printed_file(command: &str) -> Option<&str> {
+    let mut words = command.split_whitespace();
+    let (program, file) = (words.next()?, words.next_back()?);
+    let plain = !command.contains(['|', ';', '&', '>', '<', '$', '`', '\n']);
+    (matches!(program, "cat" | "head" | "tail" | "nl") && plain).then_some(file)
+}
+
+/// The keys of `input` that are not among `shown`, so nothing is hidden from view.
+fn other_keys(input: &Value, shown: &[&str]) -> String {
+    let rest: Vec<String> = input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| !shown.contains(&k.as_str()))
+        .map(|(k, v)| format!("{k}: {}", summary(&v.to_string())))
+        .collect();
+    rest.join(", ")
+}
+
+/// A tool call's input as text, and how to colour it.
+fn tool_input(name: &str, input: &Value) -> (String, Code) {
+    let text = |key: &str| input[key].as_str();
+    let mut code = Code::default();
+
+    let command = match &input["command"] {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => a
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .map(|w| w.join(" ")),
+        _ => None,
+    };
+    if let (Some(command), Some(lang)) = (command, highlight::shell_lang(name, input)) {
+        code.input_lang = lang;
+        code.output_lang = printed_file(&command).map_or("", highlight::lang_for_path);
+        let mut shown = String::new();
+        if let Some(about) = text("description").filter(|s| !s.is_empty()) {
+            shown = format!("# {}\n", about.replace('\n', " "));
+        }
+        shown.push_str(&command);
+        let rest = other_keys(input, &["command", "description"]);
+        if !rest.is_empty() {
+            shown.push_str(&format!("\n# {rest}"));
+        }
+        return (preview(&shown).into_owned(), code);
+    }
+
+    let path = ["file_path", "path", "absolute_path", "notebook_path"]
+        .iter()
+        .find_map(|k| text(k));
+    if let Some(path) = path {
+        let lang = highlight::lang_for_path(path);
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("read") || lower.contains("view") {
+            code.output_lang = lang;
+        }
+        let pair = |v: &Value| {
+            let old = v["old_string"].as_str().or(v["old_text"].as_str())?;
+            let new = v["new_string"].as_str().or(v["new_text"].as_str())?;
+            let mut out = String::new();
+            for (mark, side) in [('-', old), ('+', new)] {
+                for line in side.lines() {
+                    out.push(mark);
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            out.pop();
+            Some(out)
+        };
+        let edits = input["edits"]
+            .as_array()
+            .and_then(|a| a.iter().map(pair).collect::<Option<Vec<_>>>())
+            .map(|a| a.join("\n@@\n"));
+        let (body, shown_keys): (Option<String>, &[&str]) = if let Some(diff) = pair(input) {
+            code.input_diff = true;
+            (
+                Some(diff),
+                &["old_string", "new_string", "old_text", "new_text"],
+            )
+        } else if let Some(diff) = edits {
+            code.input_diff = true;
+            (Some(diff), &["edits"])
+        } else {
+            (text("content").map(String::from), &["content"])
+        };
+        if let Some(body) = body {
+            code.input_lang = lang;
+            let mut keys = vec!["file_path", "path", "absolute_path", "notebook_path"];
+            keys.extend(shown_keys);
+            let mut head = path.to_string();
+            let rest = other_keys(input, &keys);
+            if !rest.is_empty() {
+                head.push_str(&format!("  ({rest})"));
+            }
+            head.push('\n');
+            let head = clean(&head).into_owned();
+            let body = preview(&body);
+            code.head = head.len();
+            return (head + &body, code);
+        }
+    }
+
+    // A patch over several files, each with its own diff.
+    if let Some(changes) = input["changes"].as_array() {
+        let patch: Option<Vec<String>> = changes
+            .iter()
+            .map(|c| {
+                let (path, diff) = (c["path"].as_str()?, c["diff"].as_str()?);
+                Some(format!("--- {path}\n+++ {path}\n{}", diff.trim_end()))
+            })
+            .collect();
+        if let Some(patch) = patch.filter(|p| !p.is_empty()) {
+            code.input_lang = "diff";
+            return (preview(&patch.join("\n")).into_owned(), code);
+        }
+    }
+
+    if !input.is_string() {
+        code.input_lang = "json";
+    }
+    (value_text(input), code)
+}
+
 fn summary(text: &str) -> String {
     let mut chars = text.lines().next().unwrap_or("").chars();
     let mut out: String = chars.by_ref().take(96).collect();
@@ -998,20 +1244,13 @@ impl Conversation {
                     .unwrap_or("Tool");
                 let name = raw_name.trim_start_matches("mcp__").replace("__", ":");
                 let input = &ev["input"];
-                b.raw = value_text(input);
-                let arg = [
-                    "command",
-                    "file_path",
-                    "path",
-                    "pattern",
-                    "url",
-                    "query",
-                    "description",
-                    "prompt",
-                ]
-                .iter()
-                .find_map(|k| input[*k].as_str())
-                .unwrap_or(&b.raw);
+                let (shown, code) = tool_input(&name, input);
+                b.raw = shown;
+                let arg = argument(input)
+                    .map(String::from)
+                    .unwrap_or_else(|| value_text(input));
+                let arg = arg.as_str();
+                b.code = Some(code);
                 let is_lane =
                     kind == "tool" && !id.is_empty() && matches!(raw_name, "Agent" | "Task");
                 if is_lane {
@@ -1048,12 +1287,15 @@ impl Conversation {
                     b = std::mem::take(&mut self.blocks[i]);
                     b.elapsed = None;
                     if !b.raw.is_empty() && !ev["content"].as_str().unwrap_or("").is_empty() {
-                        b.raw.push_str("\n────────\n");
+                        b.raw.push_str(OUTPUT_RULE);
                     }
                 } else {
                     b.name = "Output".into();
                     b.folded = Some(true);
+                    b.code = Some(Code::default());
                 }
+                let at = b.raw.len();
+                b.code.get_or_insert_default().output_at = Some(at);
                 b.raw.push_str(&value_text(&ev["content"]));
                 if !b.lane_id.is_empty() {
                     b.lane_status = if failed { "failed" } else { "completed" }.into();
@@ -1110,6 +1352,7 @@ impl Conversation {
                     .unwrap_or("");
                 if !detail.is_empty() {
                     b.raw = preview(detail).into_owned();
+                    b.code = None;
                 }
                 b.name = format!("Task · {status}  {}", summary(&b.raw));
                 if let Some(n) = ev["tools"].as_u64() {
@@ -1126,9 +1369,9 @@ impl Conversation {
                 b.name = "Plan".into();
                 for item in ev["entries"].as_array().into_iter().flatten() {
                     let mark = match item["status"].as_str() {
-                        Some("completed") => "☑",
+                        Some("completed") => "✓",
                         Some("in_progress") => "→",
-                        _ => "☐",
+                        _ => "○",
                     };
                     if !b.raw.is_empty() {
                         b.raw.push('\n');
@@ -1434,5 +1677,37 @@ mod tests {
             not_an_option(std::path::Path::new("-a.png")),
             std::path::Path::new("./-a.png")
         );
+    }
+
+    #[test]
+    fn tool_calls_are_coloured_by_tool_and_path() {
+        let mut c = Conversation::default();
+        c.update(&json!({"kind":"tool","id":"1","name":"Bash","input":{"command":"cargo test --locked","timeout":5}}));
+        c.update(&json!({"kind":"tool_result","id":"1","content":"{\"ok\": true}"}));
+        c.update(&json!({"kind":"tool","id":"2","name":"Read","input":{"file_path":"/é/a.rs"}}));
+        c.update(&json!({"kind":"tool_result","id":"2","content":"     1→fn é() {}"}));
+        c.update(&json!({"kind":"tool","id":"3","name":"Edit","input":{"file_path":"a.rs","old_string":"let a;","new_string":"let é;","replace_all":true}}));
+        let of = |b: &Block, needle: &str| {
+            let styles = b.code_styles().unwrap();
+            assert_eq!(styles.len(), b.raw.len());
+            styles.as_bytes()[b.raw.find(needle).unwrap()]
+        };
+        let normal = |role| highlight::NORMAL + role;
+        let b = &c.blocks[0];
+        assert!(b.raw.starts_with("cargo test --locked\n# timeout: 5\n────"));
+        assert_eq!(of(b, "cargo"), normal(highlight::FUNCTION));
+        assert_eq!(of(b, "\"ok\""), normal(highlight::PROPERTY));
+        assert_eq!(of(&c.blocks[1], "fn"), normal(highlight::KEYWORD));
+        let b = &c.blocks[2];
+        assert!(b
+            .raw
+            .starts_with("a.rs  (replace_all: true)\n-let a;\n+let é;"));
+        assert_eq!(of(b, "let a"), highlight::REMOVED + highlight::KEYWORD);
+        assert_eq!(of(b, "let é"), highlight::ADDED + highlight::KEYWORD);
+        for block in &mut c.blocks {
+            block.folded = Some(false);
+            let rich = block.render();
+            assert_eq!(rich.text.len(), rich.styles.len());
+        }
     }
 }

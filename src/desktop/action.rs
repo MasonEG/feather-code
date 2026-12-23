@@ -65,6 +65,7 @@ pub(crate) enum Action {
     Model,
     ModelEffort(String, String),
     Effort,
+    Agent,
     Mode,
     Find,
     /// Next match when true, else the previous one.

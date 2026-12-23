@@ -6,7 +6,7 @@ use crate::{
 };
 use fltk::{
     draw::*,
-    enums::{Align, Cursor, Event, Font, FrameType, Key},
+    enums::{Align, Cursor, Event, Font, Key},
     frame::Frame,
     prelude::*,
     valuator::{Scrollbar, ScrollbarType},
@@ -429,27 +429,20 @@ impl State {
                 } else {
                     if selected || hovered {
                         let fill = t.color(if selected { "sel_bg" } else { "section" });
-                        if t.radius > 0 {
-                            let line = if selected {
-                                fltk::enums::Color::color_average(fill, t.color("accent"), 0.6)
-                            } else {
-                                fill
-                            };
-                            crate::paint::surface(
-                                x + 3,
-                                top + 1,
-                                w - 7,
-                                height - 1,
-                                fill,
-                                line,
-                                t.radius,
-                            );
+                        let line = if selected {
+                            fltk::enums::Color::color_average(fill, t.color("accent"), 0.6)
                         } else {
-                            draw_rect_fill(x, top, w, height, fill);
-                            if selected {
-                                draw_rect_fill(x, top, 2, height, t.color("accent"));
-                            }
-                        }
+                            fill
+                        };
+                        crate::paint::surface(
+                            x + 5,
+                            top + 1,
+                            w - 10,
+                            height - 1,
+                            fill,
+                            line,
+                            t.radius,
+                        );
                     }
                     if let Some(col_key) = row_dot_color_key(r) {
                         draw_circle_fill(x + 10, top + height / 2 - 3, 6, t.color(col_key));
@@ -479,28 +472,21 @@ impl State {
                 let hover = matches!(&self.hovered,Some((false,Tab(i)|Close(i))) if *i==id);
                 let active = self.active == id;
                 let tw = self.tab_width;
-                let fill = if active {
-                    "bg"
-                } else if hover {
-                    "section"
-                } else {
-                    "panel"
-                };
-                draw_rect_fill(left, y, tw - 1, h, t.color(fill));
-                draw_rect_fill(left + tw - 1, y, 1, h, t.color("grid"));
-                if active || self.peer == Some(id) {
+                crate::paint::tab(left, y + 2, tw - 4, h - 4, active, hover, t);
+                if self.peer == Some(id) {
+                    let inset = t.radius + 3;
                     draw_rect_fill(
-                        left,
-                        y + h - 2,
-                        tw - 1,
+                        left + inset,
+                        y + h - 5,
+                        tw - 4 - 2 * inset,
                         2,
-                        t.color(if active { "accent" } else { "faint" }),
+                        t.color("faint"),
                     );
                 }
                 let dot_col = row_dot_color_key(r);
                 let start = if dot_col.is_some() { 22 } else { 11 };
                 if let Some(col_key) = dot_col {
-                    draw_circle_fill(left + 9, y + h / 2 - 3, 6, t.color(col_key));
+                    draw_circle_fill(left + 10, y + h / 2 - 3, 6, t.color(col_key));
                 }
                 set_font(Font::Helvetica, t.size - 1);
                 label(
@@ -513,7 +499,7 @@ impl State {
                     Align::Left,
                 );
                 if active || hover {
-                    let cx = left + tw - 13;
+                    let cx = left + tw - 16;
                     let cy = y + h / 2;
                     set_draw_color(t.color(if self.hovered == Some((false, Close(id))) {
                         "bad"
@@ -550,7 +536,8 @@ fn compute_side_scrollbar(s: &mut State) -> ScrollbarLayout {
         s.side.w = total_w;
         return None;
     }
-    let sb_w = s.sb_w.max(10);
+    let sb_w = s.sb_w;
+    // Leaves the edge free for resizing the sidebar.
     let edge_gap = 4;
     let sx = (total_w - sb_w - edge_gap).max(0);
     s.side.w = sx;
@@ -588,8 +575,6 @@ impl Navigation {
         let mut side = Frame::default();
         let mut side_scroll = Scrollbar::default();
         side_scroll.set_type(ScrollbarType::Vertical);
-        side_scroll.set_frame(FrameType::NoBox);
-        side_scroll.clear_visible_focus();
         side_scroll.hide();
         {
             let data = state.clone();
@@ -613,6 +598,10 @@ impl Navigation {
             let mut tip_cache: HashMap<String, &'static CStr> = HashMap::new();
             frame.handle(move |f, e| {
                 if files(e) {
+                    return true;
+                }
+                // FLTK offers a wheel turn over a short chat to every other widget.
+                if e == Event::MouseWheel && !app::event_inside_widget(f) {
                     return true;
                 }
                 let (x, y) = app::event_coords();
@@ -839,8 +828,7 @@ impl Navigation {
 
     pub fn style(&mut self, t: &Theme) {
         self.state.borrow_mut().sb_w = crate::paint::scrollbar_size(t);
-        self.side_scroll.set_color(t.color("panel"));
-        self.side_scroll.set_selection_color(t.color("scroll"));
+        crate::paint::scrollbar(&mut self.side_scroll, t.color("panel"));
         for (side, f) in [(true, &mut self.side), (false, &mut self.strip)] {
             let data = self.state.clone();
             let theme = t.clone();

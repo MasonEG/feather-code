@@ -361,17 +361,10 @@ impl Inspector {
     ) {
         let prev_scroll = self.status_scroll.yposition();
         self.status_scroll.scroll_to(0, 0);
-        self.status_scroll.resize(cx, body_y, cw, body_h);
-
-        let sb_w = self
-            .state
-            .borrow()
-            .theme
-            .as_ref()
-            .map(crate::paint::scrollbar_size)
-            .unwrap_or_else(|| (t_size - 2).clamp(9, 16))
-            + 2;
-        let sw = (cw - sb_w).max(60);
+        // The cards are as wide as the tab buttons above them. The scrollbar lies in the margin.
+        self.status_scroll
+            .resize(cx, body_y, cw + self.margin_right(), body_h);
+        let sw = cw;
         let row_h = (t_size + 11).max(24);
         let line_h = (t_size + 5).max(17);
         let info_font = (t_size - 2).max(10);

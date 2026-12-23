@@ -17,10 +17,7 @@ impl Desktop {
         if self.tabs[tab_idx].session.busy() {
             text.push_str("\n\nThe agent is still working and will be stopped. It may change more files until then.");
         }
-        Ok(
-            dialog::choice2_default(&theme::safe_dialog_text(&text), "Cancel", "Rewind", "")
-                == Some(1),
-        )
+        Ok(crate::prompt::confirm(&text, "Cancel", "Rewind"))
     }
 
     /// Fails while another chat works on the files of `storage`.

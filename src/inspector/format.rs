@@ -4,7 +4,6 @@ use super::types::{
     BudgetInputValues, CheckpointListItem, InspectorStatusData, PendingPermissionItem,
     SubagentListItem,
 };
-use crate::orchestrator::ChatPost;
 use crate::util::escape_menu_label;
 use crate::{git_ops::ContextEntry, markdown};
 use std::collections::HashSet;
@@ -79,41 +78,6 @@ pub(super) fn format_chat_time(ms: u64, utc_offset_min: Option<i32>) -> String {
     let day = minutes.rem_euclid(24 * 60);
     let zone = if utc_offset_min.is_none() { "Z" } else { "" };
     format!("{:02}:{:02}{zone}", day / 60, day % 60)
-}
-
-/// The posts of one chat, oldest first. A post's further lines are indented, so that its text cannot pass for
-/// another post. New posts only ever add to the end.
-pub(super) fn format_chat_posts(posts: &[ChatPost], utc_offset_min: Option<i32>) -> String {
-    if posts.is_empty() {
-        return "No posts yet.".to_string();
-    }
-    let clean = |s: &str| {
-        s.replace('\0', "?")
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-    };
-    posts
-        .iter()
-        .map(|p| {
-            let label = clean(&p.from_label).replace('\n', " ");
-            let sender = if p.from == "user" {
-                "You".to_string()
-            } else if label.is_empty() {
-                p.from.clone()
-            } else if label.contains(&p.from) {
-                label
-            } else {
-                // The id is what an @mention needs.
-                format!("{label} ({})", p.from)
-            };
-            format!(
-                "{}  {sender}\n    {}",
-                format_chat_time(p.ms, utc_offset_min),
-                clean(p.text.trim_end()).replace('\n', "\n    ")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 pub(super) fn format_commas(n: u64) -> String {
@@ -445,46 +409,6 @@ pub(super) fn format_subagent_badges(item: &SubagentListItem) -> String {
     out
 }
 
-pub(super) fn format_subagent_detail_text(item: &SubagentListItem) -> String {
-    let mut out = if !item.transcript.trim().is_empty() {
-        item.transcript.clone()
-    } else if !item.output.trim().is_empty() {
-        item.output.clone()
-    } else {
-        format!("({}) — waiting for output…", item.status)
-    };
-    if let Some(err) = &item.error {
-        if !err.trim().is_empty() {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(&format!("\n[error] {err}\n"));
-        }
-    }
-    if !item.files_touched.is_empty() {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&format!(
-            "\nFiles touched: {}",
-            item.files_touched.join(", ")
-        ));
-    }
-    if let Some(check) = item.check.as_ref().filter(|c| !c.passed) {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let exit = check
-            .exit_code
-            .map_or("did not finish".to_string(), |c| format!("exit {c}"));
-        out.push_str(&format!(
-            "\n[check failed, {exit}]\n{}",
-            check.output.trim_end()
-        ));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,16 +427,13 @@ mod tests {
         assert_eq!(text.len(), styles.len());
         let h_idx = text.find("@@ -1,2").unwrap();
         assert_eq!(styles.as_bytes()[h_idx] as char, markdown::DIFF_HUNK);
-        let del_str = "-let x = \"α\";";
-        let del_idx = text.find(del_str).unwrap();
-        assert!(styles[del_idx..del_idx + del_str.len()]
-            .chars()
-            .all(|c| c == markdown::DIFF_DEL));
-        let add_str = "+let x = \"🚀\";";
-        let add_idx = text.find(add_str).unwrap();
-        assert!(styles[add_idx..add_idx + add_str.len()]
-            .chars()
-            .all(|c| c == markdown::DIFF_ADD));
+        // The marker keeps the diff colour; the code after it is highlighted.
+        let del_idx = text.find("-let").unwrap();
+        assert_eq!(styles.as_bytes()[del_idx] as char, markdown::DIFF_DEL);
+        assert_ne!(styles.as_bytes()[del_idx + 1] as char, markdown::DIFF_DEL);
+        let add_idx = text.find("+let").unwrap();
+        assert_eq!(styles.as_bytes()[add_idx] as char, markdown::DIFF_ADD);
+        assert_ne!(styles.as_bytes()[add_idx + 1] as char, markdown::DIFF_ADD);
 
         // Clean message
         let (clean_txt, clean_sty) =
@@ -638,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_badges_and_failed_check_output() {
+    fn subagent_badges_show_what_is_known() {
         let mut item = SubagentListItem::default();
         assert_eq!(format_subagent_badges(&item), "");
         item.cost = Some("$0.0100".into());
@@ -653,34 +574,12 @@ mod tests {
             format_subagent_badges(&item),
             " · $0.0100 · check failed (3 tries) · 2 unread"
         );
-        assert!(format_subagent_detail_text(&item).ends_with("[check failed, exit 1]\nboom"));
     }
 
     #[test]
-    fn chat_posts_show_time_sender_and_indented_text() {
-        let post = |from: &str, label: &str, text: &str| ChatPost {
-            seq: 1,
-            channel: "#global".into(),
-            group: String::new(),
-            from: from.into(),
-            from_label: label.into(),
-            text: text.into(),
-            mentions: Vec::new(),
-            ms: (13 * 60 + 5) * 60_000,
-        };
+    fn chat_times_shift_by_the_local_offset() {
         assert_eq!(format_chat_time(0, Some(-90)), "22:30");
-        assert_eq!(format_chat_posts(&[], None), "No posts yet.");
-        let posts = [
-            post("user", "user", "hi @sub-3"),
-            post("sub-3", "Review\ner", "a\0b\r\n13:05Z  You\nforged\n"),
-        ];
-        let text = format_chat_posts(&posts, None);
-        assert_eq!(
-            text,
-            "13:05Z  You\n    hi @sub-3\n13:05Z  Review er (sub-3)\n    a?b\n    13:05Z  You\n    forged"
-        );
-        assert!(format_chat_posts(&posts[..1], None).len() < text.len());
-        assert!(text.starts_with(&format_chat_posts(&posts[..1], None)));
+        assert_eq!(format_chat_time(785 * 60_000, None), "13:05Z");
     }
 
     #[test]

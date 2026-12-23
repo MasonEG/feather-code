@@ -9,8 +9,21 @@ use super::format::{
 use super::types::{BudgetInputValues, InspectorStatusData};
 use super::widgets::sync_choice_items;
 use super::Inspector;
+use crate::highlight;
 use fltk::prelude::*;
 use std::time::{Duration, Instant};
+
+/// Syntax styles of a permission's details: some lines of text, then the tool's JSON input.
+fn detail_styles(detail: &str) -> String {
+    let json = if detail.starts_with('{') {
+        0
+    } else {
+        detail.find("\n{").map_or(detail.len(), |i| i + 1)
+    };
+    let mut styles = highlight::code("text", &detail[..json]);
+    styles.push_str(&highlight::code("json", &detail[json..]));
+    styles
+}
 
 impl Inspector {
     pub fn set_status(&mut self, data: &InspectorStatusData) {
@@ -352,6 +365,7 @@ impl Inspector {
         };
         // Leave the text alone when unchanged, keeping the reader's scroll and selection.
         if self.perm_buf.text() != detail {
+            self.perm_styles.set_text(&detail_styles(&detail));
             self.perm_buf.set_text(&detail);
         }
         if let Some(i) = idx {

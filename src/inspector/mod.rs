@@ -19,6 +19,7 @@ mod status_data;
 mod status_tab;
 mod style;
 mod subagents_chat;
+mod subagents_feed;
 mod subagents_tab;
 #[cfg(test)]
 mod tests_support;
@@ -110,7 +111,6 @@ struct SharedState {
     subagents: Vec<SubagentListItem>,
     run_log: Option<PathBuf>,
     selected_subagent_key: Option<(bool, String)>,
-    last_subagent_text: String,
     subagent_context: String,
     subagent_drafts: Drafts<SubagentDraftKey>,
     chat: subagents_chat::ChatPanel,
@@ -175,7 +175,6 @@ impl Default for SharedState {
             subagents: Vec::new(),
             run_log: None,
             selected_subagent_key: None,
-            last_subagent_text: String::new(),
             subagent_context: String::new(),
             subagent_drafts: Drafts::new(),
             chat: Default::default(),
@@ -253,6 +252,7 @@ pub struct Inspector {
     list_perms: HoldBrowser,
     perm_detail: TextDisplay,
     perm_buf: TextBuffer,
+    perm_styles: TextBuffer,
     btn_perm_allow: Button,
     btn_perm_always: Button,
     btn_perm_deny: Button,
@@ -279,8 +279,7 @@ pub struct Inspector {
     btn_sub_run_log: Button,
     list_subagents: HoldBrowser,
     lbl_sub_meta: Frame,
-    sub_display: TextDisplay,
-    sub_buf: TextBuffer,
+    sub_feed: subagents_feed::Feed,
     input_sub_msg: Input,
     btn_sub_msg: Button,
     btn_sub_stop: Button,
@@ -476,6 +475,16 @@ impl Inspector {
         }
     }
 
+    /// The free space right of every tab's content, wide enough for the Status tab's scrollbar.
+    fn margin_right(&self) -> i32 {
+        let state = self.state.borrow();
+        state
+            .theme
+            .as_ref()
+            .map_or(11, crate::paint::scrollbar_size)
+            + 3
+    }
+
     pub fn layout(&mut self, x: i32, y: i32, w: i32, h: i32) {
         self.state.borrow_mut().last_bounds = (x, y, w, h);
         if w <= 0 || h <= 0 {
@@ -495,24 +504,25 @@ impl Inspector {
             .unwrap_or(13);
 
         let cx = x + RESIZE_HANDLE_W + 6;
-        let cw = (w - RESIZE_HANDLE_W - 12).max(60);
-        let cy = y + 4;
-        let tab_h = (t_size + 13).max(26);
+        let cw = (w - RESIZE_HANDLE_W - 6 - self.margin_right()).max(60);
+        // In line with the filter field and the chat tabs.
+        let cy = y + 2;
+        let tab_h = t_size + 11;
         let gap = 4;
         let tab_font = (t_size - 1).max(11);
         let wt0 = crate::paint::measure_text(
             &self.tab_status.label(),
-            fltk::enums::Font::Helvetica,
+            fltk::enums::Font::HelveticaBold,
             tab_font,
         ) + 16;
         let wt1 = crate::paint::measure_text(
             &self.tab_subagents.label(),
-            fltk::enums::Font::Helvetica,
+            fltk::enums::Font::HelveticaBold,
             tab_font,
         ) + 16;
         let wt2 = crate::paint::measure_text(
             &self.tab_changes.label(),
-            fltk::enums::Font::Helvetica,
+            fltk::enums::Font::HelveticaBold,
             tab_font,
         ) + 16;
         let wtotal = (wt0 + wt1 + wt2).max(1);

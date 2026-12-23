@@ -18,12 +18,7 @@ impl Desktop {
         let s = &mut tab.session;
         if s.live.is_none() {
             s.cwd = self.ui.cwd.value();
-            s.agent = self
-                .ui
-                .agent
-                .value()
-                .filter(|v| v != "Default agent")
-                .unwrap_or_default();
+            s.agent = self.ui.agent_value();
         }
         let model = self.ui.model.normalized_value();
         if s.model != model {

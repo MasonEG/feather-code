@@ -7,7 +7,7 @@ use crate::{
     sys, Action, Desktop, Session,
 };
 use fltk::{
-    app, dialog,
+    app,
     menu::{MenuButton, MenuButtonType},
     prelude::*,
 };
@@ -142,9 +142,7 @@ impl Desktop {
 
         let mut popup = MenuButton::default();
         popup.set_type(MenuButtonType::Popup3);
-        popup.set_text_size(self.theme.size - 1);
-        popup.set_color(self.theme.color("menu"));
-        popup.set_text_color(self.theme.color("menu_fg"));
+        crate::paint::menu(&mut popup, &self.theme);
         for name in options {
             let i = popup.add_choice(name);
             if matches!(
@@ -303,15 +301,11 @@ impl Desktop {
                         "Expected a saved session transcript inside a known session root".into(),
                     );
                 }
-                if dialog::choice2_default(
-                    &crate::theme::safe_dialog_text(&format!(
-                        "Move this chat to Trash?\n{transcript}"
-                    )),
+                if !crate::prompt::confirm(
+                    &format!("Move this chat to Trash?\n{transcript}"),
                     "Cancel",
                     "Move to Trash",
-                    "",
-                ) != Some(1)
-                {
+                ) {
                     return Ok(());
                 }
                 sys::trash(&history::session_copies(&backend, &session_id, &path))?;
@@ -445,9 +439,7 @@ impl Desktop {
 
         let mut popup = MenuButton::default();
         popup.set_type(MenuButtonType::Popup3);
-        popup.set_text_size(self.theme.size - 1);
-        popup.set_color(self.theme.color("menu"));
-        popup.set_text_color(self.theme.color("menu_fg"));
+        crate::paint::menu(&mut popup, &self.theme);
         for (_, label, divider) in &options {
             let i = popup.add_choice(label);
             if *divider {

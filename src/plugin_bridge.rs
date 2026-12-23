@@ -446,6 +446,7 @@ fn run_prompt_hooks(
     cwd: &str,
     trusted_project: bool,
 ) -> crate::hooks::HookOutcome {
+    use crate::{paint, theme::Theme};
     use fltk::{app, enums::Align, frame::Frame, prelude::*, window::Window};
     use std::sync::mpsc::RecvTimeoutError::Timeout;
     if entries.is_empty() {
@@ -468,11 +469,16 @@ fn run_prompt_hooks(
     let out = loop {
         match rx.recv_timeout(wait) {
             Err(Timeout) if win.is_none() && app::first_window().is_some() => {
-                let mut w = Window::new(0, 0, 280, 60, "Plugin hooks").center_screen();
-                Frame::new(10, 10, 260, 40, "Running plugin hooks…")
-                    .set_align(Align::Inside | Align::Center);
+                let theme = Theme::current();
+                let text = "Running plugin hooks…";
+                let size = paint::control_size(&theme);
+                let width = (paint::label_width(text, size) + 36).max(280);
+                let height = paint::row_height(&theme) + 36;
+                let mut w = paint::dialog(width, height, "Plugin hooks", &theme);
+                let mut note = Frame::new(18, 18, width - 36, height - 36, text);
+                paint::caption(&mut note, &theme);
+                note.set_align(Align::Inside | Align::Center);
                 w.end();
-                w.make_modal(true);
                 w.set_callback(|_| {}); // the hooks decide when it closes
                 w.show();
                 win = Some(w);

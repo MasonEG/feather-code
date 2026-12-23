@@ -253,7 +253,7 @@ impl Desktop {
             };
             if let Some(b) = &self.tabs[i].session.live {
                 if let Err(e) = b.respond(ev["request_id"].as_str().unwrap_or(""), decision) {
-                    dialog::alert_default(&theme::safe_dialog_text(&e))
+                    crate::prompt::alert(&e)
                 }
             }
         }

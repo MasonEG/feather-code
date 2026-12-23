@@ -10,12 +10,10 @@ use super::revert::{
 use super::types::{ChangeEntry, ChangesSnapshot, InspectorCommand};
 use super::widgets::sync_choice_items;
 use super::Inspector;
-use crate::theme;
 use fltk::prelude::*;
 use fltk::{
     app,
     button::Button,
-    dialog,
     enums::{Event, Key},
     frame::Frame,
     text::{TextBuffer, TextDisplay},
@@ -210,23 +208,15 @@ impl Inspector {
                     return;
                 };
                 if is_unmerged(&entry.status_code) {
-                    dialog::alert_default(&theme::safe_dialog_text(&conflict_message(
-                        &entry.rel_path,
-                    )));
+                    crate::prompt::alert(&conflict_message(&entry.rel_path));
                     return;
                 }
                 if let Err(err) = validate_path_inside_root(&entry.root, &entry.rel_path) {
-                    dialog::alert_default(&theme::safe_dialog_text(&err));
+                    crate::prompt::alert(&err);
                     return;
                 }
                 let prompt = revert_prompt(&entry);
-                if dialog::choice2_default(
-                    &theme::safe_dialog_text(&prompt),
-                    "Cancel",
-                    "Revert",
-                    "",
-                ) == Some(1)
-                {
+                if crate::prompt::confirm(&prompt, "Cancel", "Revert") {
                     if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                         (cb)(InspectorCommand::RevertChangedFile {
                             root: entry.root,
@@ -302,7 +292,7 @@ impl Inspector {
             self.btn_chg_commit.set_callback(move |_| {
                 let msg = inp.value().trim().to_string();
                 if msg.is_empty() {
-                    dialog::alert_default("Enter or draft a commit message first.");
+                    crate::prompt::alert("Enter or draft a commit message first.");
                     return;
                 }
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
@@ -311,6 +301,9 @@ impl Inspector {
             });
             let cmd_cb2 = self.on_cmd.clone();
             self.input_commit_msg.handle(move |w, ev| {
+                if matches!(ev, Event::Focus | Event::Unfocus) {
+                    w.redraw();
+                }
                 if ev == Event::KeyDown && matches!(app::event_key(), Key::Enter | Key::KPEnter) {
                     let msg = w.value().trim().to_string();
                     if !msg.is_empty() {

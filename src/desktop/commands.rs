@@ -266,7 +266,6 @@ impl Desktop {
             }
             Action::FilterKey(Key::Escape) => {
                 self.ui.filter.set_value("");
-                self.ui.update_filter_placeholder();
                 self.filter(true);
                 self.ui.message.take_focus().ok();
                 return Ok(());
@@ -276,7 +275,6 @@ impl Desktop {
                 return Ok(());
             }
             Action::Filter => {
-                self.ui.update_filter_placeholder();
                 self.filter(true);
                 return Ok(());
             }
@@ -426,6 +424,12 @@ impl Desktop {
                         tx.send(Action::ProbeDone(false, res));
                     });
                 }
+            }
+            Action::Agent => {
+                if s.live.is_none() {
+                    s.agent = self.ui.agent_value();
+                }
+                self.refresh();
             }
             Action::Effort | Action::Mode => {}
             Action::Send => {
@@ -651,8 +655,13 @@ impl Desktop {
                 scan(self.tx)
             }
             Action::ChooseFolder => {
-                if let Some(dir) = dialog::dir_chooser("Working folder", &s.cwd, false) {
-                    s.cwd = dir;
+                let mut chooser = dialog::NativeFileChooser::new(dialog::FileDialogType::BrowseDir);
+                chooser.set_title("Working folder");
+                chooser.set_directory(&s.cwd).ok();
+                chooser.show();
+                let dir = chooser.filename();
+                if !dir.as_os_str().is_empty() {
+                    s.cwd = dir.to_string_lossy().into();
                     s.attribution.clear();
                     self.ui.cwd.set_value(&s.cwd);
                     self.ui.load(&self.tabs[self.active], &self.cfg);
@@ -772,13 +781,13 @@ impl Desktop {
                         } else {
                             format!("{}\n\nLoaded models: {}", res.status, res.models.join(", "))
                         };
-                        dialog::message_default(&theme::safe_dialog_text(&msg));
+                        crate::prompt::message(&msg);
                     } else {
                         let detail = res.warning.unwrap_or_default();
-                        dialog::alert_default(&theme::safe_dialog_text(&format!(
+                        crate::prompt::alert(&format!(
                             "{}: {}\n{}",
                             res.backend, res.status, detail
-                        )));
+                        ));
                     }
                 }
             }
@@ -808,17 +817,14 @@ impl Desktop {
                 self.open_palette()?;
             }
             Action::Find => {
-                if let Some(q) = dialog::input_default("Find in transcript", &self.query) {
+                if let Some(q) = crate::prompt::input("Find in transcript", &self.query) {
                     self.query = q;
                     find_in(tab.log.as_mut().unwrap(), &self.query, true);
                 }
             }
             Action::Save => {
                 let path = sys::save_text("feather-code.md", &tab.log.as_ref().unwrap().text())?;
-                dialog::message_default(&theme::safe_dialog_text(&format!(
-                    "Saved {}",
-                    path.display()
-                )));
+                crate::prompt::message(&format!("Saved {}", path.display()));
             }
             Action::Copy => app::copy(&tab.log.as_ref().unwrap().text()),
             Action::Sidebar => self.side = !self.side,

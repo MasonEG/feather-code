@@ -330,7 +330,7 @@ pub fn announce(kept: &[Record]) {
     if !kept.is_empty() {
         let text = summary(kept);
         eprintln!("{text}");
-        fltk::dialog::message_default(&crate::theme::safe_dialog_text(&text));
+        crate::prompt::message(&text);
     }
 }
 
@@ -340,7 +340,7 @@ pub fn manage(theme: &crate::theme::Theme) -> Result<(), String> {
     loop {
         let kept = list(&base);
         if kept.is_empty() {
-            fltk::dialog::message_default("There are no kept worktrees.");
+            crate::prompt::message("There are no kept worktrees.");
             return Ok(());
         }
         let entries: Vec<crate::palette::Entry> = kept
@@ -367,8 +367,7 @@ pub fn manage(theme: &crate::theme::Theme) -> Result<(), String> {
             "{}\n{}\n\nKept because {why}.\n\nDiscard deletes the folder and all changes in it for good.",
             rec.label, rec.path
         );
-        let text = crate::theme::safe_dialog_text(&text);
-        match fltk::dialog::choice2_default(&text, "Cancel", "Open folder", "Discard") {
+        match crate::prompt::choose(&text, "Cancel", "Open folder", "Discard") {
             Some(1) => return crate::sys::reveal(Path::new(&rec.path)),
             Some(2) => discard(&base, rec)?,
             _ => {}

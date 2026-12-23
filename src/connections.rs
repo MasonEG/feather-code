@@ -1,5 +1,5 @@
 //! Connection discovery, live connection testing, model auto-loading, and the Connection Manager UI.
-use crate::util::expand;
+use crate::util::{escape_label, expand};
 use crate::{
     backends,
     modal::{self, EmitTo},
@@ -10,13 +10,12 @@ use fltk::{
     app,
     button::Button,
     dialog,
-    enums::{Align, FrameType},
+    enums::Color,
     frame::Frame,
     group::Scroll,
     input::{Input, SecretInput},
     menu::Choice,
     prelude::*,
-    window::Window,
 };
 use serde_json::{json, Value};
 use std::{
@@ -800,24 +799,104 @@ struct ApiCardWidgets {
     discovered_models: Vec<String>,
 }
 
-fn style_input_field(inp: &mut Input, theme: &Theme) {
-    inp.set_label_size(12);
-    inp.set_label_color(theme.color("text"));
-    inp.set_text_size(12);
-    inp.set_color(theme.color("field"));
-    inp.set_text_color(theme.color("field_fg"));
-    inp.set_cursor_color(theme.color("cursor"));
-    inp.set_frame(FrameType::ThinDownBox);
+/// Sets a one-line or wrapped message. The tooltip keeps what the frame cannot show.
+fn say(f: &mut Frame, text: &str, color: Color) {
+    let text = escape_label(text);
+    f.set_label(&text);
+    f.set_tooltip(&text);
+    f.set_label_color(color);
 }
 
-fn style_secret_field(inp: &mut SecretInput, theme: &Theme) {
-    inp.set_label_size(12);
-    inp.set_label_color(theme.color("text"));
-    inp.set_text_size(12);
-    inp.set_color(theme.color("field"));
-    inp.set_text_color(theme.color("field_fg"));
-    inp.set_cursor_color(theme.color("cursor"));
-    inp.set_frame(FrameType::ThinDownBox);
+/// The status and warning a connection card opens with.
+fn initial_status(
+    status: &mut Frame,
+    warning: &mut Frame,
+    warn: Option<String>,
+    cached: usize,
+    theme: &Theme,
+) {
+    if let Some(w) = warn {
+        say(status, "▲ Not ready", theme.color("bad"));
+        say(warning, &w, theme.color("bad"));
+    } else if cached == 0 {
+        say(status, "○ Untested", theme.color("dim"));
+    } else {
+        say(
+            status,
+            &format!("○ {cached} cached models"),
+            theme.color("dim"),
+        );
+    }
+}
+
+/// The rounded surface behind one connection, as the inspector draws its cards.
+fn card(x: i32, y: i32, w: i32, h: i32, theme: &Theme) {
+    let (bg, line, r) = (theme.color("bg"), theme.color("outline"), theme.radius);
+    Frame::new(x, y, w, h, None)
+        .draw(move |f| paint::surface(f.x(), f.y(), f.w(), f.h(), bg, line, r));
+}
+
+fn button(x: i32, y: i32, w: i32, label: &str, primary: bool, theme: &Theme) -> Button {
+    let mut b = Button::new(x, y, w, paint::row_height(theme), None);
+    b.set_label(label);
+    paint::button(&mut b, theme, primary);
+    b
+}
+
+/// Width of a column of outside-left labels.
+fn column(labels: &[&str], theme: &Theme) -> i32 {
+    labels
+        .iter()
+        .map(|l| paint::label_width(l, paint::control_size(theme)) + 10)
+        .max()
+        .unwrap_or(0)
+}
+
+fn model_field(
+    x: i32,
+    y: i32,
+    w: i32,
+    models: &[String],
+    value: &str,
+    theme: &Theme,
+) -> crate::model_picker::ModelField {
+    let mut model = crate::model_picker::ModelField::new(
+        x,
+        y,
+        w,
+        paint::row_height(theme),
+        Some("Default model  "),
+    );
+    model.apply_dialog_theme(theme);
+    model.set_tooltip("Default model (click ▾ or press ↓ to search)");
+    model.set_models(models.to_vec());
+    model.set_value(value);
+    model
+}
+
+fn text_field(x: i32, y: i32, w: i32, label: &str, value: &str, theme: &Theme) -> Input {
+    let mut i = Input::new(x, y, w, paint::row_height(theme), None);
+    i.set_label(label);
+    paint::input(&mut i, theme);
+    i.set_value(value);
+    i
+}
+
+fn mode_field<'a>(
+    x: i32,
+    y: i32,
+    w: i32,
+    labels: impl Iterator<Item = &'a str>,
+    picked: usize,
+    theme: &Theme,
+) -> Choice {
+    let mut c = Choice::new(x, y, w, paint::row_height(theme), "Approval / Mode");
+    for label in labels {
+        c.add_choice(label);
+    }
+    c.set_value(picked as i32);
+    paint::choice(&mut c, theme);
+    c
 }
 
 /// Modal to add a new OpenAI-compatible API endpoint (with optional quick-fill presets).
@@ -825,10 +904,18 @@ fn add_endpoint_dialog(
     existing: &[backends::api::ApiEndpoint],
     theme: &Theme,
 ) -> Option<(backends::api::ApiEndpoint, String)> {
-    fltk::group::Group::set_current(None::<&fltk::group::Group>);
-    let mut win = Window::new(0, 0, 560, 274, "Add OpenAI-compatible endpoint").center_screen();
-    win.make_modal(true);
-    win.set_color(theme.color("panel"));
+    let row = paint::row_height(theme);
+    let add_col = column(
+        &["Preset", "Name", "Base URL", "API key", "Env var fallback"],
+        theme,
+    );
+    let err_h = 2 * (paint::hint_size(theme) + 4);
+    let win_w = (theme.size * 34).max(560);
+    let win_h = 18 + 5 * row + 4 * 8 + 8 + err_h + 14 + row + 18;
+    let add_x = 18 + add_col;
+    let add_fw = win_w - 18 - add_x;
+    let row_y = |n: i32| 18 + n * (row + 8);
+    let mut win = paint::dialog(win_w, win_h, "Add OpenAI-compatible endpoint", theme);
 
     #[derive(Clone)]
     enum AddMsg {
@@ -838,16 +925,7 @@ fn add_endpoint_dialog(
     }
     let (tx, rx) = modal::channel::<AddMsg>();
 
-    let lbl_sz = (theme.size - 1).max(11);
-    let add_col = ["Preset", "Name", "Base URL", "API key", "Env var fallback"]
-        .iter()
-        .map(|l| paint::label_width(l, lbl_sz))
-        .max()
-        .unwrap_or(130)
-        + 18;
-    let add_fw = 560 - add_col - 20;
-
-    let mut preset = Choice::new(add_col, 16, add_fw, 28, "Preset");
+    let mut preset = Choice::new(add_x, row_y(0), add_fw, row, "Preset");
     for p in backends::api::API_PRESETS {
         preset.add_choice(p.label);
     }
@@ -855,36 +933,45 @@ fn add_endpoint_dialog(
     paint::choice(&mut preset, theme);
     preset.emit_to(&tx, AddMsg::PresetChanged);
 
-    let mut name = Input::new(add_col, 54, add_fw, 28, "Name");
-    style_input_field(&mut name, theme);
+    let mut name = text_field(add_x, row_y(1), add_fw, "Name", "", theme);
     name.set_tooltip("Display name shown in the backend picker (e.g. OpenRouter, Local Ollama)");
 
-    let mut base_url = Input::new(add_col, 92, add_fw, 28, "Base URL");
-    style_input_field(&mut base_url, theme);
+    let mut base_url = text_field(add_x, row_y(2), add_fw, "Base URL", "", theme);
     base_url.set_tooltip("OpenAI-compatible /v1 base URL (e.g. https://openrouter.ai/api/v1)");
 
-    let mut api_key = SecretInput::new(add_col, 130, add_fw, 28, "API key");
-    style_secret_field(&mut api_key, theme);
+    let mut api_key = SecretInput::new(add_x, row_y(3), add_fw, row, "API key");
+    paint::input(&mut api_key, theme);
     api_key.set_tooltip(
         "Stored 0600 in secrets.json. Leave blank for local servers or to use the env var below.",
     );
 
-    let mut env_var = Input::new(add_col, 168, add_fw, 28, "Env var fallback");
-    style_input_field(&mut env_var, theme);
-    env_var.set_value("OPENAI_API_KEY");
+    let mut env_var = text_field(
+        add_x,
+        row_y(4),
+        add_fw,
+        "Env var fallback",
+        "OPENAI_API_KEY",
+        theme,
+    );
     env_var.set_tooltip("Optional environment variable read when API key is blank");
 
-    let mut err_lbl = Frame::new(16, 204, 528, 20, None);
-    err_lbl.set_align(Align::Left | Align::Inside | Align::Clip);
-    err_lbl.set_label_size((theme.size - 2).max(10));
+    let mut err_lbl = Frame::new(18, row_y(5), win_w - 36, err_h, None);
+    paint::hint(&mut err_lbl, theme);
     err_lbl.set_label_color(theme.color("bad"));
 
     let add_w = paint::button_width("Add", theme, true, 96);
     let cancel_w = paint::button_width("Cancel", theme, false, 92);
-    let mut add = Button::new(540 - add_w, 232, add_w, 28, "Add");
-    let mut cancel = Button::new(540 - add_w - 8 - cancel_w, 232, cancel_w, 28, "Cancel");
-    paint::button(&mut cancel, theme, false);
-    paint::button(&mut add, theme, true);
+    let foot_y = win_h - 18 - row;
+    let add_left = win_w - 18 - add_w;
+    let mut add = button(add_left, foot_y, add_w, "Add", true, theme);
+    let mut cancel = button(
+        add_left - 8 - cancel_w,
+        foot_y,
+        cancel_w,
+        "Cancel",
+        false,
+        theme,
+    );
     cancel.emit_to(&tx, AddMsg::Cancel);
     add.emit_to(&tx, AddMsg::Confirm);
 
@@ -943,7 +1030,7 @@ fn add_endpoint_dialog(
                             win.hide();
                         }
                         Err(e) => {
-                            err_lbl.set_label(&e.replace('@', "@@"));
+                            err_lbl.set_label(&escape_label(&e));
                             win.redraw();
                         }
                     }
@@ -981,45 +1068,44 @@ pub fn dialog(cfg: &mut Value) -> bool {
     }
 
     loop {
-        let win_w = 860;
-        let win_h = 600;
+        let (screen_w, screen_h) = app::screen_size();
+        let win_w = (theme.size * 52).max(860).min(screen_w as i32 - 40);
+        let win_h = (theme.size * 44).max(600).min(screen_h as i32 - 80);
+        let row = paint::row_height(&theme);
+        let warn_h = (2 * (paint::hint_size(&theme) + 4)).max(row);
+        let head_h = paint::control_size(&theme) + 10;
+        let foot_y = win_h - 18 - row;
+        let scroll_y = 18 + head_h + 8;
         let sb_w = paint::scrollbar_size(&theme);
-        let card_x = 22;
-        let card_w = win_w - 28 - sb_w - 18;
+        // Eight pixels between a card and the frame on the left, or the scrollbar on the right.
+        let card_x = 18 + 5 + 8;
+        let card_w = win_w - 36 - 10 - sb_w - 16;
         let card_right = card_x + card_w;
-        let lbl_sz = (theme.size - 1).max(11);
-        let cli_lbl_w = CARDS
+        let (cx0, cx1) = (card_x + 10, card_right - 10);
+        let cli_labels: Vec<&str> = CARDS
             .iter()
-            .map(|sp| paint::label_width(sp.path_label, lbl_sz))
-            .chain([
-                paint::label_width("Default model", lbl_sz),
-                paint::label_width("Approval / Mode", lbl_sz),
-            ])
-            .max()
-            .unwrap_or(180);
-        let cli_fx = card_x + 12 + cli_lbl_w;
-        let cli_fw = card_right - 12 - cli_fx;
+            .map(|sp| sp.path_label)
+            .chain(["Default model", "Approval / Mode"])
+            .collect();
+        let cli_fx = cx0 + column(&cli_labels, &theme);
+        let cli_fw = cx1 - cli_fx;
+        let title_font = fltk::enums::Font::HelveticaBold;
+        let title_width =
+            |t: &str| (paint::measure_text(t, title_font, theme.size.max(13)) + 8).min(card_w / 3);
 
-        fltk::group::Group::set_current(None::<&fltk::group::Group>);
-        let mut win = Window::new(0, 0, win_w, win_h, "Connections").center_screen();
-        win.make_modal(true);
-        win.set_color(theme.color("panel"));
+        let mut win = paint::dialog(win_w, win_h, "Connections", &theme);
 
         let mut header = Frame::new(
-            14,
-            10,
-            win_w - 28,
-            22,
+            18,
+            18,
+            win_w - 36,
+            head_h,
             "Configure agent CLIs and OpenAI-compatible API endpoints, test connections, and load models.",
         );
-        header.set_align(Align::Left | Align::Inside | Align::Clip);
-        header.set_label_size((theme.size - 1).max(11));
-        header.set_label_color(theme.color("dim"));
+        paint::hint(&mut header, &theme);
 
-        let mut scroll = Scroll::new(14, 38, win_w - 28, win_h - 98, None);
-        scroll.set_frame(FrameType::ThinDownBox);
-        scroll.set_color(theme.color("bg"));
-        scroll.set_scrollbar_size(sb_w);
+        let mut scroll = Scroll::new(18, scroll_y, win_w - 36, foot_y - 14 - scroll_y, None);
+        paint::scroll(&mut scroll, &theme, true);
 
         #[derive(Clone)]
         enum Msg {
@@ -1038,141 +1124,94 @@ pub fn dialog(cfg: &mut Value) -> bool {
 
         let mut cli_cards: Vec<CliCardWidgets> = Vec::new();
         let mut api_cards: Vec<ApiCardWidgets> = Vec::new();
-        let mut y = 46;
+        let mut y = scroll_y + 5 + 8;
 
         // --- CLI Agent Cards ---
         for (idx, spec) in CARDS.iter().enumerate() {
-            let card_h = if spec.mode_key.is_some() { 134 } else { 104 };
-            let mut bg = Frame::new(card_x, y, card_w, card_h, None);
-            bg.set_frame(FrameType::ThinUpBox);
-            bg.set_color(theme.color("panel"));
+            let card_h = 20 + 3 * (row + 8) + warn_h;
+            card(card_x, y, card_w, card_h, &theme);
+            let row_y = |n: i32| y + 10 + n * (row + 8);
 
-            let title_w =
-                paint::measure_text(spec.title, fltk::enums::Font::HelveticaBold, 14) + 12;
-            let mut title = Frame::new(card_x + 10, y + 6, title_w.min(card_w / 2), 22, spec.title);
-            title.set_align(Align::Left | Align::Inside | Align::Clip);
-            title.set_label_font(fltk::enums::Font::HelveticaBold);
-            title.set_label_size(14);
-            title.set_label_color(theme.color("heading"));
+            let title_w = title_width(spec.title);
+            let mut title = Frame::new(cx0, row_y(0), title_w, row, spec.title);
+            paint::heading(&mut title, &theme);
 
             let can_import = spec.id != "acp";
             let test_w = paint::button_width("Test", &theme, false, 78);
-            let test_x = card_right - 10 - test_w;
-            let imp_w = if can_import {
-                paint::button_width("Import plugins…", &theme, false, 126)
-            } else {
-                0
-            };
+            let test_x = cx1 - test_w;
+            let imp_w = paint::button_width("Import plugins…", &theme, false, 126);
             let imp_x = if can_import {
-                test_x - 6 - imp_w
+                test_x - 8 - imp_w
             } else {
                 test_x
             };
-            let status_x = card_x + 10 + title_w.min(card_w / 2) + 6;
-            let status_w = (imp_x - status_x - 6).max(60);
-            let initial_warn = quick_warning(spec.id, &work_cfg);
-            let mut status = Frame::new(status_x, y + 6, status_w, 22, None);
-            status.set_align(Align::Left | Align::Inside | Align::Clip);
-            status.set_label_size((theme.size - 1).max(11));
-            if initial_warn.is_some() {
-                status.set_label("▲ Not ready");
-                status.set_label_color(theme.color("bad"));
-            } else {
-                let cached = cached_models(&work_cfg, spec.id);
-                if cached.is_empty() {
-                    status.set_label("○ Untested");
-                } else {
-                    status.set_label(&format!("○ {} cached models", cached.len()));
-                }
-                status.set_label_color(theme.color("dim"));
-            }
+            let status_x = cx0 + title_w + 8;
+            let mut status = Frame::new(
+                status_x,
+                row_y(0),
+                (imp_x - status_x - 8).max(60),
+                row,
+                None,
+            );
+            paint::caption(&mut status, &theme);
 
             if can_import {
-                let mut import_btn = Button::new(imp_x, y + 5, imp_w, 24, "Import plugins…");
-                paint::button(&mut import_btn, &theme, false);
-                import_btn.emit_to(&tx, Msg::ImportPlugins(idx));
+                button(imp_x, row_y(0), imp_w, "Import plugins…", false, &theme)
+                    .emit_to(&tx, Msg::ImportPlugins(idx));
             }
-
-            let mut test_btn = Button::new(test_x, y + 5, test_w, 24, "Test");
-            paint::button(&mut test_btn, &theme, false);
-            test_btn.emit_to(&tx, Msg::TestCli(idx));
+            button(test_x, row_y(0), test_w, "Test", false, &theme).emit_to(&tx, Msg::TestCli(idx));
 
             let browse_w = paint::button_width("Browse…", &theme, false, 78);
-            let mut path = Input::new(
+            let path = text_field(
                 cli_fx,
-                y + 34,
-                (cli_fw - browse_w - 6).max(160),
-                26,
+                row_y(1),
+                cli_fw - browse_w - 8,
                 spec.path_label,
+                work_cfg[spec.path_key].as_str().unwrap_or(""),
+                &theme,
             );
-            style_input_field(&mut path, &theme);
-            path.set_value(work_cfg[spec.path_key].as_str().unwrap_or(""));
+            button(cx1 - browse_w, row_y(1), browse_w, "Browse…", false, &theme)
+                .emit_to(&tx, Msg::Browse(idx));
 
-            let mut browse =
-                Button::new(card_right - 12 - browse_w, y + 34, browse_w, 26, "Browse…");
-            paint::button(&mut browse, &theme, false);
-            browse.emit_to(&tx, Msg::Browse(idx));
-
-            let args_lbl_w = paint::label_width("Extra args", lbl_sz);
-            let half_cli_w = ((cli_fw - args_lbl_w - 16) / 2).max(150);
-            let mut model = crate::model_picker::ModelField::new(
-                cli_fx,
-                y + 66,
-                half_cli_w,
-                26,
-                Some("Default model"),
-            );
-            model.apply_dialog_theme(&theme);
-            model.set_tooltip("Default model (click ▾ or press ↓ to search)");
+            let args_lbl_w = column(&["Extra args"], &theme);
+            let half_cli_w = (cli_fw - args_lbl_w - 8) / 2;
             let cached = cached_models(&work_cfg, spec.id);
-            model.set_models(cached.clone());
             let saved_model = work_cfg[spec.model_key].as_str().unwrap_or("");
-            model.set_value(saved_model);
+            let model = model_field(cli_fx, row_y(2), half_cli_w, &cached, saved_model, &theme);
 
             let args = spec.args_key.map(|k| {
-                let ax = cli_fx + half_cli_w + 10 + args_lbl_w;
-                let mut a = Input::new(
-                    ax,
-                    y + 66,
-                    (card_right - 12 - ax).max(120),
-                    26,
-                    "Extra args",
-                );
-                style_input_field(&mut a, &theme);
-                a.set_value(work_cfg[k].as_str().unwrap_or(""));
-                a
+                let ax = cli_fx + half_cli_w + 8 + args_lbl_w;
+                let value = work_cfg[k].as_str().unwrap_or("");
+                text_field(ax, row_y(2), cx1 - ax, "Extra args", value, &theme)
             });
 
             let mode = spec.mode_key.map(|k| {
-                let mut c = Choice::new(cli_fx, y + 98, half_cli_w, 26, "Approval / Mode");
-                for (_, label) in spec.modes {
-                    c.add_choice(label);
-                }
                 let cur = work_cfg[k].as_str().unwrap_or(spec.default_mode);
-                let pos = spec
-                    .modes
-                    .iter()
-                    .position(|(id, _)| *id == cur)
-                    .unwrap_or(0);
-                c.set_value(pos as i32);
-                paint::choice(&mut c, &theme);
-                c
+                let pos = spec.modes.iter().position(|(id, _)| *id == cur);
+                mode_field(
+                    cli_fx,
+                    row_y(3) + (warn_h - row) / 2,
+                    half_cli_w,
+                    spec.modes.iter().map(|(_, label)| *label),
+                    pos.unwrap_or(0),
+                    &theme,
+                )
             });
 
             let warn_x = if mode.is_some() {
-                cli_fx + half_cli_w + 12
+                cli_fx + half_cli_w + 8
             } else {
-                card_x + 12
+                cx0
             };
-            let warn_y = if mode.is_some() { y + 98 } else { y + 96 };
-            let warn_w = (card_right - 12 - warn_x).max(120);
-            let mut warning = Frame::new(warn_x, warn_y, warn_w, 22, None);
-            warning.set_align(Align::Left | Align::Inside | Align::Clip);
-            warning.set_label_size((theme.size - 2).max(10));
-            warning.set_label_color(theme.color("bad"));
-            if let Some(w) = initial_warn {
-                warning.set_label(&w.replace('@', "@@"));
-            }
+            let mut warning = Frame::new(warn_x, row_y(3), cx1 - warn_x, warn_h, None);
+            paint::hint(&mut warning, &theme);
+            initial_status(
+                &mut status,
+                &mut warning,
+                quick_warning(spec.id, &work_cfg),
+                cached.len(),
+                &theme,
+            );
 
             cli_cards.push(CliCardWidgets {
                 spec,
@@ -1184,75 +1223,64 @@ pub fn dialog(cfg: &mut Value) -> bool {
                 mode,
                 discovered_models: cached,
             });
-            y += card_h + 10;
+            y += card_h + 8;
         }
 
         // --- OpenAI-Compatible Endpoints Section ---
-        y += 4;
-        let add_ep_w = paint::button_width("+ Add endpoint…", &theme, true, 160);
+        y += 8;
+        let add_ep_w = paint::button_width("+ Add endpoint…", &theme, false, 160);
         let mut api_hdr = Frame::new(
-            card_x,
+            cx0,
             y,
-            card_w - add_ep_w - 12,
-            26,
+            card_w - add_ep_w - 28,
+            row,
             "OpenAI-compatible endpoints",
         );
-        api_hdr.set_align(Align::Left | Align::Inside);
-        api_hdr.set_label_font(fltk::enums::Font::HelveticaBold);
-        api_hdr.set_label_size(14);
-        api_hdr.set_label_color(theme.color("heading"));
+        paint::heading(&mut api_hdr, &theme);
 
-        let mut add_ep_btn = Button::new(card_right - add_ep_w, y, add_ep_w, 26, "+ Add endpoint…");
-        paint::button(&mut add_ep_btn, &theme, true);
-        add_ep_btn.emit_to(&tx, Msg::AddEndpoint);
-        y += 34;
+        button(
+            cx1 - add_ep_w,
+            y,
+            add_ep_w,
+            "+ Add endpoint…",
+            false,
+            &theme,
+        )
+        .emit_to(&tx, Msg::AddEndpoint);
+        y += row + 8;
 
         if work_endpoints.is_empty() {
-            let mut empty_bg = Frame::new(card_x, y, card_w, 48, None);
-            empty_bg.set_frame(FrameType::ThinUpBox);
-            empty_bg.set_color(theme.color("panel"));
+            let text_h = 3 * (paint::hint_size(&theme) + 4);
+            card(card_x, y, card_w, text_h + 20, &theme);
             let mut empty_lbl = Frame::new(
-                card_x + 12,
-                y + 6,
-                card_w - 24,
-                36,
+                cx0,
+                y + 10,
+                cx1 - cx0,
+                text_h,
                 "No OpenAI-compatible endpoints configured yet. Click \"+ Add endpoint…\" to connect OpenRouter, Hugging Face, OpenAI, Ollama, vLLM, or any OpenAI-compatible API.",
             );
-            empty_lbl.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Clip);
-            empty_lbl.set_label_size((theme.size - 1).max(11));
-            empty_lbl.set_label_color(theme.color("dim"));
-            y += 58;
+            paint::hint(&mut empty_lbl, &theme);
+            y += text_h + 28;
         } else {
             let mut tmp_cfg_for_warn = work_cfg.clone();
             backends::api::save_endpoints_to_cfg(&mut tmp_cfg_for_warn, &work_endpoints);
 
-            let api_left_lbl_w = ["Name", "Default model", "Approval / Mode"]
-                .iter()
-                .map(|l| paint::label_width(l, lbl_sz))
-                .max()
-                .unwrap_or(120);
-            let api_right_lbl_w = ["Base URL", "API key", "Env var"]
-                .iter()
-                .map(|l| paint::label_width(l, lbl_sz))
-                .max()
-                .unwrap_or(82);
-            let api_fx = card_x + 12 + api_left_lbl_w;
-            let api_left_fw = ((card_right - 12 - api_fx - api_right_lbl_w - 14) / 2).max(180);
-            let api_rx = api_fx + api_left_fw + 14 + api_right_lbl_w;
-            let api_right_fw = (card_right - 12 - api_rx).max(180);
+            let api_left_lbl_w = column(&["Name", "Default model", "Approval / Mode"], &theme);
+            let api_right_lbl_w = column(&["Base URL", "API key", "Env var"], &theme);
+            let api_fx = cx0 + api_left_lbl_w;
+            let api_left_fw = (cx1 - api_fx - api_right_lbl_w - 8) / 2;
+            let api_rx = api_fx + api_left_fw + 8 + api_right_lbl_w;
+            let api_right_fw = cx1 - api_rx;
 
             for (idx, ep) in work_endpoints.iter().enumerate() {
-                let card_h = 154;
-                let mut bg = Frame::new(card_x, y, card_w, card_h, None);
-                bg.set_frame(FrameType::ThinUpBox);
-                bg.set_color(theme.color("panel"));
+                let card_h = 20 + 4 * (row + 8) + warn_h;
+                card(card_x, y, card_w, card_h, &theme);
+                let row_y = |n: i32| y + 10 + n * (row + 8);
 
-                let mut title = Frame::new(card_x + 10, y + 6, 224, 22, None);
-                title.set_label(&ep.name.replace('@', "@@"));
-                title.set_align(Align::Left | Align::Inside | Align::Clip);
-                title.set_label_font(fltk::enums::Font::HelveticaBold);
-                title.set_label_size(14);
-                title.set_label_color(theme.color("heading"));
+                let title_w = title_width(&ep.name);
+                let mut title = Frame::new(cx0, row_y(0), title_w, row, None);
+                title.set_label(&escape_label(&ep.name));
+                paint::heading(&mut title, &theme);
 
                 let rem_w = paint::button_width("Remove", &theme, false, 86);
                 let test_w = paint::button_width("Test", &theme, false, 78);
@@ -1261,101 +1289,83 @@ pub fn dialog(cfg: &mut Value) -> bool {
                 } else {
                     "Prompt ●"
                 };
-                let prompt_w = paint::button_width(prompt_lbl, &theme, false, 84);
-                let rem_x = card_right - 10 - rem_w;
-                let test_x = rem_x - 6 - test_w;
-                let prompt_x = test_x - 6 - prompt_w;
+                let prompt_w = paint::button_width("Prompt…", &theme, false, 84)
+                    .max(paint::button_width("Prompt ●", &theme, false, 84));
+                let rem_x = cx1 - rem_w;
+                let test_x = rem_x - 8 - test_w;
+                let prompt_x = test_x - 8 - prompt_w;
 
-                let initial_warn = quick_warning(&ep.id, &tmp_cfg_for_warn);
+                let status_x = cx0 + title_w + 8;
                 let mut status = Frame::new(
-                    card_x + 240,
-                    y + 6,
-                    (prompt_x - (card_x + 246)).max(60),
-                    22,
+                    status_x,
+                    row_y(0),
+                    (prompt_x - status_x - 8).max(60),
+                    row,
                     None,
                 );
-                status.set_align(Align::Left | Align::Inside | Align::Clip);
-                status.set_label_size((theme.size - 1).max(11));
-                if initial_warn.is_some() {
-                    status.set_label("▲ Not ready");
-                    status.set_label_color(theme.color("bad"));
-                } else {
-                    let cached = cached_models(&work_cfg, &ep.id);
-                    if cached.is_empty() {
-                        status.set_label("○ Untested");
-                    } else {
-                        status.set_label(&format!("○ {} cached models", cached.len()));
-                    }
-                    status.set_label_color(theme.color("dim"));
-                }
+                paint::caption(&mut status, &theme);
 
-                let mut prompt_btn = Button::new(prompt_x, y + 5, prompt_w, 24, prompt_lbl);
-                paint::button(&mut prompt_btn, &theme, false);
+                let mut prompt_btn =
+                    button(prompt_x, row_y(0), prompt_w, prompt_lbl, false, &theme);
                 prompt_btn
                     .set_tooltip("Edit default system prompt & workspace rules for this endpoint");
                 prompt_btn.emit_to(&tx, Msg::EditApiPrompt(idx));
+                button(test_x, row_y(0), test_w, "Test", false, &theme)
+                    .emit_to(&tx, Msg::TestApi(idx));
+                button(rem_x, row_y(0), rem_w, "Remove", false, &theme)
+                    .emit_to(&tx, Msg::RemoveEndpoint(idx));
 
-                let mut test_btn = Button::new(test_x, y + 5, test_w, 24, "Test");
-                paint::button(&mut test_btn, &theme, false);
-                test_btn.emit_to(&tx, Msg::TestApi(idx));
-
-                let mut remove_btn = Button::new(rem_x, y + 5, rem_w, 24, "Remove");
-                paint::button(&mut remove_btn, &theme, false);
-                remove_btn.emit_to(&tx, Msg::RemoveEndpoint(idx));
-
-                let mut name_inp = Input::new(api_fx, y + 34, api_left_fw, 26, "Name");
-                style_input_field(&mut name_inp, &theme);
-                name_inp.set_value(&ep.name);
-
-                let mut url_inp = Input::new(api_rx, y + 34, api_right_fw, 26, "Base URL");
-                style_input_field(&mut url_inp, &theme);
-                url_inp.set_value(&ep.base_url);
-
-                let mut model = crate::model_picker::ModelField::new(
-                    api_fx,
-                    y + 66,
-                    api_left_fw,
-                    26,
-                    Some("Default model"),
+                let name_inp = text_field(api_fx, row_y(1), api_left_fw, "Name", &ep.name, &theme);
+                let url_inp = text_field(
+                    api_rx,
+                    row_y(1),
+                    api_right_fw,
+                    "Base URL",
+                    &ep.base_url,
+                    &theme,
                 );
-                model.apply_dialog_theme(&theme);
-                model.set_tooltip("Default model (click ▾ or press ↓ to search)");
-                let cached = cached_models(&work_cfg, &ep.id);
-                model.set_models(cached.clone());
-                model.set_value(&ep.model);
 
-                let mut api_key = SecretInput::new(api_rx, y + 66, api_right_fw, 26, "API key");
-                style_secret_field(&mut api_key, &theme);
+                let cached = cached_models(&work_cfg, &ep.id);
+                let model = model_field(api_fx, row_y(2), api_left_fw, &cached, &ep.model, &theme);
+
+                let mut api_key = SecretInput::new(api_rx, row_y(2), api_right_fw, row, "API key");
+                paint::input(&mut api_key, &theme);
                 api_key.set_tooltip(
                     "Stored 0600 in secrets.json. Leave blank for local servers or to use Env var.",
                 );
                 api_key.set_value(work_keys.get(&ep.id).map(String::as_str).unwrap_or(""));
 
-                let mut mode = Choice::new(api_fx, y + 98, api_left_fw, 26, "Approval / Mode");
-                for (_, label) in API_MODES {
-                    mode.add_choice(label);
-                }
-                let pos = API_MODES
-                    .iter()
-                    .position(|(id, _)| *id == ep.mode.as_str())
-                    .unwrap_or(0);
-                mode.set_value(pos as i32);
-                paint::choice(&mut mode, &theme);
+                let pos = API_MODES.iter().position(|(id, _)| *id == ep.mode.as_str());
+                let mode = mode_field(
+                    api_fx,
+                    row_y(3),
+                    api_left_fw,
+                    API_MODES.iter().map(|(_, label)| *label),
+                    pos.unwrap_or(0),
+                    &theme,
+                );
 
-                let mut env_var = Input::new(api_rx, y + 98, api_right_fw, 26, "Env var");
-                style_input_field(&mut env_var, &theme);
+                let mut env_var = text_field(
+                    api_rx,
+                    row_y(3),
+                    api_right_fw,
+                    "Env var",
+                    &ep.env_var,
+                    &theme,
+                );
                 env_var.set_tooltip(
                     "Optional environment variable fallback (e.g. OPENROUTER_API_KEY)",
                 );
-                env_var.set_value(&ep.env_var);
 
-                let mut warning = Frame::new(card_x + 10, y + 128, card_w - 20, 20, None);
-                warning.set_align(Align::Left | Align::Inside | Align::Clip);
-                warning.set_label_size((theme.size - 2).max(10));
-                warning.set_label_color(theme.color("bad"));
-                if let Some(w) = initial_warn {
-                    warning.set_label(&w.replace('@', "@@"));
-                }
+                let mut warning = Frame::new(cx0, row_y(4), cx1 - cx0, warn_h, None);
+                paint::hint(&mut warning, &theme);
+                initial_status(
+                    &mut status,
+                    &mut warning,
+                    quick_warning(&ep.id, &tmp_cfg_for_warn),
+                    cached.len(),
+                    &theme,
+                );
 
                 api_cards.push(ApiCardWidgets {
                     id: ep.id.clone(),
@@ -1372,21 +1382,21 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     include_workspace_rules: ep.include_workspace_rules,
                     discovered_models: cached,
                 });
-                y += card_h + 10;
+                y += card_h + 8;
             }
         }
         // Small bottom spacer inside scroll area.
-        let _spacer = Frame::new(card_x, y, 10, 8, None);
+        let _spacer = Frame::new(card_x, y - 8, 10, 8, None);
         scroll.end();
         if scroll_y_restore > 0 {
             scroll.scroll_to(0, scroll_y_restore);
         }
 
         // --- Bottom Bar ---
-        let foot_y = win_h - 46;
-        let db_lbl_w = paint::label_width("New tabs use", lbl_sz);
+        let db_lbl_w = column(&["New tabs use"], &theme);
+        let db_w = (theme.size * 14).max(230);
         let mut backend_ids: Vec<String> = Vec::new();
-        let mut default_backend = Choice::new(14 + db_lbl_w, foot_y, 230, 30, "New tabs use");
+        let mut default_backend = Choice::new(18 + db_lbl_w, foot_y, db_w, row, "New tabs use");
         for spec in CARDS {
             default_backend.add_choice(&crate::util::escape_menu_label(spec.title));
             backend_ids.push(spec.id.to_string());
@@ -1408,22 +1418,22 @@ pub fn dialog(cfg: &mut Value) -> bool {
         paint::choice(&mut default_backend, &theme);
 
         let test_all_w = paint::button_width("Test all", &theme, false, 104);
-        let mut test_all = Button::new(14 + db_lbl_w + 242, foot_y, test_all_w, 30, "Test all");
-        paint::button(&mut test_all, &theme, false);
-        test_all.emit_to(&tx, Msg::TestAll);
+        let test_all_x = 18 + db_lbl_w + db_w + 8;
+        button(test_all_x, foot_y, test_all_w, "Test all", false, &theme)
+            .emit_to(&tx, Msg::TestAll);
 
         let save_w = paint::button_width("Save", &theme, true, 96);
         let cancel_w = paint::button_width("Cancel", &theme, false, 92);
-        let mut save = Button::new(win_w - 14 - save_w, foot_y, save_w, 30, "Save");
-        let mut cancel = Button::new(
-            win_w - 14 - save_w - 8 - cancel_w,
+        let save_x = win_w - 18 - save_w;
+        let mut save = button(save_x, foot_y, save_w, "Save", true, &theme);
+        let mut cancel = button(
+            save_x - 8 - cancel_w,
             foot_y,
             cancel_w,
-            30,
             "Cancel",
+            false,
+            &theme,
         );
-        paint::button(&mut cancel, &theme, false);
-        paint::button(&mut save, &theme, true);
 
         win.end();
         win.handle(|w, ev| {
@@ -1552,8 +1562,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
                         if let Some(card) = cli_cards.get_mut(idx) {
                             if crate::plugins_ui::import_dialog(cfg, Some(card.spec.id)) {
                                 imported = true;
-                                card.status.set_label("● Plugins imported");
-                                card.status.set_label_color(theme.color("good"));
+                                say(&mut card.status, "● Plugins imported", theme.color("good"));
                                 win.redraw();
                             }
                         }
@@ -1663,9 +1672,12 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     Msg::TestCli(idx) => {
                         let c = snapshot_for_probe(&work_cfg, &cli_cards, &api_cards);
                         let id = cli_cards[idx].spec.id;
-                        cli_cards[idx].status.set_label("… Testing connection");
-                        cli_cards[idx].status.set_label_color(theme.color("dim"));
-                        cli_cards[idx].warning.set_label("");
+                        say(
+                            &mut cli_cards[idx].status,
+                            "… Testing connection",
+                            theme.color("dim"),
+                        );
+                        say(&mut cli_cards[idx].warning, "", theme.color("bad"));
                         win.redraw();
                         let tx = tx.clone();
                         std::thread::spawn(move || {
@@ -1676,9 +1688,12 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     Msg::TestApi(idx) => {
                         let c = snapshot_for_probe(&work_cfg, &cli_cards, &api_cards);
                         let id = api_cards[idx].id.clone();
-                        api_cards[idx].status.set_label("… Testing connection");
-                        api_cards[idx].status.set_label_color(theme.color("dim"));
-                        api_cards[idx].warning.set_label("");
+                        say(
+                            &mut api_cards[idx].status,
+                            "… Testing connection",
+                            theme.color("dim"),
+                        );
+                        say(&mut api_cards[idx].warning, "", theme.color("bad"));
                         win.redraw();
                         let tx = tx.clone();
                         std::thread::spawn(move || {
@@ -1689,9 +1704,8 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     Msg::TestAll => {
                         let c = snapshot_for_probe(&work_cfg, &cli_cards, &api_cards);
                         for (idx, card) in cli_cards.iter_mut().enumerate() {
-                            card.status.set_label("… Testing connection");
-                            card.status.set_label_color(theme.color("dim"));
-                            card.warning.set_label("");
+                            say(&mut card.status, "… Testing connection", theme.color("dim"));
+                            say(&mut card.warning, "", theme.color("bad"));
                             let id = card.spec.id;
                             let c2 = c.clone();
                             let tx = tx.clone();
@@ -1701,9 +1715,8 @@ pub fn dialog(cfg: &mut Value) -> bool {
                             });
                         }
                         for (idx, card) in api_cards.iter_mut().enumerate() {
-                            card.status.set_label("… Testing connection");
-                            card.status.set_label_color(theme.color("dim"));
-                            card.warning.set_label("");
+                            say(&mut card.status, "… Testing connection", theme.color("dim"));
+                            say(&mut card.warning, "", theme.color("bad"));
                             let id = card.id.clone();
                             let c2 = c.clone();
                             let tx = tx.clone();
@@ -1799,17 +1812,19 @@ fn apply_probe_to_widgets(
     theme: &Theme,
 ) {
     if res.ok {
-        status.set_label(&format!("● {}", res.status).replace('@', "@@"));
-        status.set_label_color(theme.color("good"));
-        warning.set_label("");
+        say(status, &format!("● {}", res.status), theme.color("good"));
+        say(warning, "", theme.color("bad"));
         if !res.models.is_empty() {
             model.set_models(res.models.clone());
             *discovered = res.models;
         }
     } else {
-        status.set_label(&format!("✕ {}", res.status).replace('@', "@@"));
-        status.set_label_color(theme.color("bad"));
-        warning.set_label(&res.warning.unwrap_or_default().replace('@', "@@"));
+        say(status, &format!("✕ {}", res.status), theme.color("bad"));
+        say(
+            warning,
+            &res.warning.unwrap_or_default(),
+            theme.color("bad"),
+        );
     }
 }
 

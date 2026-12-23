@@ -1464,16 +1464,13 @@ pub fn pick_emoji(
         win = win.center_screen();
     }
     win.make_modal(true);
-    win.set_color(theme.color("panel"));
+    paint::popup(&mut win, theme);
 
     let inner_w = win_w - pad * 2;
     let count_w = 72;
     let mut search = Input::new(pad, pad, (inner_w - count_w - 6).max(140), search_h, None);
-    search.set_frame(FrameType::ThinDownBox);
-    search.set_color(theme.color("field"));
-    search.set_text_color(theme.color("field_fg"));
-    search.set_cursor_color(theme.color("cursor"));
-    search.set_text_size((theme.size - 1).max(11));
+    paint::restyle_input(&mut search, theme);
+    paint::placeholder(&mut search, theme, "Search emoji");
     search.set_tooltip("Search emojis by name, shortcode, or keyword");
     search.set_trigger(CallbackTrigger::Changed);
     search.set_value(initial_query);
@@ -1493,8 +1490,7 @@ pub fn pick_emoji(
 
     let mut sb = Scrollbar::new(pad + grid_w, grid_y, sb_w, grid_h, None);
     sb.set_type(ScrollbarType::Vertical);
-    sb.set_color(theme.color("panel"));
-    sb.set_selection_color(theme.color("button"));
+    paint::scrollbar(&mut sb, theme.color("panel"));
     sb.set_linesize(1);
 
     let prev_y = grid_y + grid_h + 8;
@@ -1609,7 +1605,7 @@ pub fn pick_emoji(
                     t.color("button")
                 };
                 let stroke = if active { fill } else { t.color("outline") };
-                paint::surface(fx + *rx, fy, *rw, fh, fill, stroke, t.radius.max(3));
+                paint::surface(fx + *rx, fy, *rw, fh, fill, stroke, t.radius);
                 draw::set_font(
                     if active {
                         Font::HelveticaBold
@@ -1734,15 +1730,7 @@ pub fn pick_emoji(
                         } else {
                             t.color("outline")
                         };
-                        paint::surface(
-                            cx + 2,
-                            cy + 2,
-                            CELL - 4,
-                            CELL - 4,
-                            fill,
-                            stroke,
-                            t.radius.max(4),
-                        );
+                        paint::surface(cx + 2, cy + 2, CELL - 4, CELL - 4, fill, stroke, t.radius);
                     }
                     paint::label(
                         s.shown[idx].glyph,

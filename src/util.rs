@@ -27,6 +27,11 @@ pub(crate) fn shorten_home(path: &Path) -> String {
     }
 }
 
+/// Text for an FLTK label, which reads `@` as the start of a symbol name.
+pub(crate) fn escape_label(text: &str) -> String {
+    text.replace('@', "@@")
+}
+
 /// Text made safe for an FLTK menu or choice item, where `|`, `/`, `\` and `&` are syntax.
 pub(crate) fn escape_menu_label(label: &str) -> String {
     label

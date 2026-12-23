@@ -97,6 +97,28 @@ mod tests {
     }
 
     #[test]
+    fn questions_and_alerts_go_through_prompt() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        // Assembled here so that this test does not find itself.
+        let banned: Vec<String> = ["alert", "message", "choice", "input", "password"]
+            .iter()
+            .map(|name| format!("dialog::{name}"))
+            .collect();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for name in &banned {
+                assert!(
+                    !text.contains(name.as_str()),
+                    "{}: use crate::prompt, not the unthemed {name}",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dialog_queues_are_separate_and_survive_a_closed_dialog() {
         let (a_tx, a_rx) = channel::<u32>();
         let (b_tx, b_rx) = channel::<&str>();

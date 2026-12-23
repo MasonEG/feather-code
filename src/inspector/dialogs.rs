@@ -5,27 +5,96 @@ use super::format::{
     parse_budget_inputs,
 };
 use super::types::BudgetInputValues;
-use super::widgets::{style_browser, style_text_display};
 use crate::git_ops::{ContextEntry, ContextKind};
-use crate::{modal, modal::EmitTo, paint, sys, theme, transcript, util, Theme};
+use crate::{highlight, modal, modal::EmitTo, paint, sys, transcript, util, Theme};
 use fltk::prelude::*;
 use fltk::{
     app,
     browser::HoldBrowser,
     button::{Button, CheckButton},
-    dialog,
-    enums::{Align, CallbackTrigger, Event, Font, FrameType, Key},
+    enums::{Align, CallbackTrigger, Event, Font, Key},
     frame::Frame,
     input::Input,
     menu::Choice,
-    text::{TextBuffer, TextDisplay, TextEditor, WrapMode},
-    window::Window,
+    text::{StyleTableEntryExt, TextBuffer, TextDisplay, TextEditor, WrapMode},
 };
 use std::{
     cell::{Cell, RefCell},
     path::Path,
     rc::Rc,
 };
+
+const PAD: i32 = 18;
+
+/// `h`, limited to what the screen can show.
+fn fit_height(h: i32) -> i32 {
+    h.min(app::screen_size().1 as i32 - 80)
+}
+
+/// One line of dialog text in the look of `style`.
+fn text_line(
+    (x, y, w, h): (i32, i32, i32, i32),
+    text: &str,
+    theme: &Theme,
+    style: fn(&mut Frame, &Theme),
+) -> Frame {
+    let mut f = Frame::new(x, y, w, h, None);
+    f.set_label(&esc(text));
+    style(&mut f, theme);
+    f
+}
+
+/// Buttons in reading order that end at `right`. The last one is the primary.
+fn button_row<const N: usize>(right: i32, y: i32, labels: [&str; N], theme: &Theme) -> [Button; N] {
+    let widths = labels.map(|l| paint::button_width(l, theme, l == labels[N - 1], 88));
+    let mut x = right - widths.iter().sum::<i32>() - 8 * (N as i32 - 1);
+    std::array::from_fn(|i| {
+        let mut b = Button::new(x, y, widths[i], paint::row_height(theme), None);
+        b.set_label(labels[i]);
+        paint::button(&mut b, theme, i + 1 == N);
+        x += widths[i] + 8;
+        b
+    })
+}
+
+/// The transcript's style table, moved onto the background of a field.
+fn field_styles(theme: &Theme) -> Vec<StyleTableEntryExt> {
+    let (from, to) = (theme.color("row_alt"), theme.color("field"));
+    let mut table = transcript::style_table(theme);
+    for (i, entry) in table.iter_mut().enumerate() {
+        if entry.bgcolor == from {
+            entry.bgcolor = to;
+        }
+        entry.size = (theme.mono_size - 1).max(10);
+        // Text of no known language reads like any other field.
+        if i == usize::from(crate::markdown::CODE as u8 - b'A') {
+            entry.color = theme.color("field_fg");
+        }
+    }
+    table
+}
+
+/// Colours the text of `view` by the language of the file at `path`, through later changes too.
+/// Call it after `set_buffer` and before the text goes in.
+fn highlight_view<D: DisplayExt + Clone + 'static>(
+    view: &mut D,
+    path: Rc<RefCell<String>>,
+    theme: &Theme,
+) {
+    let Some(mut buf) = view.buffer() else {
+        return;
+    };
+    let mut styles = TextBuffer::default();
+    styles.can_undo(false);
+    view.set_highlight_data_ext(styles.clone(), field_styles(theme));
+    let mut view = view.clone();
+    buf.add_modify_callback2(move |buf, _, inserted, deleted, _, _| {
+        if inserted > 0 || deleted > 0 {
+            styles.set_text(&highlight::auto(&buf.text(), Some(&path.borrow())));
+            view.redraw();
+        }
+    });
+}
 
 /// Built-in FLTK `TextEditor` modal for editing a context/rule file and saving atomically.
 /// Returns `Ok(true)` if saved, `Ok(false)` if cancelled.
@@ -38,40 +107,32 @@ pub fn edit_context_file_dialog(path: &Path, theme: &Theme) -> Result<bool, Stri
         .unwrap_or("Context file");
     let title = format!("Edit {fname}");
 
-    let mut win = Window::new(0, 0, 740, 540, "").center_screen();
-    win.set_label(&title);
-    win.make_modal(true);
+    let row = paint::row_height(theme);
+    let (w, h) = ((theme.size * 42).max(740), fit_height(560));
+    let mut win = paint::dialog(w, h, &title, theme);
     win.make_resizable(true);
     win.size_range(460, 320, 1400, 1000);
-    win.set_color(theme.color("panel"));
 
-    let mut path_lbl = Frame::new(14, 10, 712, 22, "");
-    path_lbl.set_label(&esc(&path.display().to_string()));
+    let top = theme.size + 8;
+    let shown_path = path.display().to_string();
+    let rect = (PAD, 12, w - 2 * PAD, top);
+    let mut path_lbl = text_line(rect, &shown_path, theme, paint::hint);
     path_lbl.set_align(Align::Left | Align::Inside | Align::Clip);
-    path_lbl.set_label_size((theme.size - 2).max(11));
-    path_lbl.set_label_color(theme.color("dim"));
 
     let mut buf = TextBuffer::default();
     buf.can_undo(true);
-    buf.set_text(&initial);
 
-    let mut editor = TextEditor::new(14, 36, 712, 446, None);
+    let btn_y = h - PAD - row;
+    let edit_y = 12 + top + 8;
+    let mut editor = TextEditor::new(PAD, edit_y, w - 2 * PAD, btn_y - 14 - edit_y, None);
     editor.set_buffer(buf.clone());
     editor.wrap_mode(WrapMode::AtBounds, 0);
-    editor.set_frame(FrameType::ThinDownBox);
-    editor.set_color(theme.color("field"));
-    editor.set_text_color(theme.color("field_fg"));
-    editor.set_cursor_color(theme.color("cursor"));
-    editor.set_selection_color(theme.color("sel_bg"));
-    editor.set_text_font(Font::Courier);
-    editor.set_text_size((theme.mono_size - 1).max(10));
-    editor.set_scrollbar_size(paint::scrollbar_size(theme));
+    paint::text_view(&mut editor, theme, true);
+    highlight_view(&mut editor, Rc::new(RefCell::new(shown_path)), theme);
+    buf.set_text(&initial);
     win.resizable(&editor);
 
-    let mut btn_cancel = Button::new(518, 494, 98, 32, "Cancel");
-    let mut btn_save = Button::new(626, 494, 100, 32, "Save");
-    paint::button(&mut btn_cancel, theme, false);
-    paint::button(&mut btn_save, theme, true);
+    let [mut btn_cancel, mut btn_save] = button_row(w - PAD, btn_y, ["Cancel", "Save"], theme);
     win.end();
 
     let saved = Rc::new(Cell::new(false));
@@ -86,7 +147,7 @@ pub fn edit_context_file_dialog(path: &Path, theme: &Theme) -> Result<bool, Stri
                 win_ref.hide();
             }
             Err(e) => {
-                dialog::alert_default(&theme::safe_dialog_text(&format!("Failed to save: {e}")));
+                crate::prompt::alert(&format!("Failed to save: {e}"));
             }
         }
     };
@@ -104,12 +165,7 @@ pub fn edit_context_file_dialog(path: &Path, theme: &Theme) -> Result<bool, Stri
                 return true;
             }
             let prompt = format!("Discard your changes to {fname}?");
-            dialog::choice2_default(
-                &theme::safe_dialog_text(&prompt),
-                "Keep editing",
-                "Discard",
-                "",
-            ) == Some(1)
+            crate::prompt::confirm(&prompt, "Keep editing", "Discard")
         }
     };
     {
@@ -167,11 +223,12 @@ pub fn show_context_manager_dialog(entries: &[ContextEntry], theme: &Theme) -> b
             .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
     });
 
-    let mut win = Window::new(0, 0, 780, 540, "Active Context & Rules").center_screen();
-    win.make_modal(true);
+    let row = paint::row_height(theme);
+    let size = paint::control_size(theme);
+    let (w, h) = ((theme.size * 46).max(780), fit_height(620));
+    let mut win = paint::dialog(w, h, "Active Context & Rules", theme);
     win.make_resizable(true);
     win.size_range(520, 380, 1400, 1000);
-    win.set_color(theme.color("panel"));
 
     #[derive(Clone)]
     enum CtxMsg {
@@ -184,37 +241,43 @@ pub fn show_context_manager_dialog(entries: &[ContextEntry], theme: &Theme) -> b
     }
     let (tx, rx) = modal::channel::<CtxMsg>();
 
-    let mut search = Input::new(14, 12, 370, 26, None);
-    search.set_frame(FrameType::ThinDownBox);
-    search.set_color(theme.color("field"));
-    search.set_text_color(theme.color("field_fg"));
-    search.set_cursor_color(theme.color("cursor"));
-    search.set_text_size((theme.size - 1).max(11));
+    const KINDS: [&str; 5] = ["All kinds", "Rules", "Skills", "Commands", "Agents"];
+    let inner = w - 2 * PAD;
+    let count_w = paint::label_width("999/999 shown", paint::hint_size(theme));
+    let only_w = paint::check_width("Active only", size);
+    let kind_w = paint::label_width("All kinds", size) + 40;
+    let search_w = inner - count_w - only_w - kind_w - 24;
+
+    let mut search = Input::new(PAD, PAD, search_w, row, None);
+    paint::input(&mut search, theme);
     search.set_tooltip("Filter by filename, path, or scope");
     search.set_trigger(CallbackTrigger::Changed);
     search.emit_to(&tx, CtxMsg::FilterChanged);
 
-    let mut kind_choice = Choice::new(394, 12, 134, 26, None);
-    for opt in ["All kinds", "Rules", "Skills", "Commands", "Agents"] {
+    let mut x = PAD + search_w + 8;
+    let mut kind_choice = Choice::new(x, PAD, kind_w, row, None);
+    for opt in KINDS {
         kind_choice.add_choice(opt);
     }
     kind_choice.set_value(0);
     paint::choice(&mut kind_choice, theme);
     kind_choice.emit_to(&tx, CtxMsg::FilterChanged);
 
-    let mut active_only = CheckButton::new(538, 12, 118, 26, "Active only");
-    active_only.set_label_size((theme.size - 1).max(11));
-    active_only.set_label_color(theme.color("text"));
-    active_only.set_color(theme.color("panel"));
+    x += kind_w + 8;
+    let mut active_only = CheckButton::new(x, PAD, only_w, row, "Active only");
+    paint::check(&mut active_only, theme);
     active_only.emit_to(&tx, CtxMsg::FilterChanged);
 
-    let mut count_lbl = Frame::new(660, 12, 106, 26, None);
+    let rect = (w - PAD - count_w, PAD, count_w, row);
+    let mut count_lbl = text_line(rect, "", theme, paint::hint);
     count_lbl.set_align(Align::Right | Align::Inside | Align::Clip);
-    count_lbl.set_label_size((theme.size - 2).max(10));
-    count_lbl.set_label_color(theme.color("dim"));
 
-    let mut list = HoldBrowser::new(14, 46, 752, 200, None);
-    style_browser(&mut list, theme);
+    let btn_y = h - PAD - row;
+    let line_h = theme.size + 8;
+    let list_y = PAD + row + 8;
+    let list_h = ((h - list_y) * 2 / 5).max(row * 2);
+    let mut list = HoldBrowser::new(PAD, list_y, inner, list_h, None);
+    paint::list(&mut list, theme);
     {
         let tx = tx.clone();
         list.set_callback(move |_| {
@@ -226,32 +289,29 @@ pub fn show_context_manager_dialog(entries: &[ContextEntry], theme: &Theme) -> b
         });
     }
 
-    let mut meta_lbl = Frame::new(14, 252, 752, 22, None);
+    let meta_y = list_y + list_h + 8;
+    let mut meta_lbl = text_line((PAD, meta_y, inner, line_h), "", theme, paint::hint);
     meta_lbl.set_align(Align::Left | Align::Inside | Align::Clip);
-    meta_lbl.set_label_size((theme.size - 2).max(10));
-    meta_lbl.set_label_color(theme.color("dim"));
 
     let mut preview_buf = TextBuffer::default();
     preview_buf.can_undo(false);
-    let mut preview = TextDisplay::new(14, 278, 752, 206, None);
+    let preview_y = meta_y + line_h + 8;
+    let mut preview = TextDisplay::new(PAD, preview_y, inner, btn_y - 14 - preview_y, None);
     preview.set_buffer(preview_buf.clone());
     preview.wrap_mode(WrapMode::AtBounds, 0);
     preview.show_cursor(false);
-    style_text_display(&mut preview, theme, true);
+    paint::text_view(&mut preview, theme, true);
+    let preview_path = Rc::new(RefCell::new(String::new()));
+    highlight_view(&mut preview, preview_path.clone(), theme);
     win.resizable(&preview);
 
-    let edit_w = paint::button_width("Edit…", theme, true, 96);
-    let rev_w = paint::button_width("Reveal in Files", theme, false, 120);
-    let copy_w = paint::button_width("Copy Path", theme, false, 96);
-    let close_w = paint::button_width("Close", theme, false, 90);
-    let mut btn_edit = Button::new(14, 496, edit_w, 30, "Edit…");
-    let mut btn_reveal = Button::new(14 + edit_w + 8, 496, rev_w, 30, "Reveal in Files");
-    let mut btn_copy = Button::new(14 + edit_w + rev_w + 16, 496, copy_w, 30, "Copy Path");
-    let mut btn_close = Button::new(766 - close_w, 496, close_w, 30, "Close");
-    paint::button(&mut btn_edit, theme, true);
+    let rev_w = paint::button_width("Reveal in Files", theme, false, 88);
+    let copy_w = paint::button_width("Copy Path", theme, false, 88);
+    let mut btn_reveal = Button::new(PAD, btn_y, rev_w, row, "Reveal in Files");
+    let mut btn_copy = Button::new(PAD + rev_w + 8, btn_y, copy_w, row, "Copy Path");
     paint::button(&mut btn_reveal, theme, false);
     paint::button(&mut btn_copy, theme, false);
-    paint::button(&mut btn_close, theme, false);
+    let [mut btn_close, mut btn_edit] = button_row(w - PAD, btn_y, ["Close", "Edit…"], theme);
     btn_edit.emit_to(&tx, CtxMsg::Edit);
     btn_reveal.emit_to(&tx, CtxMsg::Reveal);
     btn_copy.emit_to(&tx, CtxMsg::CopyPath);
@@ -299,6 +359,7 @@ pub fn show_context_manager_dialog(entries: &[ContextEntry], theme: &Theme) -> b
                 status,
                 format_bytes(e.size_bytes)
             )));
+            *preview_path.borrow_mut() = e.path.display().to_string();
             match std::fs::read(&e.path) {
                 Ok(bytes) => {
                     const MAX_PREVIEW: usize = 64 * 1024;
@@ -319,6 +380,7 @@ pub fn show_context_manager_dialog(entries: &[ContextEntry], theme: &Theme) -> b
             btn_copy.activate();
         } else {
             meta_lbl.set_label("No matching context or rule files.");
+            preview_path.borrow_mut().clear();
             preview_buf.set_text("");
             btn_edit.deactivate();
             btn_reveal.deactivate();
@@ -472,7 +534,7 @@ pub fn show_context_manager_dialog(entries: &[ContextEntry], theme: &Theme) -> b
                             }
                             Ok(false) => {}
                             Err(e) => {
-                                dialog::alert_default(&theme::safe_dialog_text(&e));
+                                crate::prompt::alert(&e);
                             }
                         }
                     }
@@ -480,7 +542,7 @@ pub fn show_context_manager_dialog(entries: &[ContextEntry], theme: &Theme) -> b
                 CtxMsg::Reveal => {
                     if let Some(idx) = selected_idx(&list, &filtered_indices) {
                         if let Err(e) = sys::reveal(&items[idx].path) {
-                            dialog::alert_default(&theme::safe_dialog_text(&e));
+                            crate::prompt::alert(&e);
                         }
                     }
                 }
@@ -504,23 +566,24 @@ pub fn show_recent_commits_dialog(root: &Path, theme: &Theme) {
     let commits = match crate::git_ops::recent_commits(root, 30) {
         Ok(list) => list,
         Err(e) => {
-            dialog::alert_default(&theme::safe_dialog_text(&e));
+            crate::prompt::alert(&e);
             return;
         }
     };
     if commits.is_empty() {
-        dialog::message_default("No commits found in this repository.");
+        crate::prompt::message("No commits found in this repository.");
         return;
     }
 
-    let mut win = Window::new(0, 0, 840, 580, "Recent Commits").center_screen();
-    win.make_modal(true);
+    let row = paint::row_height(theme);
+    let (w, h) = ((theme.size * 48).max(840), fit_height(640));
+    let mut win = paint::dialog(w, h, "Recent Commits", theme);
     win.make_resizable(true);
     win.size_range(540, 380, 1400, 1000);
-    win.set_color(theme.color("panel"));
 
-    let mut list = HoldBrowser::new(14, 14, 812, 168, None);
-    style_browser(&mut list, theme);
+    let list_h = (h * 3 / 10).max(row * 3);
+    let mut list = HoldBrowser::new(PAD, PAD, w - 2 * PAD, list_h, None);
+    paint::list(&mut list, theme);
     for c in &commits {
         list.add(&esc(&format!(
             "{} · {} · {} ({})",
@@ -533,18 +596,17 @@ pub fn show_recent_commits_dialog(root: &Path, theme: &Theme) {
     let mut style_buf = TextBuffer::default();
     style_buf.can_undo(false);
 
-    let mut disp = TextDisplay::new(14, 190, 812, 332, None);
+    let btn_y = h - PAD - row;
+    let disp_y = PAD + list_h + 8;
+    let mut disp = TextDisplay::new(PAD, disp_y, w - 2 * PAD, btn_y - 14 - disp_y, None);
     disp.set_buffer(diff_buf.clone());
     disp.wrap_mode(WrapMode::AtBounds, 0);
     disp.show_cursor(false);
-    style_text_display(&mut disp, theme, true);
-    disp.set_highlight_data_ext(style_buf.clone(), transcript::style_table(theme));
+    paint::text_view(&mut disp, theme, true);
+    disp.set_highlight_data_ext(style_buf.clone(), field_styles(theme));
     win.resizable(&disp);
 
-    let mut btn_copy = Button::new(606, 534, 106, 32, "Copy diff");
-    let mut btn_close = Button::new(722, 534, 104, 32, "Close");
-    paint::button(&mut btn_copy, theme, false);
-    paint::button(&mut btn_close, theme, true);
+    let [mut btn_copy, mut btn_close] = button_row(w - PAD, btn_y, ["Copy diff", "Close"], theme);
     win.end();
 
     let mut load_commit = {
@@ -615,89 +677,52 @@ pub fn prompt_budget_dialog(
     current: &BudgetInputValues,
     theme: &Theme,
 ) -> Option<BudgetInputValues> {
-    let mut win = Window::new(0, 0, 440, 260, "Session Budget & Guardrails").center_screen();
-    win.make_modal(true);
-    win.set_color(theme.color("panel"));
+    const HEADING: &str = "Configure optional cost & billed-token limits";
+    const HINT: &str = "Billed tokens = input + output. Leave blank to disable.";
+    const LABELS: [&str; 4] = [
+        "Warn cost (USD $)",
+        "Max cost cap (USD $)",
+        "Warn tokens",
+        "Max tokens cap",
+    ];
+    let row = paint::row_height(theme);
+    let line_h = theme.size + 8;
+    let size = paint::control_size(theme);
+    let col_w = LABELS
+        .map(|l| paint::label_width(l, size))
+        .into_iter()
+        .max();
+    let col_w = col_w.unwrap_or(0) + 10;
+    let heading_w = paint::measure_text(HEADING, Font::HelveticaBold, theme.size.max(13)) + 8;
+    let inner = (col_w + (theme.size * 13).max(228)).max(heading_w);
+    let fields_y = PAD + 2 * line_h + 14;
+    let btn_y = fields_y + 4 * (row + 8) + 6;
+    let w = inner + 2 * PAD;
+    let title = "Session Budget & Guardrails";
+    let mut win = paint::dialog(w, btn_y + row + PAD, title, theme);
 
-    let mut hdr = Frame::new(
-        16,
-        12,
-        408,
-        22,
-        "Configure optional cost & billed-token limits",
-    );
-    hdr.set_align(Align::Left | Align::Inside);
-    hdr.set_label_font(Font::HelveticaBold);
-    hdr.set_label_size(theme.size);
-    hdr.set_label_color(theme.color("heading"));
+    text_line((PAD, PAD, inner, line_h), HEADING, theme, paint::heading);
+    let rect = (PAD, PAD + line_h, inner, line_h);
+    text_line(rect, HINT, theme, paint::hint);
 
-    let mut hint = Frame::new(
-        16,
-        34,
-        408,
-        18,
-        "Billed tokens = input + output. Leave blank to disable.",
-    );
-    hint.set_align(Align::Left | Align::Inside);
-    hint.set_label_size((theme.size - 2).max(10));
-    hint.set_label_color(theme.color("dim"));
-
-    let make_field = |y: i32, label: &str, val: String| -> Input {
-        let mut lbl = Frame::new(16, y, 176, 28, "");
-        lbl.set_label(label);
-        lbl.set_align(Align::Left | Align::Inside);
-        lbl.set_label_size((theme.size - 1).max(11));
-        lbl.set_label_color(theme.color("text"));
-
-        let mut inp = Input::new(196, y, 228, 28, None);
-        inp.set_frame(FrameType::ThinDownBox);
-        inp.set_color(theme.color("field"));
-        inp.set_text_color(theme.color("field_fg"));
-        inp.set_cursor_color(theme.color("cursor"));
-        inp.set_text_size((theme.size - 1).max(11));
-        inp.set_value(&val);
+    let make_field = |i: usize, val: Option<String>| -> Input {
+        let y = fields_y + i as i32 * (row + 8);
+        text_line((PAD, y, col_w, row), LABELS[i], theme, paint::caption);
+        let mut inp = Input::new(PAD + col_w, y, inner - col_w, row, None);
+        paint::input(&mut inp, theme);
+        inp.set_value(&val.unwrap_or_default());
         inp
     };
 
-    let inp_warn_cost = make_field(
-        62,
-        "Warn cost (USD $)",
-        current
-            .warn_cost_usd
-            .map(|v| format!("{v:.2}"))
-            .unwrap_or_default(),
-    );
-    let inp_max_cost = make_field(
-        96,
-        "Max cost cap (USD $)",
-        current
-            .max_cost_usd
-            .map(|v| format!("{v:.2}"))
-            .unwrap_or_default(),
-    );
-    let inp_warn_tok = make_field(
-        130,
-        "Warn tokens",
-        current
-            .warn_tokens
-            .map(|v| v.to_string())
-            .unwrap_or_default(),
-    );
-    let inp_max_tok = make_field(
-        164,
-        "Max tokens cap",
-        current
-            .max_tokens
-            .map(|v| v.to_string())
-            .unwrap_or_default(),
-    );
+    let inp_warn_cost = make_field(0, current.warn_cost_usd.map(|v| format!("{v:.2}")));
+    let inp_max_cost = make_field(1, current.max_cost_usd.map(|v| format!("{v:.2}")));
+    let inp_warn_tok = make_field(2, current.warn_tokens.map(|v| v.to_string()));
+    let inp_max_tok = make_field(3, current.max_tokens.map(|v| v.to_string()));
 
-    let mut btn_clear = Button::new(16, 212, 108, 32, "Clear All");
-    let mut btn_cancel = Button::new(220, 212, 96, 32, "Cancel");
-    let mut btn_apply = Button::new(324, 212, 100, 32, "Apply");
+    let clear_w = paint::button_width("Clear All", theme, false, 88);
+    let mut btn_clear = Button::new(PAD, btn_y, clear_w, row, "Clear All");
     paint::button(&mut btn_clear, theme, false);
-    paint::button(&mut btn_cancel, theme, false);
-    paint::button(&mut btn_apply, theme, true);
+    let [mut btn_cancel, mut btn_apply] = button_row(w - PAD, btn_y, ["Cancel", "Apply"], theme);
     win.end();
 
     let result: Rc<RefCell<Option<BudgetInputValues>>> = Rc::new(RefCell::new(None));
@@ -730,7 +755,7 @@ pub fn prompt_budget_dialog(
                     }
                 }
                 Err(msg) => {
-                    dialog::alert_default(&theme::safe_dialog_text(&msg));
+                    crate::prompt::alert(&msg);
                 }
             }
         });
@@ -774,11 +799,14 @@ pub fn system_prompt_dialog(
     build_preview: impl Fn(&str, bool) -> String + 'static,
     theme: &Theme,
 ) -> Option<SystemPromptDialogResult> {
-    let mut win = Window::new(0, 0, 780, 620, title).center_screen();
-    win.make_modal(true);
+    let row = paint::row_height(theme);
+    let line_h = theme.size + 8;
+    let size = paint::control_size(theme);
+    let (w, h) = ((theme.size * 48).max(780), fit_height(680));
+    let inner = w - 2 * PAD;
+    let mut win = paint::dialog(w, h, title, theme);
     win.make_resizable(true);
     win.size_range(560, 460, 1400, 1000);
-    win.set_color(theme.color("panel"));
 
     #[derive(Clone)]
     enum SpMsg {
@@ -790,17 +818,11 @@ pub fn system_prompt_dialog(
     }
     let (tx, rx) = modal::channel::<SpMsg>();
 
-    let mut hdr = Frame::new(14, 10, 752, 22, "Custom System Prompt");
-    hdr.set_align(Align::Left | Align::Inside);
-    hdr.set_label_font(Font::HelveticaBold);
-    hdr.set_label_size(theme.size);
-    hdr.set_label_color(theme.color("heading"));
-
-    let mut note = Frame::new(14, 32, 752, 22, "");
-    note.set_label(&esc(backend_note));
+    let rect = (PAD, PAD, inner, line_h);
+    text_line(rect, "Custom System Prompt", theme, paint::heading);
+    let rect = (PAD, PAD + line_h, inner, line_h);
+    let mut note = text_line(rect, backend_note, theme, paint::hint);
     note.set_align(Align::Left | Align::Inside | Align::Clip);
-    note.set_label_size((theme.size - 2).max(10));
-    note.set_label_color(theme.color("dim"));
 
     let mut edit_buf = TextBuffer::default();
     edit_buf.set_text(initial_prompt);
@@ -811,86 +833,63 @@ pub fn system_prompt_dialog(
         });
     }
 
-    let mut editor = TextEditor::new(14, 58, 752, 194, None);
+    let edit_y = PAD + 2 * line_h + 8;
+    let edit_h = (h * 3 / 10).max(row * 3);
+    let mut editor = TextEditor::new(PAD, edit_y, inner, edit_h, None);
     editor.set_buffer(edit_buf.clone());
     editor.wrap_mode(WrapMode::AtBounds, 0);
-    editor.set_frame(FrameType::ThinDownBox);
-    editor.set_color(theme.color("field"));
-    editor.set_text_color(theme.color("field_fg"));
-    editor.set_cursor_color(theme.color("cursor"));
-    editor.set_selection_color(theme.color("sel_bg"));
-    editor.set_text_font(Font::Helvetica);
-    editor.set_text_size((theme.size - 1).max(11));
+    paint::text_view(&mut editor, theme, false);
 
-    let mut cur_y = 260;
-    let chk_rules = if is_api {
-        let mut cb = CheckButton::new(
-            14,
-            cur_y,
-            752,
-            24,
+    let mut cur_y = edit_y + edit_h + 8;
+    // A label too long for one line wraps.
+    let mut make_check = |label: &str| {
+        let lines = if paint::check_width(label, size) > inner {
+            2
+        } else {
+            1
+        };
+        let height = row.max(lines * line_h);
+        let mut cb = CheckButton::new(PAD, cur_y, inner, height, None);
+        cb.set_label(&esc(label));
+        paint::check(&mut cb, theme);
+        cur_y += height;
+        cb
+    };
+    let chk_rules = is_api.then(|| {
+        let mut cb = make_check(
             "Include active workspace rules (AGENTS.md, CLAUDE.md, trusted .feather-code/rules)",
         );
-        cb.set_label_size((theme.size - 1).max(11));
-        cb.set_label_color(theme.color("text"));
         cb.set_checked(initial_include_rules);
         cb.emit_to(&tx, SpMsg::RefreshPreview);
-        cur_y += 26;
-        Some(cb)
-    } else {
-        None
-    };
+        cb
+    });
+    let chk_save_default = endpoint_default_label.map(&mut make_check);
 
-    let chk_save_default = if let Some(lbl) = endpoint_default_label {
-        let mut cb = CheckButton::new(14, cur_y, 752, 24, "");
-        cb.set_label(&esc(lbl));
-        cb.set_label_size((theme.size - 1).max(11));
-        cb.set_label_color(theme.color("text"));
-        cb.set_checked(false);
-        cur_y += 26;
-        Some(cb)
-    } else {
-        None
-    };
-
-    cur_y += 4;
-    let mut prev_hdr = Frame::new(
-        14,
-        cur_y,
-        620,
-        24,
-        "Effective System Prompt Preview (read-only)",
-    );
-    prev_hdr.set_align(Align::Left | Align::Inside);
-    prev_hdr.set_label_font(Font::HelveticaBold);
-    prev_hdr.set_label_size((theme.size - 1).max(11));
-    prev_hdr.set_label_color(theme.color("heading"));
-
-    let copy_w = paint::button_width("Copy preview", theme, false, 106);
-    let mut btn_copy = Button::new(766 - copy_w, cur_y, copy_w, 24, "Copy preview");
+    cur_y += 10;
+    let copy_w = paint::button_width("Copy preview", theme, false, 88);
+    let rect = (PAD, cur_y, inner - copy_w - 8, row);
+    let heading = "Effective System Prompt Preview (read-only)";
+    text_line(rect, heading, theme, paint::heading);
+    let mut btn_copy = Button::new(w - PAD - copy_w, cur_y, copy_w, row, "Copy preview");
     paint::button(&mut btn_copy, theme, false);
     btn_copy.emit_to(&tx, SpMsg::CopyPreview);
-    cur_y += 28;
+    cur_y += row + 8;
 
-    let preview_h = (566 - cur_y).max(140);
+    let btn_y = h - PAD - row;
+    let preview_h = (btn_y - 14 - cur_y).max(row);
     let mut prev_buf = TextBuffer::default();
     prev_buf.can_undo(false);
-    let mut preview = TextDisplay::new(14, cur_y, 752, preview_h, None);
+    let mut preview = TextDisplay::new(PAD, cur_y, inner, preview_h, None);
     preview.set_buffer(prev_buf.clone());
     preview.wrap_mode(WrapMode::AtBounds, 0);
     preview.show_cursor(false);
-    style_text_display(&mut preview, theme, true);
+    paint::text_view(&mut preview, theme, true);
     win.resizable(&preview);
 
-    let clear_w = paint::button_width("Clear", theme, false, 90);
-    let apply_w = paint::button_width("Apply", theme, true, 96);
-    let cancel_w = paint::button_width("Cancel", theme, false, 90);
-    let mut btn_clear = Button::new(14, 576, clear_w, 32, "Clear");
-    let mut btn_cancel = Button::new(766 - apply_w - 8 - cancel_w, 576, cancel_w, 32, "Cancel");
-    let mut btn_apply = Button::new(766 - apply_w, 576, apply_w, 32, "Apply");
+    let clear_w = paint::button_width("Clear", theme, false, 88);
+    let mut btn_clear = Button::new(PAD, btn_y, clear_w, row, "Clear");
     paint::button(&mut btn_clear, theme, false);
-    paint::button(&mut btn_cancel, theme, false);
-    paint::button(&mut btn_apply, theme, true);
+    let [mut btn_cancel, mut btn_apply] = button_row(w - PAD, btn_y, ["Cancel", "Apply"], theme);
     btn_clear.emit_to(&tx, SpMsg::Clear);
     btn_cancel.emit_to(&tx, SpMsg::Cancel);
     btn_apply.emit_to(&tx, SpMsg::Apply);

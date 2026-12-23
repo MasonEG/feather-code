@@ -95,16 +95,13 @@ pub fn pick_model(
     win.make_modal(true);
     win.make_resizable(true);
     win.size_range(300, 180, 760, 620);
-    win.set_color(theme.color("panel"));
+    paint::popup(&mut win, theme);
 
     let inner_w = win_w - pad * 2;
     let count_w = 96;
     let mut search = Input::new(pad, pad, (inner_w - count_w - 6).max(120), search_h, None);
-    search.set_frame(FrameType::ThinDownBox);
-    search.set_color(theme.color("field"));
-    search.set_text_color(theme.color("field_fg"));
-    search.set_cursor_color(theme.color("cursor"));
-    search.set_text_size((theme.size - 1).max(11));
+    paint::restyle_input(&mut search, theme);
+    paint::placeholder(&mut search, theme, "Search models");
     search.set_tooltip("Type to filter models (space-separated tokens), Up/Down + Enter to select");
     search.set_trigger(CallbackTrigger::Changed);
 
@@ -115,12 +112,7 @@ pub fn pick_model(
 
     let list_y = pad + search_h + 6;
     let mut list = HoldBrowser::new(pad, list_y, inner_w, list_h, None);
-    list.set_color(theme.color("field"));
-    list.set_label_color(theme.color("field_fg"));
-    list.set_selection_color(theme.color("sel_bg"));
-    list.set_text_size((theme.size - 1).max(11));
-    list.set_frame(FrameType::ThinDownBox);
-    list.set_scrollbar_size(paint::scrollbar_size(theme));
+    paint::list(&mut list, theme);
     win.resizable(&list);
 
     let mut hint = Frame::new(
@@ -131,7 +123,7 @@ pub fn pick_model(
         "Type to search · ↑/↓ navigate · Enter select · Esc cancel",
     );
     hint.set_align(Align::Left | Align::Inside | Align::Clip);
-    hint.set_label_size((theme.size - 3).max(9));
+    hint.set_label_size(paint::hint_size(theme));
     hint.set_label_color(theme.color("dim"));
 
     win.end();
@@ -466,6 +458,8 @@ impl ModelField {
         let display = display_model_value(val);
         if self.input.value() != display {
             self.input.set_value(display);
+            // A caret at the end would scroll a narrow field off its first letters.
+            let _ = self.input.set_position(0);
         }
     }
 
@@ -518,17 +512,15 @@ impl ModelField {
         self.trigger.deactivate();
     }
 
-    /// Applies unified rounded dropdown styling matching `paint::choice`:
-    /// `toolbar_style = true` uses button surface (composer/inspector),
-    /// `false` uses field surface (modal dialogs like Connections & Schema Manager).
-    pub fn apply_theme(&mut self, t: &Theme, toolbar_style: bool) {
+    /// Looks like `paint::choice`, since it is a dropdown that can also be typed into.
+    pub fn apply_theme(&mut self, t: &Theme) {
         *self.theme.borrow_mut() = Some(t.clone());
         let text_sz = (t.size - 1).max(11);
         self.group.set_label_size(text_sz);
         self.group.set_label_color(t.color("text"));
 
-        let base_bg = t.color(if toolbar_style { "button" } else { "field" });
-        let base_fg = t.color(if toolbar_style { "text" } else { "field_fg" });
+        let base_bg = t.color("button");
+        let base_fg = t.color("text");
         self.input.set_frame(FrameType::FlatBox);
         self.input.set_color(base_bg);
         self.input.set_text_color(base_fg);
@@ -564,7 +556,6 @@ impl ModelField {
         }
 
         let theme = t.clone();
-        let inp_ref = self.input.clone();
         let mut grp_ref = self.group.clone();
         self.trigger.set_frame(FrameType::NoBox);
         self.trigger.super_draw(false);
@@ -581,7 +572,6 @@ impl ModelField {
             let (x, y, w, h) = (b.x(), b.y(), b.w(), b.h());
             let active = b.active();
             let hover = active && app::event_inside_widget(b);
-            let focused = inp_ref.has_focus();
             let fill = if !active {
                 theme.color("panel")
             } else if hover {
@@ -589,11 +579,8 @@ impl ModelField {
             } else {
                 base_bg
             };
-            draw::draw_rect_fill(x, y + 1, (w - 1).max(1), (h - 2).max(1), fill);
-            if hover || focused {
-                draw::set_draw_color(Color::color_average(fill, theme.color("outline"), 0.55));
-                draw::draw_line(x, y + 4, x, y + h - 4);
-            }
+            // Inset, so that the square area never cuts into the field's rounded corners.
+            paint::surface(x, y + 2, w - 3, h - 4, fill, fill, theme.radius - 1);
             draw::set_draw_color(theme.color(if active { "dim" } else { "faint" }));
             let cx = x + w / 2;
             let cy = y + h / 2;
@@ -602,9 +589,8 @@ impl ModelField {
         });
     }
 
-    /// Style for modal dialogs (scales cleanly with `theme.size`).
     pub fn apply_dialog_theme(&mut self, t: &Theme) {
-        self.apply_theme(t, false);
+        self.apply_theme(t);
     }
 
     pub fn redraw(&mut self) {

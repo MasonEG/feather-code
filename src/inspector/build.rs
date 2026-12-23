@@ -1,5 +1,6 @@
 //! Creates the inspector's widgets.
 
+use super::subagents_feed::Feed;
 use super::types::InspectorCommand;
 use super::widgets::{
     make_card, make_card_header, make_info_line, make_row_label, make_section_header,
@@ -7,8 +8,10 @@ use super::widgets::{
 use super::{Inspector, SharedState};
 use fltk::prelude::*;
 use fltk::{
+    app,
     browser::HoldBrowser,
     button::Button,
+    enums::Event,
     frame::Frame,
     group::{Group, Scroll, ScrollType},
     input::Input,
@@ -25,7 +28,10 @@ impl Inspector {
         let on_cmd: super::CommandSink = Rc::new(RefCell::new(Box::new(on_command)));
         let state = Rc::new(RefCell::new(SharedState::default()));
 
-        let root = Group::default();
+        let mut root = Group::default();
+        // FLTK offers a wheel turn that nothing under the mouse wanted to every other widget.
+        root.super_handle_first(false);
+        root.handle(|g, ev| ev == Event::MouseWheel && !app::event_inside_widget(g));
         root.begin();
 
         let mut resize_handle = Frame::default();
@@ -50,6 +56,8 @@ impl Inspector {
         let list_perms = HoldBrowser::default();
         let mut perm_buf = TextBuffer::default();
         perm_buf.can_undo(false);
+        let mut perm_styles = TextBuffer::default();
+        perm_styles.can_undo(false);
         let mut perm_detail = TextDisplay::default();
         perm_detail.set_buffer(perm_buf.clone());
         perm_detail.wrap_mode(WrapMode::AtBounds, 0);
@@ -159,10 +167,8 @@ impl Inspector {
         let list_subagents = HoldBrowser::default();
         let lbl_sub_meta = make_info_line(false);
 
-        let mut sub_buf = TextBuffer::default();
-        sub_buf.can_undo(false);
         let mut sub_display = TextDisplay::default();
-        sub_display.set_buffer(sub_buf.clone());
+        let sub_feed = Feed::new(sub_display.clone());
         sub_display.wrap_mode(WrapMode::AtBounds, 0);
         sub_display.show_cursor(false);
 
@@ -293,6 +299,7 @@ impl Inspector {
             list_perms,
             perm_detail,
             perm_buf,
+            perm_styles,
             btn_perm_allow,
             btn_perm_always,
             btn_perm_deny,
@@ -315,8 +322,7 @@ impl Inspector {
             btn_sub_run_log,
             list_subagents,
             lbl_sub_meta,
-            sub_display,
-            sub_buf,
+            sub_feed,
             input_sub_msg,
             btn_sub_msg,
             btn_sub_stop,

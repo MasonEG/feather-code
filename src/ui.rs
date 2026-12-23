@@ -16,7 +16,6 @@ use fltk::{
     image::PngImage,
     input::{Input, MultilineInput},
     menu::{Choice, MenuBar, MenuFlag},
-    misc::InputChoice,
     prelude::*,
     window::Window,
 };
@@ -277,7 +276,8 @@ pub struct Ui {
     pub window: Window,
     pub message: MultilineInput,
     pub cwd: Input,
-    pub agent: InputChoice,
+    pub agent: Choice,
+    agent_values: Vec<String>,
     pub model: crate::model_picker::ModelField,
     pub backend: Choice,
     backend_values: Vec<String>,
@@ -301,7 +301,6 @@ pub struct Ui {
     pub attention_unread: usize,
     memory: Frame,
     menu: MenuBar,
-    filter_label: Frame,
     pane_titles: [Frame; 2],
     toggle: Button,
     compose_drag: Frame,
@@ -536,7 +535,10 @@ impl Ui {
         filter.set_tooltip("Filter saved sessions (Ctrl+F)");
         filter.set_trigger(CallbackTrigger::Changed);
         filter.emit(tx, Action::Filter);
-        filter.handle(move |_, e| {
+        filter.handle(move |f, e| {
+            if matches!(e, Event::Focus | Event::Unfocus) {
+                f.redraw();
+            }
             let key = app::event_key();
             if e == Event::KeyDown
                 && matches!(
@@ -549,14 +551,12 @@ impl Ui {
             }
             e == Event::KeyDown && field_shortcut(tx)
         });
-        let mut filter_label = Frame::default().with_label("Filter");
-        filter_label.set_align(Align::Left | Align::Inside | Align::Clip);
         let nav = Navigation::new(tx);
         let thumbs = ThumbStrip::new(tx);
         let pane_titles = std::array::from_fn(|_| {
             let mut title = Frame::default();
             title.set_align(Align::Left | Align::Inside | Align::Clip);
-            title.set_frame(FrameType::FlatBox);
+            title.set_frame(FrameType::ThinUpBox);
             title.hide();
             title
         });
@@ -743,7 +743,8 @@ impl Ui {
         backend.emit(tx, Action::Backend);
         let mut cwd = Input::default();
         cwd.set_tooltip("Working folder");
-        let mut agent = InputChoice::default();
+        let mut agent = Choice::default();
+        agent.emit(tx, Action::Agent);
         agent.set_tooltip("Claude agent");
         let mut model = crate::model_picker::ModelField::default();
         model.set_tooltip("Model ID (blank for default; press ↓ or click ▾ to search)");
@@ -787,6 +788,7 @@ impl Ui {
             message,
             cwd,
             agent,
+            agent_values: vec![String::new()],
             model,
             backend,
             backend_values: Vec::new(),
@@ -810,7 +812,6 @@ impl Ui {
             attention_unread: 0,
             memory,
             menu,
-            filter_label,
             pane_titles,
             toggle,
             compose_drag,
@@ -896,57 +897,33 @@ impl Ui {
                 paint::surface(x, y, w, h, theme.color("field"), line, theme.radius);
             });
         }
-        for mut field in [self.cwd.clone(), self.filter.clone()] {
-            field.set_text_size(t.size - 1);
-            field.set_text_color(t.color("field_fg"));
-            field.set_frame(FrameType::ThinDownBox);
-            field.set_color(t.color("field"));
-            field.set_cursor_color(t.color("cursor"));
-        }
-        self.model.apply_theme(t, true);
-        self.agent.set_frame(FrameType::ThinDownBox);
-        self.agent.set_color(t.color("button"));
-        self.agent.input().set_color(t.color("button"));
-        self.agent.input().set_text_color(t.color("button_fg"));
-        self.agent.input().set_text_size(t.size - 1);
-        self.agent.menu_button().set_label_color(t.color("dim"));
-        self.agent.menu_button().set_text_size(t.size - 1);
+        paint::input(&mut self.cwd, t);
+        paint::restyle_input(&mut self.filter, t);
+        paint::placeholder(&mut self.filter, t, "Filter chats");
+        self.model.apply_theme(t);
+        paint::choice(&mut self.agent, t);
         self.message.set_frame(FrameType::FlatBox);
         self.message.set_text_font(Font::Times);
         self.message.set_text_size(t.chat_size);
         self.message.set_color(t.color("field"));
         self.message.set_cursor_color(t.color("cursor"));
         self.message.set_text_color(t.color("field_fg"));
+        paint::placeholder(
+            &mut self.message,
+            t,
+            "Message the agent, / for commands, @ for files",
+        );
         for frame in [&mut self.status, &mut self.memory] {
             frame.set_label_color(t.color("dim"));
             frame.set_label_size(t.size - 2);
         }
-        self.filter_label.set_frame(FrameType::NoBox);
-        self.filter_label
-            .set_align(Align::Left | Align::Inside | Align::Clip);
-        self.filter_label.set_label_color(t.color("dim"));
-        self.filter_label.set_label_size(t.size - 1);
-        self.filter_label.set_label("Filter");
-        self.menu.set_text_size(t.size - 1);
+        paint::menu(&mut self.menu, t);
+        self.menu.set_color(t.color("panel"));
         self.menu.set_text_color(t.color("text"));
         for choice in [&mut self.backend, &mut self.mode, &mut self.effort] {
-            choice.set_text_size((t.size - 1).max(11));
-            choice.set_text_color(t.color("text"));
-            choice.set_frame(FrameType::NoBox);
-            choice.super_draw(false);
-            choice.handle(|w, e| {
-                if matches!(
-                    e,
-                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
-                ) {
-                    w.redraw();
-                }
-                false
-            });
-            let theme = t.clone();
-            choice.draw(move |w| {
+            paint::choice_with(choice, t, |w| {
                 let value = w.choice().unwrap_or_default();
-                let text = match value.as_str() {
+                match value.as_str() {
                     "workspace-write" => "Workspace write",
                     "read-only" => "Read only",
                     "danger-full-access" => "Full access",
@@ -957,9 +934,9 @@ impl Ui {
                     "bypassPermissions" => "Bypass",
                     "auto" => "Auto",
                     "plan" => "Plan",
-                    _ => &value,
-                };
-                paint::draw_choice_surface(w, text, &theme);
+                    _ => return value,
+                }
+                .into()
             });
         }
     }
@@ -987,14 +964,6 @@ impl Ui {
         self.backend_values
             .get(self.backend.value() as usize)
             .map(String::as_str)
-    }
-
-    pub fn update_filter_placeholder(&mut self) {
-        if self.filter.visible() && self.filter.value().is_empty() {
-            self.filter_label.show();
-        } else {
-            self.filter_label.hide();
-        }
     }
 
     pub fn update_models(&mut self, tab: &Tab, cfg: &serde_json::Value) {
@@ -1105,19 +1074,37 @@ impl Ui {
         });
         self.update_efforts(s);
         self.agent.clear();
-        self.agent.add("Default agent");
+        self.agent.add_choice("Default agent");
+        self.agent_values = vec![String::new()];
         let reg = crate::plugins::PluginRegistry::discover(&s.cwd, cfg);
         for a in reg.all_agents(&s.cwd) {
-            self.agent.add(&a.qualified_name);
+            self.agent
+                .add_choice(&crate::util::escape_menu_label(&a.qualified_name));
+            self.agent_values.push(a.qualified_name);
         }
-        self.agent.set_value(if s.agent.is_empty() {
-            "Default agent"
-        } else {
-            &s.agent
-        });
+        self.set_agent_value(&s.agent);
         self.update_modes(s);
         self.message.set_value(&s.draft);
         self.lock_options(s.live.is_some());
+    }
+
+    /// Selects an agent, adding one that no plugin offers here any more.
+    pub fn set_agent_value(&mut self, val: &str) {
+        let at = self.agent_values.iter().position(|v| v == val);
+        let idx = at.unwrap_or_else(|| {
+            self.agent.add_choice(&crate::util::escape_menu_label(val));
+            self.agent_values.push(val.to_owned());
+            self.agent_values.len() - 1
+        });
+        self.agent.set_value(idx as i32);
+    }
+
+    /// The selected agent, or an empty string for the default one.
+    pub fn agent_value(&self) -> String {
+        self.agent_values
+            .get(self.agent.value().max(0) as usize)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn lock_options(&mut self, locked: bool) {
@@ -1137,12 +1124,7 @@ impl Ui {
         let model = self.model.normalized_value();
         let effort = self.effort_value().unwrap_or("").to_string();
         let mode = self.mode_value().unwrap_or("").to_string();
-        let agent_raw = self.agent.value().unwrap_or_default();
-        let agent = if agent_raw == "Default agent" {
-            String::new()
-        } else {
-            agent_raw
-        };
+        let agent = self.agent_value();
         let schema_slug = self.last_schema_slug.clone();
         self.inspector.sync_controls_only(
             &backend,
@@ -1415,10 +1397,7 @@ impl Ui {
         if side {
             self.filter.resize(5, top + 2, x - 10, bar - 4);
             self.filter.show();
-            self.filter_label.resize(12, top + 2, x - 24, bar - 4);
-            self.update_filter_placeholder();
         } else {
-            self.filter_label.hide();
             self.filter.hide();
         }
         let left = x + 9;

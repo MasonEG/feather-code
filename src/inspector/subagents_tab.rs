@@ -1,19 +1,18 @@
 //! Subagents tab: callbacks, layout and the selected subagent's details.
 
 use super::drafts::apply_input_draft;
-use super::format::{esc, format_duration_ms, format_subagent_badges, format_subagent_detail_text};
+use super::format::{esc, format_duration_ms, format_subagent_badges};
 use super::subagents_chat::post;
+use super::subagents_feed::{detail, detail_key, Feed};
 use super::types::{InspectorCommand, SubagentListItem, SubagentsViewData};
 use super::Inspector;
 use fltk::prelude::*;
 use fltk::{
     app,
     button::Button,
-    dialog,
     enums::{Event, Key},
     frame::Frame,
     input::Input,
-    text::{TextBuffer, TextDisplay},
 };
 
 impl Inspector {
@@ -25,15 +24,14 @@ impl Inspector {
             self.btn_sub_run_log.set_callback(move |_| {
                 let path = st.borrow().run_log.clone();
                 if let Some(Err(e)) = path.map(|p| crate::sys::reveal(&p)) {
-                    dialog::alert_default(&crate::theme::safe_dialog_text(&e));
+                    crate::prompt::alert(&e);
                 }
             });
         }
         {
             let st = self.state.clone();
             let mut lbl_meta = self.lbl_sub_meta.clone();
-            let mut buf = self.sub_buf.clone();
-            let mut disp = self.sub_display.clone();
+            let mut feed = self.sub_feed.clone();
             let mut inp_msg = self.input_sub_msg.clone();
             let mut b_msg = self.btn_sub_msg.clone();
             let mut b_stop = self.btn_sub_stop.clone();
@@ -61,19 +59,15 @@ impl Inspector {
                 if line > 0 {
                     if let Some(item) = s.subagents.get((line - 1) as usize).cloned() {
                         s.selected_subagent_key = Some((item.is_native, item.id.clone()));
-                        let text = format_subagent_detail_text(&item);
-                        s.last_subagent_text = text.clone();
                         let key = (s.subagent_context.clone(), item.is_native, item.id.clone());
                         let draft = s.subagent_drafts.switch(Some(key), &current);
                         drop(s);
                         apply_input_draft(&mut inp_msg, draft);
                         update_subagent_widgets(
                             Some(&item),
-                            &text,
                             true,
                             &mut lbl_meta,
-                            &mut buf,
-                            &mut disp,
+                            &mut feed,
                             &mut inp_msg,
                             &mut b_msg,
                             &mut b_stop,
@@ -84,17 +78,14 @@ impl Inspector {
                     }
                 }
                 s.selected_subagent_key = None;
-                s.last_subagent_text.clear();
                 let draft = s.subagent_drafts.switch(None, &current);
                 drop(s);
                 apply_input_draft(&mut inp_msg, draft);
                 update_subagent_widgets(
                     None,
-                    "",
                     false,
                     &mut lbl_meta,
-                    &mut buf,
-                    &mut disp,
+                    &mut feed,
                     &mut inp_msg,
                     &mut b_msg,
                     &mut b_stop,
@@ -109,6 +100,9 @@ impl Inspector {
             let list = self.list_subagents.clone();
             let mut inp = self.input_sub_msg.clone();
             self.input_sub_msg.handle(move |w, ev| {
+                if matches!(ev, Event::Focus | Event::Unfocus) {
+                    w.redraw();
+                }
                 if ev == Event::KeyDown && matches!(app::event_key(), Key::Enter | Key::KPEnter) {
                     let text = w.value().trim().to_string();
                     if text.is_empty() {
@@ -160,7 +154,7 @@ impl Inspector {
                     inp.set_value("");
                     inline_text
                 } else {
-                    let Some(entered) = dialog::input_default("Message subagent", "") else {
+                    let Some(entered) = crate::prompt::input("Message subagent", "") else {
                         return;
                     };
                     let t = entered.trim().to_string();
@@ -323,7 +317,7 @@ impl Inspector {
         let bottom_rows = if chat.showing { 1 } else { 2 };
         let bottom_controls_h = row_h * bottom_rows + 10;
         let disp_h = (body_y + body_h - sy - bottom_controls_h).max(50);
-        self.sub_display.resize(cx, sy, cw, disp_h);
+        self.sub_feed.display.resize(cx, sy, cw, disp_h);
         sy += disp_h + 6;
 
         let msg_btn_w = (t_size * 5 + 8).min(cw / 3).max(62);
@@ -480,21 +474,11 @@ impl Inspector {
             self.render_chat();
         } else if let Some(idx) = selected_idx {
             let item = &data.items[idx];
-            let next_text = format_subagent_detail_text(item);
-            let text_changed = self.state.borrow().last_subagent_text != next_text;
-            let at_bottom = self.sub_buf.length() == 0
-                || !self.sub_display.visible_r()
-                || self.sub_display.position_to_xy(self.sub_buf.length()) != (0, 0);
-            if text_changed {
-                self.state.borrow_mut().last_subagent_text = next_text.clone();
-            }
             update_subagent_widgets(
                 Some(item),
-                &next_text,
-                switched || was_chat || (text_changed && at_bottom),
+                switched || was_chat,
                 &mut self.lbl_sub_meta,
-                &mut self.sub_buf,
-                &mut self.sub_display,
+                &mut self.sub_feed,
                 &mut self.input_sub_msg,
                 &mut self.btn_sub_msg,
                 &mut self.btn_sub_stop,
@@ -502,14 +486,11 @@ impl Inspector {
                 &mut self.btn_sub_open,
             );
         } else {
-            self.state.borrow_mut().last_subagent_text.clear();
             update_subagent_widgets(
                 None,
-                "",
                 false,
                 &mut self.lbl_sub_meta,
-                &mut self.sub_buf,
-                &mut self.sub_display,
+                &mut self.sub_feed,
                 &mut self.input_sub_msg,
                 &mut self.btn_sub_msg,
                 &mut self.btn_sub_stop,
@@ -526,11 +507,9 @@ impl Inspector {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_subagent_widgets(
     item: Option<&SubagentListItem>,
-    text: &str,
-    scroll_to_end: bool,
+    jump_to_end: bool,
     lbl_meta: &mut Frame,
-    buf: &mut TextBuffer,
-    disp: &mut TextDisplay,
+    feed: &mut Feed,
     inp_msg: &mut Input,
     btn_msg: &mut Button,
     btn_stop: &mut Button,
@@ -556,13 +535,8 @@ pub(super) fn update_subagent_widgets(
         lbl_meta.set_label(&esc(&meta));
         lbl_meta.set_tooltip(&format!("cwd: {}", it.cwd));
 
-        if buf.text() != text {
-            buf.set_text(text);
-        }
-        if scroll_to_end {
-            disp.set_insert_position(buf.length());
-            disp.show_insert_position();
-        }
+        let cwd = it.worktree_path.as_deref().unwrap_or(&it.cwd);
+        feed.show(detail_key(it), jump_to_end, cwd, false, || detail(it));
 
         if it.status == "running" {
             btn_stop.activate();
@@ -581,9 +555,7 @@ pub(super) fn update_subagent_widgets(
     } else {
         lbl_meta.set_label("No subagents yet.");
         lbl_meta.set_tooltip("");
-        if buf.length() > 0 {
-            buf.set_text("");
-        }
+        feed.clear();
         inp_msg.deactivate();
         btn_msg.deactivate();
         btn_stop.deactivate();
@@ -591,5 +563,5 @@ pub(super) fn update_subagent_widgets(
         btn_open.deactivate();
     }
     lbl_meta.redraw();
-    disp.redraw();
+    feed.display.redraw();
 }

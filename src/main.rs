@@ -11,6 +11,7 @@ mod emoji;
 mod files;
 mod git_ops;
 mod handoff;
+mod highlight;
 mod history;
 mod hooks;
 mod inspector;
@@ -31,6 +32,7 @@ mod plugin_bridge;
 mod plugins;
 mod plugins_ui;
 mod preview;
+mod prompt;
 mod session;
 mod signals;
 mod store;
@@ -47,7 +49,7 @@ mod worktrees;
 use backends::Attachment;
 #[cfg(test)]
 use backends::Emit;
-use fltk::{app, dialog, enums::Key, prelude::*};
+use fltk::{app, enums::Key, prelude::*};
 use inspector::InspectorCommand;
 use orchestrator::InterviewResponse;
 use session::Session;
@@ -234,7 +236,7 @@ fn main() {
     let mut dirty = true;
     let mut save_failed = false;
     for text in std::mem::take(&mut desktop.store.warnings) {
-        dialog::alert_default(&theme::safe_dialog_text(&text));
+        crate::prompt::alert(&text);
     }
     while desktop.ui.window.shown() {
         let has_pending_changes = desktop.tabs.iter().any(|t| t.changes_due.is_some());
@@ -257,13 +259,7 @@ fn main() {
                 }
                 if let Err(e) = desktop.save_state() {
                     let text = format!("Your open tabs could not be saved.\n{e}");
-                    if dialog::choice2_default(
-                        &theme::safe_dialog_text(&text),
-                        "Keep open",
-                        "Quit anyway",
-                        "",
-                    ) != Some(1)
-                    {
+                    if !crate::prompt::confirm(&text, "Keep open", "Quit anyway") {
                         continue;
                     }
                 }
@@ -295,7 +291,7 @@ fn main() {
                 }
             }
             if let Err(e) = desktop.handle(a) {
-                dialog::alert_default(&theme::safe_dialog_text(&e));
+                crate::prompt::alert(&e);
             }
         }
         desktop.drain_changes_due();
@@ -312,9 +308,9 @@ fn main() {
                 dirty = result.is_err();
                 if let Err(e) = result {
                     if !std::mem::replace(&mut save_failed, true) {
-                        dialog::alert_default(&theme::safe_dialog_text(&format!(
+                        crate::prompt::alert(&format!(
                             "Your open tabs could not be saved. feather-code will keep trying.\n{e}"
-                        )));
+                        ));
                     }
                 } else {
                     save_failed = false;

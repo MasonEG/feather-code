@@ -35,11 +35,7 @@ impl Desktop {
                 return self.handle(Action::Mode);
             }
             InspectorCommand::SetAgent(val) => {
-                self.ui.agent.set_value(if val.is_empty() {
-                    "Default agent"
-                } else {
-                    &val
-                });
+                self.ui.set_agent_value(&val);
                 let s = &mut self.tabs[self.active].session;
                 if s.live.is_none() {
                     s.agent = val;
@@ -328,13 +324,7 @@ impl Desktop {
                     .map(|o| o.worktree_records())
                     .unwrap_or_default();
                 let wt = records.iter().find(|w| w.subagent_id == id);
-                if dialog::choice2_default(
-                    &theme::safe_dialog_text(&discard_worktree_prompt(&id, wt)),
-                    "Cancel",
-                    "Discard",
-                    "",
-                ) == Some(1)
-                {
+                if crate::prompt::confirm(&discard_worktree_prompt(&id, wt), "Cancel", "Discard") {
                     if let Some(orch) = self.tabs[self.active].session.orchestrator.clone() {
                         orch.discard_worktree(&id)?;
                     }

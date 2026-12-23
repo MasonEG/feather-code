@@ -10,15 +10,14 @@ use crate::orchestrator_schema::{
 };
 use crate::paint;
 use crate::plugins::PluginRegistry;
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::util::escape_menu_label;
 use crate::util::shorten_home;
 use fltk::{
     app,
     browser::HoldBrowser,
     button::{Button, CheckButton},
-    dialog,
-    enums::{Align, Event, Font, FrameType, Key},
+    enums::{Align, Event, Key},
     frame::Frame,
     group::{Group, Scroll, ScrollType},
     input::Input,
@@ -26,7 +25,6 @@ use fltk::{
     misc::Spinner,
     prelude::*,
     text::{TextBuffer, TextEditor, WrapMode},
-    window::Window,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -731,32 +729,27 @@ pub fn format_slot_row(slot: &WorkerSlot, idx: usize) -> String {
 // FLTK Widgets & Helpers
 // ---------------------------------------------------------------------------
 
-fn make_label(x: i32, y: i32, w: i32, h: i32, text: &str, theme: &Theme) -> Frame {
+fn make_line(x: i32, y: i32, w: i32, h: i32, text: &str) -> Frame {
     let mut f = Frame::new(x, y, w, h, None);
     f.set_label(&esc(text));
-    f.set_align(Align::Left | Align::Inside | Align::Clip);
-    f.set_label_size((theme.size - 1).max(12));
-    f.set_label_color(theme.color("text"));
+    f
+}
+
+fn make_label(x: i32, y: i32, w: i32, h: i32, text: &str, theme: &Theme) -> Frame {
+    let mut f = make_line(x, y, w, h, text);
+    paint::caption(&mut f, theme);
     f
 }
 
 fn make_heading(x: i32, y: i32, w: i32, h: i32, text: &str, theme: &Theme) -> Frame {
-    let mut f = Frame::new(x, y, w, h, None);
-    f.set_label(&esc(text));
-    f.set_align(Align::Left | Align::Inside | Align::Clip);
-    f.set_label_font(Font::HelveticaBold);
-    f.set_label_size(theme.size.max(13));
-    f.set_label_color(theme.color("heading"));
+    let mut f = make_line(x, y, w, h, text);
+    paint::heading(&mut f, theme);
     f
 }
 
 fn make_input(x: i32, y: i32, w: i32, h: i32, theme: &Theme) -> Input {
     let mut inp = Input::new(x, y, w, h, None);
-    inp.set_frame(FrameType::ThinDownBox);
-    inp.set_color(theme.color("field"));
-    inp.set_text_color(theme.color("field_fg"));
-    inp.set_cursor_color(theme.color("cursor"));
-    inp.set_text_size((theme.size - 1).max(12));
+    paint::input(&mut inp, theme);
     inp
 }
 
@@ -764,9 +757,7 @@ fn make_spinner(x: i32, y: i32, w: i32, h: i32, min: f64, max: f64, theme: &Them
     let mut sp = Spinner::new(x, y, w, h, None);
     sp.set_range(min, max);
     sp.set_step(1.0);
-    sp.set_text_size((theme.size - 1).max(12));
-    sp.set_color(theme.color("field"));
-    sp.set_text_color(theme.color("field_fg"));
+    paint::spinner(&mut sp, theme);
     sp
 }
 
@@ -779,10 +770,7 @@ fn make_choice(x: i32, y: i32, w: i32, h: i32, theme: &Theme) -> Choice {
 fn make_check(x: i32, y: i32, w: i32, h: i32, label: &str, theme: &Theme) -> CheckButton {
     let mut cb = CheckButton::new(x, y, w, h, None);
     cb.set_label(&esc(label));
-    cb.set_label_size((theme.size - 1).max(12));
-    cb.set_label_color(theme.color("text"));
-    cb.set_color(theme.color("panel"));
-    cb.set_selection_color(theme.color("accent"));
+    paint::check(&mut cb, theme);
     cb
 }
 
@@ -1181,49 +1169,40 @@ fn sp_edit_button_label(prompt: &str) -> &'static str {
 }
 
 fn edit_worker_prompt_dialog(slot_label: &str, initial: &str, theme: &Theme) -> Option<String> {
-    fltk::group::Group::set_current(None::<&fltk::group::Group>);
     let title = format!("Worker System Prompt — {slot_label}");
-    let mut win = Window::new(0, 0, 640, 420, "").center_screen();
-    win.set_label(&title);
-    win.make_modal(true);
+    let row = paint::row_height(theme);
+    let (w, h) = (
+        (theme.size * 36).max(640),
+        460.min(app::screen_size().1 as i32 - 80),
+    );
+    let mut win = paint::dialog(w, h, &title, theme);
     win.make_resizable(true);
     win.size_range(420, 280, 1200, 900);
-    win.set_color(theme.color("panel"));
 
-    let mut hint = Frame::new(
-        14,
-        10,
-        612,
-        20,
-        "Custom replaces the parent prompt. Append adds instructions below it.",
-    );
-    hint.set_align(Align::Left | Align::Inside | Align::Clip);
-    hint.set_label_size((theme.size - 2).max(10));
-    hint.set_label_color(theme.color("dim"));
+    let line_h = theme.size + 8;
+    let text = "Custom replaces the parent prompt. Append adds instructions below it.";
+    let mut hint = make_line(18, 12, w - 36, line_h, text);
+    paint::hint(&mut hint, theme);
 
     let mut buf = TextBuffer::default();
     buf.can_undo(true);
     buf.set_text(initial);
 
-    let mut editor = TextEditor::new(14, 34, 612, 330, None);
+    let btn_y = h - 18 - row;
+    let edit_y = 12 + line_h + 8;
+    let mut editor = TextEditor::new(18, edit_y, w - 36, btn_y - 14 - edit_y, None);
     editor.set_buffer(buf.clone());
     editor.wrap_mode(WrapMode::AtBounds, 0);
-    editor.set_frame(FrameType::ThinDownBox);
-    editor.set_color(theme.color("field"));
-    editor.set_text_color(theme.color("field_fg"));
-    editor.set_cursor_color(theme.color("cursor"));
-    editor.set_selection_color(theme.color("sel_bg"));
-    editor.set_text_font(Font::Times);
-    editor.set_text_size(theme.chat_size);
-    editor.set_scrollbar_size(paint::scrollbar_size(theme));
+    paint::text_view(&mut editor, theme, false);
     win.resizable(&editor);
 
-    let clear_w = paint::button_width("Clear", theme, false, 84);
+    let clear_w = paint::button_width("Clear", theme, false, 88);
     let cancel_w = paint::button_width("Cancel", theme, false, 88);
     let save_w = paint::button_width("Save", theme, true, 88);
-    let mut btn_clear = Button::new(14, 376, clear_w, 30, "Clear");
-    let mut btn_cancel = Button::new(626 - save_w - 8 - cancel_w, 376, cancel_w, 30, "Cancel");
-    let mut btn_save = Button::new(626 - save_w, 376, save_w, 30, "Save");
+    let save_x = w - 18 - save_w;
+    let mut btn_clear = Button::new(18, btn_y, clear_w, row, "Clear");
+    let mut btn_cancel = Button::new(save_x - 8 - cancel_w, btn_y, cancel_w, row, "Cancel");
+    let mut btn_save = Button::new(save_x, btn_y, save_w, row, "Save");
     paint::button(&mut btn_clear, theme, false);
     paint::button(&mut btn_cancel, theme, false);
     paint::button(&mut btn_save, theme, true);
@@ -1426,6 +1405,7 @@ fn load_state_to_ui(
         let s = &entry.schema;
         w.name_inp.set_value(&s.name);
         w.desc_inp.set_value(&s.description);
+        let _ = w.desc_inp.set_position(0);
         w.max_depth_spin.set_value(s.max_depth.clamp(1, 8) as f64);
         w.session_limit_spin
             .set_value(s.session_limit.clamp(1, 100) as f64);
@@ -1645,24 +1625,31 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let theme = Theme::from_config(cfg);
     let discovered_agents = PluginRegistry::discover(cwd, cfg).all_agents(cwd);
 
-    let lbl_sz = (theme.size - 1).max(11);
-    let row_h = (theme.size + 14).max(26);
-    let step_y = row_h + 6;
-    let win_w = 980;
-    let win_h = 680;
-    let right_x = 266;
-    let right_w = win_w - right_x - 14;
+    let lbl_sz = paint::control_size(&theme);
+    let row_h = paint::row_height(&theme);
+    let step_y = row_h + 8;
+    let line_h = theme.size + 8;
+    let spin_w = (theme.size * 5).max(92);
+    let (screen_w, screen_h) = app::screen_size();
+    let win_w = (theme.size * 60).max(980).min(screen_w as i32 - 40);
+    let win_h = 800.min(screen_h as i32 - 80);
+    let left_buttons =
+        ["New", "Duplicate", "Delete"].map(|l| paint::button_width(l, &theme, false, 62));
+    let [new_w, dup_w, del_w] = left_buttons;
+    let left_w = (new_w + dup_w + del_w + 16).max(theme.size * 16);
+    let right_x = 18 + left_w + 14;
+    let right_w = win_w - right_x - 18;
     let sb_w = paint::scrollbar_size(&theme);
     let rx = right_x + 14;
     let rw = right_w - 28 - sb_w;
     let r_end = rx + rw;
+    let body_y = 12 + line_h + 8;
+    let footer_y = win_h - 18 - row_h;
+    let body_h = footer_y - 14 - body_y;
 
-    fltk::group::Group::set_current(None::<&fltk::group::Group>);
-    let mut win = Window::new(0, 0, win_w, win_h, "Multi-Agent Schemas").center_screen();
-    win.make_modal(true);
+    let mut win = paint::dialog(win_w, win_h, "Multi-Agent Schemas", &theme);
     win.make_resizable(true);
-    win.size_range(840, 560, 0, 0);
-    win.set_color(theme.color("panel"));
+    win.size_range(880.min(win_w), 480.min(win_h), 0, 0);
 
     let user_dir_disp = shorten_home(&orchestrator_schema::user_schemas_dir(config_dir));
     let proj_dir_disp = if cwd.trim().is_empty() {
@@ -1670,13 +1657,10 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     } else {
         shorten_home(&orchestrator_schema::project_schemas_dir(cwd))
     };
-    let mut hint = Frame::new(14, 10, win_w - 28, 22, None);
-    hint.set_label(&esc(&format!(
-        "User: {user_dir_disp}   ·   Project: {proj_dir_disp}"
-    )));
+    let folders = format!("User: {user_dir_disp}   ·   Project: {proj_dir_disp}");
+    let mut hint = make_line(18, 12, win_w - 36, line_h, &folders);
+    paint::hint(&mut hint, &theme);
     hint.set_align(Align::Left | Align::Inside | Align::Clip);
-    hint.set_label_size((theme.size - 2).max(10));
-    hint.set_label_color(theme.color("dim"));
 
     #[derive(Clone, Copy)]
     enum Msg {
@@ -1702,28 +1686,19 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     }
     let (tx, rx_msg) = modal::channel::<Msg>();
 
-    let body_h = win_h - 38 - 54;
-    let body_group = Group::new(14, 38, win_w - 28, body_h, None);
+    let body_group = Group::new(18, body_y, win_w - 36, body_h, None);
 
     // Left Pane: Schema browser + New / Duplicate / Delete
-    let left_w = 240;
-    let left_group = Group::new(14, 38, left_w, body_h, None);
-    let mut schema_list = HoldBrowser::new(14, 38, left_w, body_h - 36, None);
-    schema_list.set_color(theme.color("field"));
-    schema_list.set_label_color(theme.color("field_fg"));
-    schema_list.set_selection_color(theme.color("sel_bg"));
-    schema_list.set_text_size(lbl_sz);
-    schema_list.set_frame(FrameType::ThinDownBox);
-    schema_list.set_scrollbar_size(sb_w);
+    let left_group = Group::new(18, body_y, left_w, body_h, None);
+    let list_h = body_h - row_h - 8;
+    let mut schema_list = HoldBrowser::new(18, body_y, left_w, list_h, None);
+    paint::list(&mut schema_list, &theme);
     schema_list.emit_to(&tx, Msg::SelectSchema);
 
-    let new_w = paint::button_width("New", &theme, false, 62);
-    let dup_w = paint::button_width("Duplicate", &theme, false, 84);
-    let del_w = (left_w - new_w - dup_w - 10).max(paint::button_width("Delete", &theme, false, 66));
-    let lby = 38 + body_h - 30;
-    let mut new_btn = Button::new(14, lby, new_w, 28, "New");
-    let mut dup_btn = Button::new(14 + new_w + 5, lby, dup_w, 28, "Duplicate");
-    let mut del_btn = Button::new(14 + new_w + 5 + dup_w + 5, lby, del_w, 28, "Delete");
+    let lby = body_y + body_h - row_h;
+    let mut new_btn = Button::new(18, lby, new_w, row_h, "New");
+    let mut dup_btn = Button::new(18 + new_w + 8, lby, dup_w, row_h, "Duplicate");
+    let mut del_btn = Button::new(18 + new_w + dup_w + 16, lby, del_w, row_h, "Delete");
     paint::button(&mut new_btn, &theme, false);
     paint::button(&mut dup_btn, &theme, false);
     paint::button(&mut del_btn, &theme, false);
@@ -1734,11 +1709,9 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     left_group.resizable(&schema_list);
 
     // Right Pane: Scrollable Schema Settings + Worker Slots Editor
-    let mut right_scroll = Scroll::new(right_x, 38, right_w, body_h, None);
+    let mut right_scroll = Scroll::new(right_x, body_y, right_w, body_h, None);
     right_scroll.set_type(ScrollType::Vertical);
-    right_scroll.set_frame(FrameType::ThinDownBox);
-    right_scroll.set_color(theme.color("bg"));
-    right_scroll.set_scrollbar_size(sb_w);
+    paint::scroll(&mut right_scroll, &theme, true);
 
     let col_w = [
         "Name",
@@ -1753,6 +1726,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         "Model",
         "Slot permission mode",
         "Agent definition",
+        "System prompt",
         "Allowed tools",
         "Blocked tools",
         "Check command",
@@ -1762,13 +1736,14 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     .map(|l| paint::label_width(l, lbl_sz))
     .max()
     .unwrap_or(156)
-    .max(152);
-    let field_x = rx + col_w + 6;
+    .max(152)
+        + 10;
+    let field_x = rx + col_w;
     let field_w = (r_end - field_x).max(200);
 
-    let mut y = 48;
-    let _hdr_schema = make_heading(rx, y, rw, 22, "Schema Settings", &theme);
-    y += 28;
+    let mut y = body_y + 14;
+    let _hdr_schema = make_heading(rx, y, rw, line_h, "Schema Settings", &theme);
+    y += line_h + 8;
 
     let _lbl_name = make_label(rx, y, col_w, row_h, "Name", &theme);
     let name_inp = make_input(field_x, y, field_w, row_h, &theme);
@@ -1780,8 +1755,8 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
 
     let sess_lbl_w = paint::label_width("Per-session limit", lbl_sz);
     let _lbl_depth = make_label(rx, y, col_w, row_h, "Max depth", &theme);
-    let max_depth_spin = make_spinner(field_x, y, 88, row_h, 1.0, 8.0, &theme);
-    let sess_lbl_x = field_x + 108;
+    let max_depth_spin = make_spinner(field_x, y, spin_w, row_h, 1.0, 8.0, &theme);
+    let sess_lbl_x = field_x + spin_w + 18;
     let _lbl_sess = make_label(
         sess_lbl_x,
         y,
@@ -1793,7 +1768,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let session_limit_spin = make_spinner(
         sess_lbl_x + sess_lbl_w + 6,
         y,
-        92,
+        spin_w,
         row_h,
         1.0,
         100.0,
@@ -1804,7 +1779,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let conc_cb_w = paint::check_width("Enable concurrent max cap", lbl_sz);
     let mut conc_cap_cb = make_check(rx, y, conc_cb_w, row_h, "Enable concurrent max cap", &theme);
     conc_cap_cb.emit_to(&tx, Msg::ToggleConcurrentCap);
-    let conc_cap_spin = make_spinner(rx + conc_cb_w + 10, y, 92, row_h, 1.0, 100.0, &theme);
+    let conc_cap_spin = make_spinner(rx + conc_cb_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
     y += step_y;
 
     let peer_label = "Workers can message each other and their parent";
@@ -1860,21 +1835,16 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     );
     y += step_y;
 
-    let _lbl_instr = make_label(rx, y, rw, 22, "Orchestrator instructions", &theme);
-    y += 24;
+    y += 8;
+    let _lbl_instr = make_label(rx, y, rw, line_h, "Orchestrator instructions", &theme);
+    y += line_h + 4;
 
     let instr_buf = TextBuffer::default();
-    let mut instr_editor = TextEditor::new(rx, y, rw, 86, None);
+    let mut instr_editor = TextEditor::new(rx, y, rw, row_h * 3, None);
     instr_editor.set_buffer(instr_buf.clone());
     instr_editor.wrap_mode(WrapMode::AtBounds, 0);
-    instr_editor.set_frame(FrameType::ThinDownBox);
-    instr_editor.set_color(theme.color("field"));
-    instr_editor.set_text_color(theme.color("field_fg"));
-    instr_editor.set_cursor_color(theme.color("cursor"));
-    instr_editor.set_text_font(Font::Helvetica);
-    instr_editor.set_text_size(lbl_sz);
-    instr_editor.set_scrollbar_size(sb_w);
-    y += 98;
+    paint::text_view(&mut instr_editor, &theme, false);
+    y += row_h * 3 + 16;
 
     let rem_slot_w = paint::button_width("- Slot", &theme, false, 78);
     let add_slot_w = paint::button_width("+ Slot", &theme, false, 78);
@@ -1882,14 +1852,14 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         rx,
         y,
         (rw - rem_slot_w - add_slot_w - 16).max(120),
-        24,
+        row_h,
         "Worker Slots",
         &theme,
     );
-    let mut rem_slot_btn = Button::new(r_end - rem_slot_w, y - 1, rem_slot_w, row_h, "- Slot");
+    let mut rem_slot_btn = Button::new(r_end - rem_slot_w, y, rem_slot_w, row_h, "- Slot");
     let mut add_slot_btn = Button::new(
         r_end - rem_slot_w - 8 - add_slot_w,
-        y - 1,
+        y,
         add_slot_w,
         row_h,
         "+ Slot",
@@ -1898,17 +1868,12 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     paint::button(&mut rem_slot_btn, &theme, false);
     add_slot_btn.emit_to(&tx, Msg::AddSlot);
     rem_slot_btn.emit_to(&tx, Msg::RemoveSlot);
-    y += row_h + 6;
+    y += step_y;
 
-    let mut slot_list = HoldBrowser::new(rx, y, rw, 88, None);
-    slot_list.set_color(theme.color("field"));
-    slot_list.set_label_color(theme.color("field_fg"));
-    slot_list.set_selection_color(theme.color("sel_bg"));
-    slot_list.set_text_size(lbl_sz);
-    slot_list.set_frame(FrameType::ThinDownBox);
-    slot_list.set_scrollbar_size(sb_w);
+    let mut slot_list = HoldBrowser::new(rx, y, rw, row_h * 3, None);
+    paint::list(&mut slot_list, &theme);
     slot_list.emit_to(&tx, Msg::SelectSlot);
-    y += 96;
+    y += row_h * 3 + 8;
 
     let slbl_w = paint::label_width("Label", lbl_sz);
     let sid_w = ((field_w - slbl_w - 22) / 2).max(110);
@@ -1943,7 +1908,8 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     y += step_y;
 
     let eff_lbl_w = paint::label_width("Effort", lbl_sz);
-    let back_w = (field_w - eff_lbl_w - 156).max(150);
+    let eff_w = (theme.size * 9).max(140);
+    let back_w = (field_w - eff_lbl_w - eff_w - 18).max(150);
     let _lbl_backend = make_label(rx, y, col_w, row_h, "Backend", &theme);
     let mut backend_choice = make_choice(field_x, y, back_w, row_h, &theme);
     let backend_opts = available_backends_for_cfg(cfg);
@@ -1979,13 +1945,13 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let slot_lim_w = paint::check_width("Override session limit", lbl_sz);
     let mut slot_limit_cb = make_check(rx, y, slot_lim_w, row_h, "Override session limit", &theme);
     slot_limit_cb.emit_to(&tx, Msg::ToggleSlotLimits);
-    let slot_limit_spin = make_spinner(rx + slot_lim_w + 10, y, 92, row_h, 1.0, 100.0, &theme);
+    let slot_limit_spin = make_spinner(rx + slot_lim_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
     y += step_y;
 
     let slot_cap_w = paint::check_width("Per-slot concurrent cap", lbl_sz);
     let mut slot_cap_cb = make_check(rx, y, slot_cap_w, row_h, "Per-slot concurrent cap", &theme);
     slot_cap_cb.emit_to(&tx, Msg::ToggleSlotLimits);
-    let slot_cap_spin = make_spinner(rx + slot_cap_w + 10, y, 92, row_h, 1.0, 100.0, &theme);
+    let slot_cap_spin = make_spinner(rx + slot_cap_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
     y += step_y;
 
     let wt_w = paint::check_width("Isolate in git worktree", lbl_sz);
@@ -2069,7 +2035,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     y += step_y;
 
     let retries_lbl_w = paint::label_width("Retries", lbl_sz);
-    let check_w = field_w - retries_lbl_w - 80;
+    let check_w = field_w - retries_lbl_w - spin_w - 18;
     let _lbl_check = make_label(rx, y, col_w, row_h, "Check command", &theme);
     let mut check_inp = make_input(field_x, y, check_w, row_h, &theme);
     check_inp.set_tooltip(
@@ -2080,7 +2046,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let mut retries_spin = make_spinner(
         retries_x + retries_lbl_w + 6,
         y,
-        62,
+        spin_w,
         row_h,
         0.0,
         orchestrator_schema::MAX_CHECK_RETRIES as f64,
@@ -2096,26 +2062,25 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     body_group.resizable(&right_scroll);
 
     // Footer bar (right-to-left measured button widths)
-    let footer_y = win_h - 44;
-    let footer_group = Group::new(14, footer_y, win_w - 28, 32, None);
+    let footer_group = Group::new(18, footer_y, win_w - 36, row_h, None);
     let use_w = paint::button_width("Use Schema", &theme, true, 118);
     let cancel_w = paint::button_width("Cancel", &theme, false, 92);
     let save_proj_w = paint::button_width("Save to Project", &theme, false, 128);
     let save_user_w = paint::button_width("Save to User", &theme, false, 116);
-    let use_x = win_w - 14 - use_w;
+    let use_x = win_w - 18 - use_w;
     let cancel_x = use_x - 8 - cancel_w;
     let save_proj_x = cancel_x - 8 - save_proj_w;
     let save_user_x = save_proj_x - 8 - save_user_w;
 
-    let mut status_frame = Frame::new(14, footer_y, (save_user_x - 22).max(120), 30, None);
-    status_frame.set_align(Align::Left | Align::Inside | Align::Clip);
-    status_frame.set_label_size((theme.size - 2).max(10));
-    status_frame.set_label_color(theme.color("dim"));
+    let status_w = (save_user_x - 26).max(120);
+    let mut status_frame = make_line(18, footer_y, status_w, row_h, "");
+    paint::hint(&mut status_frame, &theme);
 
-    let mut save_user_btn = Button::new(save_user_x, footer_y, save_user_w, 30, "Save to User");
-    let mut save_proj_btn = Button::new(save_proj_x, footer_y, save_proj_w, 30, "Save to Project");
-    let mut cancel_btn = Button::new(cancel_x, footer_y, cancel_w, 30, "Cancel");
-    let mut use_btn = Button::new(use_x, footer_y, use_w, 30, "Use Schema");
+    let mut save_user_btn = Button::new(save_user_x, footer_y, save_user_w, row_h, "Save to User");
+    let mut save_proj_btn =
+        Button::new(save_proj_x, footer_y, save_proj_w, row_h, "Save to Project");
+    let mut cancel_btn = Button::new(cancel_x, footer_y, cancel_w, row_h, "Cancel");
+    let mut use_btn = Button::new(use_x, footer_y, use_w, row_h, "Use Schema");
 
     paint::button(&mut save_user_btn, &theme, false);
     paint::button(&mut save_proj_btn, &theme, false);
@@ -2253,13 +2218,13 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                         win.redraw();
                         continue;
                     }
-                    let prompt = theme::safe_dialog_text(&format!(
+                    let prompt = format!(
                         "Delete {} schema '{}' ({})?",
                         scope_tag(entry.scope).to_lowercase(),
                         entry.schema.name,
                         entry.slug
-                    ));
-                    if dialog::choice2_default(&prompt, "Cancel", "Delete", "") == Some(1) {
+                    );
+                    if crate::prompt::confirm(&prompt, "Cancel", "Delete") {
                         match delete_schema(&entry.slug, entry.scope, cwd, config_dir) {
                             Ok(()) => {
                                 state.entries.remove(state.selected_schema);
@@ -2270,7 +2235,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                                 win.redraw();
                             }
                             Err(e) => {
-                                dialog::alert_default(&theme::safe_dialog_text(&e));
+                                crate::prompt::alert(&e);
                             }
                         }
                     }
@@ -2335,7 +2300,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                             win.redraw();
                         }
                         Err(msg) => {
-                            dialog::alert_default(&theme::safe_dialog_text(&msg));
+                            crate::prompt::alert(&msg);
                         }
                     }
                 }
@@ -2432,7 +2397,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                 }
                 Msg::SaveUser => {
                     if let Err(e) = validate_guardrail_inputs(&widgets) {
-                        dialog::alert_default(&theme::safe_dialog_text(&e));
+                        crate::prompt::alert(&e);
                         continue;
                     }
                     flush_ui_to_state(&widgets, &mut state);
@@ -2451,13 +2416,13 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                             win.redraw();
                         }
                         Err(e) => {
-                            dialog::alert_default(&theme::safe_dialog_text(&e));
+                            crate::prompt::alert(&e);
                         }
                     }
                 }
                 Msg::SaveProject => {
                     if let Err(e) = validate_guardrail_inputs(&widgets) {
-                        dialog::alert_default(&theme::safe_dialog_text(&e));
+                        crate::prompt::alert(&e);
                         continue;
                     }
                     flush_ui_to_state(&widgets, &mut state);
@@ -2476,7 +2441,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                             win.redraw();
                         }
                         Err(e) => {
-                            dialog::alert_default(&theme::safe_dialog_text(&e));
+                            crate::prompt::alert(&e);
                         }
                     }
                 }
@@ -2486,7 +2451,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                 }
                 Msg::UseSchema => {
                     if let Err(e) = validate_guardrail_inputs(&widgets) {
-                        dialog::alert_default(&theme::safe_dialog_text(&e));
+                        crate::prompt::alert(&e);
                         continue;
                     }
                     flush_ui_to_state(&widgets, &mut state);
@@ -2502,7 +2467,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                                 win.hide();
                             }
                             Err(e) => {
-                                dialog::alert_default(&theme::safe_dialog_text(&e));
+                                crate::prompt::alert(&e);
                             }
                         }
                     } else {

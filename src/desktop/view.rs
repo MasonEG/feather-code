@@ -22,7 +22,7 @@ impl Desktop {
             return true;
         };
         let verb = if quitting { "Quit" } else { "Close" };
-        dialog::choice2_default(&theme::safe_dialog_text(&text), "Cancel", verb, "") == Some(1)
+        crate::prompt::confirm(&text, "Cancel", verb)
     }
 
     pub(super) fn find_again(&mut self, forward: bool) -> Result<(), String> {

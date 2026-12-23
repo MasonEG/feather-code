@@ -1,6 +1,6 @@
 //! Subagents tab: callbacks, layout and the selected subagent's details.
 
-use super::drafts::swap_input_draft;
+use super::drafts::apply_input_draft;
 use super::format::{esc, format_duration_ms, format_subagent_detail_text};
 use super::types::{InspectorCommand, SubagentListItem, SubagentsViewData};
 use super::Inspector;
@@ -30,6 +30,7 @@ impl Inspector {
             let mut b_open = self.btn_sub_open.clone();
             self.list_subagents.set_callback(move |br| {
                 let line = br.value();
+                let current = inp_msg.value();
                 let mut s = st.borrow_mut();
                 if line > 0 {
                     if let Some(item) = s.subagents.get((line - 1) as usize).cloned() {
@@ -37,8 +38,9 @@ impl Inspector {
                         let text = format_subagent_detail_text(&item);
                         s.last_subagent_text = text.clone();
                         let key = (s.subagent_context.clone(), item.is_native, item.id.clone());
-                        swap_input_draft(&mut s.subagent_drafts, Some(key), &mut inp_msg);
+                        let draft = s.subagent_drafts.switch(Some(key), &current);
                         drop(s);
+                        apply_input_draft(&mut inp_msg, draft);
                         update_subagent_widgets(
                             Some(&item),
                             &text,
@@ -57,8 +59,9 @@ impl Inspector {
                 }
                 s.selected_subagent_key = None;
                 s.last_subagent_text.clear();
-                swap_input_draft(&mut s.subagent_drafts, None, &mut inp_msg);
+                let draft = s.subagent_drafts.switch(None, &current);
                 drop(s);
+                apply_input_draft(&mut inp_msg, draft);
                 update_subagent_widgets(
                     None,
                     "",
@@ -329,7 +332,10 @@ impl Inspector {
                 .iter()
                 .position(|i| i.is_native == was_native && &i.id == old_id)
             {
-                (Some(pos), false)
+                (
+                    Some(pos),
+                    self.state.borrow().subagent_context != data.context,
+                )
             } else {
                 (Some(0), true)
             }
@@ -337,7 +343,8 @@ impl Inspector {
             (Some(0), true)
         };
 
-        {
+        let current = self.input_sub_msg.value();
+        let draft = {
             let mut st = self.state.borrow_mut();
             st.subagents = data.items.clone();
             st.selected_subagent_key =
@@ -347,8 +354,9 @@ impl Inspector {
                 .selected_subagent_key
                 .clone()
                 .map(|(native, id)| (data.context.clone(), native, id));
-            swap_input_draft(&mut st.subagent_drafts, key, &mut self.input_sub_msg);
-        }
+            st.subagent_drafts.switch(key, &current)
+        };
+        apply_input_draft(&mut self.input_sub_msg, draft);
 
         if let Some(idx) = selected_idx {
             self.list_subagents.select((idx + 1) as i32);

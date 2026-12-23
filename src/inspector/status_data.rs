@@ -43,10 +43,10 @@ impl Inspector {
 
         // Backend choices
         {
-            let mut st = self.state.borrow_mut();
             sync_choice_items(
                 &mut self.choice_backend,
-                &mut st.backend_state,
+                &self.state,
+                |st| &mut st.backend_state,
                 &data.backend_choices,
                 &data.backend,
             );
@@ -77,17 +77,23 @@ impl Inspector {
 
         // Effort choices
         {
-            let mut st = self.state.borrow_mut();
             if data.effort_choices.is_empty() {
                 let fallback = [(String::new(), "Default".to_string())];
-                sync_choice_items(&mut self.choice_effort, &mut st.effort_state, &fallback, "");
+                sync_choice_items(
+                    &mut self.choice_effort,
+                    &self.state,
+                    |st| &mut st.effort_state,
+                    &fallback,
+                    "",
+                );
                 if self.choice_effort.active() {
                     self.choice_effort.deactivate();
                 }
             } else {
                 sync_choice_items(
                     &mut self.choice_effort,
-                    &mut st.effort_state,
+                    &self.state,
+                    |st| &mut st.effort_state,
                     &data.effort_choices,
                     &data.effort,
                 );
@@ -99,10 +105,10 @@ impl Inspector {
 
         // Mode choices
         {
-            let mut st = self.state.borrow_mut();
             sync_choice_items(
                 &mut self.choice_mode,
-                &mut st.mode_state,
+                &self.state,
+                |st| &mut st.mode_state,
                 &data.mode_choices,
                 &data.mode,
             );
@@ -121,10 +127,10 @@ impl Inspector {
             {
                 agent_items.push((data.plugin_agent.clone(), data.plugin_agent.clone()));
             }
-            let mut st = self.state.borrow_mut();
             sync_choice_items(
                 &mut self.choice_agent,
-                &mut st.agent_state,
+                &self.state,
+                |st| &mut st.agent_state,
                 &agent_items,
                 &data.plugin_agent,
             );
@@ -132,10 +138,10 @@ impl Inspector {
 
         // Schema choices
         {
-            let mut st = self.state.borrow_mut();
             sync_choice_items(
                 &mut self.choice_schema,
-                &mut st.schema_state,
+                &self.state,
+                |st| &mut st.schema_state,
                 &data.schema_choices,
                 &data.schema_slug,
             );

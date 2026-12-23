@@ -580,6 +580,7 @@ impl Desktop {
                             ep.include_workspace_rules = res.include_workspace_rules;
                             crate::backends::api::save_endpoints_to_cfg(&mut self.cfg, &eps);
                             self.persist()?;
+                            self.refresh_worker_connections();
                         }
                         let applied = self.tabs[i]
                             .session
@@ -739,6 +740,7 @@ impl Desktop {
                 self.inspector_scan = None;
                 if connections::dialog(&mut self.cfg) {
                     self.persist()?;
+                    self.refresh_worker_connections();
                     for t in &self.tabs {
                         let _ = t.session.sync_live_system_prompt(&self.cfg);
                     }

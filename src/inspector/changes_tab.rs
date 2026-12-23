@@ -1,7 +1,7 @@
 //! Changes tab: callbacks, layout, file list and the selected file's diff.
 
 use super::diff::entry_diff_text;
-use super::drafts::swap_input_draft;
+use super::drafts::apply_input_draft;
 use super::format::{compute_diff_display_buffers, esc};
 use super::revert::{
     conflict_message, is_unmerged, revert_allowed, revert_prompt, stage_action,
@@ -513,11 +513,13 @@ impl Inspector {
     }
 
     pub fn set_changes(&mut self, snap: &ChangesSnapshot) {
-        swap_input_draft(
-            &mut self.state.borrow_mut().commit_drafts,
-            Some(snap.cwd.trim().to_string()),
-            &mut self.input_commit_msg,
-        );
+        let current = self.input_commit_msg.value();
+        let draft = self
+            .state
+            .borrow_mut()
+            .commit_drafts
+            .switch(Some(snap.cwd.trim().to_string()), &current);
+        apply_input_draft(&mut self.input_commit_msg, draft);
         self.sync_commit_button();
         let had_wt = !self.state.borrow().changes.worktrees.is_empty();
         let has_wt = !snap.worktrees.is_empty();
@@ -550,14 +552,22 @@ impl Inspector {
                 .iter()
                 .map(|w| (w.id.clone(), format!("{} ({})", w.label, w.changed_count)))
                 .collect();
+            let prev_wt = self
+                .state
+                .borrow()
+                .selected_wt_id
+                .clone()
+                .unwrap_or_default();
+            sync_choice_items(
+                &mut self.choice_wt,
+                &self.state,
+                |st| &mut st.wt_state,
+                &wt_items,
+                &prev_wt,
+            );
+            let idx = self.choice_wt.value() as usize;
             let mut st = self.state.borrow_mut();
-            let prev_wt = st.selected_wt_id.clone().unwrap_or_default();
-            sync_choice_items(&mut self.choice_wt, &mut st.wt_state, &wt_items, &prev_wt);
-            st.selected_wt_id = st
-                .wt_state
-                .values
-                .get(self.choice_wt.value() as usize)
-                .cloned();
+            st.selected_wt_id = st.wt_state.values.get(idx).cloned();
             st.updating = false;
         }
         if has_wt {

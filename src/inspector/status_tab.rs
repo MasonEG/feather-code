@@ -195,16 +195,19 @@ impl Inspector {
             let mut btn_rewind = self.btn_rewind_checkpoint.clone();
             self.list_checkpoints.set_callback(move |br| {
                 let line = br.value();
-                let mut s = st.borrow_mut();
-                if line > 0 {
-                    if let Some(cp) = s.checkpoints.get((line - 1) as usize).cloned() {
-                        s.selected_checkpoint_turn = Some(cp.turn_index);
-                        btn_rewind.activate();
-                        return;
-                    }
+                let selected = {
+                    let mut s = st.borrow_mut();
+                    s.selected_checkpoint_turn = s
+                        .checkpoints
+                        .get((line - 1) as usize)
+                        .map(|cp| cp.turn_index);
+                    s.selected_checkpoint_turn.is_some()
+                };
+                if selected {
+                    btn_rewind.activate();
+                } else {
+                    btn_rewind.deactivate();
                 }
-                s.selected_checkpoint_turn = None;
-                btn_rewind.deactivate();
             });
         }
         {
@@ -238,22 +241,18 @@ impl Inspector {
                 let line = br.value();
                 let picked = {
                     let mut s = st.borrow_mut();
-                    if line > 0 {
-                        if let Some(entry) = s.context_entries.get((line - 1) as usize).cloned() {
-                            s.selected_context_path = Some(entry.path.clone());
-                            btn_reveal.activate();
-                            Some(entry.path)
-                        } else {
-                            s.selected_context_path = None;
-                            btn_reveal.deactivate();
-                            None
-                        }
-                    } else {
-                        s.selected_context_path = None;
-                        btn_reveal.deactivate();
-                        None
-                    }
+                    let path = s
+                        .context_entries
+                        .get((line - 1) as usize)
+                        .map(|entry| entry.path.clone());
+                    s.selected_context_path = path.clone();
+                    path
                 };
+                if picked.is_some() {
+                    btn_reveal.activate();
+                } else {
+                    btn_reveal.deactivate();
+                }
                 if app::event_clicks() {
                     if let Some(p) = picked {
                         if let Ok(mut cb) = cmd_cb.try_borrow_mut() {

@@ -154,6 +154,9 @@ pub struct StartOpts {
     /// API backends (`openrouter`, `huggingface`, `api`): base URL (e.g. `https://openrouter.ai/api/v1`).
     #[serde(default)]
     pub api_base_url: String,
+    /// Configured connection default when the live model selection is cleared.
+    #[serde(default)]
+    pub api_default_model: String,
     /// API backends: resolved API key / bearer token (stored in 0600 `secrets.json`, never `config.json`).
     #[serde(default)]
     pub api_key: String,

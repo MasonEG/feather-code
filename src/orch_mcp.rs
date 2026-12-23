@@ -745,27 +745,20 @@ pub fn mcp_tools_schema() -> Vec<Value> {
                                 "options": {
                                     "type": "array",
                                     "items": {
-                                        "oneOf": [
-                                            { "type": "string" },
-                                            {
-                                                "type": "object",
-                                                "properties": {
-                                                    "label": { "type": "string" },
-                                                    "description": { "type": "string" },
-                                                    "value": { "type": "string" }
-                                                },
-                                                "required": ["label"]
-                                            }
-                                        ]
+                                        "type": "object",
+                                        "properties": {
+                                            "label": { "type": "string" },
+                                            "description": { "type": "string" },
+                                            "value": { "type": "string" }
+                                        },
+                                        "required": ["label"]
                                     }
                                 },
                                 "allow_other": { "type": "boolean" },
                                 "required": { "type": "boolean" },
                                 "default": {
-                                    "oneOf": [
-                                        { "type": "string" },
-                                        { "type": "array", "items": { "type": "string" } }
-                                    ]
+                                    "type": "string",
+                                    "description": "Optional default answer."
                                 }
                             },
                             "required": ["prompt"]
@@ -1461,10 +1454,7 @@ mod tests {
             effort: "high".to_string(),
             purpose: "Review changes".to_string(),
             session_limit: Some(5),
-            concurrent_limit: None,
-            permission_mode: Default::default(),
-            worktree_isolation: false,
-            agent_def: None,
+            ..WorkerSlot::default()
         });
 
         let orch = Orchestrator::start_with_options(OrchestratorOptions {
@@ -1480,6 +1470,7 @@ mod tests {
                 trusted_project: false,
                 cfg: json!({}),
                 config_dir: dir.join("cfg"),
+                ..ParentContext::default()
             },
             parent_emit: Arc::new(|_| {}),
             global_active: Some(Arc::new(AtomicUsize::new(0))),
@@ -1516,6 +1507,19 @@ mod tests {
             .expect("expected content[0].text");
         let parsed: Value = serde_json::from_str(text).expect("tool text must be valid JSON");
         (parsed, is_err)
+    }
+
+    #[test]
+    fn interview_schema_uses_simple_tool_parameter_types() {
+        let tools = mcp_tools_schema();
+        let interview = tools
+            .iter()
+            .find(|t| t["name"] == "ask_user_interview")
+            .unwrap();
+        let props = &interview["inputSchema"]["properties"]["questions"]["items"]["properties"];
+        assert_eq!(props["options"]["items"]["type"], "object");
+        assert_eq!(props["default"]["type"], "string");
+        assert!(!interview.to_string().contains("oneOf"));
     }
 
     #[test]
@@ -2095,6 +2099,7 @@ mod tests {
                 trusted_project: false,
                 cfg: json!({}),
                 config_dir: dir.join("cfg"),
+                ..ParentContext::default()
             },
             parent_emit: Arc::new(|_| {}),
             global_active: Some(Arc::new(AtomicUsize::new(0))),

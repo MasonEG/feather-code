@@ -5,8 +5,8 @@ use crate::connections;
 use crate::modal::{self, EmitTo};
 use crate::orchestrator_schema::{
     self, default_same_model, delete_schema, discover_schemas_for_editor, save_schema, slugify,
-    validate_slug, LoadedSchema, MultiAgentSchema, PermissionModePolicy, SchemaScope, WorkerSlot,
-    DEFAULT_SCHEMA_SLUG,
+    validate_slug, LoadedSchema, MultiAgentSchema, PermissionModePolicy, SchemaScope,
+    SystemPromptPolicy, WorkerSlot, DEFAULT_SCHEMA_SLUG,
 };
 use crate::paint;
 use crate::plugins::PluginRegistry;
@@ -213,15 +213,8 @@ impl EditorState {
                 id: "worker".to_string(),
                 label: "Worker".to_string(),
                 inherit_parent: true,
-                backend: String::new(),
-                model: String::new(),
-                effort: String::new(),
                 purpose: "General-purpose worker slot.".to_string(),
-                session_limit: None,
-                concurrent_limit: None,
-                permission_mode: PermissionModePolicy::Inherit,
-                worktree_isolation: false,
-                agent_def: None,
+                ..WorkerSlot::default()
             }],
         };
         self.entries.push(SchemaEntry {
@@ -293,15 +286,7 @@ impl EditorState {
             id,
             label,
             inherit_parent: true,
-            backend: String::new(),
-            model: String::new(),
-            effort: String::new(),
-            purpose: String::new(),
-            session_limit: None,
-            concurrent_limit: None,
-            permission_mode: PermissionModePolicy::Inherit,
-            worktree_isolation: false,
-            agent_def: None,
+            ..WorkerSlot::default()
         });
         self.selected_slot = entry.schema.workers.len() - 1;
         Some(self.selected_slot)
@@ -423,6 +408,9 @@ pub fn validate_schema(schema: &MultiAgentSchema) -> Result<(), String> {
     let slug = slugify(name);
     validate_slug(&slug)?;
 
+    if schema.orchestrator_instructions.len() > orchestrator_schema::MAX_INSTRUCTIONS {
+        return Err("Orchestrator instructions cannot exceed 64 KB.".into());
+    }
     if schema.max_depth == 0 || schema.max_depth > 8 {
         return Err("Max depth must be between 1 and 8.".to_string());
     }
@@ -488,6 +476,11 @@ pub fn validate_schema(schema: &MultiAgentSchema) -> Result<(), String> {
                     "Worker slot '{id}' concurrent cap must be between 1 and 100."
                 ));
             }
+        }
+        if w.system_prompt.len() > orchestrator_schema::MAX_INSTRUCTIONS {
+            return Err(format!(
+                "Worker slot '{id}' system prompt cannot exceed 64 KB."
+            ));
         }
         if !w.inherit_parent && w.backend.trim().is_empty() {
             return Err(format!(
@@ -814,6 +807,9 @@ struct DialogWidgets {
     worktree_cb: CheckButton,
     agent_choice: Choice,
     agent_values: Vec<Option<String>>,
+    slot_sp_policy_choice: Choice,
+    slot_sp_edit_btn: Button,
+    inherit_orch_cb: CheckButton,
 
     status_frame: Frame,
 }
@@ -954,6 +950,14 @@ fn sync_enablement(w: &mut DialogWidgets, state: &EditorState) {
         w.slot_cap_spin.deactivate();
     }
     w.slot_cap_spin.redraw();
+
+    let sp_editable = matches!(w.slot_sp_policy_choice.value(), 2 | 3);
+    if sp_editable {
+        w.slot_sp_edit_btn.activate();
+    } else {
+        w.slot_sp_edit_btn.deactivate();
+    }
+    w.slot_sp_edit_btn.redraw();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -972,6 +976,8 @@ pub struct SlotFormSnapshot {
     pub permission_mode: String,
     pub worktree_isolation: bool,
     pub agent_def: Option<String>,
+    pub inherit_orchestrator_instructions: bool,
+    pub system_prompt_policy: SystemPromptPolicy,
 }
 
 pub fn slot_to_form_snapshot(
@@ -1016,6 +1022,8 @@ pub fn slot_to_form_snapshot(
             .to_string(),
         worktree_isolation: slot.worktree_isolation,
         agent_def: slot.agent_def.clone(),
+        inherit_orchestrator_instructions: slot.inherit_orchestrator_instructions,
+        system_prompt_policy: slot.system_prompt_policy.clone(),
     }
 }
 
@@ -1053,6 +1061,139 @@ pub fn apply_slot_form_snapshot(slot: &mut WorkerSlot, snap: &SlotFormSnapshot) 
     slot.permission_mode = PermissionModePolicy::from_raw(&snap.permission_mode);
     slot.worktree_isolation = snap.worktree_isolation;
     slot.agent_def = snap.agent_def.clone();
+    slot.inherit_orchestrator_instructions = snap.inherit_orchestrator_instructions;
+    slot.system_prompt_policy = snap.system_prompt_policy.clone();
+}
+
+fn sp_policy_to_index(policy: &SystemPromptPolicy) -> i32 {
+    match policy {
+        SystemPromptPolicy::None => 0,
+        SystemPromptPolicy::Inherit => 1,
+        SystemPromptPolicy::Custom => 2,
+        SystemPromptPolicy::Append => 3,
+    }
+}
+
+fn sp_policy_from_index(idx: i32) -> SystemPromptPolicy {
+    match idx {
+        1 => SystemPromptPolicy::Inherit,
+        2 => SystemPromptPolicy::Custom,
+        3 => SystemPromptPolicy::Append,
+        _ => SystemPromptPolicy::None,
+    }
+}
+
+fn sp_edit_button_label(prompt: &str) -> &'static str {
+    if prompt.trim().is_empty() {
+        "Edit prompt…"
+    } else {
+        "Edit prompt ●"
+    }
+}
+
+fn edit_worker_prompt_dialog(slot_label: &str, initial: &str, theme: &Theme) -> Option<String> {
+    fltk::group::Group::set_current(None::<&fltk::group::Group>);
+    let title = format!("Worker System Prompt — {slot_label}");
+    let mut win = Window::new(0, 0, 640, 420, "").center_screen();
+    win.set_label(&title);
+    win.make_modal(true);
+    win.make_resizable(true);
+    win.size_range(420, 280, 1200, 900);
+    win.set_color(theme.color("panel"));
+
+    let mut hint = Frame::new(
+        14,
+        10,
+        612,
+        20,
+        "Custom replaces the parent prompt. Append adds instructions below it.",
+    );
+    hint.set_align(Align::Left | Align::Inside | Align::Clip);
+    hint.set_label_size((theme.size - 2).max(10));
+    hint.set_label_color(theme.color("dim"));
+
+    let mut buf = TextBuffer::default();
+    buf.can_undo(true);
+    buf.set_text(initial);
+
+    let mut editor = TextEditor::new(14, 34, 612, 330, None);
+    editor.set_buffer(buf.clone());
+    editor.wrap_mode(WrapMode::AtBounds, 0);
+    editor.set_frame(FrameType::ThinDownBox);
+    editor.set_color(theme.color("field"));
+    editor.set_text_color(theme.color("field_fg"));
+    editor.set_cursor_color(theme.color("cursor"));
+    editor.set_selection_color(theme.color("sel_bg"));
+    editor.set_text_font(Font::Times);
+    editor.set_text_size(theme.chat_size);
+    editor.set_scrollbar_size(paint::scrollbar_size(theme));
+    win.resizable(&editor);
+
+    let clear_w = paint::button_width("Clear", theme, false, 84);
+    let cancel_w = paint::button_width("Cancel", theme, false, 88);
+    let save_w = paint::button_width("Save", theme, true, 88);
+    let mut btn_clear = Button::new(14, 376, clear_w, 30, "Clear");
+    let mut btn_cancel = Button::new(626 - save_w - 8 - cancel_w, 376, cancel_w, 30, "Cancel");
+    let mut btn_save = Button::new(626 - save_w, 376, save_w, 30, "Save");
+    paint::button(&mut btn_clear, theme, false);
+    paint::button(&mut btn_cancel, theme, false);
+    paint::button(&mut btn_save, theme, true);
+    win.end();
+
+    let result: std::rc::Rc<std::cell::RefCell<Option<String>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    {
+        let mut buf_c = buf.clone();
+        btn_clear.set_callback(move |_| buf_c.set_text(""));
+    }
+    btn_cancel.set_callback(|b| {
+        if let Some(mut w) = b.window() {
+            w.hide();
+        }
+    });
+    {
+        let res = result.clone();
+        let buf_s = buf.clone();
+        btn_save.set_callback(move |b| {
+            *res.borrow_mut() = Some(buf_s.text().trim().to_string());
+            if let Some(mut w) = b.window() {
+                w.hide();
+            }
+        });
+    }
+    win.set_callback(|w| w.hide());
+    {
+        let res = result.clone();
+        let buf_k = buf.clone();
+        win.handle(move |w, ev| {
+            if ev == Event::KeyDown {
+                let key = app::event_key();
+                if key == Key::Escape {
+                    w.hide();
+                    return true;
+                }
+                if app::is_event_ctrl()
+                    && (key == Key::from_char('s') || key == Key::from_char('S'))
+                {
+                    *res.borrow_mut() = Some(buf_k.text().trim().to_string());
+                    w.hide();
+                    return true;
+                }
+            }
+            false
+        });
+    }
+
+    win.show();
+    win.wait_for_expose();
+    editor.take_focus().ok();
+    while win.shown() {
+        app::wait();
+    }
+    editor.set_buffer(None);
+    let out = result.borrow_mut().take();
+    app::delete_widget(win);
+    out
 }
 
 fn load_slot_to_ui(
@@ -1112,6 +1253,12 @@ fn load_slot_to_ui(
             discovered_agents,
             snap.agent_def.as_deref(),
         );
+        w.slot_sp_policy_choice
+            .set_value(sp_policy_to_index(&snap.system_prompt_policy));
+        w.slot_sp_edit_btn
+            .set_label(sp_edit_button_label(&slot.system_prompt));
+        w.inherit_orch_cb
+            .set_value(snap.inherit_orchestrator_instructions);
     }
     sync_enablement(w, state);
 }
@@ -1257,6 +1404,8 @@ fn flush_slot_from_ui(w: &DialogWidgets, state: &mut EditorState) {
         permission_mode,
         worktree_isolation: w.worktree_cb.value(),
         agent_def,
+        inherit_orchestrator_instructions: w.inherit_orch_cb.value(),
+        system_prompt_policy: sp_policy_from_index(w.slot_sp_policy_choice.value()),
     };
     apply_slot_form_snapshot(slot, &snap);
 }
@@ -1437,6 +1586,8 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         BackendChanged,
         ModelChanged,
         ToggleSlotLimits,
+        SlotPromptPolicyChanged,
+        EditSlotPrompt,
         SaveUser,
         SaveProject,
         Cancel,
@@ -1721,6 +1872,44 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
 
     let _lbl_agent = make_label(rx, y, col_w, row_h, "Agent definition", &theme);
     let agent_choice = make_choice(field_x, y, field_w, row_h, &theme);
+    y += step_y;
+
+    let _lbl_sp_pol = make_label(rx, y, col_w, row_h, "System prompt", &theme);
+    let edit_sp_w = paint::button_width("Edit prompt ●", &theme, false, 112);
+    let mut slot_sp_policy_choice = make_choice(
+        field_x,
+        y,
+        (field_w - edit_sp_w - 8).max(160),
+        row_h,
+        &theme,
+    );
+    for opt in [
+        "None (agent default)",
+        "Inherit from parent",
+        "Custom",
+        "Append to parent",
+    ] {
+        slot_sp_policy_choice.add_choice(opt);
+    }
+    slot_sp_policy_choice.set_value(0);
+    slot_sp_policy_choice.emit_to(&tx, Msg::SlotPromptPolicyChanged);
+    let mut slot_sp_edit_btn = Button::new(r_end - edit_sp_w, y, edit_sp_w, row_h, "Edit prompt…");
+    paint::button(&mut slot_sp_edit_btn, &theme, false);
+    slot_sp_edit_btn.emit_to(&tx, Msg::EditSlotPrompt);
+    y += step_y;
+
+    let inh_orch_w = paint::check_width("Inherit orchestrator instructions", lbl_sz).min(rw);
+    let mut inherit_orch_cb = make_check(
+        rx,
+        y,
+        inh_orch_w,
+        row_h,
+        "Inherit orchestrator instructions",
+        &theme,
+    );
+    inherit_orch_cb.set_tooltip(
+        "When unchecked, this worker runs as a leaf worker without orchestrator instructions or nested spawning.",
+    );
     y += step_y + 6;
 
     let _pad = Frame::new(rx, y, 10, 12, None);
@@ -1820,6 +2009,9 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         worktree_cb,
         agent_choice,
         agent_values: Vec::new(),
+        slot_sp_policy_choice,
+        slot_sp_edit_btn,
+        inherit_orch_cb,
         status_frame,
     };
 
@@ -2021,6 +2213,34 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                 Msg::ToggleSlotLimits => {
                     sync_enablement(&mut widgets, &state);
                 }
+                Msg::SlotPromptPolicyChanged => {
+                    flush_slot_from_ui(&widgets, &mut state);
+                    sync_enablement(&mut widgets, &state);
+                }
+                Msg::EditSlotPrompt => {
+                    flush_slot_from_ui(&widgets, &mut state);
+                    let (label, initial) = match state.current_slot_mut() {
+                        Some(s) => {
+                            let lbl = if s.label.trim().is_empty() {
+                                s.id.clone()
+                            } else {
+                                s.label.clone()
+                            };
+                            (lbl, s.system_prompt.clone())
+                        }
+                        None => continue,
+                    };
+                    if let Some(updated) = edit_worker_prompt_dialog(&label, &initial, &theme) {
+                        if let Some(s) = state.current_slot_mut() {
+                            s.system_prompt = updated;
+                            widgets
+                                .slot_sp_edit_btn
+                                .set_label(sp_edit_button_label(&s.system_prompt));
+                        }
+                        widgets.slot_sp_edit_btn.redraw();
+                        win.redraw();
+                    }
+                }
                 Msg::SaveUser => {
                     if let Err(e) = validate_guardrail_inputs(&widgets) {
                         dialog::alert_default(&theme::safe_dialog_text(&e));
@@ -2133,6 +2353,12 @@ mod tests {
     fn schema_validation_rejects_invalid_and_accepts_valid() {
         let mut s = default_same_model();
         assert!(validate_schema(&s).is_ok());
+
+        s.workers[0].system_prompt = "x".repeat(orchestrator_schema::MAX_INSTRUCTIONS);
+        assert!(validate_schema(&s).is_ok());
+        s.workers[0].system_prompt.push('x');
+        assert!(validate_schema(&s).is_err());
+        s.workers[0].system_prompt.clear();
 
         // Empty name
         s.name = "   ".into();

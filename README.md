@@ -80,6 +80,10 @@ Sample themes — **Fjord**, **Synthwave**, **Bloomberg**, and **Salmon Press**.
 | **OpenClaw / Custom ACP** | `openclaw acp` or any JSON-RPC 2.0 ACP agent command | Yes | Configure any ACP-compliant CLI in **Agent → Connections…** |
 | **OpenAI-compatible endpoints** | HTTPS/HTTP SSE (`/chat/completions` & `/models`) via `curl` | Yes | Add multiple named endpoints in **Agent → Connections…** (presets for OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, or custom `/v1` URLs); API keys stored `0600` in `secrets.json` or read from configurable env vars; supports streaming reasoning/text, image attachments, built-in coding tools (`Ask first`, `Accept edits`, `Auto`, `Plan`, `Chat only`), and native multi-agent orchestration tools |
 
+For a worker on a named API connection, leave the model blank to use the connection’s default. Enable **Inherit parent** to follow the parent’s current backend, model and effort. Set **System prompt** separately to use the agent default, inherit the immediate parent’s prompt, supply custom instructions, or append them to the parent’s prompt. Clear **Inherit orchestrator instructions** to prevent that worker from spawning more workers.
+
+If a provider rejects tools, feather-code shows the error. Choose **Chat only** to continue without coding or orchestration tools.
+
 ---
 
 ## Install

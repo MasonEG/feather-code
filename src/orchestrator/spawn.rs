@@ -158,19 +158,7 @@ impl OrchestratorInner {
             // What the child inherits comes from whoever calls: a helper of an isolated subagent works in that
             // subagent's worktree, never in the user's checkout.
             let session_ctx = st.parent_ctx.clone();
-            let mut parent_ctx = session_ctx.clone();
-            if let Some(id) = &parent_id {
-                let rec = st
-                    .subagents
-                    .iter()
-                    .find(|r| &r.id == id)
-                    .ok_or_else(|| format!("Unknown subagent id: {id}"))?;
-                parent_ctx.backend = rec.backend.clone();
-                parent_ctx.model = rec.model.clone();
-                parent_ctx.effort = rec.effort.clone();
-                parent_ctx.mode = rec.permission_mode.clone();
-                parent_ctx.cwd = rec.cwd.clone();
-            }
+            let parent_ctx = st.caller_context(caller)?.into_owned();
 
             // 3. Fast concurrent cap check (matches §4.3 order without transient global_active spikes)
             if st.schema.concurrent_cap_enabled {
@@ -285,24 +273,11 @@ impl OrchestratorInner {
             slot.backend.trim().to_string()
         };
 
-        let model = if !slot.inherit_parent && !slot.model.trim().is_empty() {
-            slot.model.trim().to_string()
-        } else if let Some(m) = agent_def
-            .as_ref()
-            .map(|a| a.model.trim())
-            .filter(|s| !s.is_empty())
-        {
-            m.to_string()
-        } else if slot.inherit_parent
-            || slot.backend.trim().is_empty()
-            || backend == parent_ctx.backend
-        {
-            parent_ctx.model.clone()
-        } else {
-            String::new()
-        };
+        let model = profiles::worker_model(&slot, &backend, &parent_ctx, agent_def.as_ref());
 
-        let effort = if !slot.inherit_parent && !slot.effort.trim().is_empty() {
+        let effort = if slot.inherit_parent {
+            parent_ctx.effort.clone()
+        } else if !slot.effort.trim().is_empty() {
             slot.effort.trim().to_string()
         } else if let Some(e) = agent_def
             .as_ref()
@@ -500,15 +475,39 @@ impl OrchestratorInner {
             }
         }
 
-        // Inject orchestrator MCP + env vars (+ Claude orchestrator instructions if depth < max_depth)
+        // Resolve per-worker custom/inherited system prompt
+        let endpoint_default = if is_api {
+            crate::backends::api::endpoint_system_prompt(&backend, &parent_ctx.cfg)
+        } else {
+            String::new()
+        };
+        let worker_prompt =
+            slot.resolve_system_prompt(&parent_ctx.system_prompt, &endpoint_default);
+        if !worker_prompt.is_empty() && (backend == "claude" || is_api) {
+            if !start_opts.system_prompt.trim().is_empty() {
+                start_opts.system_prompt.push_str("\n\n");
+            }
+            start_opts.system_prompt.push_str(&worker_prompt);
+        }
+
+        // Inject orchestrator MCP + env vars (+ orchestrator instructions if inherited & depth < max_depth)
+        let can_orchestrate = slot.inherit_orchestrator_instructions && child_depth < max_depth;
         let token = new_token()?;
         let orch_ctx = OrchestratorContext {
             token: token.clone(),
             sock_path: self.sock_path.to_string_lossy().into_owned(),
             depth: child_depth,
-            max_depth,
+            max_depth: if slot.inherit_orchestrator_instructions {
+                max_depth
+            } else {
+                child_depth
+            },
             parent_id: Some(subagent_id.clone()),
-            instructions: schema_snapshot.orchestrator_instructions.clone(),
+            instructions: if slot.inherit_orchestrator_instructions {
+                schema_snapshot.orchestrator_instructions.clone()
+            } else {
+                String::new()
+            },
             slot_summary: format_slot_summary(&schema_snapshot),
         };
         let extra_servers = mcp::merged_servers_for_session(&registry, &parent_ctx.cfg);
@@ -527,7 +526,7 @@ impl OrchestratorInner {
             &mcp_dir,
         )?;
 
-        // Prepare turn-1 prompt (additionalContext -> agent instructions -> orchestrator instructions)
+        // Prepare turn-1 prompt (additionalContext -> system prompt -> agent instructions -> orchestrator instructions)
         let mut initial_prompt = prompt_raw.to_string();
         let extra_ctx: Vec<String> = hook_outcome
             .additional_context
@@ -536,6 +535,14 @@ impl OrchestratorInner {
             .collect();
         if !extra_ctx.is_empty() {
             initial_prompt = format!("{}\n\n{}", extra_ctx.join("\n\n"), initial_prompt);
+        }
+        if !worker_prompt.is_empty() && backend != "claude" && !is_api {
+            let block = format!("<system_prompt>\n{worker_prompt}\n</system_prompt>");
+            if initial_prompt.is_empty() {
+                initial_prompt = block;
+            } else {
+                initial_prompt = format!("{block}\n\n{initial_prompt}");
+            }
         }
         initial_prompt =
             prepend_agent_instructions(&backend, &initial_prompt, true, agent_def.as_ref());
@@ -576,6 +583,8 @@ impl OrchestratorInner {
                 label: label.clone(),
                 parent_id,
                 depth: child_depth,
+                can_orchestrate,
+                system_prompt: worker_prompt,
                 backend: backend.clone(),
                 model: model.clone(),
                 effort: effort.clone(),

@@ -9,7 +9,7 @@ use super::{find_program, Attachment, Backend, Emit, StartOpts, NOT_WAITING};
 use crate::platform::{self, RealPath, UnixStream};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
@@ -850,6 +850,7 @@ type PendingPerm = Arc<Mutex<Option<(String, Sender<String>)>>>;
 type ActiveOrchStream = Arc<Mutex<Option<UnixStream>>>;
 
 pub struct ApiBackend {
+    curl: String,
     opts: Mutex<StartOpts>,
     session_id: Arc<Mutex<String>>,
     messages: Arc<Mutex<Vec<Value>>>,
@@ -918,7 +919,7 @@ fn load_resumed_messages(backend: &str, resume_id: &str) -> Vec<Value> {
 
 impl ApiBackend {
     pub fn start(o: &StartOpts, emit: Emit) -> Result<Self, String> {
-        let _ = locate_curl().ok_or("curl is required for API connections but was not found")?;
+        let curl = locate_curl().ok_or("curl is required for API connections but was not found")?;
         let base_url = validate_url(&o.api_base_url)?;
         if requires_api_key_url(&base_url) && o.api_key.trim().is_empty() {
             let hint = if looks_like_openrouter(&base_url) {
@@ -953,6 +954,7 @@ impl ApiBackend {
         }
 
         Ok(Self {
+            curl,
             opts: Mutex::new(opts),
             session_id: Arc::new(Mutex::new(o.resume.clone())),
             messages: Arc::new(Mutex::new(resumed_msgs)),
@@ -1619,6 +1621,8 @@ fn build_system_prompt(opts: &StartOpts, tools_enabled: bool) -> String {
 
 #[derive(Default)]
 struct ToolCallAccum {
+    index: u64,
+    metadata: serde_json::Map<String, Value>,
     id: String,
     name: String,
     arguments: String,
@@ -1626,6 +1630,8 @@ struct ToolCallAccum {
 
 #[derive(Default)]
 struct StreamOutcome {
+    metadata: serde_json::Map<String, Value>,
+    last_call: usize,
     text: String,
     tool_calls: Vec<ToolCallAccum>,
     input_tokens: u64,
@@ -1638,7 +1644,6 @@ struct StreamOutcome {
 enum RequestError {
     RetryWithoutStreamOptions,
     RetryWithoutEffort,
-    RetryWithoutTools,
     Fatal(String),
 }
 
@@ -1776,13 +1781,15 @@ fn stream_completion(
                 || lower.contains("does not support")
                 || lower.contains("endpoints found"))
         {
-            return Err(RequestError::RetryWithoutTools);
+            return Err(RequestError::Fatal(format!(
+                "{}. Select a model that supports these tools or choose Chat only to continue without tools.",
+                extract_api_error(status, &err_body)
+            )));
         }
         return Err(RequestError::Fatal(extract_api_error(status, &err_body)));
     }
 
     let mut outcome = StreamOutcome::default();
-    let mut tc_map: HashMap<usize, ToolCallAccum> = HashMap::new();
     let text_key = format!("{turn}:text:{seg}");
     let think_key = format!("{turn}:think:{seg}");
     let mut saw_sse = false;
@@ -1809,16 +1816,14 @@ fn stream_completion(
                         break;
                     }
                     if let Ok(v) = serde_json::from_str::<Value>(data) {
-                        if let Some(err) = v.get("error") {
-                            let msg = err["message"]
-                                .as_str()
-                                .or_else(|| err.as_str())
-                                .unwrap_or("API stream error");
+                        if let Some(msg) = response_error(&v) {
+                            // A streaming server may keep the connection open after an error.
+                            let _ = child.kill();
                             let _ = child.wait();
                             *active_pid.lock().unwrap() = None;
-                            return Err(RequestError::Fatal(msg.to_string()));
+                            return Err(RequestError::Fatal(msg));
                         }
-                        apply_chunk(&v, &text_key, &think_key, emit, &mut outcome, &mut tc_map);
+                        apply_response(&v, &text_key, &think_key, emit, &mut outcome);
                     }
                 } else if !saw_sse && non_sse_buf.len() < 1024 * 1024 {
                     non_sse_buf.push_str(line);
@@ -1834,24 +1839,14 @@ fn stream_completion(
     // Fallback: some OpenAI-compatible servers ignore stream:true and return one JSON object.
     if !saw_sse && !non_sse_buf.is_empty() {
         if let Ok(v) = serde_json::from_str::<Value>(&non_sse_buf) {
-            if let Some(err) = v.get("error") {
-                let msg = err["message"]
-                    .as_str()
-                    .or_else(|| err.as_str())
-                    .unwrap_or("API error");
-                return Err(RequestError::Fatal(msg.to_string()));
+            if let Some(msg) = response_error(&v) {
+                return Err(RequestError::Fatal(msg));
             }
-            apply_non_stream(&v, &text_key, &think_key, emit, &mut outcome, &mut tc_map);
+            apply_response(&v, &text_key, &think_key, emit, &mut outcome);
         }
     }
 
-    let mut indices: Vec<usize> = tc_map.keys().copied().collect();
-    indices.sort_unstable();
-    for idx in indices {
-        if let Some(tc) = tc_map.remove(&idx) {
-            outcome.tool_calls.push(tc);
-        }
-    }
+    outcome.tool_calls.sort_by_key(|tc| tc.index);
     *seg += 1;
     Ok(outcome)
 }
@@ -1887,70 +1882,135 @@ fn apply_usage(v: &Value, outcome: &mut StreamOutcome) {
     }
 }
 
-fn apply_chunk(
-    v: &Value,
-    text_key: &str,
-    think_key: &str,
-    emit: &Emit,
-    outcome: &mut StreamOutcome,
-    tc_map: &mut HashMap<usize, ToolCallAccum>,
-) {
-    apply_usage(v, outcome);
-    let Some(choice) = v["choices"].as_array().and_then(|a| a.first()) else {
-        return;
-    };
-    if let Some(fr) = choice["finish_reason"].as_str() {
-        outcome.finish_reason = fr.to_string();
-    }
-    let delta = &choice["delta"];
-    if let Some(thinking) = delta["reasoning_content"]
-        .as_str()
-        .or_else(|| delta["reasoning"].as_str())
-    {
-        if !thinking.is_empty() {
-            emit(json!({
-                "kind": "delta",
-                "key": think_key,
-                "block": "thinking",
-                "text": thinking
-            }));
+fn response_error(v: &Value) -> Option<String> {
+    let err = v.get("error").filter(|err| !err.is_null())?;
+    Some(
+        err["message"]
+            .as_str()
+            .or_else(|| err.as_str())
+            .unwrap_or("API error")
+            .to_string(),
+    )
+}
+
+// Gemini-compatible servers put signatures on the message or individual tool calls.
+fn copy_signatures(src: &Value, dst: &mut serde_json::Map<String, Value>) {
+    for key in ["extra_content", "thought_signature"] {
+        if !src[key].is_null() {
+            dst.insert(key.into(), src[key].clone());
         }
     }
-    if let Some(content) = delta["content"].as_str() {
-        if !content.is_empty() {
-            outcome.text.push_str(content);
-            emit(json!({
-                "kind": "delta",
-                "key": text_key,
-                "block": "text",
-                "text": content
-            }));
+}
+
+impl StreamOutcome {
+    fn append_reasoning(&mut self, msg: &Value) {
+        copy_signatures(msg, &mut self.metadata);
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(text) = msg[key].as_str() {
+                if let Value::String(s) = self.metadata.entry(key).or_insert_with(|| json!("")) {
+                    s.push_str(text);
+                }
+            }
+        }
+        // OpenRouter splits a single reasoning block across deltas sharing its index.
+        if let Some(details) = msg["reasoning_details"].as_array() {
+            let Value::Array(blocks) = self
+                .metadata
+                .entry("reasoning_details")
+                .or_insert_with(|| json!([]))
+            else {
+                return;
+            };
+            for detail in details {
+                let existing = blocks.iter_mut().find(|b| {
+                    !detail["index"].is_null()
+                        && b["index"] == detail["index"]
+                        && b["type"] == detail["type"]
+                });
+                if let (Some(block), Some(fields)) = (existing, detail.as_object()) {
+                    for (key, value) in fields {
+                        if matches!(key.as_str(), "text" | "summary" | "data" | "signature") {
+                            if let (Value::String(s), Some(part)) =
+                                (&mut block[key], value.as_str())
+                            {
+                                s.push_str(part);
+                                continue;
+                            }
+                        }
+                        if !value.is_null() {
+                            block[key] = value.clone();
+                        }
+                    }
+                } else {
+                    blocks.push(detail.clone());
+                }
+            }
         }
     }
-    if let Some(tcs) = delta["tool_calls"].as_array() {
-        for (pos, tc) in tcs.iter().enumerate() {
-            let idx = tc["index"].as_u64().map(|n| n as usize).unwrap_or(pos);
-            let entry = tc_map.entry(idx).or_default();
-            if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
-                entry.id = id.to_string();
+
+    fn append_calls(&mut self, calls: &[Value]) {
+        for (pos, tc) in calls.iter().enumerate() {
+            let id = tc["id"].as_str().filter(|s| !s.is_empty());
+            // Without an index, IDs distinguish parallel calls. A lone anonymous
+            // continuation belongs to the last call, a batch follows array order.
+            let slot = if let Some(index) = tc["index"].as_u64() {
+                self.tool_calls.iter().position(|c| c.index == index)
+            } else if let Some(id) = id {
+                self.tool_calls.iter().position(|c| c.id == id)
+            } else {
+                Some(if calls.len() == 1 {
+                    self.last_call
+                } else {
+                    pos
+                })
+                .filter(|&i| {
+                    let Some(previous) = self.tool_calls.get(i) else {
+                        return false;
+                    };
+                    // Some servers omit both identifiers. A named call after
+                    // complete arguments starts a new invocation, even of the same tool.
+                    let named = tc["function"]["name"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty());
+                    !(named
+                        && previous.arguments.trim_end().ends_with('}')
+                        && serde_json::from_str::<serde::de::IgnoredAny>(&previous.arguments)
+                            .is_ok())
+                })
+            };
+            self.last_call = slot.unwrap_or_else(|| {
+                let i = self.tool_calls.len();
+                self.tool_calls.push(ToolCallAccum {
+                    index: tc["index"].as_u64().unwrap_or(i as u64),
+                    ..Default::default()
+                });
+                i
+            });
+            let call = &mut self.tool_calls[self.last_call];
+            if let Some(id) = id {
+                call.id = id.into();
             }
-            if let Some(name) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
-                entry.name.push_str(name);
+            copy_signatures(tc, &mut call.metadata);
+            if let Some(name) = tc["function"]["name"].as_str() {
+                if call.name != name {
+                    call.name.push_str(name);
+                }
             }
-            if let Some(args) = tc["function"]["arguments"].as_str() {
-                entry.arguments.push_str(args);
+            match &tc["function"]["arguments"] {
+                Value::String(args) => call.arguments.push_str(args),
+                args @ Value::Object(_) => call.arguments = args.to_string(),
+                _ => {}
             }
         }
     }
 }
 
-fn apply_non_stream(
+fn apply_response(
     v: &Value,
     text_key: &str,
     think_key: &str,
     emit: &Emit,
     outcome: &mut StreamOutcome,
-    tc_map: &mut HashMap<usize, ToolCallAccum>,
 ) {
     apply_usage(v, outcome);
     let Some(choice) = v["choices"].as_array().and_then(|a| a.first()) else {
@@ -1959,45 +2019,25 @@ fn apply_non_stream(
     if let Some(fr) = choice["finish_reason"].as_str() {
         outcome.finish_reason = fr.to_string();
     }
-    let msg = &choice["message"];
+    let (kind, msg) = if choice["delta"].is_object() {
+        ("delta", &choice["delta"])
+    } else {
+        ("block", &choice["message"])
+    };
+    outcome.append_reasoning(msg);
     if let Some(thinking) = msg["reasoning_content"]
         .as_str()
         .or_else(|| msg["reasoning"].as_str())
+        .filter(|s| !s.is_empty())
     {
-        if !thinking.is_empty() {
-            emit(json!({
-                "kind": "block",
-                "key": think_key,
-                "block": "thinking",
-                "text": thinking
-            }));
-        }
+        emit(json!({"kind": kind, "key": think_key, "block": "thinking", "text": thinking}));
     }
-    if let Some(content) = msg["content"].as_str() {
-        if !content.is_empty() {
-            outcome.text.push_str(content);
-            emit(json!({
-                "kind": "block",
-                "key": text_key,
-                "block": "text",
-                "text": content
-            }));
-        }
+    if let Some(content) = msg["content"].as_str().filter(|s| !s.is_empty()) {
+        outcome.text.push_str(content);
+        emit(json!({"kind": kind, "key": text_key, "block": "text", "text": content}));
     }
-    if let Some(tcs) = msg["tool_calls"].as_array() {
-        for (idx, tc) in tcs.iter().enumerate() {
-            tc_map.insert(
-                idx,
-                ToolCallAccum {
-                    id: tc["id"].as_str().unwrap_or("").to_string(),
-                    name: tc["function"]["name"].as_str().unwrap_or("").to_string(),
-                    arguments: tc["function"]["arguments"]
-                        .as_str()
-                        .unwrap_or("{}")
-                        .to_string(),
-                },
-            );
-        }
+    if let Some(calls) = msg["tool_calls"].as_array() {
+        outcome.append_calls(calls);
     }
 }
 
@@ -2006,16 +2046,12 @@ impl Backend for ApiBackend {
         if self.running.swap(true, Ordering::AcqRel) {
             return Err("API request is already in progress".into());
         }
-        let curl = match locate_curl() {
-            Some(c) => c,
-            None => {
-                self.running.store(false, Ordering::Release);
-                return Err("curl not found in PATH".into());
-            }
-        };
+        let curl = self.curl.clone();
         let mut opts = self.opts.lock().unwrap().clone();
         if opts.model.trim().is_empty() {
-            if let Some(first) = default_models(&opts.backend).into_iter().next() {
+            if !opts.api_default_model.trim().is_empty() {
+                opts.model = opts.api_default_model.trim().into();
+            } else if let Some(first) = default_models(&opts.backend).into_iter().next() {
                 opts.model = first;
             } else {
                 self.running.store(false, Ordering::Release);
@@ -2058,6 +2094,7 @@ impl Backend for ApiBackend {
                 }
             }
 
+            let mut accepted_len = messages.lock().unwrap().len();
             messages.lock().unwrap().push(user_msg);
 
             let mode = if opts.permission_mode.trim().is_empty() {
@@ -2066,7 +2103,7 @@ impl Backend for ApiBackend {
                 opts.permission_mode.trim().to_string()
             };
             let orch = orch_env_from(&opts.env);
-            let mut tools = tool_definitions(&mode, orch.as_ref());
+            let tools = tool_definitions(&mode, orch.as_ref());
             let mut include_stream_options = true;
             let mut include_effort = !opts.effort.trim().is_empty();
             let mut total_in = 0u64;
@@ -2114,18 +2151,6 @@ impl Backend for ApiBackend {
                             include_effort = false;
                             continue;
                         }
-                        Err(RequestError::RetryWithoutTools) => {
-                            tools.clear();
-                            req_msgs[0] = json!({
-                                "role": "system",
-                                "content": build_system_prompt(&opts, false)
-                            });
-                            emit(json!({
-                                "kind": "note",
-                                "text": "Model does not support tool calling — continuing in chat-only mode."
-                            }));
-                            continue;
-                        }
                         Err(RequestError::Fatal(msg)) => break Err(msg),
                     }
                 };
@@ -2133,9 +2158,9 @@ impl Backend for ApiBackend {
                 let outcome = match outcome {
                     Ok(o) => o,
                     Err(msg) => {
-                        if !responded {
-                            messages.lock().unwrap().pop();
-                        }
+                        // Keep the last accepted history. A rejected tool exchange
+                        // must not poison every future request in this chat.
+                        messages.lock().unwrap().truncate(accepted_len);
                         if !cancelled.load(Ordering::Acquire) {
                             is_error = true;
                             unsent = !responded;
@@ -2145,6 +2170,7 @@ impl Backend for ApiBackend {
                     }
                 };
 
+                accepted_len = req_msgs.len() - 1; // Exclude the system prompt.
                 responded = true;
                 total_in += outcome.input_tokens;
                 total_out += outcome.output_tokens;
@@ -2163,12 +2189,23 @@ impl Backend for ApiBackend {
                 // without matching `role: "tool"` messages (providers reject subsequent turns with 400).
                 let run_tools =
                     !outcome.tool_calls.is_empty() && !cancelled.load(Ordering::Acquire);
-                let mut assistant_msg = json!({"role": "assistant"});
-                if !outcome.text.is_empty() {
-                    assistant_msg["content"] = json!(outcome.text);
-                } else {
-                    assistant_msg["content"] = Value::Null;
+                // Validate the whole batch before recording or executing any calls.
+                if run_tools {
+                    if let Some(call) = outcome.tool_calls.iter().find(|call| {
+                        !tools
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == call.name)
+                    }) {
+                        is_error = true;
+                        emit(json!({"kind": "error", "text": format!(
+                            "The provider requested a tool unavailable in this session: {}", call.name
+                        )}));
+                        break;
+                    }
                 }
+                let mut assistant_msg = Value::Object(outcome.metadata);
+                assistant_msg["role"] = json!("assistant");
+                assistant_msg["content"] = json!(outcome.text);
                 let call_ids: Vec<String> = outcome
                     .tool_calls
                     .iter()
@@ -2187,17 +2224,17 @@ impl Backend for ApiBackend {
                         .iter()
                         .enumerate()
                         .map(|(i, tc)| {
-                            json!({
-                                "id": &call_ids[i],
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": if tc.arguments.is_empty() { "{}" } else { &tc.arguments }
-                                }
-                            })
+                            let mut call = Value::Object(tc.metadata.clone());
+                            call["id"] = json!(&call_ids[i]);
+                            call["type"] = json!("function");
+                            call["function"] = json!({
+                                "name": tc.name,
+                                "arguments": if tc.arguments.is_empty() { "{}" } else { &tc.arguments }
+                            });
+                            call
                         })
                         .collect();
-                    assistant_msg["tool_calls"] = json!(tcs);
+                    assistant_msg["tool_calls"] = Value::Array(tcs);
                     messages.lock().unwrap().push(assistant_msg);
                 } else if !outcome.text.is_empty() {
                     messages.lock().unwrap().push(assistant_msg);
@@ -2219,7 +2256,7 @@ impl Backend for ApiBackend {
                         }));
                         continue;
                     }
-                    let ui_id = format!("{turn}:{call_id}");
+                    let ui_id = format!("{turn}:{seg}:{call_id}");
                     let input: Value = serde_json::from_str(&tc.arguments)
                         .unwrap_or_else(|_| json!({"raw": tc.arguments}));
                     emit(json!({
@@ -2769,6 +2806,178 @@ mod tests {
         assert!(reqs[0].contains("spawn_subagent"));
         assert!(reqs[0].contains("wait_subagents"));
         assert!(reqs[0].contains("ask_user_interview"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_indexless_deltas_follow_ids_and_handle_repeated_names() {
+        let mut out = StreamOutcome::default();
+        out.append_calls(&[json!({"id":"a","function":{"name":"spawn_","arguments":"{"}})]);
+        out.append_calls(&[json!({"id":"b","function":{"name":"spawn_subagent","arguments":"{"}})]);
+        out.append_calls(&[json!({"function":{"arguments":r#""prompt":"second"}"#}})]);
+        out.append_calls(&[json!({"id":"a","function":{"name":"subagent"}})]);
+        out.append_calls(&[json!({"id":"a","function":{"name":"spawn_subagent","arguments":r#""prompt":"first"}"#}})]);
+        assert_eq!(out.tool_calls.len(), 2);
+        for (call, prompt) in out.tool_calls.iter().zip(["first", "second"]) {
+            assert_eq!(call.name, "spawn_subagent");
+            assert_eq!(
+                serde_json::from_str::<Value>(&call.arguments).unwrap(),
+                json!({"prompt":prompt})
+            );
+        }
+    }
+
+    #[test]
+    fn consecutive_anonymous_calls_keep_separate_arguments() {
+        let mut out = StreamOutcome::default();
+        for prompt in ["first", "second"] {
+            out.append_calls(&[
+                json!({"function":{"name":"spawn_subagent","arguments":{"prompt":prompt}}}),
+            ]);
+        }
+        assert_eq!(out.tool_calls.len(), 2);
+        assert_eq!(out.tool_calls[0].arguments, r#"{"prompt":"first"}"#);
+        assert_eq!(out.tool_calls[1].arguments, r#"{"prompt":"second"}"#);
+    }
+
+    #[test]
+    fn tool_rounds_replay_metadata_and_rollback_only_rejected_exchange() {
+        check_tool_replay(2, "default");
+    }
+
+    #[test]
+    fn first_rejected_tool_exchange_keeps_accepted_user_prompt() {
+        check_tool_replay(1, "default");
+    }
+
+    #[test]
+    fn chat_only_rejects_unrequested_tool_calls() {
+        check_tool_replay(0, "chat");
+    }
+
+    fn check_tool_replay(rounds: usize, mode: &str) {
+        use super::super::testing::Events;
+        let dir = crate::util::temp_dir("api-replay");
+        let ev = Events::default();
+        let opts = StartOpts {
+            backend: "api-mock".into(),
+            permission_mode: mode.into(),
+            api_base_url: "http://localhost/v1".into(),
+            cwd: dir.display().to_string(),
+            api_key: "test".into(),
+            api_default_model: "test/model".into(),
+            ..Default::default()
+        };
+        let mut backend = ApiBackend::start(&opts, ev.emit()).unwrap();
+        // A local curl stand-in records each POST and returns the next fixture.
+        let curl = dir.join("curl");
+        crate::sys::write_atomic(
+            &curl,
+            br#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+for i in 0 1 2; do
+    if [ ! -f "req$i" ]; then
+        cat > "req$i"
+        cat "resp$i"
+        exit
+    fi
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        backend.curl = curl.display().to_string();
+        let call = json!({"id":"call_0","function":{"name":"read_file","arguments":{"path":"missing"}},
+                "extra_content":{"google":{"thought_signature":"opaque"}}});
+        let first = json!({"error": null, "choices":[{"delta":{"reasoning_content":"look ",
+                "reasoning_details":[{"type":"reasoning.text","index":0,"text":"a"}]}}]});
+        let second = json!({"choices":[{"delta":{"reasoning_content":"up","tool_calls":[call],
+                "reasoning_details":[{"type":"reasoning.text","index":0,"text":"b"}]}}]});
+        let sse = format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n");
+        let full = json!({"error": null, "choices":[{"message":{"reasoning":"again",
+                "thought_signature":"sig","tool_calls":[call]}}]})
+        .to_string();
+        for (i, (status, body)) in [
+            ("200 OK", sse.as_str()),
+            if rounds == 2 {
+                ("200 OK", full.as_str())
+            } else {
+                ("400 Bad Request", "tools not supported")
+            },
+            ("400 Bad Request", "tools not supported"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            crate::sys::write_atomic(&dir.join(format!("resp{i}")), response.as_bytes()).unwrap();
+        }
+        backend.send("Check", &[]).unwrap();
+        let idle = ev.wait("idle", |v| {
+            v["kind"] == "state" && v["state"] == "idle" && v.get("program").is_none()
+        });
+        assert_eq!(idle["failed"], true);
+        assert!(idle.get("unsent").is_none());
+        if rounds < 2 {
+            assert_eq!(
+                *backend.messages.lock().unwrap(),
+                [json!({"role":"user", "content":"Check"})]
+            );
+            assert_eq!(
+                ev.all().iter().filter(|v| v["kind"] == "tool").count(),
+                rounds
+            );
+            if rounds == 0 {
+                assert!(!dir.join("req1").exists());
+                assert!(ev
+                    .all()
+                    .iter()
+                    .any(|v| v["kind"] == "error"
+                        && v["text"].as_str().unwrap().contains("unavailable")));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let reqs: Vec<Value> = (0..3)
+            .map(|i| {
+                serde_json::from_slice(&std::fs::read(dir.join(format!("req{i}"))).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(reqs[0]["model"], "test/model");
+        assert!(ev.all().iter().any(|v| v["kind"] == "error"
+            && v["text"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("tools not supported"))));
+        let assistant = &reqs[1]["messages"][2];
+        assert_eq!(assistant["content"], "");
+        assert_eq!(assistant["reasoning_content"], "look up");
+        assert_eq!(assistant["reasoning_details"][0]["text"], "ab");
+        let tool = &assistant["tool_calls"][0];
+        assert_eq!(
+            tool["extra_content"]["google"]["thought_signature"],
+            "opaque"
+        );
+        assert_eq!(tool["function"]["arguments"], r#"{"path":"missing"}"#);
+        assert_eq!(reqs[2]["messages"][4]["reasoning"], "again");
+        assert_eq!(reqs[2]["messages"][4]["thought_signature"], "sig");
+        let ids: Vec<_> = ev
+            .all()
+            .into_iter()
+            .filter(|v| v["kind"] == "tool")
+            .map(|v| v["id"].clone())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(
+            *backend.messages.lock().unwrap(),
+            reqs[1]["messages"].as_array().unwrap()[1..]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

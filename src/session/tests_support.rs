@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) struct MockBackend {
+    pub(super) options: std::sync::Mutex<HashMap<String, String>>,
     sent: std::sync::Mutex<Vec<String>>,
     responses: std::sync::Mutex<Vec<(String, String)>>,
     fail_send: std::sync::atomic::AtomicBool,
@@ -10,6 +11,7 @@ pub(super) struct MockBackend {
 impl MockBackend {
     pub(super) fn new(fail_send: bool) -> Arc<Self> {
         Arc::new(Self {
+            options: Default::default(),
             sent: std::sync::Mutex::new(Vec::new()),
             responses: std::sync::Mutex::new(Vec::new()),
             fail_send: std::sync::atomic::AtomicBool::new(fail_send),
@@ -43,6 +45,14 @@ impl Backend for MockBackend {
     }
 
     fn interrupt(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
+        self.options
+            .lock()
+            .unwrap()
+            .insert(key.into(), value.into());
         Ok(())
     }
 

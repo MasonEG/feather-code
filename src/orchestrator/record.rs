@@ -42,7 +42,14 @@ impl SubagentRecord {
             live_lines: self.live_lines.clone(),
             files_touched: self.files_touched.clone(),
             error: self.error.clone(),
+            cost_usd: self.cost_usd(),
+            check: self.check.clone(),
+            unread: self.inbox.len(),
         }
+    }
+
+    fn cost_usd(&self) -> Option<f64> {
+        (self.cost_seen > 0.0).then_some(self.cost_seen)
     }
 
     fn effective_duration_ms(&self) -> u64 {
@@ -92,7 +99,11 @@ impl SubagentRecord {
             "duration_ms": self.effective_duration_ms(),
             "files_touched": self.files_touched,
             "error": self.error,
+            "cost_usd": self.cost_usd(),
         });
+        if let Some(check) = &self.check {
+            obj["check"] = json!(check);
+        }
         if let Some(wt) = &self.worktree_path {
             obj["worktree_path"] = json!(wt);
         }

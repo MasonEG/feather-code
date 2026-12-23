@@ -61,8 +61,8 @@ pub use server::socket_path;
 use spawn::reserve_global_slot;
 pub use spawn::spawn_real_backend;
 pub use types::{
-    BackendSpawner, OrchestratorOptions, ParentContext, PendingPermission, SlotUsageSnapshot,
-    SubagentSnapshot, WorktreeRecord,
+    AgentMessage, BackendSpawner, CheckResult, OrchestratorOptions, ParentContext,
+    PendingPermission, SlotUsageSnapshot, SubagentSnapshot, WorktreeRecord,
 };
 use worktree::{create_git_worktree, WorktreeGuard};
 
@@ -134,6 +134,16 @@ struct SubagentRecord {
     /// Callers ("" is the main session) that already received this turn's result.
     delivered_to: HashSet<String>,
     worktree: Option<worktrees::Record>,
+    /// The turn ended well, but unread messages or the slot's check come before it counts as completed.
+    finishing: bool,
+    /// The backend reported idle since the turn ended, so it can take the next one.
+    settled: bool,
+    /// Where the present turn's text starts in `output`.
+    turn_start: usize,
+    inbox: Vec<AgentMessage>,
+    /// Turns that other agents' messages started since the parent last gave work.
+    peer_turns: usize,
+    check: Option<CheckResult>,
 }
 
 /// The part of a record a follow-up message resets, kept to restore if the message cannot be sent.

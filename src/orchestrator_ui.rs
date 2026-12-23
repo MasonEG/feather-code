@@ -205,6 +205,7 @@ impl EditorState {
             concurrent_cap: 10,
             session_limit: 10,
             permission_mode: PermissionModePolicy::Inherit,
+            peer_messaging: true,
             warn_cost_usd: None,
             max_cost_usd: None,
             warn_tokens: None,

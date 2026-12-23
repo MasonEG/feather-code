@@ -37,6 +37,7 @@ mod store;
 mod sys;
 mod theme;
 mod thumbs;
+mod tool_policy;
 mod transcript;
 mod trust;
 mod ui;

@@ -620,6 +620,12 @@ impl OrchestratorInner {
                 cost_seen: 0.0,
                 delivered_to: HashSet::new(),
                 worktree: wt_guard.record.clone(),
+                finishing: false,
+                settled: false,
+                turn_start: 0,
+                inbox: Vec::new(),
+                peer_turns: 0,
+                check: None,
             };
             let snap = rec.snapshot();
             st.pending_spawns.remove(&pending_seq);

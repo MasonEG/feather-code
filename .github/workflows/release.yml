@@ -122,7 +122,8 @@ jobs:
   macos:
     name: macOS ${{ matrix.arch }}
     needs: version
-    runs-on: macos-latest
+    # Intel machines build both: the Apple silicon ones are often all taken, which would hold up a release.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -139,10 +140,11 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup target add --toolchain stable "$TARGET"
       - run: cargo build --release --locked --target "$TARGET"
       - run: cargo build --release --locked --target "$TARGET" --manifest-path mcp/mcp-share/Cargo.toml
-      - run: cargo test --release --locked --target "$TARGET" --test platform
+      - if: matrix.arch == 'x86_64'
+        run: cargo test --release --locked --target "$TARGET" --test platform
       - run: bash packaging/macos/package.sh "$VERSION" "$TARGET" dist
       - name: Start it
-        if: matrix.arch == 'arm64'
+        if: matrix.arch == 'x86_64'
         run: bash packaging/macos/smoke.sh dist/*.dmg
       - uses: actions/upload-artifact@v7
         if: always()

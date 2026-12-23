@@ -53,7 +53,7 @@ cargo test --manifest-path mcp/pdf-mcp/Cargo.toml               # needs curl (lo
 1. Set the version in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and rename `## [Unreleased]` in `CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD` (its text becomes the release notes; a missing section fails the release).
 2. Commit, then `git tag vX.Y.Z && git push origin main vX.Y.Z`. The tag must match `Cargo.toml`.
 
-`.github/workflows/release.yml` builds the deb, rpm, AppImage, Flatpak, two dmg files, and the Windows zip and installer, and publishes them only if every one succeeds. A version with a suffix (`0.2.0-rc1`) becomes a prerelease. Started by hand (**Actions → Release → Run workflow**) it builds everything as artifacts and publishes nothing. Linux packages are built on Ubuntu 22.04 for its old glibc; downloaded packaging tools are pinned by checksum in `packaging/linux/build.sh`. When GitHub has no macOS machine free, that job fails after 15 minutes: `gh run rerun --failed RUN_ID` tries again and then publishes.
+`.github/workflows/release.yml` builds the deb, rpm, AppImage, Flatpak, two dmg files, and the Windows zip and installer, and publishes them only if every one succeeds. A version with a suffix (`0.2.0-rc1`) becomes a prerelease. Started by hand (**Actions → Release → Run workflow**) it builds everything as artifacts and publishes nothing. Linux packages are built on Ubuntu 22.04 for its old glibc; downloaded packaging tools are pinned by checksum in `packaging/linux/build.sh`. Both macOS builds run on an Intel machine, so the arm64 one is never started. If a job fails because no machine was free, `gh run rerun --failed RUN_ID` tries again and then publishes.
 
 ## Rules that the code and tests enforce
 

@@ -96,7 +96,7 @@ Packages for each release are on the [releases page](https://github.com/MasonEG/
 | Windows 10 or newer (experimental) | Run the `-setup.exe`, or unpack the `.zip` |
 
 - **Flatpak is not sandboxed.** The app has to start your agents, git and shell, so the Flatpak runs it on the host. It is only a way to install it.
-- **macOS and Windows builds are not tested by hand.** GitHub builds them and checks that the window opens; nothing more. They are not signed, so macOS wants you to allow the app under **System Settings → Privacy & Security**, and Windows shows a SmartScreen warning.
+- **macOS and Windows builds are not tested by hand.** GitHub builds them and checks that the window opens (not for the Apple silicon build, which is never started); nothing more. They are not signed, so macOS wants you to allow the app under **System Settings → Privacy & Security**, and Windows shows a SmartScreen warning.
 - **Windows** needs [Git for Windows](https://git-scm.com/download/win), whose shell also runs plugin hooks and the API agents' commands. Stopping an agent ends it at once. Desktop notifications, pasting images, memory figures and the MCP companions are missing.
 - **macOS** lacks pasting images, memory figures and `pdf-mcp`, and processes that leave their agent's process group are not found when it stops.
 

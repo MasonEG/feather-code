@@ -11,7 +11,7 @@ use crate::backends::gemini::Gemini;
 use crate::backends::{Backend, Emit, StartOpts};
 use crate::hooks;
 use crate::mcp;
-use crate::orchestrator_schema::{MultiAgentSchema, WorkerSlot};
+use crate::orchestrator_schema::{ContactScope, MultiAgentSchema, WorkerSlot};
 use crate::platform::{set_mode, UnixListener, UnixStream};
 use crate::plugin_bridge::{
     inject_orchestrator_opts, prepend_agent_instructions, prepend_orchestrator_instructions,
@@ -29,6 +29,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod chat;
 mod control;
 mod events;
 mod finishing;
@@ -47,6 +48,7 @@ mod types;
 mod waiting;
 mod worktree;
 
+use chat::ChatLog;
 use events::run_stop_hook;
 use identity::new_token;
 #[cfg(test)]
@@ -65,8 +67,9 @@ pub use server::socket_path;
 use spawn::reserve_global_slot;
 pub use spawn::spawn_real_backend;
 pub use types::{
-    AgentMessage, BackendSpawner, CheckResult, OrchestratorOptions, ParentContext,
-    PendingPermission, SlotUsageSnapshot, SubagentSnapshot, WorktreeRecord,
+    AgentMessage, BackendSpawner, ChatPost, ChatView, CheckResult, OrchestratorOptions,
+    ParentContext, PendingPermission, SlotUsageSnapshot, SubagentSnapshot, WorktreeRecord,
+    GLOBAL_CHAT, SIBLINGS_CHAT,
 };
 use worktree::{create_git_worktree, WorktreeGuard};
 
@@ -147,6 +150,12 @@ struct SubagentRecord {
     inbox: Vec<AgentMessage>,
     /// Turns that other agents' messages started since the parent last gave work.
     peer_turns: usize,
+    /// Seq of the last chat post it has seen.
+    chat_seen: u64,
+    /// The slot's `contacts` setting: it may message every agent.
+    contacts_everyone: bool,
+    /// Agents that messaged or mentioned it, which it may therefore answer.
+    heard_from: HashSet<String>,
     check: Option<CheckResult>,
     check_command: String,
     check_retries: usize,
@@ -165,6 +174,7 @@ struct PrevTurn {
     output: String,
     turn_start: usize,
     peer_turns: usize,
+    chat_seen: u64,
     check: Option<CheckResult>,
     delivered_to: HashSet<String>,
 }
@@ -179,6 +189,7 @@ struct OrchState {
     pending_permissions: Vec<PendingPermission>,
     /// Unread messages to the main session.
     main_inbox: Vec<AgentMessage>,
+    chat: ChatLog,
     /// Bumped whenever everything is stopped, so spawns still in flight at that moment are undone.
     stop_epoch: u64,
 }
@@ -341,6 +352,7 @@ impl Orchestrator {
                     subagents: Vec::new(),
                     pending_permissions: Vec::new(),
                     main_inbox: Vec::new(),
+                    chat: ChatLog::default(),
                     stop_epoch: 0,
                 }),
                 Condvar::new(),
@@ -439,6 +451,9 @@ impl Orchestrator {
             instructions: st.schema.orchestrator_instructions.clone(),
             slot_summary: format_slot_summary(&st.schema),
             peer_messaging: st.schema.peer_messaging,
+            contacts_everyone: false,
+            siblings_chat: false,
+            global_chat: st.schema.peer_messaging && st.schema.global_chat,
         }
     }
 

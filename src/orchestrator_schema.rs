@@ -286,6 +286,23 @@ pub enum SystemPromptPolicy {
     Append,
 }
 
+/// Whom a worker may message on its own initiative.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactScope {
+    /// Its parent, its siblings and the subagents it started.
+    #[default]
+    Family,
+    /// Every agent of the session.
+    Everyone,
+}
+
+impl ContactScope {
+    fn is_family(&self) -> bool {
+        *self == Self::Family
+    }
+}
+
 /// Configuration for a single worker role/slot in a multi-agent schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerSlot {
@@ -330,6 +347,8 @@ pub struct WorkerSlot {
     /// How often a failed check sends the worker back to fix it.
     #[serde(default = "default_check_retries")]
     pub check_retries: usize,
+    #[serde(default, skip_serializing_if = "ContactScope::is_family")]
+    pub contacts: ContactScope,
 }
 
 impl Default for WorkerSlot {
@@ -354,6 +373,7 @@ impl Default for WorkerSlot {
             disallowed_tools: Vec::new(),
             check_command: String::new(),
             check_retries: default_check_retries(),
+            contacts: ContactScope::Family,
         }
     }
 }
@@ -407,9 +427,16 @@ pub struct MultiAgentSchema {
     pub session_limit: usize,
     #[serde(default)]
     pub permission_mode: PermissionModePolicy,
-    /// Whether workers may message their parent and the other workers of the same parent.
+    /// Whether workers may message their parent and the other workers of the same parent. The chats and wider
+    /// contacts need it too.
     #[serde(default = "default_true")]
     pub peer_messaging: bool,
+    /// A group chat for the workers of each parent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub siblings_chat: bool,
+    /// One group chat for all agents of the session, the main chat included.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global_chat: bool,
     #[serde(default)]
     pub warn_cost_usd: Option<f64>,
     #[serde(default)]
@@ -434,6 +461,8 @@ impl Default for MultiAgentSchema {
             session_limit: default_limit(),
             permission_mode: PermissionModePolicy::Inherit,
             peer_messaging: true,
+            siblings_chat: false,
+            global_chat: false,
             warn_cost_usd: None,
             max_cost_usd: None,
             warn_tokens: None,
@@ -473,6 +502,8 @@ pub fn default_same_model() -> MultiAgentSchema {
         session_limit: 10,
         permission_mode: PermissionModePolicy::Inherit,
         peer_messaging: true,
+        siblings_chat: false,
+        global_chat: false,
         warn_cost_usd: None,
         max_cost_usd: None,
         warn_tokens: None,
@@ -929,6 +960,8 @@ mod tests {
             session_limit: 15,
             permission_mode: PermissionModePolicy::Override("acceptEdits".into()),
             peer_messaging: true,
+            siblings_chat: false,
+            global_chat: false,
             warn_cost_usd: Some(1.5),
             max_cost_usd: Some(5.0),
             warn_tokens: Some(100_000),

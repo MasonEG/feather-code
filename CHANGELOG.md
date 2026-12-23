@@ -12,6 +12,8 @@ All notable changes to feather-code are documented here. The format follows
 - Worker slots have a **Check command** with retries (default 2, max 5). It runs in the worker's folder, outside the sandbox, for up to 10 minutes, and its failure output goes back to the worker.
 - Run records: each session that starts workers writes a private JSON-lines file in `~/.config/feather-code/orchestrator-runs` (newest 200 kept). Turn off with `"orch_run_records": false`. **Show run record** is in the Subagents tab.
 - The Subagents tab shows each worker's cost (where the backend reports it), check result and unread messages.
+- Worker slots have **Contacts**: **Parent, siblings and own subagents** (default) or **Every agent in the session**, which also lets `list_subagents` list everyone under `contacts`.
+- Two optional group chats, both off by default: **Group chat for workers of the same parent** (`#siblings`) and **Group chat for all agents** (`#global`, within one tab). Agents post and read with `send_message` and `read_messages`, and an @mention notifies the agent it names. You can read and post in them from the Subagents tab.
 
 ### Fixed
 

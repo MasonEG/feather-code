@@ -18,6 +18,7 @@ mod status;
 mod status_data;
 mod status_tab;
 mod style;
+mod subagents_chat;
 mod subagents_tab;
 #[cfg(test)]
 mod tests_support;
@@ -67,6 +68,7 @@ const RESIZE_HANDLE_W: i32 = 5;
 // FLTK Right Inspector Widget
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 pub(super) struct ChoiceState {
     values: Vec<String>,
     labels: Vec<String>,
@@ -111,6 +113,7 @@ struct SharedState {
     last_subagent_text: String,
     subagent_context: String,
     subagent_drafts: Drafts<SubagentDraftKey>,
+    chat: subagents_chat::ChatPanel,
 
     // Changes tab state
     changes: ChangesSnapshot,
@@ -175,6 +178,7 @@ impl Default for SharedState {
             last_subagent_text: String::new(),
             subagent_context: String::new(),
             subagent_drafts: Drafts::new(),
+            chat: Default::default(),
             changes: ChangesSnapshot::default(),
             wt_state: ChoiceState {
                 values: Vec::new(),
@@ -282,6 +286,8 @@ pub struct Inspector {
     btn_sub_stop: Button,
     btn_sub_copy: Button,
     btn_sub_open: Button,
+    btn_sub_chat: Button,
+    choice_sub_chat: Choice,
 
     // Changes tab widgets
     changes_group: Group,

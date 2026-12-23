@@ -1,5 +1,6 @@
 //! Follow-up messages, stopping, unloading and the budget cap.
 
+use super::chat::USER;
 use super::*;
 
 /// Who gives an idle subagent its next turn.
@@ -7,10 +8,20 @@ use super::*;
 pub(super) enum TurnFrom {
     /// A new task from above: the previous output is replaced.
     Task,
-    /// A message from above: a result the parent has not seen yet is kept.
+    /// A message from above or from the user: a result the parent has not seen yet is kept.
     Parent,
-    /// A message from a sibling or a child: kept too, and counted against `MAX_PEER_TURNS`.
+    /// A message from any other agent: kept too, and counted against `MAX_PEER_TURNS`.
     Peer,
+}
+
+impl TurnFrom {
+    /// For a message whose sender is `relation` to the receiver.
+    pub(super) fn of(relation: &str) -> Self {
+        match relation {
+            "parent" | "ancestor" | USER => Self::Parent,
+            _ => Self::Peer,
+        }
+    }
 }
 
 impl SubagentRecord {
@@ -223,7 +234,7 @@ impl OrchestratorInner {
         if self.budget_exceeded.load(Ordering::Acquire) {
             return Err("Session cost/token budget cap exceeded".to_string());
         }
-        let (loaded, resume_opts, gen, prev, snap) = {
+        let (loaded, resume_opts, gen, prev, snap, prompt) = {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap();
             let idx = st.target(caller, id)?;
@@ -313,6 +324,7 @@ impl OrchestratorInner {
                 output: rec.output.clone(),
                 turn_start: rec.turn_start,
                 peer_turns: rec.peer_turns,
+                chat_seen: rec.chat_seen,
                 check: rec.check.take(),
                 delivered_to: std::mem::take(&mut rec.delivered_to),
             };
@@ -337,8 +349,9 @@ impl OrchestratorInner {
                 0
             };
             rec.error = None;
-            let snap = rec.snapshot();
-            (loaded, resume_opts, rec.gen, prev, snap)
+            let (gen, snap) = (rec.gen, rec.snapshot());
+            let prompt = st.with_posts(id, message);
+            (loaded, resume_opts, gen, prev, snap, prompt)
         };
 
         (self.parent_emit)(json!({
@@ -350,7 +363,7 @@ impl OrchestratorInner {
             (Some(live), _) => Ok(live),
             (None, opts) => self.resume_child(id, gen, &opts.unwrap_or_default()),
         }
-        .and_then(|live| live.send(message, &[]).map(|()| live));
+        .and_then(|live| live.send(&prompt, &[]).map(|()| live));
         let err = match sent {
             Ok(live) => {
                 self.stop_if_stopped(id, &live)?;
@@ -385,6 +398,7 @@ impl OrchestratorInner {
                     rec.output = prev.output;
                     rec.turn_start = prev.turn_start;
                     rec.peer_turns = prev.peer_turns;
+                    rec.chat_seen = prev.chat_seen;
                     rec.check = prev.check;
                     rec.delivered_to = prev.delivered_to;
                     rec.error = Some(err.clone());

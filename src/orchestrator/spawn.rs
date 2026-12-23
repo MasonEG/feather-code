@@ -582,6 +582,10 @@ impl OrchestratorInner {
             },
             slot_summary: format_slot_summary(&schema_snapshot),
             peer_messaging: schema_snapshot.peer_messaging,
+            contacts_everyone: schema_snapshot.peer_messaging
+                && slot.contacts == ContactScope::Everyone,
+            siblings_chat: schema_snapshot.peer_messaging && schema_snapshot.siblings_chat,
+            global_chat: schema_snapshot.peer_messaging && schema_snapshot.global_chat,
         };
         let mut extra_servers = mcp::merged_servers_for_session(&registry, &parent_ctx.cfg);
         keep_allowed_servers(
@@ -708,6 +712,9 @@ impl OrchestratorInner {
                 turn_start: 0,
                 inbox: Vec::new(),
                 peer_turns: 0,
+                chat_seen: 0,
+                contacts_everyone: slot.contacts == ContactScope::Everyone,
+                heard_from: HashSet::new(),
                 check: None,
                 check_command: slot.check_command.trim().to_string(),
                 check_retries: slot.check_retries,
@@ -717,6 +724,7 @@ impl OrchestratorInner {
             st.pending_spawns.remove(&pending_seq);
             pending_guard.disarm();
             st.subagents.push(rec);
+            st.join_chats(&subagent_id);
             slot_guard.disarm();
             wt_guard.disarm();
             snap

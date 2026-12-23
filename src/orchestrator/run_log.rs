@@ -16,7 +16,7 @@ pub(super) struct RunLog {
     file: Mutex<Option<std::fs::File>>,
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)

@@ -295,7 +295,12 @@ mod tests {
         assert_eq!(first.load_config(), want);
 
         drop(first);
-        assert!(Store::open(dir.clone()).warnings.is_empty());
+        // A process that another test is just starting may hold a copy of the lock until its exec.
+        let free = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Store::open(dir.clone()).warnings.is_empty()
+        });
+        assert!(free);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

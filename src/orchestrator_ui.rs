@@ -5,7 +5,7 @@ use crate::connections;
 use crate::modal::{self, EmitTo};
 use crate::orchestrator_schema::{
     self, default_same_model, delete_schema, discover_schemas_for_editor, save_schema, slugify,
-    validate_slug, LoadedSchema, MultiAgentSchema, PermissionModePolicy, SchemaScope,
+    validate_slug, ContactScope, LoadedSchema, MultiAgentSchema, PermissionModePolicy, SchemaScope,
     SystemPromptPolicy, WorkerSlot, DEFAULT_SCHEMA_SLUG,
 };
 use crate::paint;
@@ -206,6 +206,8 @@ impl EditorState {
             session_limit: 10,
             permission_mode: PermissionModePolicy::Inherit,
             peer_messaging: true,
+            siblings_chat: false,
+            global_chat: false,
             warn_cost_usd: None,
             max_cost_usd: None,
             warn_tokens: None,
@@ -796,6 +798,8 @@ struct DialogWidgets {
     conc_cap_cb: CheckButton,
     conc_cap_spin: Spinner,
     peer_cb: CheckButton,
+    siblings_chat_cb: CheckButton,
+    global_chat_cb: CheckButton,
     schema_perm_choice: Choice,
     schema_perm_values: Vec<String>,
     warn_cost_inp: Input,
@@ -832,6 +836,7 @@ struct DialogWidgets {
     blocked_inp: Input,
     check_inp: Input,
     retries_spin: Spinner,
+    contacts_choice: Choice,
 
     status_frame: Frame,
 }
@@ -945,6 +950,20 @@ fn sync_enablement(w: &mut DialogWidgets, state: &EditorState) {
     }
     w.rem_slot_btn.redraw();
 
+    // The chats and wider contacts need messaging; their values are kept while it is off.
+    if w.peer_cb.value() {
+        w.siblings_chat_cb.activate();
+        w.global_chat_cb.activate();
+        w.contacts_choice.activate();
+    } else {
+        w.siblings_chat_cb.deactivate();
+        w.global_chat_cb.deactivate();
+        w.contacts_choice.deactivate();
+    }
+    w.siblings_chat_cb.redraw();
+    w.global_chat_cb.redraw();
+    w.contacts_choice.redraw();
+
     let inherit = w.inherit_cb.value();
     if inherit {
         w.backend_choice.deactivate();
@@ -1005,6 +1024,7 @@ pub struct SlotFormSnapshot {
     pub disallowed_tools: String,
     pub check_command: String,
     pub check_retries: usize,
+    pub contacts: ContactScope,
 }
 
 fn split_tools(list: &str) -> Vec<String> {
@@ -1065,6 +1085,7 @@ pub fn slot_to_form_snapshot(
         check_retries: slot
             .check_retries
             .min(orchestrator_schema::MAX_CHECK_RETRIES),
+        contacts: slot.contacts,
     }
 }
 
@@ -1110,6 +1131,7 @@ pub fn apply_slot_form_snapshot(slot: &mut WorkerSlot, snap: &SlotFormSnapshot) 
     slot.check_retries = snap
         .check_retries
         .min(orchestrator_schema::MAX_CHECK_RETRIES);
+    slot.contacts = snap.contacts;
 }
 
 fn sp_policy_to_index(policy: &SystemPromptPolicy) -> i32 {
@@ -1128,6 +1150,26 @@ fn sp_policy_from_index(idx: i32) -> SystemPromptPolicy {
         3 => SystemPromptPolicy::Append,
         _ => SystemPromptPolicy::None,
     }
+}
+
+/// The "Contacts" choice, in menu order.
+const CONTACT_CHOICES: [(ContactScope, &str); 2] = [
+    (ContactScope::Family, "Parent, siblings and own subagents"),
+    (ContactScope::Everyone, "Every agent in the session"),
+];
+
+fn contacts_to_index(scope: ContactScope) -> i32 {
+    CONTACT_CHOICES
+        .iter()
+        .position(|(s, _)| *s == scope)
+        .unwrap_or(0) as i32
+}
+
+fn contacts_from_index(idx: i32) -> ContactScope {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| CONTACT_CHOICES.get(i))
+        .map_or(ContactScope::Family, |(s, _)| *s)
 }
 
 fn sp_edit_button_label(prompt: &str) -> &'static str {
@@ -1310,6 +1352,8 @@ fn load_slot_to_ui(
         w.blocked_inp.set_value(&snap.disallowed_tools);
         w.check_inp.set_value(&snap.check_command);
         w.retries_spin.set_value(snap.check_retries as f64);
+        w.contacts_choice
+            .set_value(contacts_to_index(snap.contacts));
     }
     sync_enablement(w, state);
 }
@@ -1389,6 +1433,8 @@ fn load_state_to_ui(
         w.conc_cap_spin
             .set_value(s.concurrent_cap.clamp(1, 100) as f64);
         w.peer_cb.set_value(s.peer_messaging);
+        w.siblings_chat_cb.set_value(s.siblings_chat);
+        w.global_chat_cb.set_value(s.global_chat);
 
         let perm_opts = permission_mode_choices(&s.permission_mode);
         let perm_cur = s.permission_mode.as_opt_str().unwrap_or("inherit");
@@ -1462,6 +1508,7 @@ fn flush_slot_from_ui(w: &DialogWidgets, state: &mut EditorState) {
         disallowed_tools: w.blocked_inp.value(),
         check_command: w.check_inp.value(),
         check_retries: w.retries_spin.value().round().max(0.0) as usize,
+        contacts: contacts_from_index(w.contacts_choice.value()),
     };
     apply_slot_form_snapshot(slot, &snap);
 }
@@ -1478,6 +1525,8 @@ fn flush_ui_to_state(w: &DialogWidgets, state: &mut EditorState) {
     entry.schema.concurrent_cap = (w.conc_cap_spin.value().round() as usize).clamp(1, 100);
     entry.schema.session_limit = (w.session_limit_spin.value().round() as usize).clamp(1, 100);
     entry.schema.peer_messaging = w.peer_cb.value();
+    entry.schema.siblings_chat = w.siblings_chat_cb.value();
+    entry.schema.global_chat = w.global_chat_cb.value();
     let perm_raw = w
         .schema_perm_values
         .get(w.schema_perm_choice.value() as usize)
@@ -1636,6 +1685,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         DuplicateSchema,
         DeleteSchema,
         ToggleConcurrentCap,
+        TogglePeer,
         SelectSlot,
         AddSlot,
         RemoveSlot,
@@ -1706,6 +1756,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         "Allowed tools",
         "Blocked tools",
         "Check command",
+        "Contacts",
     ]
     .iter()
     .map(|l| paint::label_width(l, lbl_sz))
@@ -1758,7 +1809,23 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
 
     let peer_label = "Workers can message each other and their parent";
     let peer_w = paint::check_width(peer_label, lbl_sz).min(rw);
-    let peer_cb = make_check(rx, y, peer_w, row_h, peer_label, &theme);
+    let mut peer_cb = make_check(rx, y, peer_w, row_h, peer_label, &theme);
+    peer_cb.emit_to(&tx, Msg::TogglePeer);
+    y += step_y;
+
+    // Indented under the box they depend on.
+    let chat_tip =
+        esc("Posts wake nobody; an @mention does. Each agent reads the posts, which costs tokens.");
+    let siblings_label = "Group chat for workers of the same parent";
+    let siblings_w = paint::check_width(siblings_label, lbl_sz).min(rw - 20);
+    let mut siblings_chat_cb = make_check(rx + 20, y, siblings_w, row_h, siblings_label, &theme);
+    siblings_chat_cb.set_tooltip(&chat_tip);
+    y += step_y;
+
+    let global_label = "Group chat for all agents";
+    let global_w = paint::check_width(global_label, lbl_sz).min(rw - 20);
+    let mut global_chat_cb = make_check(rx + 20, y, global_w, row_h, global_label, &theme);
+    global_chat_cb.set_tooltip(&chat_tip);
     y += step_y;
 
     let _lbl_sperm = make_label(rx, y, col_w, row_h, "Permission mode", &theme);
@@ -1977,6 +2044,18 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     );
     y += step_y;
 
+    let _lbl_contacts = make_label(rx, y, col_w, row_h, "Contacts", &theme);
+    let mut contacts_choice = make_choice(field_x, y, 320.min(field_w), row_h, &theme);
+    for (_, label) in CONTACT_CHOICES {
+        contacts_choice.add_choice(&escape_menu_label(label));
+    }
+    contacts_choice.set_value(0);
+    contacts_choice.set_tooltip(
+        "Whom this worker may message. Wider contacts let a worker with few permissions\n\
+         influence one with more.",
+    );
+    y += step_y;
+
     let limits_tip = "Comma-separated Claude Code tool names (Read, Bash, mcp__server for a whole MCP server).\n\
         Limits work for Claude and API workers; other agents refuse to start with them.";
     let _lbl_tools = make_label(rx, y, col_w, row_h, "Allowed tools", &theme);
@@ -2081,6 +2160,8 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         conc_cap_cb,
         conc_cap_spin,
         peer_cb,
+        siblings_chat_cb,
+        global_chat_cb,
         schema_perm_choice,
         schema_perm_values: Vec::new(),
         warn_cost_inp,
@@ -2115,6 +2196,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         blocked_inp,
         check_inp,
         retries_spin,
+        contacts_choice,
         status_frame,
     };
 
@@ -2195,6 +2277,10 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                 }
                 Msg::ToggleConcurrentCap => {
                     sync_enablement(&mut widgets, &state);
+                }
+                Msg::TogglePeer => {
+                    sync_enablement(&mut widgets, &state);
+                    win.redraw();
                 }
                 Msg::SelectSlot => {
                     let line = widgets.slot_list.value();
@@ -2544,6 +2630,31 @@ mod tests {
         apply_slot_form_snapshot(&mut out, &snap);
         assert_eq!(out.tools, ["Grep"]);
         assert_eq!(out.check_retries, orchestrator_schema::MAX_CHECK_RETRIES);
+    }
+
+    #[test]
+    fn chats_and_contacts_are_off_by_default_and_round_trip() {
+        let mut schema = default_same_model();
+        assert!(!schema.siblings_chat && !schema.global_chat);
+        let slot = schema.workers[0].clone();
+        let mut snap = slot_to_form_snapshot(&slot, 10, "claude");
+        assert_eq!(snap.contacts, ContactScope::Family);
+        assert_eq!(contacts_to_index(snap.contacts), 0);
+        assert_eq!(contacts_from_index(-1), ContactScope::Family);
+
+        snap.contacts = contacts_from_index(1);
+        let mut out = slot.clone();
+        apply_slot_form_snapshot(&mut out, &snap);
+        assert_eq!(out.contacts, ContactScope::Everyone);
+        assert_eq!(slot_to_form_snapshot(&out, 10, "claude"), snap);
+
+        schema.siblings_chat = true;
+        schema.global_chat = true;
+        schema.peer_messaging = false;
+        schema.workers[0] = out;
+        let saved = normalize_schema_for_save(&schema);
+        assert!(saved.siblings_chat && saved.global_chat);
+        assert_eq!(saved.workers[0].contacts, ContactScope::Everyone);
     }
 
     #[test]

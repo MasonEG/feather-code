@@ -2,6 +2,7 @@
 
 use super::drafts::apply_input_draft;
 use super::format::{esc, format_duration_ms, format_subagent_badges, format_subagent_detail_text};
+use super::subagents_chat::post;
 use super::types::{InspectorCommand, SubagentListItem, SubagentsViewData};
 use super::Inspector;
 use fltk::prelude::*;
@@ -17,6 +18,7 @@ use fltk::{
 
 impl Inspector {
     pub(super) fn wire_subagent_callbacks(&mut self) {
+        self.wire_chat_callbacks();
         // 5. Subagents Tab callbacks
         {
             let st = self.state.clone();
@@ -37,8 +39,23 @@ impl Inspector {
             let mut b_stop = self.btn_sub_stop.clone();
             let mut b_copy = self.btn_sub_copy.clone();
             let mut b_open = self.btn_sub_open.clone();
+            let cmd_cb = self.on_cmd.clone();
             self.list_subagents.set_callback(move |br| {
                 let line = br.value();
+                // Picking a worker leaves the group chat. The next refresh shows its output.
+                if st.borrow().chat.showing {
+                    let mut s = st.borrow_mut();
+                    let picked = s.subagents.get((line - 1).max(0) as usize).cloned();
+                    if let Some(item) = picked.filter(|_| line > 0) {
+                        s.selected_subagent_key = Some((item.is_native, item.id));
+                        s.chat.close();
+                        drop(s);
+                        if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                            (cb)(InspectorCommand::RefreshSubagents);
+                        }
+                    }
+                    return;
+                }
                 let current = inp_msg.value();
                 let mut s = st.borrow_mut();
                 if line > 0 {
@@ -97,6 +114,10 @@ impl Inspector {
                     if text.is_empty() {
                         return true;
                     }
+                    if st.borrow().chat.showing {
+                        post(&st, &cmd_cb, w);
+                        return true;
+                    }
                     let line = list.value();
                     if line <= 0 {
                         return true;
@@ -119,7 +140,13 @@ impl Inspector {
             let st2 = self.state.clone();
             let cmd_cb2 = self.on_cmd.clone();
             let list2 = self.list_subagents.clone();
+            let st3 = self.state.clone();
+            let cmd_cb3 = self.on_cmd.clone();
             self.btn_sub_msg.set_callback(move |_| {
+                if st3.borrow().chat.showing {
+                    post(&st3, &cmd_cb3, &inp);
+                    return;
+                }
                 let line = list2.value();
                 if line <= 0 {
                     return;
@@ -248,10 +275,53 @@ impl Inspector {
         self.list_subagents.resize(cx, sy, cw, list_h);
         sy += list_h + 4;
 
-        self.lbl_sub_meta.resize(cx, sy, cw, line_h);
-        sy += line_h + 4;
+        let chat = self.state.borrow().chat.shape();
+        let meta_h = if chat.available { row_h - 2 } else { line_h };
+        let mut meta_w = cw;
+        if chat.available {
+            self.btn_sub_chat.set_label(if chat.showing {
+                "Show output"
+            } else {
+                "Group chat"
+            });
+            let chat_w = (crate::paint::measure_text(
+                &self.btn_sub_chat.label(),
+                fltk::enums::Font::Helvetica,
+                (t_size - 1).max(11),
+            ) + 14)
+                .min(cw / 2);
+            meta_w = cw - chat_w - 4;
+            self.btn_sub_chat
+                .resize(cx + cw - chat_w, sy, chat_w, meta_h);
+            self.btn_sub_chat.show();
+        } else {
+            self.btn_sub_chat.hide();
+        }
+        self.lbl_sub_meta.resize(cx, sy, meta_w, meta_h);
+        self.choice_sub_chat.resize(cx, sy, meta_w, meta_h);
+        if chat.choose {
+            self.choice_sub_chat.show();
+            self.lbl_sub_meta.hide();
+        } else {
+            self.choice_sub_chat.hide();
+            self.lbl_sub_meta.show();
+        }
+        sy += meta_h + 4;
 
-        let bottom_controls_h = row_h * 2 + 10;
+        // The chat has no Stop, Copy and Open row.
+        for b in [
+            &mut self.btn_sub_stop,
+            &mut self.btn_sub_copy,
+            &mut self.btn_sub_open,
+        ] {
+            if chat.showing {
+                b.hide();
+            } else {
+                b.show();
+            }
+        }
+        let bottom_rows = if chat.showing { 1 } else { 2 };
+        let bottom_controls_h = row_h * bottom_rows + 10;
         let disp_h = (body_y + body_h - sy - bottom_controls_h).max(50);
         self.sub_display.resize(cx, sy, cw, disp_h);
         sy += disp_h + 6;
@@ -322,6 +392,21 @@ impl Inspector {
             format!("Subagents ({running_count})")
         });
 
+        let (old_shape, was_chat) = {
+            let mut st = self.state.borrow_mut();
+            let old = (st.chat.shape(), st.chat.showing);
+            st.chat.update(data);
+            old
+        };
+        let (shape, showing_chat) = {
+            let st = self.state.borrow();
+            (st.chat.shape(), st.chat.showing)
+        };
+        if shape != old_shape {
+            // Before any text goes in, so that scrolling uses the new size.
+            self.relayout();
+        }
+
         let prev_key = self.state.borrow().selected_subagent_key.clone();
         self.list_subagents.clear();
         for item in &data.items {
@@ -376,16 +461,24 @@ impl Inspector {
             st.selected_subagent_key =
                 selected_idx.map(|i| (data.items[i].is_native, data.items[i].id.clone()));
             st.subagent_context = data.context.clone();
-            let key = st
-                .selected_subagent_key
-                .clone()
-                .map(|(native, id)| (data.context.clone(), native, id));
+            let key = st.chat.draft_key(&data.context).or_else(|| {
+                st.selected_subagent_key
+                    .clone()
+                    .map(|(native, id)| (data.context.clone(), native, id))
+            });
             st.subagent_drafts.switch(key, &current)
         };
         apply_input_draft(&mut self.input_sub_msg, draft);
 
         if let Some(idx) = selected_idx {
             self.list_subagents.select((idx + 1) as i32);
+        }
+        if !showing_chat {
+            self.restore_message_controls();
+        }
+        if showing_chat {
+            self.render_chat();
+        } else if let Some(idx) = selected_idx {
             let item = &data.items[idx];
             let next_text = format_subagent_detail_text(item);
             let text_changed = self.state.borrow().last_subagent_text != next_text;
@@ -398,7 +491,7 @@ impl Inspector {
             update_subagent_widgets(
                 Some(item),
                 &next_text,
-                switched || (text_changed && at_bottom),
+                switched || was_chat || (text_changed && at_bottom),
                 &mut self.lbl_sub_meta,
                 &mut self.sub_buf,
                 &mut self.sub_display,

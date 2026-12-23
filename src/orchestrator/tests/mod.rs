@@ -1,5 +1,6 @@
 //! Orchestrator tests, split by topic. This file holds the shared mock backend and helpers.
 
+mod chat;
 mod control;
 mod events;
 mod identity;

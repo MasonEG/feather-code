@@ -1,7 +1,7 @@
 //! View-model structs, `InspectorCommand` callbacks and permission behaviour values.
 
 use crate::git_ops::ContextEntry;
-use crate::orchestrator::CheckResult;
+use crate::orchestrator::{ChatView, CheckResult};
 use std::path::PathBuf;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
@@ -77,6 +77,13 @@ pub enum InspectorCommand {
     WidthPreview(i32),
     WidthCommitted(i32),
     TabChanged(InspectorTab),
+    /// The Subagents tab switched between worker output and group chat, or between chats.
+    RefreshSubagents,
+    PostToChat {
+        channel: String,
+        group: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -184,6 +191,10 @@ pub struct SubagentsViewData {
     pub items: Vec<SubagentListItem>,
     /// The orchestrator's run record, when it writes one.
     pub run_log: Option<PathBuf>,
+    /// The group chats that are on.
+    pub chats: Vec<ChatView>,
+    /// Local time minus UTC, for the times of chat posts. `None` shows them in UTC.
+    pub utc_offset_min: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

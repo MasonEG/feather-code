@@ -1,0 +1,207 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds every package and publishes a GitHub release with them. Started by hand from the
+# Actions tab it only builds, so the packages can be tried before anything is tagged.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        name: Check that the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: deb, rpm and AppImage
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The oldest supported system: what is built here runs with glibc 2.35 and everything newer.
+    container: ubuntu:22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash packaging/linux/build.sh deps
+      - run: bash packaging/linux/build.sh build
+      - run: bash packaging/linux/build.sh package "$VERSION" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  flatpak:
+    needs: [version, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+          path: dist
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          flatpak xvfb xauth dbus libwayland-client0 libwayland-cursor0 libxkbcommon0
+      - name: Install the runtime
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+      - run: bash packaging/linux/flatpak.sh "$VERSION" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flatpak
+          path: dist/*.flatpak
+          if-no-files-found: error
+      - name: It installs, and its launcher is exported
+        run: |
+          flatpak install --user -y --noninteractive dist/*.flatpak
+          test -f ~/.local/share/flatpak/exports/share/applications/io.github.MasonEG.feather-code.desktop
+          ldd "$(flatpak info --user --show-location io.github.MasonEG.feather-code)/files/bin/feather-code" | tee ldd.txt
+          if grep "not found" ldd.txt; then exit 1; fi
+      - name: It starts on the host
+        run: |
+          # The bus starts inside the display, as on a desktop: the host side takes DISPLAY from it.
+          pkill -f flatpak-session-helper || true
+          xvfb-run -a dbus-run-session -- timeout 15 flatpak run --user io.github.MasonEG.feather-code \
+            > flatpak.log 2>&1 & sleep 8
+          pgrep -af 'files/bin/feather-code' | grep -v -e timeout -e flatpak-spawn || { cat flatpak.log; exit 1; }
+          wait || true
+
+  linux-install:
+    name: Install on ${{ matrix.image }}
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", install: "apt-get update && apt-get install -y ./dist/*.deb" }
+          - { image: "ubuntu:24.04", install: "apt-get update && apt-get install -y ./dist/*.deb" }
+          - { image: "fedora:latest", install: "dnf install -y ./dist/*.rpm" }
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+          path: dist
+      - run: ${{ matrix.install }}
+      - name: No library is missing
+        run: |
+          ldd /usr/bin/feather-code
+          ! ldd /usr/bin/feather-code | grep "not found"
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    needs: version
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, target: aarch64-apple-darwin }
+          - { arch: x86_64, target: x86_64-apple-darwin }
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup target add --toolchain stable "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET" --manifest-path mcp/mcp-share/Cargo.toml
+      - run: cargo test --release --locked --target "$TARGET" --test platform
+      - run: bash packaging/macos/package.sh "$VERSION" "$TARGET" dist
+      - name: Start it
+        if: matrix.arch == 'arm64'
+        run: bash packaging/macos/smoke.sh dist/*.dmg
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked --test platform
+      - run: ./packaging/windows/package.ps1 -Version $env:VERSION -BinDir target/release -OutDir dist
+      - name: Start it
+        run: ./packaging/windows/smoke.ps1 -Exe target/release/feather-code.exe -OutDir dist
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [version, linux, flatpak, linux-install, macos, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Collect packages and checksums
+        run: |
+          mkdir dist
+          find artifacts -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.flatpak' \
+            -o -name '*.dmg' -o -name '*.zip' -o -name '*-setup.exe' \) -exec mv -t dist {} +
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          # deb, rpm, AppImage, flatpak, two dmg, zip, installer and the checksums
+          [ "$(ls | wc -l)" -eq 9 ]
+      - name: Publish
+        run: |
+          bash packaging/release-notes.sh "$VERSION" > notes.md
+          case "$VERSION" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          # A draft until every file is there, so nobody sees half a release.
+          gh release create "v$VERSION" --verify-tag --draft $pre --title "feather-code $VERSION" \
+            --notes-file notes.md dist/*
+          gh release edit "v$VERSION" --draft=false

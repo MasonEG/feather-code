@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.MasonEG.feather-code</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>feather-code</name>
+  <summary>Dense, low-memory desktop front end for coding-agent CLIs</summary>
+  <developer id="io.github.masoneg">
+    <name>feather-code maintainers</name>
+  </developer>
+  <description>
+    <p>
+      feather-code is a native desktop front end for coding-agent command line tools such as Claude Code, OpenAI Codex,
+      Gemini CLI and ACP agents, and for OpenAI-compatible HTTP API endpoints.
+    </p>
+    <p>
+      It runs the tools installed on your computer, which must be installed separately, and needs curl.
+    </p>
+    <p>
+      The Flatpak is not sandboxed: it is only a way to distribute the app. It starts feather-code directly on the host,
+      with the same access to your files and programs as any other program you run.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/MasonEG/feather-code</url>
+  <url type="bugtracker">https://github.com/MasonEG/feather-code/issues</url>
+  <launchable type="desktop-id">feather-code.desktop</launchable>
+  <provides>
+    <binary>feather-code</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

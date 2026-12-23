@@ -7,6 +7,8 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
+- Release packages: deb, rpm, AppImage and Flatpak for Linux, and experimental, unsigned builds for macOS (Apple
+  silicon and Intel) and Windows.
 - Multiple named **OpenAI-compatible API endpoints** (`Agent → Connections…`) with quick-fill presets (OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, or custom `/v1` URLs), `0600` key storage in `secrets.json`, zero-dependency HTTPS/SSE streaming via `curl`, coding tools (`Ask first`, `Accept edits`, `Auto`, `Plan`, `Chat only`), and native multi-agent orchestration tools (`list_subagent_profiles`, `spawn_subagent`, `wait_subagents`, `message_subagent`, `list_subagents`, `stop_subagent`, `ask_user_interview`).
 - **System prompt viewer/editor** (`Agent → System prompt…`, Inspector **Session Config**, composer `≡` menu, and Command Palette) with a live read-only effective prompt preview, live next-turn updates on API endpoints, per-endpoint default prompts, and optional trust-gated workspace rules (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `~/.codex/AGENTS.md`, `.feather-code/rules/*.md`).
 - **Searchable, scrollable, bounded-height model selector** (`ModelField`) across the composer bar, right inspector, Connections Manager, and Multi-Agent Schema Editor for large model catalogs (100–500+ models).

@@ -1,0 +1,113 @@
+# Used by build.sh, which runs nfpm inside the staged tree (the src paths are relative to it) and sets VERSION.
+# The dependencies follow `readelf -d feather-code`; update them when the linked libraries change.
+name: feather-code
+arch: amd64
+platform: linux
+version: ${VERSION}
+version_schema: semver
+release: "1"
+section: devel
+priority: optional
+maintainer: "feather-code maintainers <noreply@github.com>"
+vendor: feather-code maintainers
+homepage: https://github.com/MasonEG/feather-code
+license: GPL-3.0-only AND MIT
+description: |
+  Dense, low-memory desktop front end for coding-agent CLIs.
+  Includes the mcp-share and pdf-mcp companion MCP servers. The agent CLIs
+  themselves are installed separately.
+
+contents:
+  - src: usr/bin/feather-code
+    dst: /usr/bin/feather-code
+  - src: usr/bin/mcp-share
+    dst: /usr/bin/mcp-share
+  - src: usr/bin/pdf-mcp
+    dst: /usr/bin/pdf-mcp
+  - src: usr/share/applications/feather-code.desktop
+    dst: /usr/share/applications/feather-code.desktop
+  - src: usr/share/icons/hicolor/512x512/apps/feather-code.png
+    dst: /usr/share/icons/hicolor/512x512/apps/feather-code.png
+  - src: usr/share/metainfo/io.github.MasonEG.feather-code.metainfo.xml
+    dst: /usr/share/metainfo/io.github.MasonEG.feather-code.metainfo.xml
+
+  - src: usr/share/licenses/feather-code/LICENSE
+    dst: /usr/share/doc/feather-code/copyright
+    packager: deb
+  - src: usr/share/licenses/feather-code/LICENSE.mcp-share
+    dst: /usr/share/doc/feather-code/LICENSE.mcp-share
+    packager: deb
+  - src: usr/share/licenses/feather-code/LICENSE.pdf-mcp
+    dst: /usr/share/doc/feather-code/LICENSE.pdf-mcp
+    packager: deb
+  - src: usr/share/licenses/feather-code/LICENSE.server-pdf
+    dst: /usr/share/doc/feather-code/LICENSE.server-pdf
+    packager: deb
+
+  - src: usr/share/licenses/feather-code/LICENSE
+    dst: /usr/share/licenses/feather-code/LICENSE
+    type: license
+    packager: rpm
+  - src: usr/share/licenses/feather-code/LICENSE.mcp-share
+    dst: /usr/share/licenses/feather-code/LICENSE.mcp-share
+    type: license
+    packager: rpm
+  - src: usr/share/licenses/feather-code/LICENSE.pdf-mcp
+    dst: /usr/share/licenses/feather-code/LICENSE.pdf-mcp
+    type: license
+    packager: rpm
+  - src: usr/share/licenses/feather-code/LICENSE.server-pdf
+    dst: /usr/share/licenses/feather-code/LICENSE.server-pdf
+    type: license
+    packager: rpm
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libgcc-s1
+      - libwayland-client0
+      - libwayland-cursor0
+      - libxkbcommon0
+      - libdbus-1-3
+      - libx11-6
+      - libxinerama1
+      - libxcursor1
+      - libxfixes3
+      - libglib2.0-0
+      - libcairo2
+      - libpango-1.0-0
+      - libpangocairo-1.0-0
+      - curl
+    recommends:
+      - git
+      - xdg-utils
+      - libnotify-bin
+    suggests:
+      - wl-clipboard
+      - xclip
+  rpm:
+    # Sonames, so that the names resolve on every RPM distribution.
+    depends:
+      - libc.so.6(GLIBC_2.35)(64bit)
+      - libgcc_s.so.1()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libwayland-cursor.so.0()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libdbus-1.so.3()(64bit)
+      - libX11.so.6()(64bit)
+      - libXinerama.so.1()(64bit)
+      - libXcursor.so.1()(64bit)
+      - libXfixes.so.3()(64bit)
+      - libgobject-2.0.so.0()(64bit)
+      - libcairo.so.2()(64bit)
+      - libpango-1.0.so.0()(64bit)
+      - libpangocairo-1.0.so.0()(64bit)
+      - curl
+    recommends:
+      - git
+      - xdg-utils
+      - libnotify
+    suggests:
+      - wl-clipboard
+      - xclip

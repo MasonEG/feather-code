@@ -10,3 +10,4 @@ Terminal=false
 Categories=Development;
 Keywords=AI;agent;coding;Claude;Codex;Gemini;
 StartupNotify=true
+StartupWMClass=feather-code

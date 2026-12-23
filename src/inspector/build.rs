@@ -176,6 +176,11 @@ impl Inspector {
         btn_sub_copy.set_tooltip("Copy selected subagent transcript/output");
         let mut btn_sub_open = Button::default().with_label("Open in tab");
         btn_sub_open.set_tooltip("Open selected subagent in a new tab");
+        let mut btn_sub_chat = Button::default().with_label("Group chat");
+        btn_sub_chat.hide();
+        let mut choice_sub_chat = Choice::default();
+        choice_sub_chat.set_tooltip("Which group chat to show");
+        choice_sub_chat.hide();
 
         subagents_group.end();
         subagents_group.hide();
@@ -317,6 +322,8 @@ impl Inspector {
             btn_sub_stop,
             btn_sub_copy,
             btn_sub_open,
+            btn_sub_chat,
+            choice_sub_chat,
             changes_group,
             lbl_chg_summary,
             btn_chg_refresh,

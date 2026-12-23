@@ -253,6 +253,29 @@ impl Inspector {
             });
         }
 
+        {
+            let st_ref = self.state.clone();
+            let mut ch = self.choice_sub_chat.clone();
+            let theme = t.clone();
+            ch.set_text_size(t.size - 1);
+            ch.set_text_color(t.color("text"));
+            ch.set_frame(FrameType::NoBox);
+            ch.super_draw(false);
+            ch.handle(|w, ev| {
+                if matches!(
+                    ev,
+                    Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
+                ) {
+                    w.redraw();
+                }
+                false
+            });
+            ch.draw(move |w| {
+                let st = st_ref.borrow();
+                draw_choice_widget(w, &st.chat.choice.labels, &theme);
+            });
+        }
+
         // ModelField & Inputs (Subagent message, Commit message)
         self.input_model.apply_theme(t, true);
 
@@ -390,6 +413,7 @@ impl Inspector {
             &mut self.btn_sub_copy,
             &mut self.btn_sub_open,
             &mut self.btn_sub_run_log,
+            &mut self.btn_sub_chat,
             &mut self.btn_chg_refresh,
             &mut self.btn_wt_apply,
             &mut self.btn_wt_patch,

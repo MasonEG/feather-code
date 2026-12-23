@@ -19,6 +19,34 @@ fn format_checkpoint_age(ts_secs: u64) -> String {
     }
 }
 
+/// Minutes east of UTC from `date +%z`, such as `-0600`.
+fn parse_utc_offset(text: &str) -> Option<i32> {
+    let text = text.trim();
+    let sign = match text.get(..1)? {
+        "+" => 1,
+        "-" => -1,
+        _ => return None,
+    };
+    let digits = text.get(1..)?;
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i32 = digits.parse().ok()?;
+    Some(sign * (n / 100 * 60 + n % 100))
+}
+
+/// Asked once. `None` where there is no `date` command, as on Windows.
+fn utc_offset_min() -> Option<i32> {
+    static OFFSET: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        if cfg!(windows) {
+            return None;
+        }
+        let out = crate::platform::command("date").arg("+%z").output().ok()?;
+        parse_utc_offset(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
 /// Longest permission request shown in the inspector.
 const MAX_PERMISSION_TEXT: usize = 16 * 1024;
 
@@ -428,7 +456,14 @@ impl Desktop {
             });
         }
 
+        let chats = s
+            .orchestrator
+            .as_ref()
+            .map(|o| o.chats())
+            .unwrap_or_default();
         let data = SubagentsViewData {
+            utc_offset_min: (!chats.is_empty()).then(utc_offset_min).flatten(),
+            chats,
             context: self.tabs[self.active].id.to_string(),
             usage_summary,
             slot_usage,
@@ -442,6 +477,16 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_offsets_parse() {
+        assert_eq!(parse_utc_offset("+0000\n"), Some(0));
+        assert_eq!(parse_utc_offset("-0600"), Some(-360));
+        assert_eq!(parse_utc_offset("+0530"), Some(330));
+        assert_eq!(parse_utc_offset("CET"), None);
+        assert_eq!(parse_utc_offset("+05"), None);
+        assert_eq!(parse_utc_offset(""), None);
+    }
 
     #[test]
     fn plugin_schema_discovery_with_cfg_respects_enablement() {

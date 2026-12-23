@@ -712,6 +712,9 @@ impl OrchestratorInner {
                 turn_start: 0,
                 inbox: Vec::new(),
                 peer_turns: 0,
+                chat_seen: 0,
+                contacts_everyone: slot.contacts == ContactScope::Everyone,
+                heard_from: HashSet::new(),
                 check: None,
                 check_command: slot.check_command.trim().to_string(),
                 check_retries: slot.check_retries,
@@ -721,6 +724,7 @@ impl OrchestratorInner {
             st.pending_spawns.remove(&pending_seq);
             pending_guard.disarm();
             st.subagents.push(rec);
+            st.join_chats(&subagent_id);
             slot_guard.disarm();
             wt_guard.disarm();
             snap

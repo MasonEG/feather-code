@@ -1,6 +1,34 @@
 //! Waiting for, listing and taking back children's results.
 
+use super::messaging::MAIN;
 use super::*;
+
+impl OrchState {
+    /// The agents a worker may message besides its siblings and its own subagents (`below`).
+    fn contacts(&self, id: &str, below: &[String]) -> Value {
+        let siblings = self.siblings(id);
+        let others = self.subagents.iter().filter(|r| {
+            r.id != id
+                && !matches!(r.status.as_str(), "stopped" | "exited")
+                && !below.contains(&r.id)
+                && !siblings.iter().any(|s| s.id == r.id)
+        });
+        let entry = |r: &SubagentRecord| {
+            let slot = self.schema.workers.iter().find(|w| w.id == r.slot_id);
+            json!({
+                "id": r.id,
+                "label": r.label,
+                "slot_id": r.slot_id,
+                "purpose": slot.map_or("", |w| w.purpose.as_str()),
+                "status": r.status,
+                "parent": r.parent_id.as_deref().unwrap_or(MAIN),
+            })
+        };
+        std::iter::once(json!({"id": MAIN, "label": "main session"}))
+            .chain(others.map(entry))
+            .collect()
+    }
+}
 
 impl OrchestratorInner {
     /// Takes back results that a disconnected or cancelled caller never received.
@@ -15,6 +43,10 @@ impl OrchestratorInner {
             {
                 r.delivered_to.remove(caller.key());
             }
+        }
+        if let Some(first) = result["posts"][0]["seq"].as_u64() {
+            let seen = st.chat_seen(caller.key());
+            *seen = (*seen).min(first - 1);
         }
         cvar.notify_all();
         drop(st);
@@ -154,6 +186,9 @@ impl OrchestratorInner {
                     json!({"id": r.id, "label": r.label, "slot_id": r.slot_id, "status": r.status})
                 })
                 .collect();
+            if st.record(id).is_some_and(|r| r.contacts_everyone) {
+                res["contacts"] = st.contacts(id, &permitted);
+            }
         }
         Ok(res)
     }

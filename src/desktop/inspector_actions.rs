@@ -112,6 +112,29 @@ impl Desktop {
                     }
                 }
             }
+            InspectorCommand::RefreshSubagents => self.sync_inspector_subagents(),
+            InspectorCommand::PostToChat {
+                channel,
+                group,
+                text,
+            } => {
+                let tab = &self.tabs[self.active];
+                let context = tab.id.to_string();
+                let orch = tab
+                    .session
+                    .orchestrator
+                    .clone()
+                    .ok_or("This chat is no longer running.")?;
+                if let Some(note) = orch.post_to_chat(&channel, &group, &text)? {
+                    self.tabs[self.active].show(
+                        &json!({"kind": "note", "text": format!("Posted in {channel}. {note}")}),
+                    );
+                }
+                self.ui
+                    .inspector
+                    .chat_posted(&context, &channel, &group, &text);
+                self.sync_inspector_subagents();
+            }
             InspectorCommand::OpenSubagentTab { id, is_native } => {
                 let s = &self.tabs[self.active].session;
                 let info = if is_native {

@@ -189,24 +189,25 @@ impl OrchestratorInner {
             drop(cvar.wait_timeout_while(st, SETTLE, waiting).unwrap());
         }
         std::thread::sleep(GRACE);
-        let (loaded, resume) = self
+        let (loaded, resume, chat_seen) = self
             .finishing(id, *gen, |r| {
-                let next = r.loaded_or_resumable()?;
+                let (loaded, resume) = r.loaded_or_resumable()?;
                 r.finishing = false;
                 r.settled = false;
                 r.turns_sent += 1;
                 r.error = None;
                 r.continue_output();
                 *gen = r.gen;
-                Ok::<_, String>(next)
+                Ok::<_, String>((loaded, resume, r.chat_seen))
             })
             .unwrap_or_else(|| Err("Stopped".to_string()))?;
         self.emit_snapshot(id);
+        let prompt = self.state.0.lock().unwrap().with_posts(id, text);
         let sent = match loaded {
             Some(live) => Ok(live),
             None => self.resume_child(id, *gen, &resume.unwrap_or_default()),
         }
-        .and_then(|live| live.send(text, &[]).map(|()| live));
+        .and_then(|live| live.send(&prompt, &[]).map(|()| live));
         match sent {
             // A stop meanwhile is final and has been reported.
             Ok(live) => {
@@ -222,6 +223,7 @@ impl OrchestratorInner {
                     .find(|r| r.id == id && r.gen == *gen && r.status == "running")
                 {
                     r.finishing = true;
+                    r.chat_seen = chat_seen;
                 }
                 Err(e)
             }

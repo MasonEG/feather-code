@@ -120,9 +120,12 @@ pub struct CheckResult {
 pub struct AgentMessage {
     pub from: String,
     pub from_label: String,
-    /// What the sender is to the receiver: "parent", "child" or "sibling".
+    /// What the sender is to the receiver: "parent", "ancestor", "child", "sibling", "contact" or "user".
     pub relation: String,
     pub text: String,
+    /// The chat it was said in, if it is a mention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 /// The names agents use for the group chats, as `to` of `send_message`.
@@ -142,7 +145,7 @@ pub struct ChatPost {
     pub from: String,
     pub from_label: String,
     pub text: String,
-    /// Ids of the members it mentions.
+    /// Ids of the members it mentions, without those that could not receive it.
     #[serde(default)]
     pub mentions: Vec<String>,
     /// Unix time in milliseconds.

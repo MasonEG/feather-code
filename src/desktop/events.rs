@@ -1,6 +1,14 @@
 //! Applies an event from a tab's agent to the tab and the window.
 use super::*;
 
+/// How a message to the main agent is announced. `channel` is set for a mention in a group chat.
+fn message_heading(from: &str, channel: Option<&str>) -> String {
+    match channel.filter(|c| !c.is_empty()) {
+        Some(channel) => format!("{from} mentioned you in {channel}"),
+        None => format!("Message from {from}"),
+    }
+}
+
 impl Desktop {
     fn note_withdrawn(&mut self, i: usize, tool: &str) {
         self.tabs[i].show(&json!({
@@ -20,7 +28,8 @@ impl Desktop {
         }
         if !matches!(
             kind,
-            "orch_subagent"
+            "orch_chat"
+                | "orch_subagent"
                 | "orch_event"
                 | "orch_message"
                 | "orch_permission"
@@ -79,22 +88,30 @@ impl Desktop {
             }
             return;
         }
+        if kind == "orch_chat" {
+            // A mention arrives as its own `orch_message`; a post alone asks for no attention.
+            if i == self.active {
+                self.sync_inspector_subagents();
+            }
+            return;
+        }
         if kind == "orch_message" {
             if ev["to"].as_str() == Some("main") {
                 let from = ev["from_label"].as_str().unwrap_or("Subagent");
                 let text = ev["text"].as_str().unwrap_or("");
+                let heading = message_heading(from, ev["channel"].as_str());
                 let mut short: String = text.chars().take(500).collect();
                 if short.len() < text.len() {
                     short.push('…');
                 }
                 self.tabs[i].show(&json!({
                     "kind": "note",
-                    "text": format!("Message from {from}: {short}"),
+                    "text": format!("{heading}: {short}"),
                 }));
                 let fg_active = self.ui.window_focused && i == self.active;
                 if should_notify_attention_event(&self.cfg, fg_active) {
                     let title = self.tabs[i].title();
-                    let _ = sys::desktop_notify(&format!("Message from {from}: {title}"), &short);
+                    let _ = sys::desktop_notify(&format!("{heading}: {title}"), &short);
                 }
             }
             if i == self.active {
@@ -309,5 +326,20 @@ impl Desktop {
             }
             self.refresh();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mention_names_its_chat() {
+        assert_eq!(message_heading("sub-1", None), "Message from sub-1");
+        assert_eq!(message_heading("sub-1", Some("")), "Message from sub-1");
+        assert_eq!(
+            message_heading("Reviewer", Some("#global")),
+            "Reviewer mentioned you in #global"
+        );
     }
 }

@@ -48,6 +48,7 @@ mod types;
 mod waiting;
 mod worktree;
 
+use chat::ChatLog;
 use events::run_stop_hook;
 use identity::new_token;
 #[cfg(test)]
@@ -149,6 +150,12 @@ struct SubagentRecord {
     inbox: Vec<AgentMessage>,
     /// Turns that other agents' messages started since the parent last gave work.
     peer_turns: usize,
+    /// Seq of the last chat post it has seen.
+    chat_seen: u64,
+    /// The slot's `contacts` setting: it may message every agent.
+    contacts_everyone: bool,
+    /// Agents that messaged or mentioned it, which it may therefore answer.
+    heard_from: HashSet<String>,
     check: Option<CheckResult>,
     check_command: String,
     check_retries: usize,
@@ -167,6 +174,7 @@ struct PrevTurn {
     output: String,
     turn_start: usize,
     peer_turns: usize,
+    chat_seen: u64,
     check: Option<CheckResult>,
     delivered_to: HashSet<String>,
 }
@@ -181,6 +189,7 @@ struct OrchState {
     pending_permissions: Vec<PendingPermission>,
     /// Unread messages to the main session.
     main_inbox: Vec<AgentMessage>,
+    chat: ChatLog,
     /// Bumped whenever everything is stopped, so spawns still in flight at that moment are undone.
     stop_epoch: u64,
 }
@@ -343,6 +352,7 @@ impl Orchestrator {
                     subagents: Vec::new(),
                     pending_permissions: Vec::new(),
                     main_inbox: Vec::new(),
+                    chat: ChatLog::default(),
                     stop_epoch: 0,
                 }),
                 Condvar::new(),

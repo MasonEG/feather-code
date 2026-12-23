@@ -1545,15 +1545,10 @@ pub fn pick_emoji(
         out
     };
 
-    let sync_scrollbar = |st: &PickerState, sb: &mut Scrollbar| {
-        let total_rows = st.shown.len().div_ceil(COLS);
+    let sync_scrollbar = |shown_len: usize, scroll_row: usize, sb: &mut Scrollbar| {
+        let total_rows = shown_len.div_ceil(COLS);
         if total_rows > VISIBLE_ROWS {
-            sb.scroll_value(
-                st.scroll_row as i32,
-                VISIBLE_ROWS as i32,
-                0,
-                total_rows as i32,
-            );
+            sb.scroll_value(scroll_row as i32, VISIBLE_ROWS as i32, 0, total_rows as i32);
             sb.activate();
         } else {
             sb.scroll_value(0, VISIBLE_ROWS as i32, 0, VISIBLE_ROWS as i32);
@@ -1581,8 +1576,11 @@ pub fn pick_emoji(
         s.selected = 0;
         s.hovered = None;
         s.scroll_row = 0;
-        count_lbl.set_label(&format!("{} shown", s.shown.len()));
-        sync_scrollbar(&s, sb);
+        let shown_len = s.shown.len();
+        let scroll_row = s.scroll_row;
+        drop(s);
+        count_lbl.set_label(&format!("{shown_len} shown"));
+        sync_scrollbar(shown_len, scroll_row, sb);
     };
 
     populate(initial_query, &state, &mut sb, &mut count_lbl);
@@ -1821,8 +1819,9 @@ pub fn pick_emoji(
                     let mut s = st.borrow_mut();
                     let max_row = s.shown.len().div_ceil(COLS).saturating_sub(VISIBLE_ROWS);
                     s.scroll_row = s.scroll_row.saturating_add_signed(dy as isize).min(max_row);
-                    sync_scrollbar(&s, &mut sb_ref);
+                    let (shown_len, scroll_row) = (s.shown.len(), s.scroll_row);
                     drop(s);
+                    sync_scrollbar(shown_len, scroll_row, &mut sb_ref);
                     f.redraw();
                     true
                 }
@@ -1966,8 +1965,9 @@ pub fn pick_emoji(
                             } else if row >= s.scroll_row + VISIBLE_ROWS {
                                 s.scroll_row = row + 1 - VISIBLE_ROWS;
                             }
-                            sync_scrollbar(&s, &mut sb_ref);
+                            let (shown_len, scroll_row) = (s.shown.len(), s.scroll_row);
                             drop(s);
+                            sync_scrollbar(shown_len, scroll_row, &mut sb_ref);
                             grid_ref.redraw();
                             prev_ref.redraw();
                         }

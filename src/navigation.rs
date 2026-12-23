@@ -540,22 +540,40 @@ impl State {
     }
 }
 
-fn sync_side_scrollbar(scroll: &mut Scrollbar, s: &mut State) {
+type ScrollbarLayout = Option<(i32, i32, i32, i32, i32, i32, i32)>;
+
+fn compute_side_scrollbar(s: &mut State) -> ScrollbarLayout {
     let count = s.rows.len();
     let vis = s.visible();
     let total_w = s.side_total_w;
     if total_w <= 0 || s.side.h <= 0 || count <= vis {
-        scroll.hide();
         s.side.w = total_w;
-        return;
+        return None;
     }
     let sb_w = s.sb_w.max(10);
     let edge_gap = 4;
     let sx = (total_w - sb_w - edge_gap).max(0);
     s.side.w = sx;
-    scroll.resize(sx, s.side.y, sb_w, s.side.h);
-    scroll.scroll_value(s.offset as i32, vis as i32, 0, count as i32);
-    scroll.show();
+    Some((
+        sx,
+        s.side.y,
+        sb_w,
+        s.side.h,
+        s.offset as i32,
+        vis as i32,
+        count as i32,
+    ))
+}
+
+fn apply_side_scrollbar(scroll: &mut Scrollbar, layout: ScrollbarLayout) {
+    match layout {
+        None => scroll.hide(),
+        Some((sx, sy, sb_w, sh, offset, vis, count)) => {
+            scroll.resize(sx, sy, sb_w, sh);
+            scroll.scroll_value(offset, vis, 0, count);
+            scroll.show();
+        }
+    }
 }
 
 pub struct Navigation {
@@ -577,7 +595,9 @@ impl Navigation {
             let data = state.clone();
             let mut side_ref = side.clone();
             side_scroll.set_callback(move |sb| {
-                let mut s = data.borrow_mut();
+                let Ok(mut s) = data.try_borrow_mut() else {
+                    return;
+                };
                 let max_off = s.rows.len().saturating_sub(s.visible());
                 s.offset = (sb.value().max(0.0) as usize).min(max_off);
                 drop(s);
@@ -596,166 +616,204 @@ impl Navigation {
                     return true;
                 }
                 let (x, y) = app::event_coords();
-                let mut s = data.borrow_mut();
-                let (target, _) = s.hit(x, y);
                 let send = |g| tx.send(Action::Navigate(g));
-                match e {
-                    Event::Enter | Event::Move => {
-                        if is_side {
-                            let on_edge = s.side_total_w > 0 && x >= s.side_total_w - 5;
-                            if on_edge != s.resize_hover {
-                                s.resize_hover = on_edge;
-                                if !s.resizing {
-                                    if let Some(mut w) = f.window() {
-                                        w.set_cursor(if on_edge {
+                let mut cursor: Option<Cursor> = None;
+                let mut sb_layout: Option<ScrollbarLayout> = None;
+                let mut tip_update: Option<Option<(Rect, String)>> = None;
+                let mut redraw_win = false;
+                let mut redraw_self = false;
+                let mut handled = true;
+                {
+                    let Ok(mut s) = data.try_borrow_mut() else {
+                        return false;
+                    };
+                    let (target, _) = s.hit(x, y);
+                    match e {
+                        Event::Enter | Event::Move => {
+                            if is_side {
+                                let on_edge = s.side_total_w > 0 && x >= s.side_total_w - 5;
+                                if on_edge != s.resize_hover {
+                                    s.resize_hover = on_edge;
+                                    if !s.resizing {
+                                        cursor = Some(if on_edge {
                                             Cursor::WE
                                         } else {
                                             Cursor::Default
                                         });
                                     }
+                                    redraw_self = true;
                                 }
-                                f.redraw();
-                            }
-                            let tip_entry = s
-                                .side_row_at(x, y)
-                                .filter(|(row, _)| !row.tooltip.is_empty())
-                                .map(|(row, rect)| (row.target.clone(), row.tooltip.clone(), rect));
-                            if let Some((tgt, tip, rect)) = tip_entry {
-                                let key = (tgt, tip);
-                                if last_tip.as_ref() != Some(&key) {
-                                    if let Some(cstr) = intern_tooltip(&mut tip_cache, &key.1) {
-                                        fltk::misc::Tooltip::enter_area(
-                                            f,
-                                            rect.x - f.x(),
-                                            rect.y - f.y(),
-                                            rect.w,
-                                            rect.h,
-                                            cstr,
-                                        );
-                                    } else {
-                                        f.set_tooltip(&key.1);
+                                let tip_entry = s
+                                    .side_row_at(x, y)
+                                    .filter(|(row, _)| !row.tooltip.is_empty())
+                                    .map(|(row, rect)| {
+                                        (row.target.clone(), row.tooltip.clone(), rect)
+                                    });
+                                if let Some((tgt, tip, rect)) = tip_entry {
+                                    let key = (tgt, tip);
+                                    if last_tip.as_ref() != Some(&key) {
+                                        tip_update = Some(Some((rect, key.1.clone())));
+                                        last_tip = Some(key);
                                     }
-                                    last_tip = Some(key);
-                                }
-                            } else if last_tip.take().is_some() {
-                                fltk::misc::Tooltip::enter_area(f, 0, 0, 0, 0, c"");
-                                f.set_tooltip("");
-                            }
-                        }
-                        let next_hover = Some((is_side, target));
-                        if e == Event::Move && s.hovered == next_hover {
-                            return true;
-                        }
-                        s.hovered = next_hover;
-                    }
-                    Event::Leave => {
-                        if is_side && s.resize_hover {
-                            s.resize_hover = false;
-                            if !s.resizing {
-                                if let Some(mut w) = f.window() {
-                                    w.set_cursor(Cursor::Default);
+                                } else if last_tip.take().is_some() {
+                                    tip_update = Some(None);
                                 }
                             }
+                            let next_hover = Some((is_side, target));
+                            if e == Event::Move && s.hovered == next_hover {
+                                redraw_self = redraw_self || false;
+                            } else {
+                                s.hovered = next_hover;
+                                redraw_self = true;
+                            }
                         }
-                        if last_tip.take().is_some() {
-                            fltk::misc::Tooltip::enter_area(f, 0, 0, 0, 0, c"");
-                            f.set_tooltip("");
-                        }
-                        s.hovered = None;
-                    }
-                    Event::MouseWheel => {
-                        if last_tip.take().is_some() {
-                            fltk::misc::Tooltip::enter_area(f, 0, 0, 0, 0, c"");
-                            f.set_tooltip("");
-                        }
-                        s.scroll(is_side, app::event_dy_value() * if is_side { 3 } else { 1 });
-                        if is_side {
-                            sync_side_scrollbar(&mut sb_ref, &mut s);
-                        }
-                    }
-                    Event::Push => {
-                        if last_tip.take().is_some() {
-                            fltk::misc::Tooltip::enter_area(f, 0, 0, 0, 0, c"");
-                            f.set_tooltip("");
-                        }
-                        s.cursor = None;
-                        match app::event_button() {
-                            3 => send(Gesture::Menu(target)),
-                            2 => send(Gesture::Middle(target)),
-                            _ if is_side && x >= s.side_total_w - 5 => {
-                                s.resizing = true;
-                                if let Some(mut w) = f.window() {
-                                    w.set_cursor(Cursor::WE);
+                        Event::Leave => {
+                            if is_side && s.resize_hover {
+                                s.resize_hover = false;
+                                if !s.resizing {
+                                    cursor = Some(Cursor::Default);
                                 }
                             }
-                            _ if app::event_clicks() => send(Gesture::Double(target)),
-                            _ => s.pressed = Some((target, x, y)),
-                        }
-                    }
-                    Event::Drag if s.resizing => send(Gesture::ResizeSide(x, false)),
-                    Event::Released if s.resizing => {
-                        s.resizing = false;
-                        if !s.resize_hover {
-                            if let Some(mut w) = f.window() {
-                                w.set_cursor(Cursor::Default);
+                            if last_tip.take().is_some() {
+                                tip_update = Some(None);
                             }
+                            s.hovered = None;
+                            redraw_self = true;
                         }
-                        send(Gesture::ResizeSide(x, true));
-                    }
-                    Event::Drag => {
-                        if let Some((ref source, px, py)) = s.pressed {
-                            if matches!(source, Folder(_) | Saved(_) | Tab(_))
-                                && (x - px).abs() + (y - py).abs() > 5
-                            {
-                                s.dragging = true;
+                        Event::MouseWheel => {
+                            if last_tip.take().is_some() {
+                                tip_update = Some(None);
                             }
+                            s.scroll(is_side, app::event_dy_value() * if is_side { 3 } else { 1 });
+                            if is_side {
+                                sb_layout = Some(compute_side_scrollbar(&mut s));
+                            }
+                            redraw_self = true;
                         }
-                        if s.dragging {
-                            if s.side.contains(x, y) {
-                                if y < s.side.y + 14 {
-                                    s.scroll(true, -1);
-                                    sync_side_scrollbar(&mut sb_ref, &mut s);
-                                } else if y > s.side.y + s.side.h - 14 {
-                                    s.scroll(true, 1);
-                                    sync_side_scrollbar(&mut sb_ref, &mut s);
+                        Event::Push => {
+                            if last_tip.take().is_some() {
+                                tip_update = Some(None);
+                            }
+                            s.cursor = None;
+                            match app::event_button() {
+                                3 => send(Gesture::Menu(target)),
+                                2 => send(Gesture::Middle(target)),
+                                _ if is_side && x >= s.side_total_w - 5 => {
+                                    s.resizing = true;
+                                    cursor = Some(Cursor::WE);
                                 }
-                            } else if s.strip.contains(x, y) {
-                                if x < s.strip.x + 14 {
-                                    s.scroll(false, -1)
-                                } else if x > s.strip.x + s.strip.w - 14 {
-                                    s.scroll(false, 1)
+                                _ if app::event_clicks() => send(Gesture::Double(target)),
+                                _ => s.pressed = Some((target, x, y)),
+                            }
+                            redraw_self = true;
+                        }
+                        Event::Drag if s.resizing => {
+                            send(Gesture::ResizeSide(x, false));
+                            redraw_self = true;
+                        }
+                        Event::Released if s.resizing => {
+                            s.resizing = false;
+                            if !s.resize_hover {
+                                cursor = Some(Cursor::Default);
+                            }
+                            send(Gesture::ResizeSide(x, true));
+                            redraw_self = true;
+                        }
+                        Event::Drag => {
+                            if let Some((ref source, px, py)) = s.pressed {
+                                if matches!(source, Folder(_) | Saved(_) | Tab(_))
+                                    && (x - px).abs() + (y - py).abs() > 5
+                                {
+                                    s.dragging = true;
                                 }
                             }
-                            s.marker = s.drop_at(x, y);
-                            f.window().unwrap().redraw();
-                        }
-                    }
-                    Event::Released => {
-                        let drop = s.drop_at(x, y);
-                        if let Some((from, _, _)) = s.pressed.take() {
                             if s.dragging {
-                                if let Some((to, after, _)) = drop {
-                                    send(Gesture::Drop(from, to, after));
+                                if s.side.contains(x, y) {
+                                    if y < s.side.y + 14 {
+                                        s.scroll(true, -1);
+                                        sb_layout = Some(compute_side_scrollbar(&mut s));
+                                    } else if y > s.side.y + s.side.h - 14 {
+                                        s.scroll(true, 1);
+                                        sb_layout = Some(compute_side_scrollbar(&mut s));
+                                    }
+                                } else if s.strip.contains(x, y) {
+                                    if x < s.strip.x + 14 {
+                                        s.scroll(false, -1)
+                                    } else if x > s.strip.x + s.strip.w - 14 {
+                                        s.scroll(false, 1)
+                                    }
                                 }
-                            } else if from == target {
-                                send(Gesture::Click(target));
+                                s.marker = s.drop_at(x, y);
+                                redraw_win = true;
+                            }
+                            redraw_self = true;
+                        }
+                        Event::Released => {
+                            let drop = s.drop_at(x, y);
+                            if let Some((from, _, _)) = s.pressed.take() {
+                                if s.dragging {
+                                    if let Some((to, after, _)) = drop {
+                                        send(Gesture::Drop(from, to, after));
+                                    }
+                                } else if from == target {
+                                    send(Gesture::Click(target));
+                                }
+                            }
+                            s.dragging = false;
+                            s.marker = None;
+                            redraw_win = true;
+                            redraw_self = true;
+                        }
+                        Event::KeyDown if app::event_key() == Key::Escape => {
+                            s.pressed = None;
+                            s.dragging = false;
+                            s.marker = None;
+                            redraw_win = true;
+                            redraw_self = true;
+                        }
+                        Event::Focus | Event::Unfocus => {}
+                        _ => handled = false,
+                    }
+                }
+                if let Some(c) = cursor {
+                    if let Some(mut w) = f.window() {
+                        w.set_cursor(c);
+                    }
+                }
+                if let Some(update) = tip_update {
+                    match update {
+                        Some((rect, tip)) => {
+                            if let Some(cstr) = intern_tooltip(&mut tip_cache, &tip) {
+                                fltk::misc::Tooltip::enter_area(
+                                    f,
+                                    rect.x - f.x(),
+                                    rect.y - f.y(),
+                                    rect.w,
+                                    rect.h,
+                                    cstr,
+                                );
+                            } else {
+                                f.set_tooltip(&tip);
                             }
                         }
-                        s.dragging = false;
-                        s.marker = None;
-                        f.window().unwrap().redraw();
+                        None => {
+                            fltk::misc::Tooltip::enter_area(f, 0, 0, 0, 0, c"");
+                            f.set_tooltip("");
+                        }
                     }
-                    Event::KeyDown if app::event_key() == Key::Escape => {
-                        s.pressed = None;
-                        s.dragging = false;
-                        s.marker = None;
-                        f.window().unwrap().redraw();
-                    }
-                    Event::Focus | Event::Unfocus => return true,
-                    _ => return false,
                 }
-                f.redraw();
-                true
+                if let Some(layout) = sb_layout {
+                    apply_side_scrollbar(&mut sb_ref, layout);
+                }
+                if redraw_win {
+                    if let Some(mut w) = f.window() {
+                        w.redraw();
+                    }
+                }
+                if redraw_self {
+                    f.redraw();
+                }
+                handled
             });
         }
         Self {
@@ -786,7 +844,11 @@ impl Navigation {
         for (side, f) in [(true, &mut self.side), (false, &mut self.strip)] {
             let data = self.state.clone();
             let theme = t.clone();
-            f.draw(move |_| data.borrow().draw(side, &theme));
+            f.draw(move |_| {
+                if let Ok(s) = data.try_borrow() {
+                    s.draw(side, &theme);
+                }
+            });
         }
     }
     pub fn rows(&mut self, rows: Vec<Row>, reset: bool) {
@@ -797,7 +859,9 @@ impl Navigation {
             s.offset = 0
         }
         s.scroll(true, 0);
-        sync_side_scrollbar(&mut self.side_scroll, &mut s);
+        let sb = compute_side_scrollbar(&mut s);
+        drop(s);
+        apply_side_scrollbar(&mut self.side_scroll, sb);
         self.side.redraw();
     }
     pub fn filter_target(&mut self, key: Key) -> Option<Target> {
@@ -821,9 +885,12 @@ impl Navigation {
             .offset
             .min(next)
             .max((next + 1).saturating_sub(s.visible()));
-        sync_side_scrollbar(&mut self.side_scroll, &mut s);
+        let sb = compute_side_scrollbar(&mut s);
+        let target = s.rows[next].target.clone();
+        drop(s);
+        apply_side_scrollbar(&mut self.side_scroll, sb);
         self.side.redraw();
-        Some(s.rows[next].target.clone())
+        Some(target)
     }
 
     pub fn layout(
@@ -878,7 +945,9 @@ impl Navigation {
         s.active = tabs[active].id;
         s.scroll(false, 0);
         s.scroll(true, 0);
-        sync_side_scrollbar(&mut self.side_scroll, &mut s);
+        let sb = compute_side_scrollbar(&mut s);
+        drop(s);
+        apply_side_scrollbar(&mut self.side_scroll, sb);
     }
     pub fn target(&self, x: i32, y: i32) -> Target {
         self.state.borrow().hit(x, y).0

@@ -270,7 +270,8 @@ pub fn pick_model(
         list.set_callback(move |br| {
             let line = br.value();
             if line > 0 {
-                if let Some(val) = st.borrow().shown.get((line - 1) as usize).cloned() {
+                let picked = st.borrow().shown.get((line - 1) as usize).cloned();
+                if let Some(val) = picked {
                     st.borrow_mut().chosen = Some(val);
                     win_ref.hide();
                 }
@@ -290,7 +291,8 @@ pub fn pick_model(
                     Key::Enter | Key::KPEnter => {
                         let line = br.value();
                         if line > 0 {
-                            if let Some(val) = st.borrow().shown.get((line - 1) as usize).cloned() {
+                            let picked = st.borrow().shown.get((line - 1) as usize).cloned();
+                            if let Some(val) = picked {
                                 st.borrow_mut().chosen = Some(val);
                                 win_ref.hide();
                                 return true;

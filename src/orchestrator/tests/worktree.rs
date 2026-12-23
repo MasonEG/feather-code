@@ -1,6 +1,7 @@
 //! Worktree isolation, rollback and discard.
 
 use super::*;
+use crate::platform::RealPath;
 
 #[test]
 fn git_worktree_isolation_creates_isolates_and_cleans_up() {
@@ -50,10 +51,7 @@ fn git_worktree_isolation_creates_isolates_and_cleans_up() {
         .unwrap();
     let wt_path = PathBuf::from(spawned["worktree_path"].as_str().unwrap());
     assert!(wt_path.is_dir());
-    assert_ne!(
-        wt_path.canonicalize().unwrap(),
-        repo.canonicalize().unwrap()
-    );
+    assert_ne!(wt_path.real_path().unwrap(), repo.real_path().unwrap());
     assert_eq!(starts.lock().unwrap()[0].cwd, wt_path.to_string_lossy());
 
     // Write a change inside the isolated worktree and verify main repo is untouched

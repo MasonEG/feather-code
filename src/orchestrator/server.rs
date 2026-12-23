@@ -2,27 +2,11 @@
 
 use super::*;
 
-#[cfg(unix)]
-extern "C" {
-    fn geteuid() -> u32;
-}
-
-pub(super) fn effective_uid() -> u32 {
-    #[cfg(unix)]
-    unsafe {
-        geteuid()
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
-}
-
 fn socket_path_with_runtime_dir(tab_id: usize, runtime_dir: Option<&std::ffi::OsStr>) -> PathBuf {
     let pid = std::process::id();
     let dir = match runtime_dir {
         Some(v) if !v.is_empty() => PathBuf::from(v).join("feather-code"),
-        _ => std::env::temp_dir().join(format!("feather-code-{}", effective_uid())),
+        _ => std::env::temp_dir().join(format!("feather-code-{}", crate::platform::geteuid())),
     };
     dir.join(format!("orch-{pid}-{tab_id}.sock"))
 }

@@ -6,6 +6,7 @@ use super::status::{cap_text, parse_git_status_porcelain, ParsedStatusLine};
 use super::types::{ChangeEntry, ChangesSnapshot, WorktreeInfo};
 use crate::git_ops::git_cmd;
 use crate::git_ops::git_has_head;
+use crate::platform::RealPath;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -205,9 +206,7 @@ pub fn collect_changes_snapshot_with_base(
     match top_out {
         Ok(o) if o.status.success() => {
             let repo_root = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-            let canon = repo_root
-                .canonicalize()
-                .unwrap_or_else(|_| repo_root.clone());
+            let canon = repo_root.real_path().unwrap_or_else(|_| repo_root.clone());
             seen_roots.insert(canon.clone());
             main_repo_root = Some(canon);
         }
@@ -229,7 +228,7 @@ pub fn collect_changes_snapshot_with_base(
         if !wt_path.is_dir() {
             continue;
         }
-        let canon = wt_path.canonicalize().unwrap_or_else(|_| wt_path.clone());
+        let canon = wt_path.real_path().unwrap_or_else(|_| wt_path.clone());
         if seen_roots.insert(canon.clone()) {
             wt_targets.push((id.clone(), label.clone(), canon, base_oid.clone()));
         }

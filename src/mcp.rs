@@ -2,6 +2,7 @@
 //! server runs once behind `mcp-share` (see mcp/) and every session talks to that one copy.
 
 use crate::backends::home;
+use crate::platform::RealPath;
 use serde_json::{json, Map, Value};
 
 /// mcp-share, next to our own binary first, then a development build, then $PATH.
@@ -16,7 +17,7 @@ pub fn mcp_share_path() -> Option<String> {
         .join("mcp/mcp-share/target/release/mcp-share");
     c.push(dev);
     if let Some(p) = c.into_iter().find(|p| p.is_file()) {
-        return Some(p.canonicalize().unwrap_or(p).to_string_lossy().into());
+        return Some(p.real_path().unwrap_or(p).to_string_lossy().into());
     }
     crate::backends::find_program("", "mcp-share", &[])
 }
@@ -41,7 +42,7 @@ fn native_for(cfg: &Value) -> Option<(String, Vec<Value>)> {
             .join(format!("mcp/{bin}/target/release/{bin}")),
     );
     let p = c.into_iter().find(|p| p.is_file())?;
-    let p = p.canonicalize().unwrap_or(p).to_string_lossy().to_string();
+    let p = p.real_path().unwrap_or(p).to_string_lossy().to_string();
     Some((p, args.iter().map(|a| json!(a)).collect()))
 }
 
@@ -391,7 +392,7 @@ pub fn remove_stale(dir: &std::path::Path) {
             .strip_prefix('p')
             .and_then(|r| r.split('-').next())
             .and_then(|p| p.parse::<u32>().ok());
-        if !pid.is_some_and(|p| std::path::Path::new("/proc").join(p.to_string()).exists()) {
+        if !pid.is_some_and(crate::platform::process_exists) {
             let _ = std::fs::remove_file(e.path());
         }
     }

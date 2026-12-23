@@ -364,8 +364,9 @@ pub fn show_gallery(path: &Path, all: &[String]) -> Result<(), String> {
                             app::copy(&s.paths[s.index].to_string_lossy());
                         }
                         "o" | "O" => {
-                            let mut cmd = std::process::Command::new("xdg-open");
-                            cmd.arg(crate::transcript::not_an_option(&s.paths[s.index]));
+                            let cmd = crate::platform::open_command(
+                                crate::transcript::not_an_option(&s.paths[s.index]),
+                            );
                             let _ = crate::sys::spawn_detached(cmd);
                         }
                         _ => return false,

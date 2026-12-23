@@ -6,14 +6,14 @@
 //! and passed to `curl` via a temporary 0600 `-K` config file, never on the command line.
 
 use super::{find_program, Attachment, Backend, Emit, StartOpts, NOT_WAITING};
+use crate::platform::{self, RealPath, UnixStream};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -289,7 +289,7 @@ fn read_rule_file_inside(root: &Path, path: &Path, remaining: usize) -> Option<(
     if remaining == 0 {
         return None;
     }
-    let real = path.canonicalize().ok()?;
+    let real = path.real_path().ok()?;
     if !crate::trust::is_inside(root, &real) {
         return None;
     }
@@ -339,7 +339,7 @@ pub(crate) fn load_workspace_rules_with_home(
     let mut dirs = crate::trust::project_dirs(cwd);
     dirs.reverse();
     let canon_cwd = Path::new(cwd)
-        .canonicalize()
+        .real_path()
         .unwrap_or_else(|_| PathBuf::from(cwd));
 
     for dir in dirs {
@@ -784,7 +784,7 @@ pub fn probe_models(backend: &str, base_url: &str, api_key: &str) -> Result<Vec<
     let url = format!("{base}/models");
     let cfg_file = CurlConfigFile::create(api_key, &provider_headers(backend, &base))?;
 
-    let mut cmd = Command::new(curl);
+    let mut cmd = platform::command(curl);
     cmd.args([
         "-q",
         "-sS",
@@ -1430,7 +1430,7 @@ fn exec_tool(
             let Some(cmd_str) = input["command"].as_str() else {
                 return ("Missing 'command' argument".into(), true);
             };
-            let mut cmd = Command::new("sh");
+            let mut cmd = platform::shell();
             cmd.args(["-c", cmd_str])
                 .current_dir(cwd)
                 .stdin(Stdio::null())
@@ -1439,18 +1439,16 @@ fn exec_tool(
             for (k, v) in opts_env {
                 cmd.env(k, v);
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
+            platform::own_group(&mut cmd);
             let Ok(mut child) = cmd.spawn() else {
                 return ("Failed to start shell command".into(), true);
             };
             let pid = child.id();
+            platform::adopt_group(&child);
             *active_pid.lock().unwrap() = Some(pid);
             let out = wait_child_output(&mut child, cancelled);
             *active_pid.lock().unwrap() = None;
+            platform::release_group(pid);
             out
         }
         other => (format!("Unknown tool: {other}"), true),
@@ -1524,19 +1522,10 @@ fn wait_child_output(child: &mut Child, cancelled: &Arc<AtomicBool>) -> (String,
     (truncate_output(combined), !ok)
 }
 
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "kill"]
-    fn libc_kill(pid: i32, sig: i32) -> i32;
-}
-
 fn kill_pid_sig(pid: u32, sig: i32) {
-    #[cfg(unix)]
-    unsafe {
-        // Kill process group first, then pid directly.
-        libc_kill(-(pid as i32), sig);
-        libc_kill(pid as i32, sig);
-    }
+    // Kill process group first, then pid directly.
+    platform::signal_group(pid, sig);
+    platform::signal_process(pid, sig);
 }
 
 fn kill_pid(pid: u32) {
@@ -1690,7 +1679,7 @@ fn stream_completion(
     }
     let body_bytes = serde_json::to_vec(&body).map_err(|e| RequestError::Fatal(e.to_string()))?;
 
-    let mut cmd = Command::new(curl);
+    let mut cmd = platform::command(curl);
     cmd.args([
         "-q",
         "-sS",
@@ -1722,11 +1711,7 @@ fn stream_completion(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    platform::own_group(&mut cmd);
 
     let mut child = cmd
         .spawn()

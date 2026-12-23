@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::git_ops::git_cmd;
+use crate::platform::RealPath;
 
 /// RAII guard cleaning up a newly created `git worktree` if spawn fails before commit.
 pub(super) struct WorktreeGuard {
@@ -70,7 +71,7 @@ pub(super) fn create_git_worktree(
     )?;
 
     // Not `git_cmd`: the checkout hooks would inherit its literal-pathspec setting.
-    let add_out = Command::new("git")
+    let add_out = crate::platform::command("git")
         .args(["-C", &repo_root, "worktree", "add", "--detach"])
         .arg(&wt_dir)
         .arg("HEAD")
@@ -83,7 +84,7 @@ pub(super) fn create_git_worktree(
     }
 
     let wt_str = wt_dir
-        .canonicalize()
+        .real_path()
         .unwrap_or(wt_dir)
         .to_string_lossy()
         .into_owned();

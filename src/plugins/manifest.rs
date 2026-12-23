@@ -1,5 +1,6 @@
 //! Loading one plugin from its folder, and the path and name rules its manifest has to follow.
 use super::*;
+use crate::platform::RealPath;
 
 /// Resolves `.` and `..` without touching the disk, for "is this still inside the plugin" checks. A `..` that
 /// climbs above `/` is kept, so such a path never passes as inside (unlike the inspector's `normalize_lexical`,
@@ -42,7 +43,7 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     }
 
     let canon_root = root
-        .canonicalize()
+        .real_path()
         .unwrap_or_else(|_| normalize_for_containment(root));
     let mut plugin = Plugin {
         id: id.clone(),
@@ -137,7 +138,7 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     let default_hooks = canon_root.join("hooks").join("hooks.json");
     if default_hooks.is_file() {
         let key = default_hooks
-            .canonicalize()
+            .real_path()
             .unwrap_or_else(|_| default_hooks.clone());
         if seen_hooks.insert(key) {
             load_hooks_file(
@@ -157,7 +158,7 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
             for rel in extract_path_list(Some(hval)) {
                 match resolve_inside_root(&canon_root, &rel) {
                     Ok(p) => {
-                        let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+                        let key = p.real_path().unwrap_or_else(|_| p.clone());
                         if seen_hooks.insert(key) {
                             load_hooks_file(
                                 &p,
@@ -277,7 +278,7 @@ pub(crate) fn resolve_inside_root(canon_root: &Path, rel: &str) -> Result<PathBu
     }
     if joined.exists() {
         let canon = joined
-            .canonicalize()
+            .real_path()
             .map_err(|e| format!("failed to canonicalize {rel_trimmed}: {e}"))?;
         if !canon.starts_with(canon_root) {
             return Err(format!("symlink escapes plugin root: {rel_trimmed}"));
@@ -401,7 +402,7 @@ mod tests {
         );
 
         let p = load_plugin(&root, PluginScope::Project, true).unwrap();
-        let canon = root.canonicalize().unwrap();
+        let canon = root.real_path().unwrap();
         let canon_str = canon.to_string_lossy().to_string();
 
         assert_eq!(p.id, "demo-plugin");

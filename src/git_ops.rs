@@ -2,6 +2,7 @@
 
 use crate::backends::home;
 use crate::inspector::ChangeEntry;
+use crate::platform::RealPath;
 use crate::plugins::PluginRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -25,7 +26,7 @@ pub fn validate_path_inside_root(root: &Path, rel_or_abs: &Path) -> Result<PathB
     }
 
     let canon_root = root
-        .canonicalize()
+        .real_path()
         .map_err(|e| format!("Invalid root directory {}: {e}", root.display()))?;
 
     let candidate = if rel_or_abs.is_absolute() {
@@ -61,7 +62,7 @@ pub fn validate_path_inside_root(root: &Path, rel_or_abs: &Path) -> Result<PathB
             };
         }
         let canon_anc = probe
-            .canonicalize()
+            .real_path()
             .map_err(|e| format!("Failed to resolve {}: {e}", probe.display()))?;
         if !canon_anc.starts_with(&canon_root) {
             return Err(format!(
@@ -112,7 +113,7 @@ pub fn validate_path_inside_root(root: &Path, rel_or_abs: &Path) -> Result<PathB
             }
         }
         let canon_anc = probe
-            .canonicalize()
+            .real_path()
             .map_err(|e| format!("Failed to resolve {}: {e}", probe.display()))?;
         if !canon_anc.starts_with(&canon_root) {
             return Err(format!(
@@ -130,7 +131,7 @@ pub fn validate_path_inside_root(root: &Path, rel_or_abs: &Path) -> Result<PathB
 
     if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
         if meta.file_type().is_symlink() {
-            let canon_target = candidate.canonicalize().map_err(|e| {
+            let canon_target = candidate.real_path().map_err(|e| {
                 format!(
                     "Refusing broken or escaping symlink {}: {e}",
                     candidate.display()
@@ -157,7 +158,7 @@ pub fn validate_path_inside_root(root: &Path, rel_or_abs: &Path) -> Result<PathB
 /// matches `i.js`), names print unquoted, nothing asks on a terminal or reads our stdin, `status` and friends do not
 /// take the index lock, and an inherited GIT_DIR or GIT_INDEX_FILE cannot point it at another repository.
 pub fn git_cmd(root: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::platform::command("git");
     cmd.args([
         "--literal-pathspecs",
         "--no-optional-locks",
@@ -292,7 +293,7 @@ fn ensure_git_repo(root: &Path) -> Result<PathBuf, String> {
         return Err(format!("Not a git repository: {}", root.display()));
     }
     Path::new(trimmed)
-        .canonicalize()
+        .real_path()
         .map_err(|e| format!("Invalid git root {trimmed}: {e}"))
 }
 
@@ -580,13 +581,8 @@ pub fn apply_worktree_changes(
     // 5. Copy untracked files atomically.
     for (src, dst, bytes) in untracked_copies {
         crate::sys::write_atomic(&dst, &bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&src) {
-                let mode = meta.permissions().mode();
-                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode));
-            }
+        if let Ok(meta) = std::fs::metadata(&src) {
+            let _ = crate::platform::set_mode(&dst, crate::platform::MetadataExt::mode(&meta));
         }
     }
 
@@ -599,10 +595,10 @@ pub fn discard_worktree(repo_root: &Path, worktree_path: &Path) -> Result<(), St
         return Err("Refusing empty worktree path".to_string());
     }
     let canon_repo = repo_root
-        .canonicalize()
+        .real_path()
         .map_err(|e| format!("Invalid repository root {}: {e}", repo_root.display()))?;
     let canon_wt = worktree_path
-        .canonicalize()
+        .real_path()
         .unwrap_or_else(|_| worktree_path.to_path_buf());
 
     if canon_wt == canon_repo || canon_repo.starts_with(&canon_wt) {
@@ -1016,7 +1012,7 @@ fn push_context_file(
     if !path.is_file() {
         return;
     }
-    let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+    let key = path.real_path().unwrap_or_else(|_| path.clone());
     if !seen.insert(key) {
         return;
     }
@@ -1057,7 +1053,7 @@ pub fn discover_active_context_with_home(
     let is_gemini = matches!(b.as_str(), "gemini" | "antigravity");
 
     let canon_home = home_dir
-        .canonicalize()
+        .real_path()
         .unwrap_or_else(|_| home_dir.to_path_buf());
 
     // 1. Walk ancestors from cwd up to (excluding) home_dir.
@@ -1065,7 +1061,7 @@ pub fn discover_active_context_with_home(
     if !trimmed_cwd.is_empty() {
         let cwd_path = Path::new(trimmed_cwd);
         let start_dir = cwd_path
-            .canonicalize()
+            .real_path()
             .unwrap_or_else(|_| cwd_path.to_path_buf());
         let mut cur = Some(start_dir.as_path());
         let mut is_cwd = true;

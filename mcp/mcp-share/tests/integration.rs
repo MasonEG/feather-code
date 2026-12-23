@@ -111,10 +111,24 @@ fn status(rt: &PathBuf) -> Vec<Value> {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn alive(pid: i64) -> bool {
     // zombies count as dead
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .map(|s| !s.split(") ").nth(1).unwrap_or("").starts_with('Z'))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn alive(pid: i64) -> bool {
+    // no /proc: ask ps; zombies count as dead
+    Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            !s.trim().is_empty() && !s.trim().starts_with('Z')
+        })
         .unwrap_or(false)
 }
 

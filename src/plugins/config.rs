@@ -1,5 +1,6 @@
 //! Plugin folders, and enabling and disabling plugins in the config.
 use super::*;
+use crate::platform::RealPath;
 
 /// User-level plugins directory (`$XDG_CONFIG_HOME/feather-code/plugins` or `~/.config/feather-code/plugins`).
 pub fn user_plugins_dir() -> PathBuf {
@@ -66,7 +67,7 @@ pub fn add_plugin_dir(cfg: &mut Value, path: &str) -> Result<String, String> {
         return Err(format!("not a directory: {}", expanded.display()));
     }
     let normalized = expanded
-        .canonicalize()
+        .real_path()
         .unwrap_or(expanded)
         .to_string_lossy()
         .into_owned();
@@ -90,7 +91,7 @@ pub fn add_plugin_dir(cfg: &mut Value, path: &str) -> Result<String, String> {
 pub fn remove_plugin_dir(cfg: &mut Value, path: &str) -> bool {
     let canon = |p: &str| {
         let p = expand_tilde(p.trim());
-        p.canonicalize().unwrap_or(p)
+        p.real_path().unwrap_or(p)
     };
     let gone = canon(path);
     let Some(arr) = cfg
@@ -107,13 +108,13 @@ pub fn remove_plugin_dir(cfg: &mut Value, path: &str) -> bool {
 
 /// The registered folder that a custom plugin was found in: the plugin's own, or one holding several plugins.
 pub fn registered_dir_of(cfg: &Value, root: &Path) -> Option<String> {
-    let root = root.canonicalize().ok()?;
+    let root = root.real_path().ok()?;
     let dirs = cfg.get("plugins")?.get("dirs")?.as_array()?;
     dirs.iter()
         .filter_map(Value::as_str)
         .find(|d| {
             expand_tilde(d)
-                .canonicalize()
+                .real_path()
                 .is_ok_and(|c| c == root || root.parent() == Some(c.as_path()))
         })
         .map(String::from)

@@ -1,5 +1,6 @@
 //! Starting a backend process, and the model, effort and mode options of a running one.
 use super::*;
+use crate::platform::RealPath;
 
 impl Session {
     pub fn set_model(&mut self, value: &str) -> Result<(), String> {
@@ -217,7 +218,7 @@ impl Session {
             self.cwd.trim()
         });
         self.cwd = Path::new(&folder)
-            .canonicalize()
+            .real_path()
             .map_err(|e| format!("{folder}: {e}"))?
             .to_string_lossy()
             .into();

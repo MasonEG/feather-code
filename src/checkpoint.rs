@@ -10,13 +10,12 @@
 
 use crate::backends::home;
 use crate::git_ops::{git_cmd, run_git};
+use crate::platform::{self, DirBuilderExt, MetadataExt, OsStrExt, RealPath};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,7 +106,7 @@ impl CheckpointStorage {
 
     /// Whether an agent working in `cwd` works on the files this checkpoint would restore.
     pub fn shares_files(&self, cwd: &str) -> bool {
-        let Ok(cwd) = Path::new(cwd.trim()).canonicalize() else {
+        let Ok(cwd) = Path::new(cwd.trim()).real_path() else {
             return false;
         };
         match self {
@@ -266,7 +265,7 @@ impl NewDir {
             .mode(0o700)
             .create(base)
             .map_err(fail)?;
-        let base = base.canonicalize().map_err(fail)?;
+        let base = base.real_path().map_err(fail)?;
         loop {
             let ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -331,7 +330,7 @@ pub fn capture_checkpoint_fs_in(cwd: &str, base: &Path) -> CheckpointStorage {
 
 fn capture(cwd: &str, base: &Path) -> Result<CheckpointStorage, String> {
     let cwd = Path::new(cwd.trim())
-        .canonicalize()
+        .real_path()
         .ok()
         .filter(|p| p.is_dir())
         .ok_or("the working folder does not exist")?;
@@ -339,7 +338,7 @@ fn capture(cwd: &str, base: &Path) -> Result<CheckpointStorage, String> {
     let root = top.as_deref().unwrap_or(&cwd);
     // The home folder and what is above it: far more than a project, and nothing to roll back wholesale.
     let home = home();
-    if home.canonicalize().unwrap_or(home).starts_with(root) {
+    if home.real_path().unwrap_or(home).starts_with(root) {
         return Err(format!(
             "{} is too broad a folder to save before each turn",
             root.display()
@@ -357,7 +356,7 @@ fn capture(cwd: &str, base: &Path) -> Result<CheckpointStorage, String> {
 fn repo_top(cwd: &Path) -> Option<PathBuf> {
     let out = run_git(git(cwd, None, &["rev-parse", "--show-toplevel"]), None).ok()?;
     PathBuf::from(OsStr::from_bytes(out.strip_suffix(b"\n")?))
-        .canonicalize()
+        .real_path()
         .ok()
         .filter(|p| p.is_dir())
 }
@@ -577,7 +576,7 @@ fn empty_folders(root: &Path, skip: &HashSet<&[u8]>) -> Option<Vec<PathBuf>> {
             any = true;
             if e.file_type().ok()?.is_dir() && e.file_name() != ".git" {
                 let sub = rel.join(e.file_name());
-                if !skip.contains([sub.as_os_str().as_bytes(), b"/"].concat().as_slice()) {
+                if !skip.contains([&*platform::git_bytes(&sub), b"/"].concat().as_slice()) {
                     stack.push(sub);
                 }
             }
@@ -1061,10 +1060,6 @@ struct Plan {
     warnings: Vec<String>,
 }
 
-extern "C" {
-    fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
-}
-
 impl Plan {
     fn preview(&self) -> RestorePreview {
         let mut files: Vec<String> = self
@@ -1152,13 +1147,8 @@ impl Plan {
                 .skip(1)
                 .find(|d| d.is_dir())
                 .unwrap_or(&self.root);
-            if dirs.insert(dir) {
-                let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
-                    .map_err(|e| e.to_string())?;
-                // SAFETY: a valid C string; 3 is W_OK | X_OK.
-                if unsafe { access(c.as_ptr(), 3) } != 0 {
-                    return Err(format!("The folder {} is not writable", dir.display()));
-                }
+            if dirs.insert(dir) && !platform::can_write_dir(dir)? {
+                return Err(format!("The folder {} is not writable", dir.display()));
             }
         }
         Ok(())
@@ -1553,11 +1543,11 @@ fn restore_git(
             .collect()
     };
     let (filtered, private) = (names("filtered"), names("private"));
-    let by_git: Vec<&[u8]> = plan
+    let by_git: Vec<_> = plan
         .write
         .iter()
         .filter(|p| filtered.contains(*p))
-        .filter_map(|p| Some(p.strip_prefix(repo_root).ok()?.as_os_str().as_bytes()))
+        .filter_map(|p| Some(platform::git_bytes(p.strip_prefix(repo_root).ok()?)))
         .collect();
     let target = now.path.join("target");
     if !by_git.is_empty() {
@@ -1604,7 +1594,7 @@ fn restore_git(
             &["-c", "core.sparseCheckout=false"],
         );
         cmd.args(["checkout-index", "-f", "-z", "--stdin"]);
-        run_git(cmd, Some(&join_nul(by_git))).map_err(part_way)?;
+        run_git(cmd, Some(&join_nul(by_git.iter().map(|p| &**p)))).map_err(part_way)?;
         let _ = fs::remove_file(&target);
     }
     for ((path, (tree_mode, _)), old) in plan.write.iter().zip(&plan.blobs).zip(modes) {
@@ -1623,13 +1613,13 @@ fn restore_git(
             _ => mode,
         };
         if want != meta.mode() & 0o7777 {
-            fs::set_permissions(path, fs::Permissions::from_mode(want))
+            platform::set_mode(path, want)
                 .map_err(|e| part_way(format!("{}: {e}", path.display())))?;
         }
     }
     for path in &plan.lock_down {
         if let Ok(m) = fs::symlink_metadata(path) {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(m.mode() & 0o700));
+            let _ = platform::set_mode(path, m.mode() & 0o700);
         }
     }
     lock.install(&dir.join("index"))
@@ -1706,7 +1696,7 @@ fn write_blobs(root: &Path, files: &[(&PathBuf, &(String, String))]) -> Result<(
             }
             if mode == "120000" {
                 fs::create_dir_all(path.parent().unwrap_or(root)).map_err(fail)?;
-                std::os::unix::fs::symlink(OsStr::from_bytes(&data), path).map_err(fail)
+                platform::symlink(OsStr::from_bytes(&data), path).map_err(fail)
             } else {
                 crate::sys::write_atomic_private(path, &data)
                     .map_err(|e| format!("{}: {e}", path.display()))
@@ -1720,7 +1710,7 @@ fn write_blobs(root: &Path, files: &[(&PathBuf, &(String, String))]) -> Result<(
 
 /// Compares a folder with its snapshot. Also returns the mode each file of `write` gets.
 fn plan_dir(snapshot_dir: &Path, root: &Path) -> Result<(Plan, Vec<u32>), String> {
-    if root.canonicalize().ok().as_deref() != Some(root) || !root.is_dir() {
+    if root.real_path().ok().as_deref() != Some(root) || !root.is_dir() {
         return Err(format!("The folder {} no longer exists", root.display()));
     }
     let (manifest, complete) = read_manifest(snapshot_dir)?;
@@ -1836,7 +1826,7 @@ fn restore_dir(
                 remove_empty_dirs(path).map_err(|e| e.to_string())?;
             }
             crate::sys::write_atomic_private(path, &data)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(*mode)).map_err(|e| e.to_string())
+            platform::set_mode(path, *mode).map_err(|e| e.to_string())
         };
         write().map_err(|e| {
             failed(format!(
@@ -1878,7 +1868,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
+        dir.real_path().unwrap()
     }
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -2187,7 +2177,7 @@ mod tests {
         }
 
         fn chmod(&self, rel: &str, mode: u32) {
-            fs::set_permissions(self.repo.join(rel), fs::Permissions::from_mode(mode)).unwrap();
+            platform::set_mode(&self.repo.join(rel), mode).unwrap();
         }
 
         fn mode(&self, rel: &str) -> u32 {

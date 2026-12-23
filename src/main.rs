@@ -1,4 +1,6 @@
-//! Native Linux frontend.
+//! Native desktop frontend.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod agents;
 mod backends;
 mod checkpoint;
@@ -24,6 +26,7 @@ mod orchestrator_schema;
 mod orchestrator_ui;
 mod paint;
 mod palette;
+mod platform;
 mod plugin_bridge;
 mod plugins;
 mod plugins_ui;
@@ -70,6 +73,8 @@ fn config_dir() -> PathBuf {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    platform::desktop::extend_path();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--orch-mcp") {
         let mut sock_path: Option<PathBuf> = None;
@@ -103,6 +108,8 @@ fn main() {
         std::process::exit(code);
     }
 
+    // Before any window: the desktop matches it with the launcher entry, for the icon and grouping.
+    fltk::window::Window::set_default_xclass("feather-code");
     let _app = app::App::default().with_scheme(app::Scheme::Base);
     // Disable FLTK's transient toolkit-level Ctrl+/-/0 window zooming so our
     // persistent UI scaling (font_size + scaled layout metrics) owns those keys.

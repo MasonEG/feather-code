@@ -12,6 +12,7 @@ use crate::backends::{Backend, Emit, StartOpts};
 use crate::hooks;
 use crate::mcp;
 use crate::orchestrator_schema::{MultiAgentSchema, WorkerSlot};
+use crate::platform::{set_mode, UnixListener, UnixStream};
 use crate::plugin_bridge::{
     inject_orchestrator_opts, prepend_agent_instructions, prepend_orchestrator_instructions,
     OrchestratorContext,
@@ -22,10 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -58,8 +56,6 @@ use permissions::cap_permission_mode;
 pub use profiles::reports_cost;
 use profiles::{format_slot_summary, resolve_slot};
 use record::subtree;
-#[cfg(test)]
-use server::effective_uid;
 use server::handle_connection;
 pub use server::socket_path;
 use spawn::reserve_global_slot;
@@ -224,7 +220,7 @@ impl Orchestrator {
         if let Some(parent) = sock_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create socket dir {}: {e}", parent.display()))?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            set_mode(parent, 0o700)
                 .map_err(|e| format!("Failed to chmod 0700 {}: {e}", parent.display()))?;
         }
         if std::fs::symlink_metadata(&sock_path).is_ok() {
@@ -237,7 +233,7 @@ impl Orchestrator {
                 sock_path.display()
             )
         })?;
-        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+        set_mode(&sock_path, 0o600)
             .map_err(|e| format!("Failed to chmod 0600 {}: {e}", sock_path.display()))?;
 
         let worktree_base = opts

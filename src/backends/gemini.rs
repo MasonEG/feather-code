@@ -3,7 +3,6 @@
 
 use super::{extract_images, home, Attachment, Backend, Emit, Leftovers, Proc, StartOpts};
 use serde_json::{json, Value};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -206,7 +205,7 @@ impl Backend for Gemini {
         let o = self.opts.lock().unwrap().clone();
         let prompt = format_prompt(text, atts);
 
-        let mut cmd = Command::new(&self.prog);
+        let mut cmd = crate::platform::command(&self.prog);
         cmd.current_dir(&o.cwd)
             .args(["--output-format", "stream-json"]);
         if !o.model.is_empty() {

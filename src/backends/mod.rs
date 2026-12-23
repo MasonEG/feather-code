@@ -36,8 +36,13 @@ pub mod api;
 pub mod claude;
 pub mod codex;
 pub mod gemini;
+#[cfg(target_os = "linux")]
+mod strays;
+#[cfg(not(target_os = "linux"))]
+#[path = "strays_other.rs"]
 mod strays;
 
+use crate::platform;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
@@ -222,11 +227,7 @@ impl Group {
     fn signal_group(&self, sig: i32) {
         let live = self.live.lock().unwrap();
         if *live {
-            #[cfg(unix)]
-            unsafe {
-                // Negative pid: the whole process group.
-                libc_kill(-(self.pid as i32), sig);
-            }
+            platform::signal_group(self.pid, sig);
         }
     }
 
@@ -259,6 +260,7 @@ impl Group {
     fn reap(&self, child: &mut Child) {
         let mut live = self.live.lock().unwrap();
         let _ = child.wait();
+        platform::release_group(self.pid);
         *live = false;
         self.gone.notify_all();
         drop(live);
@@ -412,16 +414,13 @@ impl Proc {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Own process group, so an interrupt or stop reaches the whole tree (MCP servers included).
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        platform::own_group(&mut cmd);
         let mark = strays::new_mark();
         cmd.env(strays::VAR, &mark);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot start {:?}: {e}", cmd.get_program()))?;
+        platform::adopt_group(&child);
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -621,12 +620,11 @@ const SIGKILL: i32 = 9;
 
 #[cfg(unix)]
 extern "C" {
-    #[link_name = "kill"]
-    fn libc_kill(pid: i32, sig: i32) -> i32;
     fn waitid(idtype: i32, id: u32, info: *mut SigInfo, options: i32) -> i32;
 }
 
 /// siginfo_t as `waitid` fills it in; `rest` makes it at least as large as the real one (128 bytes).
+#[cfg(unix)]
 #[repr(C)]
 #[derive(Default)]
 struct SigInfo {
@@ -643,6 +641,7 @@ struct SigInfo {
 
 /// Blocks until the child has exited but leaves it a zombie, so its pid and group id stay taken. Returns its exit
 /// status, None if a signal ended it.
+#[cfg(unix)]
 fn wait_exit_unreaped(pid: u32) -> Option<i32> {
     const CLD_EXITED: i32 = 1;
     const P_PID: i32 = 1;
@@ -653,11 +652,16 @@ fn wait_exit_unreaped(pid: u32) -> Option<i32> {
         0x0100_0000
     };
     let mut info = SigInfo::default();
-    #[cfg(unix)]
     while unsafe { waitid(P_PID, pid, &mut info, WEXITED | WNOWAIT) } != 0
         && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
     {}
     (info.code == CLD_EXITED).then_some(info.status)
+}
+
+/// The open `Child` keeps the process id taken on Windows.
+#[cfg(windows)]
+fn wait_exit_unreaped(pid: u32) -> Option<i32> {
+    platform::wait_for_process(pid)
 }
 
 /// What a process said before its conversation was open.
@@ -812,8 +816,7 @@ pub fn find_program(explicit: &str, name: &str, fallbacks: &[String]) -> Option<
     }
     if let Some(p) = std::env::var_os("PATH") {
         for d in std::env::split_paths(&p) {
-            let c = d.join(name);
-            if c.is_file() {
+            if let Some(c) = platform::program_file(&d.join(name)) {
                 return Some(c.to_string_lossy().into_owned());
             }
         }
@@ -821,12 +824,12 @@ pub fn find_program(explicit: &str, name: &str, fallbacks: &[String]) -> Option<
     fallbacks
         .iter()
         .rev()
-        .find(|p| std::path::Path::new(p).is_file())
-        .cloned()
+        .find_map(|p| platform::program_file(std::path::Path::new(p)))
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 pub fn home() -> std::path::PathBuf {
-    std::env::var_os("HOME")
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(Into::into)
         .unwrap_or_else(|| "/".into())
 }
@@ -1282,7 +1285,7 @@ mod tests {
         p.kill();
         ev.wait("exit", is("exit"));
         let alive = running(pid);
-        unsafe { libc_kill(pid as i32, SIGKILL) };
+        platform::signal_process(pid, SIGKILL);
         assert!(alive, "it belongs to the person");
     }
 

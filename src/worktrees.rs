@@ -3,6 +3,7 @@
 //! JSON record next to the worktree folder, written before its agent starts, so it can be found after a crash.
 
 use crate::git_ops::git_cmd;
+use crate::platform::{group_exists, process_start, RealPath};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -42,17 +43,6 @@ fn records_dir(base: &Path) -> PathBuf {
 fn record_path(base: &Path, worktree: &str) -> Option<PathBuf> {
     let name = Path::new(worktree).file_name()?.to_string_lossy();
     Some(records_dir(base).join(format!("{name}.json")))
-}
-
-fn process_start(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name may contain spaces, so count fields after its closing parenthesis.
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -201,7 +191,7 @@ fn check_clean(worktree: &Path, base_oid: Option<&str>) -> Result<(), String> {
     let unreadable = |e: String| format!("git could not check it: {e}");
     // Without its .git file, git would answer for whatever repository encloses the folder.
     let top = git(worktree, &["rev-parse", "--show-toplevel"]).map_err(unreadable)?;
-    if Path::new(&top).canonicalize().ok() != worktree.canonicalize().ok() {
+    if Path::new(&top).real_path().ok() != worktree.real_path().ok() {
         return Err("it is no longer a git worktree".into());
     }
     let status = git(
@@ -245,16 +235,7 @@ fn check_clean(worktree: &Path, base_oid: Option<&str>) -> Result<(), String> {
 
 /// Waits until every process group in `pids` has ended. False if one is still alive at `deadline`.
 pub fn wait_for_exit(pids: &[u32], deadline: Instant) -> bool {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    let alive = |pid: u32| {
-        // Signal 0 only checks; a permission error still means the group exists.
-        pid > 1
-            && (unsafe { kill(-(pid as i32), 0) } == 0
-                || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied)
-    };
-    while pids.iter().any(|p| alive(*p)) {
+    while pids.iter().any(|p| group_exists(*p)) {
         if Instant::now() >= deadline {
             return false;
         }
@@ -309,8 +290,8 @@ pub fn discard(base: &Path, rec: &Record) -> Result<(), String> {
         } else {
             // The repository is gone, so only the folder is left. Records are plain files: never follow one
             // out of our own folder.
-            let ours = path.parent().and_then(|p| p.canonicalize().ok());
-            if ours.is_none() || ours != base.canonicalize().ok() {
+            let ours = path.parent().and_then(|p| p.real_path().ok());
+            if ours.is_none() || ours != base.real_path().ok() {
                 return Err(format!(
                     "{} is not in the worktree folder; delete it yourself",
                     rec.path

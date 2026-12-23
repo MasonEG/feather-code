@@ -3,6 +3,7 @@
 
 use crate::modal::{self, EmitTo};
 use crate::paint;
+use crate::platform::RealPath;
 use crate::plugins::{
     self, ImportCandidate, Plugin, PluginRegistry, PluginScope, PluginUpdate, StagedPlugin,
 };
@@ -1055,11 +1056,10 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                     == Some(1)
                                 {
                                     let user_dir = plugins::user_plugins_dir();
-                                    let canon_user = user_dir
-                                        .canonicalize()
-                                        .unwrap_or_else(|_| user_dir.clone());
+                                    let canon_user =
+                                        user_dir.real_path().unwrap_or_else(|_| user_dir.clone());
                                     let canon_root =
-                                        p.root.canonicalize().unwrap_or_else(|_| p.root.clone());
+                                        p.root.real_path().unwrap_or_else(|_| p.root.clone());
                                     if canon_root.starts_with(&canon_user)
                                         && canon_root != canon_user
                                     {

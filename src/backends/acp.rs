@@ -4,7 +4,6 @@
 use super::{b64, extract_images, flatten_text, home, Attachment, Backend, Emit, Proc, StartOpts};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub fn locate_openclaw(explicit: &str) -> Option<String> {
@@ -191,7 +190,7 @@ impl Acp {
         } else {
             o.program.split_whitespace().map(String::from).collect()
         };
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = crate::platform::command(&argv[0]);
         cmd.args(&argv[1..]).args(&o.extra_args).current_dir(&o.cwd);
         for (k, v) in &o.env {
             cmd.env(k, v);

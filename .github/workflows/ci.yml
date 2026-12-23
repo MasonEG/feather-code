@@ -67,3 +67,18 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
+
+  portability:
+    name: compiles for ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - name: Check
+        env:
+          DOCS_RS: "1" # fltk-sys skips building FLTK, which a type check does not need
+        run: cargo check --locked --target ${{ matrix.target }}

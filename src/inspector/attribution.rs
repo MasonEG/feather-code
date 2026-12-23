@@ -1,5 +1,6 @@
 //! Which agent last edited which file, and the file paths found in tool inputs.
 
+use crate::platform::RealPath;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -30,7 +31,7 @@ impl AgentAttribution {
         let abs = resolve_path_against_cwd(raw, cwd);
         let lex_key = normalize_lexical(&abs).to_string_lossy().into_owned();
         self.map.insert(lex_key, label.to_string());
-        if let Ok(canon) = abs.canonicalize() {
+        if let Ok(canon) = abs.real_path() {
             let canon_key = canon.to_string_lossy().into_owned();
             self.map.insert(canon_key, label.to_string());
         }
@@ -56,7 +57,7 @@ impl AgentAttribution {
         if let Some(found) = self.map.get(&lex_key) {
             return found.clone();
         }
-        if let Ok(canon) = abs_path.canonicalize() {
+        if let Ok(canon) = abs_path.real_path() {
             let canon_key = canon.to_string_lossy().into_owned();
             if let Some(found) = self.map.get(&canon_key) {
                 return found.clone();

@@ -447,9 +447,8 @@ fn open_target(url: &str, cwd: &str, gallery: &[String]) -> Result<(), String> {
             "",
         ) == Some(1)
         {
-            let mut command = std::process::Command::new("xdg-open");
-            command.arg(url);
-            crate::sys::spawn_detached(command).map_err(|e| e.to_string())?;
+            crate::sys::spawn_detached(crate::platform::open_command(url))
+                .map_err(|e| e.to_string())?;
         }
         return Ok(());
     }

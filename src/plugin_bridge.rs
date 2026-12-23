@@ -4,6 +4,7 @@
 
 use crate::agents::AgentDef;
 use crate::backends::StartOpts;
+use crate::platform::RealPath;
 use crate::plugins::PluginRegistry;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -50,7 +51,7 @@ pub struct OrchestratorContext {
 fn current_exe_string() -> String {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.canonicalize().ok().or(Some(p)))
+        .and_then(|p| p.real_path().ok().or(Some(p)))
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "feather-code".to_string())

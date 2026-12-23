@@ -7,6 +7,7 @@
 //! - Local feather-code archive: `<XDG_DATA_HOME|~/.local/share>/feather-code/history/<backend>/<id>.jsonl`
 
 use crate::backends::{claude::Mapper, flatten_text, home};
+use crate::platform::RealPath;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -1926,11 +1927,11 @@ pub fn is_allowed_session_path_in(path: &Path, dirs: &HistoryDirs) -> bool {
     {
         return false;
     }
-    let Ok(canon_path) = path.canonicalize() else {
+    let Ok(canon_path) = path.real_path() else {
         return false;
     };
     for root in dirs.allowed_roots() {
-        if let Ok(canon_root) = root.canonicalize() {
+        if let Ok(canon_root) = root.real_path() {
             if canon_path != canon_root && canon_path.starts_with(&canon_root) {
                 return true;
             }

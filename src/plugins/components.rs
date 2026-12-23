@@ -1,5 +1,6 @@
 //! Reading a plugin's skills, commands, agents, hooks, MCP servers and schemas.
 use super::*;
+use crate::platform::RealPath;
 
 pub(super) fn load_skills_from(
     path: &Path,
@@ -484,7 +485,7 @@ pub(super) fn load_schemas_from(
     }
 
     for f in files {
-        let canon = match f.canonicalize() {
+        let canon = match f.real_path() {
             Ok(c) => c,
             Err(e) => {
                 warnings.push(format!("schema {} skipped: {e}", f.display()));

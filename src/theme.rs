@@ -142,6 +142,7 @@ pub fn mono_font_size_from_config(cfg: &Value) -> i32 {
 
 /// GNOME reports 'default' for its light style, so only 'prefer-dark' means dark.
 /// Without a working `gsettings`, stay dark.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
 fn scheme_is_dark(succeeded: bool, stdout: &[u8]) -> bool {
     !succeeded || String::from_utf8_lossy(stdout).contains("prefer-dark")
 }
@@ -150,6 +151,9 @@ fn query_system_dark() -> bool {
     if let Ok(theme) = std::env::var("GTK_THEME") {
         return theme.to_ascii_lowercase().contains("dark");
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    return crate::platform::desktop::system_dark();
+    #[cfg(not(any(windows, target_os = "macos")))]
     std::process::Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "color-scheme"])
         .output()
@@ -464,6 +468,8 @@ impl Theme {
             (Font::CourierItalic, format!("{mono} Italic")),
             (Font::CourierBoldItalic, format!("{mono} Bold Italic")),
         ] {
+            #[cfg(any(windows, target_os = "macos"))]
+            let family = crate::platform::desktop::font_name(&family);
             if app::get_font(slot) != family {
                 Font::set_font(slot, &family);
             }

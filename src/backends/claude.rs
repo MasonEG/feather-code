@@ -8,7 +8,6 @@ use super::{
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -477,7 +476,7 @@ impl Claude {
     pub fn start(o: &StartOpts, emit: Emit) -> Result<Claude, String> {
         let prog = locate(&o.program)
             .ok_or("Claude Code CLI not found: install it or set its path in Settings")?;
-        let mut cmd = Command::new(&prog);
+        let mut cmd = crate::platform::command(&prog);
         cmd.current_dir(&o.cwd).args([
             "-p",
             "--input-format",

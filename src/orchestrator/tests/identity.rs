@@ -1,6 +1,7 @@
 //! Tokens, the socket and the RPC surface.
 
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn callers_are_identified_by_token_and_reach_only_their_own_descendants() {
@@ -106,7 +107,7 @@ fn socket_path_permissions_and_clean_shutdown() {
     assert_eq!(
         p_fb,
         std::env::temp_dir()
-            .join(format!("feather-code-{}", effective_uid()))
+            .join(format!("feather-code-{}", crate::platform::geteuid()))
             .join(format!("orch-{}-7.sock", std::process::id()))
     );
 

@@ -1,6 +1,7 @@
 //! Staged installs, and installing and updating plugins from Git.
 use super::*;
 use crate::git_ops::git_cmd;
+use crate::platform::RealPath;
 
 /// A plugin that is ready to install but still outside the scanned folders, so nothing of it runs yet.
 /// Dropping it discards the files.
@@ -97,7 +98,7 @@ impl Drop for TempDirGuard {
 /// Refuses a downloaded tree with a symlink that is absolute or leads outside it. Has to run before anything in the
 /// tree is read or written.
 fn reject_escaping_links(root: &Path) -> Result<(), String> {
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let root = root.real_path().map_err(|e| e.to_string())?;
     let mut dirs = vec![root.clone()];
     while let Some(dir) = dirs.pop() {
         for e in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
@@ -110,7 +111,7 @@ fn reject_escaping_links(root: &Path) -> Result<(), String> {
             } else if kind.is_symlink() {
                 let to = std::fs::read_link(&path).map_err(|e| e.to_string())?;
                 let inside = !to.is_absolute()
-                    && match path.canonicalize() {
+                    && match path.real_path() {
                         Ok(real) => real.starts_with(&root),
                         Err(_) => normalize_for_containment(&dir.join(&to)).starts_with(&root),
                     };
@@ -253,7 +254,7 @@ pub fn stage_plugin_from_git(url: &str, dest_plugins_dir: &Path) -> Result<Stage
     let guard = TempDirGuard::beside(dest_plugins_dir)?;
     let tmp_dir = guard.path.clone();
 
-    let out = std::process::Command::new("git")
+    let out = crate::platform::command("git")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["clone", "--depth", "1", "--", &clean_url])
         .arg(&tmp_dir)
@@ -409,10 +410,10 @@ pub fn fetch_plugin_update(
     allowed_base: &Path,
 ) -> Result<Option<PluginUpdate>, String> {
     let canon_base = allowed_base
-        .canonicalize()
+        .real_path()
         .map_err(|e| format!("invalid plugins directory {}: {e}", allowed_base.display()))?;
     let root = plugin_root
-        .canonicalize()
+        .real_path()
         .map_err(|e| format!("invalid plugin path {}: {e}", plugin_root.display()))?;
     if !root.starts_with(&canon_base) || root == canon_base {
         return Err(format!(

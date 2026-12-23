@@ -100,8 +100,8 @@ pub fn write_atomic_private(path: &std::path::Path, data: &[u8]) -> Result<(), S
 }
 
 fn write_atomic_mode(path: &std::path::Path, data: &[u8], private: bool) -> Result<(), String> {
+    use crate::platform::{MetadataExt, OpenOptionsExt};
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let path = &link_target(path)?;
     let dir = path
         .parent()
@@ -111,9 +111,7 @@ fn write_atomic_mode(path: &std::path::Path, data: &[u8], private: bool) -> Resu
     let mode = if private {
         Some(0o600)
     } else {
-        std::fs::metadata(path)
-            .ok()
-            .map(|m| m.permissions().mode() & 0o7777)
+        std::fs::metadata(path).ok().map(|m| m.mode() & 0o7777)
     };
     // pid + a per-process counter, so two threads writing the same file at once do not share a temp file.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -128,7 +126,7 @@ fn write_atomic_mode(path: &std::path::Path, data: &[u8], private: bool) -> Resu
         let mut f = o.open(&tmp)?;
         f.write_all(data)?;
         if let Some(m) = mode {
-            f.set_permissions(std::fs::Permissions::from_mode(m))?;
+            crate::platform::set_file_mode(&f, m)?;
         }
         drop(f);
         std::fs::rename(&tmp, path)
@@ -177,10 +175,6 @@ fn output_within(mut cmd: std::process::Command, timeout: std::time::Duration) -
 
 // ---------------------------------------------------------------- waiting for agents to exit
 
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
 /// `(state, parent, process group)` of a process.
 fn proc_stat(pid: u32) -> Option<(char, u32, u32)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -194,7 +188,7 @@ fn proc_stat(pid: u32) -> Option<(char, u32, u32)> {
 
 /// Whether process group `pgid` still has a member that can run (zombies cannot).
 fn group_alive(pgid: u32) -> bool {
-    if pgid <= 1 || unsafe { kill(-(pgid as i32), 0) } != 0 {
+    if !crate::platform::group_exists(pgid) {
         return false;
     }
     let Ok(rd) = std::fs::read_dir("/proc") else {
@@ -267,6 +261,7 @@ pub fn file_uri(path: &str) -> String {
     format!("file://{}", uri_encode(path))
 }
 
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
 /// A string as a GVariant text literal, for gdbus arguments: otherwise text such as `[1]` or `'x'` is parsed as GVariant.
 pub fn gv(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
@@ -290,6 +285,7 @@ pub fn mime_of(path: &std::path::Path) -> &'static str {
     }
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
 /// Escapes the few characters notification servers read as markup in a body.
 fn markup_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -297,6 +293,12 @@ fn markup_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+#[cfg(all(not(test), any(windows, target_os = "macos")))]
+pub use crate::platform::desktop::move_to_trash as trash;
+#[cfg(any(windows, target_os = "macos"))]
+pub use crate::platform::desktop::{desktop_notify, reveal};
+
+#[cfg(not(any(windows, target_os = "macos")))]
 /// A desktop notification: notify-send when installed, otherwise the freedesktop Notifications service over gdbus.
 pub fn desktop_notify(title: &str, body: &str) -> Result<(), String> {
     let body = markup_escape(body);
@@ -360,6 +362,7 @@ pub fn prune_old(dir: &std::path::Path, days: u64, in_use: &str) {
     }
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
 /// Folder: opened in the file manager. File: selected in it through FileManager1.ShowItems, falling back to
 /// opening its folder when no file manager offers that (checked on a thread, so the caller never waits).
 pub fn reveal(p: &std::path::Path) -> Result<(), String> {
@@ -406,7 +409,7 @@ pub fn reveal(p: &std::path::Path) -> Result<(), String> {
 }
 
 /// Moves paths to the freedesktop Trash with `gio trash` (per-volume trash included). Never deletes outright.
-#[cfg(not(test))]
+#[cfg(not(any(test, windows, target_os = "macos")))]
 pub fn trash(paths: &[std::path::PathBuf]) -> Result<(), String> {
     // In parts, for the limit on the length of a command line.
     for part in paths.chunks(200) {

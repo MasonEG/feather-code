@@ -1,30 +1,38 @@
 //! SIGTERM, SIGINT and SIGHUP (logout, `kill`, a closed terminal) end the app the same way closing its window does,
 //! so tabs are saved and agents stopped. The handler only writes a byte to a socket; a thread does the rest.
 
-use std::io::Read;
-use std::os::fd::IntoRawFd;
-use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::{
+    io::Read, os::fd::IntoRawFd, os::unix::net::UnixStream, sync::atomic::AtomicI32, time::Duration,
+};
 
+#[cfg(unix)]
 const SIGHUP: i32 = 1;
+#[cfg(unix)]
 const SIGINT: i32 = 2;
+#[cfg(unix)]
 const SIGTERM: i32 = 15;
+#[cfg(unix)]
 const SIG_IGN: usize = 1;
 
+#[cfg(unix)]
 static WAKE: AtomicI32 = AtomicI32::new(-1);
 static RECEIVED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize;
 }
 
+#[cfg(unix)]
 extern "C" fn on_signal(_: i32) {
     // The socket is non-blocking and one byte is enough, so a failed write needs no handling.
     unsafe { write(WAKE.load(Ordering::Relaxed), (&1u8 as *const u8).cast(), 1) };
 }
 
+#[cfg(unix)]
 /// Runs `then` once, on its own thread, when one of `signals` arrives. Later ones are swallowed.
 fn on_signals(signals: &[i32], then: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     let (mut rx, tx) = UnixStream::pair()?;
@@ -54,6 +62,7 @@ pub fn received() -> bool {
     RECEIVED.load(Ordering::Acquire)
 }
 
+#[cfg(unix)]
 /// Call once from the GUI thread, after the main window exists.
 pub fn quit_cleanly() {
     let _ = on_signals(&[SIGHUP, SIGINT, SIGTERM], || {
@@ -72,7 +81,11 @@ pub fn quit_cleanly() {
     });
 }
 
-#[cfg(test)]
+/// Windows has no such signals: it closes the windows itself when the person logs out.
+#[cfg(windows)]
+pub fn quit_cleanly() {}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

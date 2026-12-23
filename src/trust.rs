@@ -4,13 +4,12 @@
 
 use crate::agents::AgentDef;
 use crate::orchestrator_schema::{LoadedSchema, SchemaScope, CAPPED};
+use crate::platform::{geteuid, MetadataExt, OsStrExt, RealPath};
 use crate::plugins::{Plugin, PluginRegistry, PluginScope};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -21,10 +20,6 @@ const MAX_BYTES: u64 = 64 << 20;
 /// No manifest, prompt or schema is this large; it keeps a hostile file from filling memory.
 const MAX_TEXT: u64 = 2 << 20;
 
-extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn canonical(cwd: &str) -> Option<PathBuf> {
     if cwd.trim().is_empty() {
         return None;
@@ -34,15 +29,15 @@ fn canonical(cwd: &str) -> Option<PathBuf> {
         Some(rest) if rest.starts_with('/') => crate::backends::home().join(&rest[1..]),
         _ => PathBuf::from(cwd),
     };
-    p.canonicalize().ok()
+    p.real_path().ok()
 }
 
 /// Folders whose project content applies to `cwd`, nearest first: `cwd`, then its parents up to and including the
 /// repository root. Stops below the home folder and at the first parent another user owns.
 pub fn project_dirs(cwd: &str) -> Vec<PathBuf> {
     let home = crate::backends::home();
-    let home = home.canonicalize().unwrap_or(home);
-    let me = unsafe { geteuid() };
+    let home = home.real_path().unwrap_or(home);
+    let me = geteuid();
     let mut out: Vec<PathBuf> = Vec::new();
     let mut cur = canonical(cwd);
     while let Some(p) = cur {
@@ -64,7 +59,7 @@ pub fn project_dirs(cwd: &str) -> Vec<PathBuf> {
 
 /// Whether `path`, with symlinks resolved, lies inside `root`.
 pub fn is_inside(root: &Path, path: &Path) -> bool {
-    match (root.canonicalize(), path.canonicalize()) {
+    match (root.real_path(), path.real_path()) {
         (Ok(r), Ok(p)) => p.starts_with(r),
         _ => false,
     }
@@ -92,7 +87,7 @@ pub fn reading<T>(snap: Option<&Arc<Snapshot>>, load: impl FnOnce() -> T) -> T {
 /// Reads a text file that must, with symlinks resolved, be a regular file inside `root`, see also [`reading`].
 pub fn read_inside(root: &Path, path: &Path) -> Result<String, String> {
     let fail = |e: String| format!("{}: {e}", path.display());
-    let real = path.canonicalize().map_err(|e| fail(e.to_string()))?;
+    let real = path.real_path().map_err(|e| fail(e.to_string()))?;
     if !is_inside(root, &real) {
         return Err(fail(format!("points outside {}", root.display())));
     }
@@ -114,9 +109,7 @@ pub fn read_inside(root: &Path, path: &Path) -> Result<String, String> {
 
 // ---------------------------------------------------------------- fingerprint
 
-type Stat = (u64, u64, u64, i64, i64, i64, i64);
-
-type HashCache = Mutex<Option<HashMap<PathBuf, (Stat, [u8; 32])>>>;
+type HashCache = Mutex<Option<HashMap<PathBuf, (crate::platform::FileStamp, [u8; 32])>>>;
 
 /// SHA-256 of a file, remembered while its inode, size and times stay the same.
 fn file_hash(path: &Path) -> Result<[u8; 32], String> {
@@ -124,18 +117,12 @@ fn file_hash(path: &Path) -> Result<[u8; 32], String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut f = std::fs::File::open(path).map_err(err)?;
     let m = f.metadata().map_err(err)?;
-    let stat = (
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec(),
-    );
-    if let Some((s, h)) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(path)) {
-        if *s == stat {
-            return Ok(*h);
+    let stamp = crate::platform::file_stamp(&m);
+    if let Some((stat, _)) = &stamp {
+        if let Some((s, h)) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(path)) {
+            if s == stat {
+                return Ok(*h);
+            }
         }
     }
     let mut sha = Sha256::new();
@@ -147,8 +134,11 @@ fn file_hash(path: &Path) -> Result<[u8; 32], String> {
         }
     }
     let h = sha.finish();
+    let Some((stat, ctime)) = stamp else {
+        return Ok(h);
+    };
     // Times are too coarse to tell two quick changes apart, so a fresh file is read again next time.
-    let changed = SystemTime::UNIX_EPOCH + Duration::from_secs(m.ctime().max(0) as u64);
+    let changed = SystemTime::UNIX_EPOCH + Duration::from_secs(ctime.max(0) as u64);
     if SystemTime::now()
         .duration_since(changed)
         .unwrap_or_default()
@@ -202,12 +192,12 @@ impl Walk<'_> {
                 [b"l", to.as_os_str().as_bytes()].concat(),
             ));
             // Targets outside the project are never loaded; those inside count where they are.
-            let Some(real) = path.canonicalize().ok().filter(|r| r.starts_with(self.dir)) else {
+            let Some(real) = path.real_path().ok().filter(|r| r.starts_with(self.dir)) else {
                 return Ok(());
             };
             if path
                 .parent()
-                .and_then(|p| p.canonicalize().ok())
+                .and_then(|p| p.real_path().ok())
                 .is_some_and(|p| p.starts_with(&real))
             {
                 return Err(format!(
@@ -232,7 +222,7 @@ impl Walk<'_> {
             }
             let h = file_hash(path)?;
             self.files.insert(
-                path.canonicalize()
+                path.real_path()
                     .map_err(|e| format!("{}: {e}", path.display()))?,
                 h,
             );
@@ -273,7 +263,7 @@ fn named_files(p: &Plugin, dir: &Path, cwd: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for w in words {
         for base in [cwd, p.root.as_path()] {
-            if let Ok(f) = base.join(&w).canonicalize() {
+            if let Ok(f) = base.join(&w).real_path() {
                 if f.is_file() && f.starts_with(dir) {
                     out.push(f);
                 }
@@ -464,7 +454,7 @@ static OWN_EDITS: Mutex<Vec<(PathBuf, String, String)>> = Mutex::new(Vec::new())
 /// Runs a change the user makes to `file`, which is project content, in this app, so that [`absorb_own_edits`] can keep
 /// the trust. Not if any other file changed meanwhile.
 pub fn own_edit<T>(cwd: &str, file: &Path, edit: impl FnOnce() -> T) -> T {
-    let real = || file.canonicalize().ok();
+    let real = || file.real_path().ok();
     let (before, was) = (snapshot(cwd), real());
     let out = edit();
     if let (Some(dir), Ok(mut b), Ok(mut a)) = (canonical(cwd), before, snapshot(cwd)) {
@@ -865,7 +855,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("feather-trust-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d.canonicalize().unwrap()
+        d.real_path().unwrap()
     }
 
     fn write(p: PathBuf, text: &str) {

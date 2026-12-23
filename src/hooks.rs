@@ -4,7 +4,6 @@ use crate::plugins::{HookEntry, PluginScope};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -229,17 +228,13 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
 /// Kills the hook and everything it started, also what moved to a session of its own (`setsid`), as long as its parent
 /// still runs. Only valid before the hook is waited for, while its id is still its own.
 fn kill_group(child: &mut Child) {
     let strays = crate::sys::descendants(&[child.id()]);
-    unsafe { kill(-(child.id() as i32), 9) };
+    crate::platform::signal_group(child.id(), 9);
     for p in strays.into_iter().filter(|p| *p > 1) {
-        unsafe { kill(p as i32, 9) };
+        crate::platform::signal_process(p, 9);
     }
     let _ = child.kill();
 }
@@ -290,12 +285,13 @@ fn run_command(
     payload: Arc<Vec<u8>>,
     deadline: Instant,
 ) -> std::io::Result<(Option<ExitStatus>, String, String)> {
+    crate::platform::own_group(&mut cmd);
     let mut child = cmd
-        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    crate::platform::adopt_group(&child);
     if let Some(mut stdin) = child.stdin.take() {
         // On a thread: a hook that never reads its input would block this write.
         std::thread::spawn(move || {
@@ -315,6 +311,7 @@ fn run_command(
             }
         }
     };
+    crate::platform::release_group(child.id());
     let text = |c: Option<Capture>| c.map(Capture::finish).unwrap_or_default();
     Ok((status, text(out), text(err)))
 }
@@ -375,7 +372,7 @@ pub fn run_hooks_sync(
                 continue;
             }
 
-            let mut cmd = Command::new("sh");
+            let mut cmd = crate::platform::shell();
             cmd.arg("-c").arg(&hc.command);
             if !cwd.is_empty() && Path::new(cwd).is_dir() {
                 cmd.current_dir(cwd);

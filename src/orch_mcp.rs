@@ -1,10 +1,10 @@
 //! MCP stdio JSON-RPC 2.0 server (`--orch-mcp`) and CLI control bridge (`--orch-ctl`)
 //! for the per-session `feather-code` multi-agent orchestrator Unix socket.
 
+use crate::platform::UnixStream;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

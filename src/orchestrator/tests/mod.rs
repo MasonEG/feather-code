@@ -13,6 +13,7 @@ use crate::orchestrator_schema::{default_same_model, PermissionModePolicy};
 use crate::util::temp_dir;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::process::Command;
 use std::sync::atomic::AtomicU64;
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 static ENV_LOCK: Mutex<()> = Mutex::new(());

@@ -303,6 +303,8 @@ pub fn process_tree(root: i32) -> Vec<i32> {
     out
 }
 
+/// The pid of the process on the other end of a unix socket, or 0 if unknown.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn peer_pid(fd: i32) -> i32 {
     let mut cred = libc::ucred {
         pid: 0,
@@ -324,6 +326,33 @@ pub fn peer_pid(fd: i32) -> i32 {
     } else {
         0
     }
+}
+
+/// The pid of the process on the other end of a unix socket, or 0 if unknown.
+#[cfg(target_vendor = "apple")]
+pub fn peer_pid(fd: i32) -> i32 {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            &mut pid as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if r == 0 {
+        pid
+    } else {
+        0
+    }
+}
+
+/// Other unixes: the pid is only shown in `--status` and logs, so unknown is fine.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+pub fn peer_pid(_fd: i32) -> i32 {
+    0
 }
 
 pub fn contains(hay: &[u8], needle: &[u8]) -> bool {

@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -124,7 +124,7 @@ fn run_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<(bool, String, String), String> {
-    let mut child = Command::new(prog)
+    let mut child = crate::platform::command(prog)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -158,7 +158,7 @@ fn run_timeout(
 /// Performs a live ACP `initialize` + `session/new` handshake with timeout to test connectivity
 /// and auto-discover available models.
 fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
-    let mut cmd = Command::new(&argv[0]);
+    let mut cmd = crate::platform::command(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(if Path::new(cwd).is_dir() { cwd } else { "." })
         .stdin(Stdio::piped())

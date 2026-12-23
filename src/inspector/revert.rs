@@ -3,6 +3,7 @@
 use super::snapshot::worktree_of;
 use super::types::{ChangeEntry, WorktreeInfo};
 use crate::git_ops::git_has_head;
+use crate::platform::RealPath;
 use crate::{git_ops::git_cmd, sys};
 use std::path::{Component, Path, PathBuf};
 
@@ -32,7 +33,7 @@ pub fn validate_path_inside_root(
         }
     }
     let canon_root = root
-        .canonicalize()
+        .real_path()
         .map_err(|e| format!("Invalid repository root {}: {e}", root.display()))?;
     let candidate = canon_root.join(rel);
 
@@ -50,7 +51,7 @@ pub fn validate_path_inside_root(
         }
     }
     let canon_ancestor = probe
-        .canonicalize()
+        .real_path()
         .map_err(|e| format!("Failed to resolve path {}: {e}", probe.display()))?;
     if !canon_ancestor.starts_with(&canon_root) {
         return Err(format!(
@@ -62,7 +63,7 @@ pub fn validate_path_inside_root(
     if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
         if !meta.file_type().is_symlink() {
             let canon_file = candidate
-                .canonicalize()
+                .real_path()
                 .map_err(|e| format!("Failed to resolve {}: {e}", candidate.display()))?;
             if !canon_file.starts_with(&canon_root) {
                 return Err(format!(
@@ -279,7 +280,7 @@ mod tests {
         tests_support::{entry, git, read, repo_with, temp_repo_dir},
         types::{ChangeEntry, WorktreeInfo},
     };
-    use std::{path::PathBuf, process::Command};
+    use std::path::PathBuf;
 
     #[test]
     fn path_containment_rejects_traversal_and_outside_symlinks() {
@@ -372,7 +373,7 @@ mod tests {
         git(&repo, &["checkout", "-q", "-"]);
         std::fs::write(repo.join("f.txt"), "main\n").unwrap();
         git(&repo, &["commit", "-qam", "main"]);
-        let merged = Command::new("git")
+        let merged = crate::platform::command("git")
             .arg("-C")
             .arg(&repo)
             .args(["merge", "side"])

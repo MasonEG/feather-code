@@ -26,7 +26,8 @@ feather-code is a dense, low-memory native desktop front end (FLTK-rs) for codin
 - `mcp/`: the two companion crates and `mcp/README.md` (architecture and limits of sharing).
 - `assets/`: app icon and generated theme catalogues (`themes*.js`).
 - `tools/`: theme generators (`gen-themes.py`, `gen-gpui-themes.py`).
-- `packaging/`: desktop entry for installation (see `README.md`).
+- `packaging/`: desktop entry, and the scripts that make release packages (`linux/`, `macos/`, `windows/`).
+- `src/platform/`: everything that differs between Linux, macOS and Windows.
 - `docs/design/`: specs and plans. `docs/design/history/` holds retired material.
 - `.feather-code/plugins/teamwork/`: a bundled project plugin (compiled in).
 
@@ -45,12 +46,20 @@ cargo test --manifest-path mcp/pdf-mcp/Cargo.toml               # needs curl (lo
 - FLTK is built from source with CMake 3.28 or newer (`fltk-sys` checks `cfltk/CMakeLists.txt`). If CMake is missing, use `--features fltk/fltk-bundled` or the container route in `README.md`.
 - Native Wayland (required for COLRv1 color emoji rendering on modern distros like Fedora) requires `wayland-protocols-devel` (Fedora) or `wayland-protocols` (Debian/Ubuntu) at `fltk-sys` build time; otherwise CMake silently falls back to X11. After installing it, rebuild with `cargo clean -p fltk-sys && cargo build --release --locked`.
 - `mcp/mcp-share` and `mcp/pdf-mcp` are separate crates with their own `Cargo.lock`. Run clippy and fmt with `--manifest-path` too. Do not add a root Cargo workspace.
-- CI (`.github/workflows/ci.yml`) runs the same checks on each crate.
+- CI (`.github/workflows/ci.yml`) runs the same checks on each crate, and type-checks the app for macOS and Windows. To do that locally: `rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin`, then `DOCS_RS=1 cargo check --locked --target <target>` (`DOCS_RS` skips building FLTK).
+
+## Releasing
+
+1. Set the version in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and rename `## [Unreleased]` in `CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD` (its text becomes the release notes; a missing section fails the release).
+2. Commit, then `git tag vX.Y.Z && git push origin main vX.Y.Z`. The tag must match `Cargo.toml`.
+
+`.github/workflows/release.yml` builds the deb, rpm, AppImage, Flatpak, two dmg files, and the Windows zip and installer, and publishes them only if every one succeeds. A version with a suffix (`0.2.0-rc1`) becomes a prerelease. Started by hand (**Actions → Release → Run workflow**) it builds everything as artifacts and publishes nothing. Linux packages are built on Ubuntu 22.04 for its old glibc; downloaded packaging tools are pinned by checksum in `packaging/linux/build.sh`.
 
 ## Rules that the code and tests enforce
 
 - Dialogs use `crate::modal::channel` (or local `Rc<RefCell<...>>` with `app::wait()`), never `fltk::app::channel`. A test in `src/modal.rs` fails on `app::channel` outside `Action`, because the global queue drops agent events while a dialog is open.
 - Write files through `sys::write_atomic`. Write private data (for example per-session MCP configs in `src/mcp.rs`, `secrets.json`, and temporary `curl -K` config files in `src/backends/api.rs`) through `sys::write_atomic_private`, which creates the file `0600` from the first byte. Never pass secrets on command lines or store API keys in `config.json`.
+- Outside `src/platform/`, use no `std::os::unix`, `extern "C"` process calls or `Path::canonicalize` in shipped code: use `crate::platform` (`command`, `shell`, `RealPath`, `signal_group`, ...). Never open a file with the system handler on macOS or Windows, since that can run it; use `sys::reveal`.
 - Run git only through `git_ops::git_cmd`. Pass paths literally, never as patterns.
 - Tests never touch the real home. `config_dir()` in `src/main.rs` points at a temp folder under `cfg(test)`, and `sys::trash` moves into a temp folder in test builds. Use `crate::util::temp_dir(...)` for any new test state.
 - Project content (`.feather-code/plugins`, `.feather-code/schemas`, `.feather-code/rules`, project agents, `.claude/agents`) reaches a session only through the trust gate in `src/trust.rs`, with `trust::is_inside` symlink containment. Do not read or load it around that gate.
@@ -66,6 +75,7 @@ cargo test --manifest-path mcp/pdf-mcp/Cargo.toml               # needs curl (lo
 
 ## Known gaps
 
+- The macOS and Windows builds are only started by CI, never used by hand. `strays.rs`, memory figures and clipboard images need Linux.
 - `mcp-share` has not been tested end to end inside a real `claude` session (see `mcp/README.md`). Sharing one server makes its state (Blender scene, ComfyUI workflow, log level) global to all sessions.
 - `pdf-mcp` does not port the Node HTTP transport, and its form probe is a re-implementation, not `pdf.js`.
 - Codex's context use is read from its session file and has not been checked against a real Codex. An ACP agent's Compact command is known only once the agent runs; until then the button continues in a new chat.

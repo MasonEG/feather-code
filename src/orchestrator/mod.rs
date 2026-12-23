@@ -91,6 +91,8 @@ struct SubagentRecord {
     label: String,
     parent_id: Option<String>,
     depth: usize,
+    can_orchestrate: bool,
+    system_prompt: String,
     backend: String,
     model: String,
     effort: String,
@@ -213,9 +215,10 @@ impl Drop for Orchestrator {
 
 impl Orchestrator {
     /// Start a new per-session orchestrator with custom spawner / path overrides (for testing).
-    pub fn start_with_options(opts: OrchestratorOptions) -> Result<Self, String> {
+    pub fn start_with_options(mut opts: OrchestratorOptions) -> Result<Self, String> {
         let sock_path = opts
             .sock_path_override
+            .take()
             .unwrap_or_else(|| socket_path(opts.tab_id));
         if let Some(parent) = sock_path.parent() {
             std::fs::create_dir_all(parent)
@@ -236,45 +239,7 @@ impl Orchestrator {
         set_mode(&sock_path, 0o600)
             .map_err(|e| format!("Failed to chmod 0600 {}: {e}", sock_path.display()))?;
 
-        let worktree_base = opts
-            .worktree_base_override
-            .unwrap_or_else(worktrees::default_base);
-        let global_active = opts
-            .global_active
-            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
-        let spawner = opts.spawner.unwrap_or_else(|| Arc::new(spawn_real_backend));
-
-        if !opts.parent_ctx.config_dir.as_os_str().is_empty() {
-            crate::mcp::remove_stale(&opts.parent_ctx.config_dir);
-        }
-
-        let inner = Arc::new(OrchestratorInner {
-            token: new_token()?,
-            tab_id: opts.tab_id,
-            sock_path,
-            worktree_base,
-            global_active,
-            parent_emit: opts.parent_emit,
-            spawner,
-            interview_handler: opts.interview_handler,
-            state: Arc::new((
-                Mutex::new(OrchState {
-                    schema_slug: opts.schema_slug,
-                    schema: opts.schema,
-                    parent_ctx: opts.parent_ctx,
-                    next_seq: 0,
-                    pending_spawns: HashMap::new(),
-                    subagents: Vec::new(),
-                    pending_permissions: Vec::new(),
-                    stop_epoch: 0,
-                }),
-                Condvar::new(),
-            )),
-            budget_exceeded: AtomicBool::new(false),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            shutdown_signal: Arc::new((Mutex::new(false), Condvar::new())),
-        });
-
+        let inner = Self::build_inner(opts, sock_path)?;
         let accept_inner = Arc::clone(&inner);
         let accept_thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -299,6 +264,60 @@ impl Orchestrator {
             inner,
             accept_thread: Mutex::new(Some(accept_thread)),
         })
+    }
+
+    /// Exercise dispatch and worker startup without a transport in unit tests.
+    #[cfg(test)]
+    pub(crate) fn in_process(mut opts: OrchestratorOptions) -> Self {
+        let path = opts.sock_path_override.take().expect("temporary test path");
+        Self {
+            inner: Self::build_inner(opts, path).unwrap(),
+            accept_thread: Mutex::new(None),
+        }
+    }
+
+    fn build_inner(
+        opts: OrchestratorOptions,
+        sock_path: PathBuf,
+    ) -> Result<Arc<OrchestratorInner>, String> {
+        let worktree_base = opts
+            .worktree_base_override
+            .unwrap_or_else(worktrees::default_base);
+        let global_active = opts
+            .global_active
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+        let spawner = opts.spawner.unwrap_or_else(|| Arc::new(spawn_real_backend));
+
+        if !opts.parent_ctx.config_dir.as_os_str().is_empty() {
+            crate::mcp::remove_stale(&opts.parent_ctx.config_dir);
+        }
+
+        Ok(Arc::new(OrchestratorInner {
+            token: new_token()?,
+            tab_id: opts.tab_id,
+            sock_path,
+            worktree_base,
+            global_active,
+            parent_emit: opts.parent_emit,
+            spawner,
+            interview_handler: opts.interview_handler,
+            state: Arc::new((
+                Mutex::new(OrchState {
+                    schema_slug: opts.schema_slug,
+                    schema: opts.schema,
+                    parent_ctx: opts.parent_ctx,
+                    next_seq: 0,
+                    pending_spawns: HashMap::new(),
+                    subagents: Vec::new(),
+                    pending_permissions: Vec::new(),
+                    stop_epoch: 0,
+                }),
+                Condvar::new(),
+            )),
+            budget_exceeded: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_signal: Arc::new((Mutex::new(false), Condvar::new())),
+        }))
     }
 
     #[cfg(test)]
@@ -356,10 +375,25 @@ impl Orchestrator {
         st.schema = schema;
     }
 
+    pub fn update_parent_options(&self, model: &str, effort: &str, mode: &str) {
+        let (lock, _) = &*self.inner.state;
+        let mut st = lock.lock().unwrap();
+        let ctx = &mut st.parent_ctx;
+        model.clone_into(&mut ctx.model);
+        effort.clone_into(&mut ctx.effort);
+        mode.clone_into(&mut ctx.mode);
+    }
+
     pub fn update_parent_context(&self, ctx: ParentContext) {
         let (lock, _) = &*self.inner.state;
         let mut st = lock.lock().unwrap();
         st.parent_ctx = ctx;
+    }
+
+    pub fn update_parent_system_prompt(&self, prompt: String) {
+        let (lock, _) = &*self.inner.state;
+        let mut st = lock.lock().unwrap();
+        st.parent_ctx.system_prompt = prompt;
     }
 
     pub fn orchestrator_context(&self) -> OrchestratorContext {
@@ -384,7 +418,7 @@ impl Orchestrator {
 
     /// Cleanly stop all running subagents, stop the accept loop, and remove the socket file.
     pub fn shutdown(&self) {
-        let already = self.inner.shutdown.swap(true, Ordering::AcqRel);
+        self.inner.shutdown.store(true, Ordering::Release);
         {
             let (sig_lock, sig_cvar) = &*self.inner.shutdown_signal;
             if let Ok(mut stopped) = sig_lock.lock() {
@@ -392,11 +426,9 @@ impl Orchestrator {
             }
             sig_cvar.notify_all();
         }
-        if !already {
-            // Wake blocking accept() on the UnixListener.
-            let _ = UnixStream::connect(&self.inner.sock_path);
-        }
         if let Some(handle) = self.accept_thread.lock().unwrap().take() {
+            // The thread taking the handle must also wake the blocking accept.
+            let _ = UnixStream::connect(&self.inner.sock_path);
             let _ = handle.join();
         }
         self.stop_all();

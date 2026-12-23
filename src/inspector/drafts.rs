@@ -53,12 +53,9 @@ impl<K: Clone + Eq + std::hash::Hash> Drafts<K> {
 /// `(context, is_native, id)`: subagent ids repeat between tabs.
 pub(super) type SubagentDraftKey = (String, bool, String);
 
-pub(super) fn swap_input_draft<K: Clone + Eq + std::hash::Hash>(
-    drafts: &mut Drafts<K>,
-    key: Option<K>,
-    input: &mut Input,
-) {
-    if let Some(text) = drafts.switch(key, &input.value()) {
+/// Apply the result of Drafts::switch after releasing the inspector state.
+pub(super) fn apply_input_draft(input: &mut Input, draft: Option<String>) {
+    if let Some(text) = draft {
         input.set_value(&text);
         input.redraw();
     }

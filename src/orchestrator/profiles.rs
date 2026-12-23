@@ -16,6 +16,40 @@ pub fn reports_cost_for(backend: &str, cfg: &Value) -> bool {
             ))
 }
 
+/// Resolve explicit and inherited choices before consulting agent defaults.
+/// A named API connection can have a different default from the running parent.
+pub(super) fn worker_model(
+    slot: &WorkerSlot,
+    backend: &str,
+    parent: &ParentContext,
+    agent: Option<&AgentDef>,
+) -> String {
+    let selected = if slot.inherit_parent {
+        parent.model.trim()
+    } else {
+        slot.model.trim()
+    };
+    if !selected.is_empty() {
+        return selected.into();
+    }
+    if crate::backends::api::is_api_backend(backend) {
+        let model = crate::backends::api::default_model_for_api(backend, &parent.cfg);
+        if !model.is_empty() {
+            return model;
+        }
+    }
+    if !slot.inherit_parent {
+        if let Some(model) = agent.map(|a| a.model.trim()).filter(|m| !m.is_empty()) {
+            return model.into();
+        }
+    }
+    if backend == parent.backend {
+        parent.model.clone()
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn format_slot_summary(schema: &MultiAgentSchema) -> String {
     schema
         .workers
@@ -100,9 +134,10 @@ impl Orchestrator {
 }
 
 impl OrchestratorInner {
-    pub(super) fn list_subagent_profiles(&self) -> Result<Value, String> {
+    pub(super) fn list_subagent_profiles(&self, caller: &Caller) -> Result<Value, String> {
         let (lock, _) = &*self.state;
         let st = lock.lock().unwrap();
+        let parent = st.caller_context(caller)?;
         let active_count = st
             .subagents
             .iter()
@@ -121,7 +156,7 @@ impl OrchestratorInner {
                     .filter(|r| r.active_counted && r.status == "running" && r.slot_id == w.id)
                     .count();
                 let eff_backend = if w.inherit_parent || w.backend.trim().is_empty() {
-                    st.parent_ctx.backend.clone()
+                    parent.backend.clone()
                 } else {
                     w.backend.trim().to_string()
                 };
@@ -135,8 +170,8 @@ impl OrchestratorInner {
                     "label": w.label,
                     "inherit_parent": w.inherit_parent,
                     "backend": eff_backend,
-                    "model": if w.inherit_parent { st.parent_ctx.model.as_str() } else { w.model.as_str() },
-                    "effort": if w.inherit_parent { st.parent_ctx.effort.as_str() } else { w.effort.as_str() },
+                    "model": worker_model(w, &eff_backend, &parent, None),
+                    "effort": if w.inherit_parent { parent.effort.as_str() } else { w.effort.as_str() },
                     "purpose": w.purpose,
                     "session_limit": w.effective_session_limit(session_limit),
                     "concurrent_limit": w.concurrent_limit,
@@ -144,7 +179,7 @@ impl OrchestratorInner {
                     "permission_mode": eff_perm,
                     "worktree_isolation": w.worktree_isolation,
                     "agent_def": w.agent_def,
-                    "usd_cap_enforced": reports_cost_for(&eff_backend, &st.parent_ctx.cfg),
+                    "usd_cap_enforced": reports_cost_for(&eff_backend, &parent.cfg),
                 })
             })
             .collect();
@@ -161,4 +196,44 @@ impl OrchestratorInner {
             "profiles": profiles,
         }))
     }
+}
+
+#[test]
+fn api_worker_model_respects_inheritance_and_connection_defaults() {
+    let parent = ParentContext {
+        backend: "api-local".into(),
+        model: "live-model".into(),
+        cfg: json!({"api_endpoints": [
+            {"id":"api-local","name":"Local","base_url":"http://localhost/v1","model":"local-default"},
+            {"id":"api-other","name":"Other","base_url":"http://localhost/v1","model":"other-default"}
+        ]}),
+        ..Default::default()
+    };
+    let agent = AgentDef {
+        model: "sonnet".into(),
+        ..Default::default()
+    };
+    let mut slot = WorkerSlot::default();
+    assert_eq!(
+        worker_model(&slot, "api-other", &parent, None),
+        "other-default"
+    );
+    assert_eq!(
+        worker_model(&slot, "api-local", &parent, Some(&agent)),
+        "local-default"
+    );
+    assert_eq!(
+        worker_model(&slot, "claude", &parent, Some(&agent)),
+        "sonnet"
+    );
+    slot.model = "explicit".into();
+    assert_eq!(
+        worker_model(&slot, "api-other", &parent, Some(&agent)),
+        "explicit"
+    );
+    slot.inherit_parent = true;
+    assert_eq!(
+        worker_model(&slot, "api-local", &parent, Some(&agent)),
+        "live-model"
+    );
 }

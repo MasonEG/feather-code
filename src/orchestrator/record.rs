@@ -136,6 +136,35 @@ pub(super) fn subtree(subagents: &[SubagentRecord], id: &str) -> Vec<String> {
 }
 
 impl OrchState {
+    /// Profiles and spawns must agree on whose settings a nested worker inherits.
+    pub(super) fn caller_context(
+        &self,
+        caller: &Caller,
+    ) -> Result<std::borrow::Cow<'_, ParentContext>, String> {
+        let Some(id) = &caller.id else {
+            return Ok(std::borrow::Cow::Borrowed(&self.parent_ctx));
+        };
+        let rec = self
+            .subagents
+            .iter()
+            .find(|r| &r.id == id)
+            .ok_or_else(|| format!("Unknown subagent id: {id}"))?;
+        if !rec.can_orchestrate {
+            return Err(
+                "This worker is configured as a leaf worker and cannot spawn subagents.".into(),
+            );
+        }
+        Ok(std::borrow::Cow::Owned(ParentContext {
+            backend: rec.backend.clone(),
+            model: rec.model.clone(),
+            effort: rec.effort.clone(),
+            mode: rec.permission_mode.clone(),
+            cwd: rec.cwd.clone(),
+            system_prompt: rec.system_prompt.clone(),
+            ..self.parent_ctx.clone()
+        }))
+    }
+
     /// Subagents the caller may see and control: all of them for the main session, else its own descendants.
     pub(super) fn permitted(&self, caller: &Caller) -> Vec<String> {
         match &caller.id {

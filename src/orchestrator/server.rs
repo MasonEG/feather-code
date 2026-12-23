@@ -87,7 +87,7 @@ impl OrchestratorInner {
             return Err(SHUTTING_DOWN.to_string());
         }
         match method {
-            "list_subagent_profiles" => self.list_subagent_profiles(),
+            "list_subagent_profiles" => self.list_subagent_profiles(caller),
             "spawn_subagent" => self.spawn_subagent(caller, params),
             "wait_subagents" => self.wait_subagents(caller, params),
             "message_subagent" => self.message_subagent(caller, params),

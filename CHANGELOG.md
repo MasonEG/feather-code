@@ -7,6 +7,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
+- Worker slots can inherit, replace or extend their parent’s system prompt. Clear **Inherit orchestrator instructions** to disable nested spawning for a worker.
 - Release packages: deb, rpm, AppImage and Flatpak for Linux, and experimental, unsigned builds for macOS (Apple
   silicon and Intel) and Windows.
 - Multiple named **OpenAI-compatible API endpoints** (`Agent → Connections…`) with quick-fill presets (OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, or custom `/v1` URLs), `0600` key storage in `secrets.json`, zero-dependency HTTPS/SSE streaming via `curl`, coding tools (`Ask first`, `Accept edits`, `Auto`, `Plan`, `Chat only`), and native multi-agent orchestration tools (`list_subagent_profiles`, `spawn_subagent`, `wait_subagents`, `message_subagent`, `list_subagents`, `stop_subagent`, `ask_user_interview`).
@@ -51,6 +52,9 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Fixed
 
+- OpenAI-compatible chats preserve reasoning and tool-call metadata across rounds, recover from rejected tool exchanges, and report tool incompatibilities instead of silently dropping tools.
+- Subagents use configured connection defaults and follow live parent settings and schema changes. Nested workers inherit prompts and model settings from their immediate parent.
+- The Inspector avoids a crash when refreshing worker details and resets scrolling when switching between workers in different chats.
 - Hooks no longer hang the app: a hook that leaves a background process holding its output no longer blocks, and
   hook process groups are killed as a whole. PostToolUse hooks match tool names as regular expressions.
 - Agent startup and interrupt for ACP agents (startup failure, interrupt, resume and modes), and a permission

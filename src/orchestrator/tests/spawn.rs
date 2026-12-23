@@ -3,6 +3,78 @@
 use super::*;
 
 #[test]
+fn nested_workers_use_the_callers_profile_and_custom_prompt() {
+    use crate::orchestrator_schema::SystemPromptPolicy;
+    let dir = temp_dir("worker-prompt");
+    let mut schema = default_same_model();
+    schema.max_depth = 3;
+    schema.workers = vec![
+        WorkerSlot {
+            id: "lead".into(),
+            backend: "claude".into(),
+            model: "lead-model".into(),
+            system_prompt_policy: SystemPromptPolicy::Custom,
+            system_prompt: "Lead prompt".into(),
+            ..Default::default()
+        },
+        WorkerSlot {
+            id: "helper".into(),
+            inherit_parent: true,
+            system_prompt_policy: SystemPromptPolicy::Inherit,
+            inherit_orchestrator_instructions: false,
+            ..Default::default()
+        },
+    ];
+    let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
+    let orch = Orchestrator::in_process(OrchestratorOptions {
+        schema,
+        parent_ctx: test_ctx(&dir, &dir),
+        spawner: Some(spawner),
+        sock_path_override: Some(dir.join("orch.sock")),
+        worktree_base_override: Some(dir.join("wt")),
+        ..Default::default()
+    });
+    let lead = orch
+        .dispatch_rpc(
+            "spawn_subagent",
+            &json!({"slot_id":"lead","prompt":"review"}),
+        )
+        .unwrap();
+    let caller = Caller {
+        id: Some(lead["id"].as_str().unwrap().into()),
+        depth: 1,
+    };
+    orch.update_parent_system_prompt("New root prompt".into());
+    let profiles = orch
+        .inner
+        .dispatch_rpc(&caller, "list_subagent_profiles", &json!({}))
+        .unwrap();
+    assert_eq!(profiles["profiles"][1]["model"], "lead-model");
+    let task = json!({"slot_id":"helper","prompt":"check"});
+    let child = orch
+        .inner
+        .dispatch_rpc(&caller, "spawn_subagent", &task)
+        .unwrap();
+    let leaf = Caller {
+        id: Some(child["id"].as_str().unwrap().into()),
+        depth: 2,
+    };
+    assert!(orch
+        .inner
+        .dispatch_rpc(&leaf, "spawn_subagent", &task)
+        .unwrap_err()
+        .contains("leaf worker"));
+    orch.dispatch_rpc("spawn_subagent", &task).unwrap();
+    {
+        let starts = starts.lock().unwrap();
+        assert_eq!(starts[1].system_prompt, "Lead prompt");
+        assert_eq!(starts[2].system_prompt, "New root prompt");
+    }
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn grandchildren_inherit_worktree_model_and_mode_from_their_caller() {
     let dir = temp_dir("inherit");
     let repo = dir.join("repo");

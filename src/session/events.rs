@@ -54,6 +54,7 @@ impl Session {
                 if matches!(self.backend.as_str(), "acp" | "antigravity") {
                     if let Some(mode) = ev["modes"]["currentModeId"].as_str() {
                         self.mode = mode.into();
+                        self.sync_parent_options();
                     }
                 }
             }
@@ -68,17 +69,20 @@ impl Session {
                 self.acp_effort = ev.clone();
                 if let Some(cur) = ev["current"].as_str().filter(|s| !s.is_empty()) {
                     self.effort = cur.into();
+                    self.sync_parent_options();
                 }
             }
             Some("modes") if matches!(self.backend.as_str(), "acp" | "antigravity") => {
                 self.acp_modes = ev.clone();
                 if let Some(cur) = ev["current"].as_str().filter(|s| !s.is_empty()) {
                     self.mode = cur.into();
+                    self.sync_parent_options();
                 }
             }
             Some("mode_changed") if matches!(self.backend.as_str(), "acp" | "antigravity") => {
                 if let Some(cur) = ev["mode"].as_str().filter(|s| !s.is_empty()) {
                     self.mode = cur.into();
+                    self.sync_parent_options();
                     if let Some(obj) = self.acp_modes.as_object_mut() {
                         obj.insert("current".into(), json!(cur));
                     }

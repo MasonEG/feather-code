@@ -12,9 +12,19 @@ impl Desktop {
             effort: s.effort.clone(),
             mode: s.mode.clone(),
             cwd: s.cwd.clone(),
+            system_prompt: s.effective_custom_system_prompt(&self.cfg),
             trusted_project: plugins::is_project_trusted(&self.cfg, &s.cwd),
             cfg: self.cfg.clone(),
             config_dir: config_dir(),
+        }
+    }
+
+    /// A worker can use a connection different from its tab's own backend.
+    pub(super) fn refresh_worker_connections(&self) {
+        for tab in &self.tabs {
+            if let Some(orch) = &tab.session.orchestrator {
+                orch.update_parent_context(self.parent_ctx_for(&tab.session));
+            }
         }
     }
 
@@ -48,6 +58,9 @@ impl Desktop {
             orch.update_parent_context(parent_ctx);
             orch.update_schema(schema_slug, loaded_schema);
             orch.set_budget_exceeded(tab.session.is_budget_exceeded());
+            if let Err(err) = tab.session.sync_orchestrator_prompt(&self.cfg) {
+                self.push_tab_error(tab_idx, &err);
+            }
         } else {
             let tab_id = tab.id;
             let tx = self.tx;
@@ -168,6 +181,9 @@ impl Desktop {
             let _ = tab
                 .session
                 .evaluate_budget(&self.cfg, &emitter(self.tx, tab_id));
+            if let Err(err) = tab.session.sync_orchestrator_prompt(&self.cfg) {
+                self.push_tab_error(self.active, &err);
+            }
         } else {
             self.ensure_orchestrator(self.active);
         }

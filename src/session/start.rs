@@ -3,6 +3,33 @@ use super::*;
 use crate::platform::RealPath;
 
 impl Session {
+    pub(super) fn sync_parent_options(&self) {
+        if let Some(orch) = &self.orchestrator {
+            orch.update_parent_options(&self.model, &self.effort, &self.mode);
+        }
+    }
+
+    /// Schema edits also affect live API sessions. CLI prompts are fixed at startup.
+    pub(crate) fn sync_orchestrator_prompt(&mut self, cfg: &Value) -> Result<(), String> {
+        if self.live.is_none() || !backends::api::is_api_backend(&self.backend) {
+            return Ok(());
+        }
+        if let Some(orch) = &self.orchestrator {
+            let block = crate::plugin_bridge::format_orchestrator_instructions(
+                &self.backend,
+                &orch.orchestrator_context(),
+            );
+            if self.orch_prompt_block != block {
+                let previous = std::mem::replace(&mut self.orch_prompt_block, block);
+                if let Err(err) = self.sync_live_system_prompt(cfg) {
+                    self.orch_prompt_block = previous;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_model(&mut self, value: &str) -> Result<(), String> {
         let model = value.trim();
         if model != self.model {
@@ -17,6 +44,7 @@ impl Session {
                 )?;
             }
             self.model = model.into();
+            self.sync_parent_options();
         }
         Ok(())
     }
@@ -28,6 +56,7 @@ impl Session {
             }
         }
         self.effort = value.into();
+        self.sync_parent_options();
         if let Some(obj) = self.acp_effort.as_object_mut() {
             obj.insert("current".into(), json!(value));
         }
@@ -47,6 +76,7 @@ impl Session {
                 )?;
             }
             self.mode = value.into();
+            self.sync_parent_options();
             if let Some(obj) = self.acp_modes.as_object_mut() {
                 obj.insert("current".into(), json!(value));
             }
@@ -172,6 +202,10 @@ impl Session {
     /// Re-pushes the current effective system prompt to a live API backend (e.g. after editing
     /// the session prompt or updating an endpoint default in Connections Manager).
     pub fn sync_live_system_prompt(&self, cfg: &Value) -> Result<bool, String> {
+        let custom = self.effective_custom_system_prompt(cfg);
+        if let Some(orch) = &self.orchestrator {
+            orch.update_parent_system_prompt(custom.trim().to_string());
+        }
         let Some(live) = &self.live else {
             return Ok(true);
         };
@@ -182,7 +216,6 @@ impl Session {
                 .unwrap_or_else(|| crate::plugins::PluginRegistry::discover(&self.cwd, cfg));
             let trusted = reg.project_trusted;
             let inc = self.effective_include_workspace_rules(cfg);
-            let custom = self.effective_custom_system_prompt(cfg);
             let mut full = self.build_extra_system_prompt(&custom, inc, Some(&reg), trusted);
             if !self.orch_prompt_block.trim().is_empty() {
                 if !full.is_empty() {
@@ -263,6 +296,11 @@ impl Session {
             },
             extra_args: shell_words::split(args)
                 .map_err(|e| format!("Invalid extra arguments: {e}"))?,
+            api_default_model: if is_api {
+                backends::api::default_model_for_api(&self.backend, cfg)
+            } else {
+                String::new()
+            },
             api_base_url: if is_api {
                 backends::api::resolve_base_url(&self.backend, cfg)
             } else {
@@ -332,6 +370,7 @@ impl Session {
                 effort: self.effort.clone(),
                 mode: self.mode.clone(),
                 cwd: self.cwd.clone(),
+                system_prompt: effective_custom.trim().to_string(),
                 trusted_project: trusted,
                 cfg: cfg.clone(),
                 config_dir: config_dir.clone(),
@@ -388,5 +427,62 @@ impl Session {
             path.is_empty()
                 && (cfg!(test) || crate::history::find_for_backend(backend, resume).is_none())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::tests_support::MockBackend;
+
+    #[test]
+    fn live_api_schema_and_inherited_options_follow_session_changes() {
+        let tmp = crate::util::temp_dir("live-schema");
+        let cfg = json!({});
+        let mut tab = Session::new(&cfg);
+        tab.backend = "api-local".into();
+        tab.cwd = tmp.to_string_lossy().into_owned();
+        tab.system_prompt = Some("Keep this prompt".into());
+        tab.include_workspace_rules = Some(false);
+        tab.plugin_registry = Some(Default::default());
+        let mock = MockBackend::new(false);
+        tab.live = Some(mock.clone());
+        let mut schema = crate::orchestrator_schema::default_same_model();
+        let orch = Arc::new(Orchestrator::in_process(
+            crate::orchestrator::OrchestratorOptions {
+                schema: schema.clone(),
+                parent_ctx: ParentContext {
+                    config_dir: tmp.clone(),
+                    ..Default::default()
+                },
+                sock_path_override: Some(tmp.join("orch.sock")),
+                worktree_base_override: Some(tmp.join("wt")),
+                ..Default::default()
+            },
+        ));
+        tab.orchestrator = Some(orch.clone());
+        tab.sync_orchestrator_prompt(&cfg).unwrap();
+        schema.orchestrator_instructions = "Delegate reviews".into();
+        schema.workers[0].id = "reviewer".into();
+        orch.update_schema("review".into(), schema);
+        tab.sync_orchestrator_prompt(&cfg).unwrap();
+        let prompt = mock.options.lock().unwrap()["system_prompt"].clone();
+        assert!(prompt.contains("Keep this prompt"));
+        assert!(prompt.contains("Delegate reviews"));
+        assert!(prompt.contains("- reviewer ("));
+        assert!(!prompt.contains("- worker ("));
+        assert_eq!(prompt.matches("<orchestrator_instructions>").count(), 1);
+
+        tab.set_model("new-model").unwrap();
+        tab.set_effort("high").unwrap();
+        tab.set_mode("chat").unwrap();
+        let profiles = orch
+            .dispatch_rpc("list_subagent_profiles", &json!({}))
+            .unwrap();
+        assert_eq!(profiles["profiles"][0]["model"], "new-model");
+        assert_eq!(profiles["profiles"][0]["effort"], "high");
+
+        orch.shutdown();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

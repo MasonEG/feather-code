@@ -1,7 +1,7 @@
 //! Small widget constructors, styling, choice syncing and custom choice drawing.
 
 use super::format::unique_labels;
-use super::ChoiceState;
+use super::{ChoiceState, SharedState};
 use crate::util::escape_menu_label;
 use crate::{paint, Theme};
 use fltk::prelude::*;
@@ -165,29 +165,49 @@ pub(super) fn style_text_display(d: &mut TextDisplay, t: &Theme, mono: bool) {
     d.set_scrollbar_size(paint::scrollbar_size(t));
 }
 
+/// Publish labels and return an owned menu only when FLTK needs a rebuild.
+fn prepare_choice_items(
+    state: &mut ChoiceState,
+    items: &[(String, String)],
+) -> Option<Vec<String>> {
+    let labels = unique_labels(items);
+    if state.labels == labels && state.values.iter().eq(items.iter().map(|i| &i.0)) {
+        return None;
+    }
+    state.values = items.iter().map(|i| i.0.clone()).collect();
+    state.labels = labels;
+    Some(
+        state
+            .labels
+            .iter()
+            .map(|label| escape_menu_label(label))
+            .collect(),
+    )
+}
+
 pub(super) fn sync_choice_items(
     choice: &mut Choice,
-    state: &mut ChoiceState,
+    shared: &std::cell::RefCell<SharedState>,
+    field: impl FnOnce(&mut SharedState) -> &mut ChoiceState,
     items: &[(String, String)],
     selected_value: &str,
 ) {
-    let labels = unique_labels(items);
-    let unchanged = state.labels == labels && state.values.iter().eq(items.iter().map(|i| &i.0));
-    if !unchanged {
+    // FLTK may draw synchronously during a menu change. Release the borrow
+    // before clearing the menu, adding items or adjusting the selection.
+    let menu = prepare_choice_items(field(&mut shared.borrow_mut()), items);
+    let rebuild = menu.is_some();
+    if let Some(labels) = menu {
         choice.clear();
-        for label in &labels {
-            choice.add_choice(&escape_menu_label(label));
+        for label in labels {
+            choice.add_choice(&label);
         }
-        state.values = items.iter().map(|i| i.0.clone()).collect();
-        state.labels = labels;
     }
-    if !state.values.is_empty() {
-        let idx = state
-            .values
+    if !items.is_empty() {
+        let idx = items
             .iter()
-            .position(|v| v == selected_value)
+            .position(|(v, _)| v == selected_value)
             .unwrap_or(0) as i32;
-        if !unchanged || choice.value() != idx {
+        if rebuild || choice.value() != idx {
             choice.set_value(idx);
         }
     }
@@ -205,4 +225,31 @@ pub(super) fn draw_choice_widget(w: &Choice, labels: &[String], theme: &Theme) {
         w.choice().unwrap_or_default()
     };
     paint::draw_choice_surface(w, &text, theme);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn menu_rebuild_leaves_choice_labels_available_for_draw() {
+        let shared = RefCell::new(SharedState::default());
+        let items = [("a".into(), "A/B".into()), ("b".into(), "A/B".into())];
+        let menu = prepare_choice_items(&mut shared.borrow_mut().backend_state, &items).unwrap();
+        for (index, label) in menu.iter().enumerate() {
+            let state = shared.borrow();
+            assert_eq!(
+                *label,
+                escape_menu_label(&state.backend_state.labels[index])
+            );
+            assert_eq!(state.backend_state.values[index], items[index].0);
+        }
+        assert_ne!(menu[0], menu[1]);
+        assert!(prepare_choice_items(&mut shared.borrow_mut().backend_state, &items).is_none());
+        assert_eq!(
+            prepare_choice_items(&mut shared.borrow_mut().backend_state, &[]),
+            Some(vec![])
+        );
+    }
 }

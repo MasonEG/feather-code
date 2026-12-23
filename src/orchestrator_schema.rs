@@ -14,7 +14,7 @@ pub const CAPPED: &str = "max:";
 const MAX_DEPTH: usize = 8;
 const MAX_LIMIT: usize = 100;
 /// The instructions travel as one command-line argument, which Linux limits to 128 KiB.
-const MAX_INSTRUCTIONS: usize = 64 << 10;
+pub(crate) const MAX_INSTRUCTIONS: usize = 64 << 10;
 
 /// `backend`'s name for a permission mode and how much it allows, or `None` for a mode nobody knows.
 fn known_mode(backend: &str, raw: &str) -> Option<(&'static str, u8)> {
@@ -189,6 +189,9 @@ pub fn check_loaded(mut s: MultiAgentSchema, slug: &str) -> Result<MultiAgentSch
         }
         w.session_limit = w.session_limit.map(|v| v.clamp(1, MAX_LIMIT));
         w.concurrent_limit = w.concurrent_limit.map(|v| v.clamp(1, MAX_LIMIT));
+        if w.system_prompt.len() > MAX_INSTRUCTIONS {
+            return Err(format!("worker '{id}' system_prompt is longer than 64 KB"));
+        }
         if !ids.insert(id.clone()) {
             return Err(format!("worker id '{id}' is used twice"));
         }
@@ -263,6 +266,17 @@ impl<'de> Deserialize<'de> for PermissionModePolicy {
     }
 }
 
+/// Per-worker system prompt inheritance/override policy.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemPromptPolicy {
+    #[default]
+    None,
+    Inherit,
+    Custom,
+    Append,
+}
+
 /// Configuration for a single worker role/slot in a multi-agent schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerSlot {
@@ -289,6 +303,12 @@ pub struct WorkerSlot {
     pub worktree_isolation: bool,
     #[serde(default)]
     pub agent_def: Option<String>,
+    #[serde(default = "default_true")]
+    pub inherit_orchestrator_instructions: bool,
+    #[serde(default)]
+    pub system_prompt_policy: SystemPromptPolicy,
+    #[serde(default)]
+    pub system_prompt: String,
 }
 
 impl Default for WorkerSlot {
@@ -306,6 +326,9 @@ impl Default for WorkerSlot {
             permission_mode: PermissionModePolicy::Inherit,
             worktree_isolation: false,
             agent_def: None,
+            inherit_orchestrator_instructions: true,
+            system_prompt_policy: SystemPromptPolicy::None,
+            system_prompt: String::new(),
         }
     }
 }
@@ -314,6 +337,30 @@ impl WorkerSlot {
     /// Effective per-session spawn limit for this slot, falling back to `schema_session_limit`.
     pub fn effective_session_limit(&self, schema_session_limit: usize) -> usize {
         self.session_limit.unwrap_or(schema_session_limit).max(1)
+    }
+
+    /// Resolves the worker's custom system prompt based on [`SystemPromptPolicy`].
+    pub fn resolve_system_prompt(&self, parent_prompt: &str, endpoint_default: &str) -> String {
+        let parent = parent_prompt.trim();
+        let own = self.system_prompt.trim();
+        let fallback = endpoint_default.trim();
+        match self.system_prompt_policy {
+            SystemPromptPolicy::None => String::new(),
+            SystemPromptPolicy::Inherit => {
+                if !parent.is_empty() {
+                    parent.to_string()
+                } else {
+                    fallback.to_string()
+                }
+            }
+            SystemPromptPolicy::Custom => own.to_string(),
+            SystemPromptPolicy::Append => match (parent.is_empty(), own.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => parent.to_string(),
+                (true, false) => own.to_string(),
+                (false, false) => format!("{parent}\n\n{own}"),
+            },
+        }
     }
 }
 
@@ -404,15 +451,8 @@ pub fn default_same_model() -> MultiAgentSchema {
             id: "worker".to_string(),
             label: "Same Model Worker".to_string(),
             inherit_parent: true,
-            backend: String::new(),
-            model: String::new(),
-            effort: String::new(),
             purpose: "General-purpose worker inheriting parent session settings.".to_string(),
-            session_limit: None,
-            concurrent_limit: None,
-            permission_mode: PermissionModePolicy::Inherit,
-            worktree_isolation: false,
-            agent_def: None,
+            ..WorkerSlot::default()
         }],
     }
 }
@@ -876,20 +916,14 @@ mod tests {
                     permission_mode: PermissionModePolicy::Override("workspace-write".into()),
                     worktree_isolation: true,
                     agent_def: Some("qa:implementer".into()),
+                    ..WorkerSlot::default()
                 },
                 WorkerSlot {
                     id: "reviewer".into(),
                     label: "Reviewer".into(),
                     inherit_parent: true,
-                    backend: String::new(),
-                    model: String::new(),
-                    effort: String::new(),
                     purpose: "Reviews diffs".into(),
-                    session_limit: None,
-                    concurrent_limit: None,
-                    permission_mode: PermissionModePolicy::Inherit,
-                    worktree_isolation: false,
-                    agent_def: None,
+                    ..WorkerSlot::default()
                 },
             ],
         };
@@ -1221,13 +1255,14 @@ mod tests {
             (Some(1), "slug")
         );
 
-        let bad: [fn(&mut MultiAgentSchema); 6] = [
+        let bad: [fn(&mut MultiAgentSchema); 7] = [
             |s| s.workers.clear(),
             |s| s.workers.push(s.workers[0].clone()),
             |s| s.workers[0].id = "a b".into(),
             |s| s.workers[0].backend = "nope".into(),
             |s| s.max_cost_usd = Some(-1.0),
             |s| s.orchestrator_instructions = "x".repeat(MAX_INSTRUCTIONS + 1),
+            |s| s.workers[0].system_prompt = "x".repeat(MAX_INSTRUCTIONS + 1),
         ];
         for (i, f) in bad.iter().enumerate() {
             let mut s = base();
@@ -1292,5 +1327,37 @@ mod tests {
             s.permission_mode.as_opt_str(),
             Some("max:bypassPermissions")
         );
+    }
+
+    #[test]
+    fn worker_slot_prompt_policy_defaults_and_resolution() {
+        // Legacy JSON without the new fields deserializes cleanly with backward-compatible defaults.
+        let legacy: WorkerSlot = serde_json::from_str(r#"{"id":"coder"}"#).unwrap();
+        assert!(legacy.inherit_orchestrator_instructions);
+        assert_eq!(legacy.system_prompt_policy, SystemPromptPolicy::None);
+        assert!(legacy.system_prompt.is_empty());
+
+        let mut slot = legacy;
+        assert_eq!(slot.resolve_system_prompt("parent", "endpoint"), "");
+
+        slot.system_prompt_policy = SystemPromptPolicy::Inherit;
+        assert_eq!(slot.resolve_system_prompt("parent", "endpoint"), "parent");
+        assert_eq!(slot.resolve_system_prompt("   ", "endpoint"), "endpoint");
+
+        slot.system_prompt_policy = SystemPromptPolicy::Custom;
+        slot.system_prompt = " worker only ".into();
+        assert_eq!(
+            slot.resolve_system_prompt("parent", "endpoint"),
+            "worker only"
+        );
+
+        slot.system_prompt_policy = SystemPromptPolicy::Append;
+        assert_eq!(
+            slot.resolve_system_prompt("parent", "endpoint"),
+            "parent\n\nworker only"
+        );
+        assert_eq!(slot.resolve_system_prompt("", "endpoint"), "worker only");
+        slot.system_prompt.clear();
+        assert_eq!(slot.resolve_system_prompt("parent", "endpoint"), "parent");
     }
 }

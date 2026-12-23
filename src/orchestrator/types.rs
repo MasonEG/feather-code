@@ -14,6 +14,7 @@ pub struct ParentContext {
     pub effort: String,
     pub mode: String,
     pub cwd: String,
+    pub system_prompt: String,
     pub trusted_project: bool,
     pub cfg: Value,
     pub config_dir: PathBuf,

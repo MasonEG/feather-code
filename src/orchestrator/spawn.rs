@@ -1,6 +1,7 @@
 //! `spawn_subagent`: slot and limit checks, mode resolution and starting the child backend.
 
 use super::*;
+use crate::tool_policy::narrow;
 
 /// RAII guard rolling back a reserved `global_active` slot on any pre-commit failure.
 pub(super) struct ActiveSlotGuard {
@@ -100,6 +101,60 @@ pub(super) fn reserve_global_slot(
     Ok(ActiveSlotGuard::new(Arc::clone(counter)))
 }
 
+/// The tools a worker is limited to and those it is denied: its slot's, within those of the agent that starts it.
+fn worker_tools(
+    slot: &WorkerSlot,
+    backend: &str,
+    is_api: bool,
+    agent: Option<&AgentDef>,
+    caller: &(Vec<String>, Vec<String>),
+) -> Result<(Vec<String>, Vec<String>), String> {
+    // Claude applies an agent definition's own lists itself. Elsewhere `Bash(git *)` can only mean all of Bash.
+    let names = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|t| t.split('(').next().unwrap_or_default().trim().to_string())
+            .filter(|t| is_api && !t.is_empty() && t != "*")
+            .collect()
+    };
+    let (def_allow, def_deny) = agent.map_or_else(Default::default, |a| {
+        (names(&a.tools), names(&a.disallowed_tools))
+    });
+    let own = narrow(
+        (&slot.tools, &slot.disallowed_tools),
+        (&def_allow, &def_deny),
+    )?;
+    let limits = narrow((&caller.0, &caller.1), (&own.0, &own.1))?;
+    if (!limits.0.is_empty() || !limits.1.is_empty()) && backend != "claude" && !is_api {
+        return Err(format!(
+            "Worker '{}' has tool limits, which {backend} cannot enforce. Use Claude or an API connection for it, or remove the limits.",
+            slot.id
+        ));
+    }
+    Ok(limits)
+}
+
+/// Leaves out MCP servers that the limits do not allow, so they are not even started.
+fn keep_allowed_servers(servers: &mut Value, allow: &[String], deny: &[String]) {
+    let Some(map) = servers.as_object_mut() else {
+        return;
+    };
+    map.retain(|name, _| {
+        // Claude Code's tool names replace what is not a letter, digit, "_" or "-".
+        let name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "_-".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let whole = format!("mcp__{name}");
+        !deny.contains(&whole) && (allow.is_empty() || allow.contains(&whole))
+    });
+}
+
 impl OrchestratorInner {
     pub(super) fn spawn_subagent(
         self: &Arc<Self>,
@@ -139,6 +194,7 @@ impl OrchestratorInner {
             session_ctx,
             parent_ctx,
             stop_epoch,
+            caller_limits,
             mut pending_guard,
             mut slot_guard,
             pending_seq,
@@ -159,6 +215,16 @@ impl OrchestratorInner {
             // subagent's worktree, never in the user's checkout.
             let session_ctx = st.parent_ctx.clone();
             let parent_ctx = st.caller_context(caller)?.into_owned();
+
+            let caller_limits = st
+                .subagents
+                .iter()
+                .find(|r| Some(&r.id) == caller.id.as_ref())
+                .map(|r| {
+                    let o = &r.start_opts;
+                    (o.tools.clone(), o.disallowed_tools.clone())
+                })
+                .unwrap_or_default();
 
             // 3. Fast concurrent cap check (matches §4.3 order without transient global_active spikes)
             if st.schema.concurrent_cap_enabled {
@@ -230,6 +296,7 @@ impl OrchestratorInner {
                 session_ctx,
                 parent_ctx,
                 st.stop_epoch,
+                caller_limits,
                 p_guard,
                 guard,
                 seq,
@@ -316,6 +383,10 @@ impl OrchestratorInner {
             permission_mode
         };
 
+        let is_api = crate::backends::api::is_api_backend(&backend);
+        let (tools, disallowed_tools) =
+            worker_tools(&slot, &backend, is_api, agent_def.as_ref(), &caller_limits)?;
+
         // Run SubagentStart hooks BEFORE creating worktree or spawning backend
         let hook_target = agent_def
             .as_ref()
@@ -389,7 +460,6 @@ impl OrchestratorInner {
         };
 
         // Construct StartOpts
-        let is_api = crate::backends::api::is_api_backend(&backend);
         let path_key = match backend.as_str() {
             "codex" => "codex_path",
             "claude" => "claude_path",
@@ -419,6 +489,8 @@ impl OrchestratorInner {
                 crate::util::expand(parent_ctx.cfg[path_key].as_str().unwrap_or_default())
             },
             extra_args,
+            tools,
+            disallowed_tools,
             api_base_url: if is_api {
                 crate::backends::api::resolve_base_url(&backend, &parent_ctx.cfg)
             } else {
@@ -509,8 +581,14 @@ impl OrchestratorInner {
                 String::new()
             },
             slot_summary: format_slot_summary(&schema_snapshot),
+            peer_messaging: schema_snapshot.peer_messaging,
         };
-        let extra_servers = mcp::merged_servers_for_session(&registry, &parent_ctx.cfg);
+        let mut extra_servers = mcp::merged_servers_for_session(&registry, &parent_ctx.cfg);
+        keep_allowed_servers(
+            &mut extra_servers,
+            &start_opts.tools,
+            &start_opts.disallowed_tools,
+        );
         let mcp_dir = if parent_ctx.config_dir.as_os_str().is_empty() {
             std::env::temp_dir().join(format!("feather-code-orch-{}", std::process::id()))
         } else {
@@ -551,6 +629,7 @@ impl OrchestratorInner {
 
         let backend_handle = (self.spawner)(&start_opts, self.child_emit(&subagent_id, 0))?;
 
+        let tool_limits;
         // Commit record to state BEFORE calling send() so synchronous mocks work cleanly
         let record_snapshot = {
             let (lock, _) = &*self.state;
@@ -576,6 +655,10 @@ impl OrchestratorInner {
                 worktrees::wait_for_exit(&pids, Instant::now() + EXIT_WAIT);
                 return Err(reason.to_string());
             }
+            tool_limits = (
+                start_opts.tools.clone(),
+                start_opts.disallowed_tools.clone(),
+            );
             let rec = SubagentRecord {
                 id: subagent_id.clone(),
                 slot_id: slot.id.clone(),
@@ -620,6 +703,15 @@ impl OrchestratorInner {
                 cost_seen: 0.0,
                 delivered_to: HashSet::new(),
                 worktree: wt_guard.record.clone(),
+                finishing: false,
+                settled: false,
+                turn_start: 0,
+                inbox: Vec::new(),
+                peer_turns: 0,
+                check: None,
+                check_command: slot.check_command.trim().to_string(),
+                check_retries: slot.check_retries,
+                check_pid: None,
             };
             let snap = rec.snapshot();
             st.pending_spawns.remove(&pending_seq);
@@ -634,6 +726,25 @@ impl OrchestratorInner {
             "kind": "orch_subagent",
             "subagent": record_snapshot,
         }));
+        self.log(
+            "spawn",
+            json!({
+                "id": subagent_id,
+                "parent_id": record_snapshot.parent_id,
+                "slot_id": slot.id,
+                "label": label,
+                "backend": backend,
+                "model": model,
+                "effort": effort,
+                "permission_mode": permission_mode,
+                "tools": tool_limits.0,
+                "disallowed_tools": tool_limits.1,
+                "check_command": slot.check_command,
+                "cwd": effective_cwd,
+                "worktree_path": worktree_path,
+                "prompt": prompt_raw,
+            }),
+        );
 
         if let Err(err) = backend_handle.send(&initial_prompt, &[]) {
             let pids = backend_handle.stop_groups();

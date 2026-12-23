@@ -5,6 +5,18 @@ All notable changes to feather-code are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Workers can message their parent, their siblings (workers started by the same parent) and their own subagents, with the new `send_message` and `read_messages` tools (`--orch-ctl send` and `inbox` for scripts and Gemini). Messages to the main chat end `wait_subagents` and go along with your next prompt. Switch: **Workers can message each other and their parent** (on by default).
+- Worker slots have **Allowed tools** and **Blocked tools**, enforced for Claude and API workers. A worker never gets a tool its starter lacks, and an allowlist also limits MCP servers.
+- Worker slots have a **Check command** with retries (default 2, max 5). It runs in the worker's folder, outside the sandbox, for up to 10 minutes, and its failure output goes back to the worker.
+- Run records: each session that starts workers writes a private JSON-lines file in `~/.config/feather-code/orchestrator-runs` (newest 200 kept). Turn off with `"orch_run_records": false`. **Show run record** is in the Subagents tab.
+- The Subagents tab shows each worker's cost (where the backend reports it), check result and unread messages.
+
+### Fixed
+
+- Limits in an agent definition (`disallowedTools`, `maxTurns`, plan mode) were lost when the app passed agents to Claude Code.
+
 ## [0.1.0] - 2026-12-23
 
 ### Added

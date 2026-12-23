@@ -90,6 +90,10 @@ impl Orchestrator {
                 .pending_permissions
                 .retain(|p| !(p.subagent_id == subagent_id && p.request_id == request_id));
         }
+        self.inner.log(
+            "permission_answer",
+            json!({"id": subagent_id, "request_id": request_id, "decision": decision}),
+        );
         (self.inner.parent_emit)(json!({
             "kind": "orch_permission_resolved",
             "subagent_id": subagent_id,

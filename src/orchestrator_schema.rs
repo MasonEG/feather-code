@@ -13,6 +13,8 @@ pub const CAPPED: &str = "max:";
 /// Bounds the editor also enforces.
 const MAX_DEPTH: usize = 8;
 const MAX_LIMIT: usize = 100;
+/// How often a worker may be sent back to fix a failing check.
+pub const MAX_CHECK_RETRIES: usize = 5;
 /// The instructions travel as one command-line argument, which Linux limits to 128 KiB.
 pub(crate) const MAX_INSTRUCTIONS: usize = 64 << 10;
 
@@ -189,6 +191,9 @@ pub fn check_loaded(mut s: MultiAgentSchema, slug: &str) -> Result<MultiAgentSch
         }
         w.session_limit = w.session_limit.map(|v| v.clamp(1, MAX_LIMIT));
         w.concurrent_limit = w.concurrent_limit.map(|v| v.clamp(1, MAX_LIMIT));
+        w.check_retries = w.check_retries.min(MAX_CHECK_RETRIES);
+        crate::tool_policy::check_names(&w.tools, &w.disallowed_tools)
+            .map_err(|e| format!("worker '{id}': {e}"))?;
         if w.system_prompt.len() > MAX_INSTRUCTIONS {
             return Err(format!("worker '{id}' system_prompt is longer than 64 KB"));
         }
@@ -205,6 +210,10 @@ fn default_max_depth() -> usize {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_check_retries() -> usize {
+    2
 }
 
 fn default_limit() -> usize {
@@ -309,6 +318,18 @@ pub struct WorkerSlot {
     pub system_prompt_policy: SystemPromptPolicy,
     #[serde(default)]
     pub system_prompt: String,
+    /// The only tools this worker gets, by Claude Code's names (`Read`, `Bash`, `mcp__server`). Empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// Tools this worker never gets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
+    /// Shell command that must succeed in the worker's folder before its turn counts as completed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub check_command: String,
+    /// How often a failed check sends the worker back to fix it.
+    #[serde(default = "default_check_retries")]
+    pub check_retries: usize,
 }
 
 impl Default for WorkerSlot {
@@ -329,6 +350,10 @@ impl Default for WorkerSlot {
             inherit_orchestrator_instructions: true,
             system_prompt_policy: SystemPromptPolicy::None,
             system_prompt: String::new(),
+            tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            check_command: String::new(),
+            check_retries: default_check_retries(),
         }
     }
 }
@@ -382,6 +407,9 @@ pub struct MultiAgentSchema {
     pub session_limit: usize,
     #[serde(default)]
     pub permission_mode: PermissionModePolicy,
+    /// Whether workers may message their parent and the other workers of the same parent.
+    #[serde(default = "default_true")]
+    pub peer_messaging: bool,
     #[serde(default)]
     pub warn_cost_usd: Option<f64>,
     #[serde(default)]
@@ -405,6 +433,7 @@ impl Default for MultiAgentSchema {
             concurrent_cap: default_limit(),
             session_limit: default_limit(),
             permission_mode: PermissionModePolicy::Inherit,
+            peer_messaging: true,
             warn_cost_usd: None,
             max_cost_usd: None,
             warn_tokens: None,
@@ -443,6 +472,7 @@ pub fn default_same_model() -> MultiAgentSchema {
         concurrent_cap: 10,
         session_limit: 10,
         permission_mode: PermissionModePolicy::Inherit,
+        peer_messaging: true,
         warn_cost_usd: None,
         max_cost_usd: None,
         warn_tokens: None,
@@ -898,6 +928,7 @@ mod tests {
             concurrent_cap: 12,
             session_limit: 15,
             permission_mode: PermissionModePolicy::Override("acceptEdits".into()),
+            peer_messaging: true,
             warn_cost_usd: Some(1.5),
             max_cost_usd: Some(5.0),
             warn_tokens: Some(100_000),

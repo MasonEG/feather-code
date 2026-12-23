@@ -19,7 +19,8 @@ feather-code is a dense, low-memory native desktop front end (FLTK-rs) for codin
 - `src/` (flat files): core UI (`ui.rs`, `navigation.rs`, `paint.rs`, `palette.rs`, `model_picker.rs`, `emoji.rs`, `theme.rs`, `transcript.rs`, `markdown.rs`, `thumbs.rs`, `preview.rs`), dialogs (`connections.rs`, `plugins_ui.rs`, `orchestrator_ui.rs`, `interview_ui.rs`, `modal.rs`), and shared services (`git_ops.rs`, `history.rs`, `checkpoint.rs`, `trust.rs`, `hooks.rs`, `mcp.rs`, `agents.rs`, `plugin_bridge.rs`, `orch_mcp.rs`, `store.rs`, `sys.rs`, `worktrees.rs`).
 - `src/backends/`: one driver per agent (`claude`, `codex`, `gemini`, `acp`, and `api.rs` for OpenAI-compatible HTTPS/SSE endpoints via `curl`) plus shared process/event types (`mod.rs`).
 - `src/inspector/`: the right-hand inspector (`Status` with collapsible cards & system prompt/context dialogs, `Subagents`, `Changes` with git status/diffs/staging/revert).
-- `src/orchestrator/`: multi-agent orchestration (spawning, waiting, permissions, worktrees, Unix-socket RPC server).
+- `src/orchestrator/`: multi-agent orchestration (spawning, waiting, permissions, worktrees, Unix-socket RPC server). `messaging.rs` routes messages between agents (parent, siblings, own subagents). `finishing.rs` runs the end of a turn: unread messages, the slot's check command and follow-up turns. `run_log.rs` writes the per-session run records.
+- `src/tool_policy.rs`: per-worker tool allow and block lists, and their translation between backend tool names. Used by the orchestrator and the backends.
 - `src/desktop/`: window state and action dispatch (`commands.rs` handles `Action`), tabs, sending, menus, sidebar, palette, inspector sync/actions, rewind and saved chats. `src/main.rs` only starts the app (and routes `--orch-mcp` / `--orch-ctl`).
 - `src/session/`: one chat tab's agent: starting, sending and queueing, live system prompts, events, usage and budget caps, checkpoints and local archive.
 - `src/plugins/`: plugin discovery, manifests, components, installs and imports. `src/trust.rs` decides what a project may load.
@@ -65,6 +66,7 @@ cargo test --manifest-path mcp/pdf-mcp/Cargo.toml               # needs curl (lo
 - Project content (`.feather-code/plugins`, `.feather-code/schemas`, `.feather-code/rules`, project agents, `.claude/agents`) reaches a session only through the trust gate in `src/trust.rs`, with `trust::is_inside` symlink containment. Do not read or load it around that gate.
 - Subagent worktrees are removed automatically only when git proves them clean; otherwise they are kept and listed under **Kept worktrees…**.
 - Rewind never loses files: the current state is saved first and can be undone with **Undo last rewind (files)**.
+- A backend's `send` is never called from its event callback. Follow-up turns (from messages or checks) start on their own thread, as `finishing.rs` does.
 
 ## Conventions
 

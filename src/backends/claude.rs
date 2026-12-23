@@ -472,6 +472,28 @@ pub struct Claude {
     waiting: Arc<AtomicBool>,
 }
 
+/// The flags that hold a session to its tool lists.
+fn limit_args(o: &StartOpts) -> Vec<String> {
+    use crate::tool_policy::{canonical, is_mcp};
+    let join = |list: &[String]| -> String {
+        let names: Vec<String> = list.iter().map(|t| canonical(t)).collect();
+        names.join(",")
+    };
+    let mut args = Vec::new();
+    if !o.tools.is_empty() {
+        // `--tools` covers built-in tools only; MCP servers are limited by using no other config.
+        let builtin: Vec<String> = o.tools.iter().filter(|t| !is_mcp(t)).cloned().collect();
+        args.push(format!("--tools={}", join(&builtin)));
+        if !o.mcp_config.is_empty() && !o.strict_mcp {
+            args.push("--strict-mcp-config".into());
+        }
+    }
+    if !o.disallowed_tools.is_empty() {
+        args.push(format!("--disallowedTools={}", join(&o.disallowed_tools)));
+    }
+    args
+}
+
 impl Claude {
     pub fn start(o: &StartOpts, emit: Emit) -> Result<Claude, String> {
         let prog = locate(&o.program)
@@ -513,6 +535,7 @@ impl Claude {
             cmd.args(["--append-system-prompt", &o.system_prompt]);
         }
         cmd.args(&o.extra_args);
+        cmd.args(limit_args(o));
         if !o.effort.is_empty() {
             cmd.args(["--effort", &o.effort]);
         }
@@ -718,6 +741,29 @@ mod tests {
         );
         assert_eq!(ev[4]["cost"], 0.5);
         assert_eq!(ev[5]["state"], "idle");
+    }
+
+    #[test]
+    fn tool_lists_become_flags() {
+        let mut o = StartOpts {
+            mcp_config: "m.json".into(),
+            ..Default::default()
+        };
+        assert!(limit_args(&o).is_empty());
+        o.tools = vec!["Read".into(), "mcp__git".into(), "run_command".into()];
+        o.disallowed_tools = vec!["Edit".into(), "mcp__git__push".into()];
+        assert_eq!(
+            limit_args(&o),
+            [
+                "--tools=Read,Bash",
+                "--strict-mcp-config",
+                "--disallowedTools=Edit,mcp__git__push"
+            ]
+        );
+        o.tools = vec!["mcp__git".into()];
+        o.disallowed_tools.clear();
+        o.strict_mcp = true;
+        assert_eq!(limit_args(&o), ["--tools="]);
     }
 
     #[test]

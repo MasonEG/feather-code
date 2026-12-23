@@ -389,6 +389,7 @@ impl Inspector {
             &mut self.btn_sub_stop,
             &mut self.btn_sub_copy,
             &mut self.btn_sub_open,
+            &mut self.btn_sub_run_log,
             &mut self.btn_chg_refresh,
             &mut self.btn_wt_apply,
             &mut self.btn_wt_patch,

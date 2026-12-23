@@ -208,7 +208,7 @@ impl OrchestratorInner {
         st.subagents
             .iter()
             .find(|r| r.id == id)
-            .map(|r| r.last_pids.clone())
+            .map(|r| r.last_pids.iter().copied().chain(r.check_pid).collect())
             .unwrap_or_default()
     }
 }

@@ -205,6 +205,7 @@ impl EditorState {
             concurrent_cap: 10,
             session_limit: 10,
             permission_mode: PermissionModePolicy::Inherit,
+            peer_messaging: true,
             warn_cost_usd: None,
             max_cost_usd: None,
             warn_tokens: None,
@@ -386,6 +387,14 @@ pub fn normalize_schema_for_save(schema: &MultiAgentSchema) -> MultiAgentSchema 
         };
         w.effort = w.effort.trim().to_string();
         w.purpose = w.purpose.trim().to_string();
+        for list in [&mut w.tools, &mut w.disallowed_tools] {
+            for t in list.iter_mut() {
+                *t = t.trim().to_string();
+            }
+            list.retain(|t| !t.is_empty());
+        }
+        w.check_command = w.check_command.trim().to_string();
+        w.check_retries = w.check_retries.min(orchestrator_schema::MAX_CHECK_RETRIES);
         w.session_limit = w.session_limit.map(|v| v.clamp(1, 100));
         w.concurrent_limit = w.concurrent_limit.map(|v| v.clamp(1, 100));
         w.permission_mode =
@@ -480,6 +489,14 @@ pub fn validate_schema(schema: &MultiAgentSchema) -> Result<(), String> {
         if w.system_prompt.len() > orchestrator_schema::MAX_INSTRUCTIONS {
             return Err(format!(
                 "Worker slot '{id}' system prompt cannot exceed 64 KB."
+            ));
+        }
+        crate::tool_policy::check_names(&w.tools, &w.disallowed_tools)
+            .map_err(|e| format!("Worker slot '{id}': {e}."))?;
+        if w.check_retries > orchestrator_schema::MAX_CHECK_RETRIES {
+            return Err(format!(
+                "Worker slot '{id}' check retries cannot exceed {}.",
+                orchestrator_schema::MAX_CHECK_RETRIES
             ));
         }
         if !w.inherit_parent && w.backend.trim().is_empty() {
@@ -778,6 +795,7 @@ struct DialogWidgets {
     session_limit_spin: Spinner,
     conc_cap_cb: CheckButton,
     conc_cap_spin: Spinner,
+    peer_cb: CheckButton,
     schema_perm_choice: Choice,
     schema_perm_values: Vec<String>,
     warn_cost_inp: Input,
@@ -810,6 +828,10 @@ struct DialogWidgets {
     slot_sp_policy_choice: Choice,
     slot_sp_edit_btn: Button,
     inherit_orch_cb: CheckButton,
+    tools_inp: Input,
+    blocked_inp: Input,
+    check_inp: Input,
+    retries_spin: Spinner,
 
     status_frame: Frame,
 }
@@ -978,6 +1000,19 @@ pub struct SlotFormSnapshot {
     pub agent_def: Option<String>,
     pub inherit_orchestrator_instructions: bool,
     pub system_prompt_policy: SystemPromptPolicy,
+    /// Comma-separated, as typed.
+    pub tools: String,
+    pub disallowed_tools: String,
+    pub check_command: String,
+    pub check_retries: usize,
+}
+
+fn split_tools(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn slot_to_form_snapshot(
@@ -1024,6 +1059,12 @@ pub fn slot_to_form_snapshot(
         agent_def: slot.agent_def.clone(),
         inherit_orchestrator_instructions: slot.inherit_orchestrator_instructions,
         system_prompt_policy: slot.system_prompt_policy.clone(),
+        tools: slot.tools.join(", "),
+        disallowed_tools: slot.disallowed_tools.join(", "),
+        check_command: slot.check_command.clone(),
+        check_retries: slot
+            .check_retries
+            .min(orchestrator_schema::MAX_CHECK_RETRIES),
     }
 }
 
@@ -1063,6 +1104,12 @@ pub fn apply_slot_form_snapshot(slot: &mut WorkerSlot, snap: &SlotFormSnapshot) 
     slot.agent_def = snap.agent_def.clone();
     slot.inherit_orchestrator_instructions = snap.inherit_orchestrator_instructions;
     slot.system_prompt_policy = snap.system_prompt_policy.clone();
+    slot.tools = split_tools(&snap.tools);
+    slot.disallowed_tools = split_tools(&snap.disallowed_tools);
+    slot.check_command = snap.check_command.trim().to_string();
+    slot.check_retries = snap
+        .check_retries
+        .min(orchestrator_schema::MAX_CHECK_RETRIES);
 }
 
 fn sp_policy_to_index(policy: &SystemPromptPolicy) -> i32 {
@@ -1259,6 +1306,10 @@ fn load_slot_to_ui(
             .set_label(sp_edit_button_label(&slot.system_prompt));
         w.inherit_orch_cb
             .set_value(snap.inherit_orchestrator_instructions);
+        w.tools_inp.set_value(&snap.tools);
+        w.blocked_inp.set_value(&snap.disallowed_tools);
+        w.check_inp.set_value(&snap.check_command);
+        w.retries_spin.set_value(snap.check_retries as f64);
     }
     sync_enablement(w, state);
 }
@@ -1337,6 +1388,7 @@ fn load_state_to_ui(
         w.conc_cap_cb.set_value(s.concurrent_cap_enabled);
         w.conc_cap_spin
             .set_value(s.concurrent_cap.clamp(1, 100) as f64);
+        w.peer_cb.set_value(s.peer_messaging);
 
         let perm_opts = permission_mode_choices(&s.permission_mode);
         let perm_cur = s.permission_mode.as_opt_str().unwrap_or("inherit");
@@ -1406,6 +1458,10 @@ fn flush_slot_from_ui(w: &DialogWidgets, state: &mut EditorState) {
         agent_def,
         inherit_orchestrator_instructions: w.inherit_orch_cb.value(),
         system_prompt_policy: sp_policy_from_index(w.slot_sp_policy_choice.value()),
+        tools: w.tools_inp.value(),
+        disallowed_tools: w.blocked_inp.value(),
+        check_command: w.check_inp.value(),
+        check_retries: w.retries_spin.value().round().max(0.0) as usize,
     };
     apply_slot_form_snapshot(slot, &snap);
 }
@@ -1421,6 +1477,7 @@ fn flush_ui_to_state(w: &DialogWidgets, state: &mut EditorState) {
     entry.schema.concurrent_cap_enabled = w.conc_cap_cb.value();
     entry.schema.concurrent_cap = (w.conc_cap_spin.value().round() as usize).clamp(1, 100);
     entry.schema.session_limit = (w.session_limit_spin.value().round() as usize).clamp(1, 100);
+    entry.schema.peer_messaging = w.peer_cb.value();
     let perm_raw = w
         .schema_perm_values
         .get(w.schema_perm_choice.value() as usize)
@@ -1646,6 +1703,9 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         "Model",
         "Slot permission mode",
         "Agent definition",
+        "Allowed tools",
+        "Blocked tools",
+        "Check command",
     ]
     .iter()
     .map(|l| paint::label_width(l, lbl_sz))
@@ -1694,6 +1754,11 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let mut conc_cap_cb = make_check(rx, y, conc_cb_w, row_h, "Enable concurrent max cap", &theme);
     conc_cap_cb.emit_to(&tx, Msg::ToggleConcurrentCap);
     let conc_cap_spin = make_spinner(rx + conc_cb_w + 10, y, 92, row_h, 1.0, 100.0, &theme);
+    y += step_y;
+
+    let peer_label = "Workers can message each other and their parent";
+    let peer_w = paint::check_width(peer_label, lbl_sz).min(rw);
+    let peer_cb = make_check(rx, y, peer_w, row_h, peer_label, &theme);
     y += step_y;
 
     let _lbl_sperm = make_label(rx, y, col_w, row_h, "Permission mode", &theme);
@@ -1910,6 +1975,39 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     inherit_orch_cb.set_tooltip(
         "When unchecked, this worker runs as a leaf worker without orchestrator instructions or nested spawning.",
     );
+    y += step_y;
+
+    let limits_tip = "Comma-separated Claude Code tool names (Read, Bash, mcp__server for a whole MCP server).\n\
+        Limits work for Claude and API workers; other agents refuse to start with them.";
+    let _lbl_tools = make_label(rx, y, col_w, row_h, "Allowed tools", &theme);
+    let mut tools_inp = make_input(field_x, y, field_w, row_h, &theme);
+    tools_inp.set_tooltip(&format!("Empty allows all tools.\n{limits_tip}"));
+    y += step_y;
+
+    let _lbl_blocked = make_label(rx, y, col_w, row_h, "Blocked tools", &theme);
+    let mut blocked_inp = make_input(field_x, y, field_w, row_h, &theme);
+    blocked_inp.set_tooltip(limits_tip);
+    y += step_y;
+
+    let retries_lbl_w = paint::label_width("Retries", lbl_sz);
+    let check_w = field_w - retries_lbl_w - 80;
+    let _lbl_check = make_label(rx, y, col_w, row_h, "Check command", &theme);
+    let mut check_inp = make_input(field_x, y, check_w, row_h, &theme);
+    check_inp.set_tooltip(
+        "Runs in the worker's folder when its turn ends; must succeed before the work counts as completed.",
+    );
+    let retries_x = field_x + check_w + 12;
+    let _lbl_retries = make_label(retries_x, y, retries_lbl_w, row_h, "Retries", &theme);
+    let mut retries_spin = make_spinner(
+        retries_x + retries_lbl_w + 6,
+        y,
+        62,
+        row_h,
+        0.0,
+        orchestrator_schema::MAX_CHECK_RETRIES as f64,
+        &theme,
+    );
+    retries_spin.set_tooltip("How often a failed check sends the worker back to fix it.");
     y += step_y + 6;
 
     let _pad = Frame::new(rx, y, 10, 12, None);
@@ -1982,6 +2080,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         session_limit_spin,
         conc_cap_cb,
         conc_cap_spin,
+        peer_cb,
         schema_perm_choice,
         schema_perm_values: Vec::new(),
         warn_cost_inp,
@@ -2012,6 +2111,10 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         slot_sp_policy_choice,
         slot_sp_edit_btn,
         inherit_orch_cb,
+        tools_inp,
+        blocked_inp,
+        check_inp,
+        retries_spin,
         status_frame,
     };
 
@@ -2413,6 +2516,34 @@ mod tests {
         assert!(validate_schema(&s).is_err());
         s.workers[1].id = "reviewer".into();
         assert!(validate_schema(&s).is_ok());
+
+        s.workers[0].tools = vec!["Bash(git *)".into()];
+        assert!(validate_schema(&s).is_err());
+        s.workers[0].tools.clear();
+        s.workers[0].check_retries = orchestrator_schema::MAX_CHECK_RETRIES + 1;
+        assert!(validate_schema(&s).is_err());
+    }
+
+    #[test]
+    fn slot_tool_limits_and_check_round_trip_through_the_form() {
+        let slot = WorkerSlot {
+            tools: vec!["Read".into(), "mcp__git".into()],
+            disallowed_tools: vec!["Bash".into()],
+            check_command: "cargo check".into(),
+            check_retries: 0,
+            ..default_same_model().workers[0].clone()
+        };
+        let mut snap = slot_to_form_snapshot(&slot, 10, "claude");
+        assert_eq!(snap.tools, "Read, mcp__git");
+        let mut out = slot.clone();
+        apply_slot_form_snapshot(&mut out, &snap);
+        assert_eq!(out, slot);
+
+        snap.tools = " ,Grep,, ".into();
+        snap.check_retries = 99;
+        apply_slot_form_snapshot(&mut out, &snap);
+        assert_eq!(out.tools, ["Grep"]);
+        assert_eq!(out.check_retries, orchestrator_schema::MAX_CHECK_RETRIES);
     }
 
     #[test]
@@ -2517,6 +2648,7 @@ mod tests {
         state.add_new_schema();
         state.current_entry_mut().unwrap().schema.name = "Review Squad".into();
         state.current_entry_mut().unwrap().schema.workers[0].worktree_isolation = true;
+        state.current_entry_mut().unwrap().schema.peer_messaging = false;
         let saved_new = persist_current_entry(&mut state, None, cwd, &cfg_dir).unwrap();
         assert_eq!(saved_new.slug, "review-squad");
         assert_eq!(saved_new.scope, SchemaScope::User);
@@ -2526,6 +2658,12 @@ mod tests {
                 .schema
                 .workers[0]
                 .worktree_isolation
+        );
+        assert!(
+            !load_schema("review-squad", cwd, &cfg_dir)
+                .unwrap()
+                .schema
+                .peer_messaging
         );
 
         // 3. Saving to Project and later editing in-place keeps Project scope

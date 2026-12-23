@@ -179,6 +179,9 @@ impl OrchestratorInner {
                     "permission_mode": eff_perm,
                     "worktree_isolation": w.worktree_isolation,
                     "agent_def": w.agent_def,
+                    "tools": w.tools,
+                    "disallowed_tools": w.disallowed_tools,
+                    "check_command": w.check_command,
                     "usd_cap_enforced": reports_cost_for(&eff_backend, &parent.cfg),
                 })
             })

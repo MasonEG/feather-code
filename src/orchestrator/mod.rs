@@ -1,5 +1,5 @@
 //! Per-session multi-agent orchestration runtime: private `0600` Unix domain socket
-//! server, NDJSON RPC handler for the 6 bridge methods, atomic concurrent/session/slot
+//! server, NDJSON RPC handler for the bridge methods, atomic concurrent/session/slot
 //! limit & depth enforcement, `Backend` spawning, `SubagentStart`/`SubagentStop` hook
 //! dispatch, `AgentDef` attachment, and `git worktree` isolation.
 
@@ -31,11 +31,14 @@ use std::time::{Duration, Instant};
 
 mod control;
 mod events;
+mod finishing;
 mod identity;
 mod interview;
+mod messaging;
 mod permissions;
 mod profiles;
 mod record;
+mod run_log;
 mod server;
 mod spawn;
 #[cfg(test)]
@@ -56,13 +59,14 @@ use permissions::cap_permission_mode;
 pub use profiles::reports_cost;
 use profiles::{format_slot_summary, resolve_slot};
 use record::subtree;
+use run_log::RunLog;
 use server::handle_connection;
 pub use server::socket_path;
 use spawn::reserve_global_slot;
 pub use spawn::spawn_real_backend;
 pub use types::{
-    BackendSpawner, OrchestratorOptions, ParentContext, PendingPermission, SlotUsageSnapshot,
-    SubagentSnapshot, WorktreeRecord,
+    AgentMessage, BackendSpawner, CheckResult, OrchestratorOptions, ParentContext,
+    PendingPermission, SlotUsageSnapshot, SubagentSnapshot, WorktreeRecord,
 };
 use worktree::{create_git_worktree, WorktreeGuard};
 
@@ -134,6 +138,20 @@ struct SubagentRecord {
     /// Callers ("" is the main session) that already received this turn's result.
     delivered_to: HashSet<String>,
     worktree: Option<worktrees::Record>,
+    /// The turn ended well, but unread messages or the slot's check come before it counts as completed.
+    finishing: bool,
+    /// The backend reported idle since the turn ended, so it can take the next one.
+    settled: bool,
+    /// Where the present turn's text starts in `output`.
+    turn_start: usize,
+    inbox: Vec<AgentMessage>,
+    /// Turns that other agents' messages started since the parent last gave work.
+    peer_turns: usize,
+    check: Option<CheckResult>,
+    check_command: String,
+    check_retries: usize,
+    /// Process group of the check that is running.
+    check_pid: Option<u32>,
 }
 
 /// The part of a record a follow-up message resets, kept to restore if the message cannot be sent.
@@ -145,6 +163,9 @@ struct PrevTurn {
     finished_at: Option<Instant>,
     duration_ms: u64,
     output: String,
+    turn_start: usize,
+    peer_turns: usize,
+    check: Option<CheckResult>,
     delivered_to: HashSet<String>,
 }
 
@@ -156,6 +177,8 @@ struct OrchState {
     pending_spawns: HashMap<usize, String>,
     subagents: Vec<SubagentRecord>,
     pending_permissions: Vec<PendingPermission>,
+    /// Unread messages to the main session.
+    main_inbox: Vec<AgentMessage>,
     /// Bumped whenever everything is stopped, so spawns still in flight at that moment are undone.
     stop_epoch: u64,
 }
@@ -199,6 +222,7 @@ struct OrchestratorInner {
     state: Arc<(Mutex<OrchState>, Condvar)>,
     /// The main session's own token.
     token: String,
+    run_log: Option<RunLog>,
     budget_exceeded: AtomicBool,
     shutdown: Arc<AtomicBool>,
     shutdown_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -294,6 +318,12 @@ impl Orchestrator {
 
         Ok(Arc::new(OrchestratorInner {
             token: new_token()?,
+            run_log: RunLog::new(
+                opts.tab_id,
+                &opts.schema_slug,
+                &opts.schema.name,
+                &opts.parent_ctx,
+            ),
             tab_id: opts.tab_id,
             sock_path,
             worktree_base,
@@ -310,6 +340,7 @@ impl Orchestrator {
                     pending_spawns: HashMap::new(),
                     subagents: Vec::new(),
                     pending_permissions: Vec::new(),
+                    main_inbox: Vec::new(),
                     stop_epoch: 0,
                 }),
                 Condvar::new(),
@@ -407,6 +438,7 @@ impl Orchestrator {
             parent_id: None,
             instructions: st.schema.orchestrator_instructions.clone(),
             slot_summary: format_slot_summary(&st.schema),
+            peer_messaging: st.schema.peer_messaging,
         }
     }
 

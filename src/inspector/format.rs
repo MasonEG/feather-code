@@ -381,6 +381,26 @@ pub fn format_extensions_badge(plugins_summary: &str, mcp_summary: &str) -> Stri
     }
 }
 
+/// ` · cost · check · unread`, for whichever of them are known.
+pub(super) fn format_subagent_badges(item: &SubagentListItem) -> String {
+    let mut out = String::new();
+    if let Some(cost) = &item.cost {
+        out.push_str(&format!(" · {cost}"));
+    }
+    match &item.check {
+        Some(c) if c.passed => out.push_str(" · check passed"),
+        Some(c) => {
+            let tries = if c.attempts == 1 { "try" } else { "tries" };
+            out.push_str(&format!(" · check failed ({} {tries})", c.attempts));
+        }
+        None => {}
+    }
+    if item.unread > 0 {
+        out.push_str(&format!(" · {} unread", item.unread));
+    }
+    out
+}
+
 pub(super) fn format_subagent_detail_text(item: &SubagentListItem) -> String {
     let mut out = if !item.transcript.trim().is_empty() {
         item.transcript.clone()
@@ -404,6 +424,18 @@ pub(super) fn format_subagent_detail_text(item: &SubagentListItem) -> String {
         out.push_str(&format!(
             "\nFiles touched: {}",
             item.files_touched.join(", ")
+        ));
+    }
+    if let Some(check) = item.check.as_ref().filter(|c| !c.passed) {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let exit = check
+            .exit_code
+            .map_or("did not finish".to_string(), |c| format!("exit {c}"));
+        out.push_str(&format!(
+            "\n[check failed, {exit}]\n{}",
+            check.output.trim_end()
         ));
     }
     out
@@ -559,6 +591,25 @@ mod tests {
 
         let snap = ChangesSnapshot::default();
         assert!(snap.worktrees.is_empty());
+    }
+
+    #[test]
+    fn subagent_badges_and_failed_check_output() {
+        let mut item = SubagentListItem::default();
+        assert_eq!(format_subagent_badges(&item), "");
+        item.cost = Some("$0.0100".into());
+        item.unread = 2;
+        item.check = Some(crate::orchestrator::CheckResult {
+            passed: false,
+            attempts: 3,
+            exit_code: Some(1),
+            output: "boom\n".into(),
+        });
+        assert_eq!(
+            format_subagent_badges(&item),
+            " · $0.0100 · check failed (3 tries) · 2 unread"
+        );
+        assert!(format_subagent_detail_text(&item).ends_with("[check failed, exit 1]\nboom"));
     }
 
     #[test]

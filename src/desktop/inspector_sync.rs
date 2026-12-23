@@ -393,6 +393,9 @@ impl Desktop {
                     error: snap.error,
                     duration_ms: snap.duration_ms,
                     files_touched: snap.files_touched,
+                    cost: snap.cost_usd.map(|c| format!("${c:.4}")),
+                    check: snap.check,
+                    unread: snap.unread,
                 });
             }
             (usage, slots)
@@ -421,6 +424,7 @@ impl Desktop {
                 error: trace.error.clone(),
                 duration_ms: trace.duration_ms,
                 files_touched: trace.files_touched.clone(),
+                ..Default::default()
             });
         }
 
@@ -429,6 +433,7 @@ impl Desktop {
             usage_summary,
             slot_usage,
             items,
+            run_log: s.orchestrator.as_ref().and_then(|o| o.run_log_path()),
         };
         self.ui.inspector.set_subagents(&data);
     }

@@ -284,6 +284,8 @@ fn run_command(
     mut cmd: Command,
     payload: Arc<Vec<u8>>,
     deadline: Instant,
+    cancelled: impl Fn() -> bool,
+    started: impl FnOnce(u32),
 ) -> std::io::Result<(Option<ExitStatus>, String, String)> {
     crate::platform::own_group(&mut cmd);
     let mut child = cmd
@@ -292,6 +294,7 @@ fn run_command(
         .stderr(Stdio::piped())
         .spawn()?;
     crate::platform::adopt_group(&child);
+    started(child.id());
     if let Some(mut stdin) = child.stdin.take() {
         // On a thread: a hook that never reads its input would block this write.
         std::thread::spawn(move || {
@@ -303,7 +306,9 @@ fn run_command(
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline && !cancelled() => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
             _ => {
                 kill_group(&mut child);
                 let _ = child.wait();
@@ -314,6 +319,26 @@ fn run_command(
     crate::platform::release_group(child.id());
     let text = |c: Option<Capture>| c.map(Capture::finish).unwrap_or_default();
     Ok((status, text(out), text(err)))
+}
+
+/// Runs `command` in `cwd` with the platform's shell and returns its status and all it printed. No status means that it
+/// was killed, by `cancelled` or after `timeout`.
+pub fn run_shell(
+    command: &str,
+    cwd: &str,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+    started: impl FnOnce(u32),
+) -> std::io::Result<(Option<ExitStatus>, String)> {
+    let mut cmd = crate::platform::shell();
+    cmd.arg("-c").arg(command).current_dir(cwd);
+    let deadline = Instant::now() + timeout;
+    let (status, mut out, err) =
+        run_command(cmd, Default::default(), deadline, cancelled, started)?;
+    if !out.is_empty() && !err.is_empty() {
+        out.push('\n');
+    }
+    Ok((status, out + &err))
 }
 
 /// Execute all matching hooks synchronously, collecting blocking decisions,
@@ -400,17 +425,22 @@ pub fn run_hooks_sync(
             }
             let timeout = Duration::from_secs(hc.timeout_secs.clamp(1, 120)).min(left);
 
-            let (status, stdout, stderr) =
-                match run_command(cmd, payload.clone(), Instant::now() + timeout) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        outcome.warnings.push(format!(
-                            "Hook '{}' ({}) failed to start: {e}",
-                            event, entry.plugin_id
-                        ));
-                        continue;
-                    }
-                };
+            let (status, stdout, stderr) = match run_command(
+                cmd,
+                payload.clone(),
+                Instant::now() + timeout,
+                || false,
+                |_| (),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    outcome.warnings.push(format!(
+                        "Hook '{}' ({}) failed to start: {e}",
+                        event, entry.plugin_id
+                    ));
+                    continue;
+                }
+            };
             let Some(status) = status else {
                 outcome.warnings.push(format!(
                     "Hook '{}' ({}) timed out after {}s",

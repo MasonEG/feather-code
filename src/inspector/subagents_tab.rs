@@ -1,7 +1,7 @@
 //! Subagents tab: callbacks, layout and the selected subagent's details.
 
 use super::drafts::apply_input_draft;
-use super::format::{esc, format_duration_ms, format_subagent_detail_text};
+use super::format::{esc, format_duration_ms, format_subagent_badges, format_subagent_detail_text};
 use super::types::{InspectorCommand, SubagentListItem, SubagentsViewData};
 use super::Inspector;
 use fltk::prelude::*;
@@ -18,6 +18,15 @@ use fltk::{
 impl Inspector {
     pub(super) fn wire_subagent_callbacks(&mut self) {
         // 5. Subagents Tab callbacks
+        {
+            let st = self.state.clone();
+            self.btn_sub_run_log.set_callback(move |_| {
+                let path = st.borrow().run_log.clone();
+                if let Some(Err(e)) = path.map(|p| crate::sys::reveal(&p)) {
+                    dialog::alert_default(&crate::theme::safe_dialog_text(&e));
+                }
+            });
+        }
         {
             let st = self.state.clone();
             let mut lbl_meta = self.lbl_sub_meta.clone();
@@ -221,8 +230,16 @@ impl Inspector {
             super::widgets::measure_wrapped_height(&slots_txt, inner_w, info_font, line_h, 3);
         let usage_h = line_h + slots_h + pad * 2 + 4;
         self.card_sub_usage.resize(cx, sy, cw, usage_h);
+        let log_w = crate::paint::measure_text(
+            &self.btn_sub_run_log.label(),
+            fltk::enums::Font::Helvetica,
+            (t_size - 1).max(11),
+        ) + 14;
+        let log_w = log_w.min(inner_w / 2);
         self.lbl_sub_usage
-            .resize(cx + pad, sy + pad - 1, inner_w, line_h);
+            .resize(cx + pad, sy + pad - 1, inner_w - log_w - 4, line_h);
+        self.btn_sub_run_log
+            .resize(cx + pad + inner_w - log_w, sy + pad - 2, log_w, line_h + 2);
         self.lbl_sub_slots
             .resize(cx + pad, sy + pad + line_h + 1, inner_w, slots_h);
         sy += usage_h + 6;
@@ -280,6 +297,12 @@ impl Inspector {
             data.usage_summary.trim().to_string()
         };
         self.lbl_sub_usage.set_label(&esc(&usage));
+        self.state.borrow_mut().run_log = data.run_log.clone();
+        if data.run_log.is_some() {
+            self.btn_sub_run_log.show();
+        } else {
+            self.btn_sub_run_log.hide();
+        }
 
         let slots_txt = if data.slot_usage.is_empty() {
             "No worker slots".to_string()
@@ -319,8 +342,11 @@ impl Inspector {
                 ""
             };
             self.list_subagents.add(&esc(&format!(
-                "{glyph} [{scope}] {} · {} · {}t{wt}",
-                item.label, item.status, item.tool_count
+                "{glyph} [{scope}] {} · {} · {}t{wt}{}",
+                item.label,
+                item.status,
+                item.tool_count,
+                format_subagent_badges(item)
             )));
         }
 
@@ -433,6 +459,7 @@ pub(super) fn update_subagent_widgets(
         } else {
             parts.join(" · ")
         };
+        let meta = meta + &format_subagent_badges(it);
         lbl_meta.set_label(&esc(&meta));
         lbl_meta.set_tooltip(&format!("cwd: {}", it.cwd));
 

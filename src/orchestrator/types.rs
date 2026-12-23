@@ -96,6 +96,33 @@ pub struct SubagentSnapshot {
     pub live_lines: Vec<String>,
     pub files_touched: Vec<String>,
     pub error: Option<String>,
+    /// What this subagent has cost so far, for backends that report it.
+    pub cost_usd: Option<f64>,
+    /// The latest run of the slot's check command.
+    pub check: Option<CheckResult>,
+    /// Messages from other agents that it has not read yet.
+    pub unread: usize,
+}
+
+/// Outcome of a slot's check command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckResult {
+    pub passed: bool,
+    pub attempts: usize,
+    /// None if it could not start, was killed or timed out.
+    pub exit_code: Option<i32>,
+    /// The end of what it printed.
+    pub output: String,
+}
+
+/// A message between agents of one session. `from` and `to` are subagent ids, or "main".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub from: String,
+    pub from_label: String,
+    /// What the sender is to the receiver: "parent", "child" or "sibling".
+    pub relation: String,
+    pub text: String,
 }
 
 /// Per-slot active/limit usage summary.

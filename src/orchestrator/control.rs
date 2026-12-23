@@ -2,6 +2,37 @@
 
 use super::*;
 
+/// Who gives an idle subagent its next turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnFrom {
+    /// A new task from above: the previous output is replaced.
+    Task,
+    /// A message from above: a result the parent has not seen yet is kept.
+    Parent,
+    /// A message from a sibling or a child: kept too, and counted against `MAX_PEER_TURNS`.
+    Peer,
+}
+
+impl SubagentRecord {
+    /// The running process, or the options to resume the session with. The latter starts a new generation.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn loaded_or_resumable(
+        &mut self,
+    ) -> Result<(Option<Arc<dyn Backend>>, Option<StartOpts>), String> {
+        if let Some(live) = &self.live {
+            return Ok((Some(Arc::clone(live)), None));
+        }
+        if self.backend != "claude" || self.native_id.is_empty() {
+            return Err(format!("Subagent '{}' {UNLOADED}", self.id));
+        }
+        self.gen += 1;
+        self.cost_base = self.cost_seen;
+        let mut opts = self.start_opts.clone();
+        opts.resume = self.native_id.clone();
+        Ok((None, Some(opts)))
+    }
+}
+
 impl Orchestrator {
     /// Set or clear the session cost/token budget cap flag.
     /// When `true`, `spawn_subagent` and `message_subagent` are rejected; crossing the cap also stops
@@ -50,8 +81,10 @@ impl Orchestrator {
         let st = lock.lock().unwrap();
         st.subagents
             .iter()
-            .filter_map(|r| r.live.as_ref())
-            .flat_map(|b| b.stop_groups())
+            .flat_map(|r| {
+                let groups = r.live.as_ref().map(|b| b.stop_groups());
+                groups.into_iter().flatten().chain(r.check_pid)
+            })
             .collect()
     }
 
@@ -174,11 +207,26 @@ impl OrchestratorInner {
         if message.trim().is_empty() {
             return Err("Subagent 'message' cannot be empty".to_string());
         }
+        let res = self.start_turn(caller, &id, &message, TurnFrom::Task)?;
+        self.log("task", json!({"id": id, "prompt": message}));
+        Ok(res)
+    }
 
+    /// Gives an idle subagent another turn.
+    pub(super) fn start_turn(
+        self: &Arc<Self>,
+        caller: &Caller,
+        id: &str,
+        message: &str,
+        from: TurnFrom,
+    ) -> Result<Value, String> {
+        if self.budget_exceeded.load(Ordering::Acquire) {
+            return Err("Session cost/token budget cap exceeded".to_string());
+        }
         let (loaded, resume_opts, gen, prev, snap) = {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap();
-            let idx = st.target(caller, &id)?;
+            let idx = st.target(caller, id)?;
 
             if st.subagents[idx].status == "running" {
                 return Err("Subagent is already running".to_string());
@@ -253,6 +301,8 @@ impl OrchestratorInner {
             )?;
 
             let rec = &mut st.subagents[idx];
+            let parent = rec.parent_id.as_deref().unwrap_or("");
+            let keep = from != TurnFrom::Task && !rec.delivered_to.contains(parent);
             let prev = PrevTurn {
                 status: rec.status.clone(),
                 turns_sent: rec.turns_sent,
@@ -260,19 +310,13 @@ impl OrchestratorInner {
                 started_at: rec.started_at,
                 finished_at: rec.finished_at,
                 duration_ms: rec.duration_ms,
-                output: std::mem::take(&mut rec.output),
+                output: rec.output.clone(),
+                turn_start: rec.turn_start,
+                peer_turns: rec.peer_turns,
+                check: rec.check.take(),
                 delivered_to: std::mem::take(&mut rec.delivered_to),
             };
-            let loaded = rec.live.clone();
-            let resume_opts = if loaded.is_none() {
-                rec.gen += 1;
-                rec.cost_base = rec.cost_seen;
-                let mut opts = rec.start_opts.clone();
-                opts.resume = rec.native_id.clone();
-                Some(opts)
-            } else {
-                None
-            };
+            let (loaded, resume_opts) = rec.loaded_or_resumable()?;
 
             guard.disarm();
             rec.active_counted = true;
@@ -282,7 +326,16 @@ impl OrchestratorInner {
             rec.started_at = Instant::now();
             rec.finished_at = None;
             rec.duration_ms = 0;
-            rec.streaming_delta = false;
+            if !keep {
+                rec.output.clear();
+            }
+            rec.continue_output();
+            rec.settled = false;
+            rec.peer_turns = if from == TurnFrom::Peer {
+                rec.peer_turns + 1
+            } else {
+                0
+            };
             rec.error = None;
             let snap = rec.snapshot();
             (loaded, resume_opts, rec.gen, prev, snap)
@@ -295,12 +348,12 @@ impl OrchestratorInner {
 
         let sent = match (loaded, resume_opts) {
             (Some(live), _) => Ok(live),
-            (None, opts) => self.resume_child(&id, gen, &opts.unwrap_or_default()),
+            (None, opts) => self.resume_child(id, gen, &opts.unwrap_or_default()),
         }
-        .and_then(|live| live.send(&message, &[]).map(|()| live));
+        .and_then(|live| live.send(message, &[]).map(|()| live));
         let err = match sent {
             Ok(live) => {
-                self.stop_if_stopped(&id, &live)?;
+                self.stop_if_stopped(id, &live)?;
                 return Ok(json!({
                     "id": id,
                     "status": "running",
@@ -330,6 +383,9 @@ impl OrchestratorInner {
                     rec.finished_at = prev.finished_at;
                     rec.duration_ms = prev.duration_ms;
                     rec.output = prev.output;
+                    rec.turn_start = prev.turn_start;
+                    rec.peer_turns = prev.peer_turns;
+                    rec.check = prev.check;
                     rec.delivered_to = prev.delivered_to;
                     rec.error = Some(err.clone());
                     rolled_snap = Some(rec.snapshot());
@@ -347,7 +403,7 @@ impl OrchestratorInner {
     }
 
     /// Starts a new process that continues an unloaded child's session.
-    fn resume_child(
+    pub(super) fn resume_child(
         self: &Arc<Self>,
         id: &str,
         gen: u64,
@@ -406,6 +462,7 @@ impl OrchestratorInner {
                     continue;
                 };
                 rec.gen += 1;
+                rec.finishing = false;
                 rec.bg_tasks = 0;
                 lives.extend(rec.live.take().map(|l| (id.clone(), l)));
                 if rec.active_counted {
@@ -437,6 +494,9 @@ impl OrchestratorInner {
         }
 
         self.stop_backends(lives);
+        for snap in &snaps {
+            self.log_end(&snap.id);
+        }
         for payload in hook_payloads {
             run_stop_hook(payload, &self.parent_emit);
         }

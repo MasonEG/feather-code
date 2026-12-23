@@ -175,8 +175,16 @@ impl Session {
                 &orch_ctx,
             );
         }
+        let mut agent_messages = Vec::new();
         if compacting {
             send_text = text.trim().to_string();
+        } else if let Some((block, messages)) = self
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.take_main_messages())
+        {
+            send_text = format!("{block}\n\n{send_text}");
+            agent_messages = messages;
         }
 
         self.ensure_archive_key();
@@ -186,6 +194,13 @@ impl Session {
 
         if let Err(err) = self.live.as_ref().unwrap().send(&send_text, &files) {
             fs_snap.discard();
+            if let Some(orch) = self
+                .orchestrator
+                .as_ref()
+                .filter(|_| !agent_messages.is_empty())
+            {
+                orch.return_main_messages(agent_messages);
+            }
             self.stop();
             return Err(err);
         }

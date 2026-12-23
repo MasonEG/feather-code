@@ -136,6 +136,12 @@ pub struct StartOpts {
     /// Claude only: --agent (an agent definition to run the session as).
     #[serde(default)]
     pub agent: String,
+    /// Claude and API backends: the only tools the agent gets, by Claude Code's names. Empty means all. See `tool_policy`.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Claude and API backends: tools the agent never gets.
+    #[serde(default)]
+    pub disallowed_tools: Vec<String>,
     /// ACP only: MCP server definitions passed to `session/new` and `session/load`.
     #[serde(default)]
     pub mcp_servers: Vec<Value>,

@@ -106,6 +106,7 @@ struct SharedState {
 
     // Subagents tab state
     subagents: Vec<SubagentListItem>,
+    run_log: Option<PathBuf>,
     selected_subagent_key: Option<(bool, String)>,
     last_subagent_text: String,
     subagent_context: String,
@@ -169,6 +170,7 @@ impl Default for SharedState {
             raw_rate_limits_text: String::new(),
             raw_context_summary_text: String::new(),
             subagents: Vec::new(),
+            run_log: None,
             selected_subagent_key: None,
             last_subagent_text: String::new(),
             subagent_context: String::new(),
@@ -270,6 +272,7 @@ pub struct Inspector {
     card_sub_usage: Frame,
     lbl_sub_usage: Frame,
     lbl_sub_slots: Frame,
+    btn_sub_run_log: Button,
     list_subagents: HoldBrowser,
     lbl_sub_meta: Frame,
     sub_display: TextDisplay,

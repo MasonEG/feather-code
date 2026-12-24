@@ -1,4 +1,3 @@
-use crate::util::escape_menu_label;
 use crate::{
     app, backends,
     inspector::{Inspector, DEFAULT_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH},
@@ -24,12 +23,18 @@ use std::{cell::Cell, rc::Rc};
 const MAX_AUTO_COMPOSE_ROWS: usize = 5;
 const COMPOSE_DRAG_H: i32 = 7;
 
-fn expand_btn_size(t: &Theme) -> i32 {
-    (t.size + 9).max(20)
+/// Between the edge of the message box and what is in it.
+const CARD_PAD: i32 = 10;
+const CARD_RADIUS: i32 = 16;
+
+/// Side of the buttons in the message box.
+fn tool_size(t: &Theme) -> i32 {
+    (t.size + 17).max(28)
 }
 
-fn expand_right_inset(t: &Theme) -> i32 {
-    expand_btn_size(t) * 2 + 10
+/// Height of the message box below its text.
+fn tools_height(t: &Theme) -> i32 {
+    tool_size(t) + 4 + CARD_PAD - 2
 }
 
 fn compose_line_height(t: &Theme) -> i32 {
@@ -282,13 +287,15 @@ pub struct Ui {
     pub cwd: Input,
     pub agent: Choice,
     agent_values: Vec<String>,
-    pub model: crate::model_picker::ModelField,
+    /// Shows the model and its effort, and opens the menu for them.
+    pub model_btn: Button,
+    model: String,
     pub backend: Choice,
     backend_values: Vec<String>,
     pub mode: Choice,
     mode_values: Vec<String>,
-    effort: Choice,
-    effort_values: Vec<String>,
+    efforts: Vec<(String, String)>,
+    effort: String,
     pub filter: Input,
     pub nav: Navigation,
     pub thumbs: ThumbStrip,
@@ -319,10 +326,16 @@ pub struct Ui {
     compose_manual_h: Option<i32>,
     compose_last_h: i32,
     compose_bounds: (i32, i32, i32),
+    /// Height of the message box above its text.
+    compose_above: i32,
     chat_menu: Button,
+    attach: Button,
+    has_attachments: Rc<Cell<bool>>,
     compare_toggle: Button,
     send: Button,
     stop: Button,
+    /// Around the folder button and the path.
+    cwd_box: Frame,
     folder: Button,
     status: Frame,
 }
@@ -568,7 +581,6 @@ impl Ui {
             }
             e == Event::KeyDown && field_shortcut(tx)
         });
-        let thumbs = ThumbStrip::new(tx);
         let pane_titles = std::array::from_fn(|_| {
             let mut title = Frame::default();
             title.set_align(Align::Left | Align::Inside | Align::Clip);
@@ -645,16 +657,12 @@ impl Ui {
         });
 
         let mut compose_box = Frame::default();
+        let thumbs = ThumbStrip::new(tx);
         let mut message = MultilineInput::default();
         message.set_wrap(true);
         message.set_tooltip("Enter sends, Shift+Enter adds a line");
         message.set_trigger(CallbackTrigger::Changed);
         message.emit(tx, Action::ComposeChanged);
-
-        let mut emoji_btn = button("", "Insert emoji (Ctrl+Shift+E)", tx, Action::InsertEmoji);
-        emoji_btn.clear_visible_focus();
-        let mut expand = button("", "Text edit mode", tx, Action::ToggleEditMode);
-        expand.clear_visible_focus();
 
         let mut box_drop = file_drop(tx);
         let mut box_msg = message.clone();
@@ -673,8 +681,6 @@ impl Ui {
         let edit_mode_key = edit_mode.clone();
         let ctrl_enter_key = ctrl_enter.clone();
         let mut box_focus = compose_box.clone();
-        let mut emoji_focus = emoji_btn.clone();
-        let mut expand_focus = expand.clone();
         let mut backspace_held = false;
         message.handle(move |inp, ev| {
             if message_drop(ev) {
@@ -686,8 +692,6 @@ impl Ui {
             if matches!(ev, Event::Focus | Event::Unfocus) {
                 box_focus.redraw();
                 inp.redraw();
-                emoji_focus.redraw();
-                expand_focus.redraw();
             }
             if ev == Event::KeyDown {
                 if field_shortcut(tx) {
@@ -759,37 +763,38 @@ impl Ui {
         });
         let mut backend = Choice::default();
         backend.emit(tx, Action::Backend);
+        let cwd_box = Frame::default();
+        let folder = button("", "Choose folder", tx, Action::ChooseFolder);
         let mut cwd = Input::default();
         cwd.set_tooltip("Working folder");
+        let mut outline = cwd_box.clone();
+        cwd.handle(move |_, e| {
+            if matches!(e, Event::Focus | Event::Unfocus) {
+                outline.redraw();
+            }
+            false
+        });
         let mut agent = Choice::default();
         agent.emit(tx, Action::Agent);
         agent.set_tooltip("Claude agent");
-        let mut model = crate::model_picker::ModelField::default();
-        model.set_tooltip("Model ID (blank for default; press ↓ or click ▾ to search)");
-        model.set_on_change(move |val| {
-            tx.send(Action::ModelEffort(val, String::new()));
-        });
-        let mut effort = Choice::default();
-        effort.set_tooltip("Reasoning effort");
-        effort.emit(tx, Action::Effort);
+        let model_btn = button("", "Model and effort", tx, Action::PickModel);
         let mut mode = Choice::default();
         mode.set_tooltip("Permission / approval mode");
         mode.emit(tx, Action::Mode);
-        let chat_menu = button(
-            "≡",
-            "Chat menu (attach files & chat tools)",
-            tx,
-            Action::ChatMenu,
-        );
+        let chat_menu = button("≡", "Chat menu", tx, Action::ChatMenu);
+        let mut emoji_btn = button("", "Insert emoji (Ctrl+Shift+E)", tx, Action::InsertEmoji);
+        emoji_btn.clear_visible_focus();
+        let mut expand = button("", "Text edit mode", tx, Action::ToggleEditMode);
+        expand.clear_visible_focus();
+        let attach = button("", "Attach files (Ctrl+Shift+A)", tx, Action::Attach);
         let compare_toggle = button(
             "⇄ All",
             "Toggle broadcast to compare group",
             tx,
             Action::ToggleBroadcast,
         );
-        let send = button("Send", "Send or queue (Enter)", tx, Action::Send);
-        let stop = button("Stop", "Interrupt (Esc)", tx, Action::Stop);
-        let folder = button("…", "Choose folder", tx, Action::ChooseFolder);
+        let send = button("", "Send or queue (Enter)", tx, Action::Send);
+        let stop = button("", "Interrupt (Esc)", tx, Action::Stop);
         let mut status = Frame::default();
         status.set_align(Align::Left | Align::Inside | Align::Clip);
         status.handle(move |_, ev| {
@@ -807,13 +812,14 @@ impl Ui {
             cwd,
             agent,
             agent_values: vec![String::new()],
-            model,
+            model_btn,
+            model: String::new(),
             backend,
             backend_values: Vec::new(),
             mode,
             mode_values: Vec::new(),
-            effort,
-            effort_values: Vec::new(),
+            efforts: Vec::new(),
+            effort: String::new(),
             filter,
             filter_box,
             nav,
@@ -843,10 +849,14 @@ impl Ui {
             compose_manual_h: None,
             compose_last_h: 0,
             compose_bounds: (0, 0, 0),
+            compose_above: 0,
             chat_menu,
+            attach,
+            has_attachments: Rc::new(Cell::new(false)),
             compare_toggle,
             send,
             stop,
+            cwd_box,
             folder,
             status,
         }
@@ -865,18 +875,44 @@ impl Ui {
         self.thumbs.style(t);
         self.inspector.apply_theme(t);
         for b in [
-            &mut self.stop,
-            &mut self.chat_menu,
             &mut self.compare_toggle,
-            &mut self.folder,
             &mut self.toggle,
             &mut self.toggle_inspector,
         ] {
             paint::button(b, t, false);
         }
-        paint::button(&mut self.send, t, true);
-        paint::emoji_button(&mut self.emoji_btn, t);
-        paint::expand_button(&mut self.expand, t, self.edit_mode.clone());
+        use crate::icons;
+        use paint::{icon_button, IconLook};
+        icon_button(&mut self.attach, t, "field", || {
+            (icons::PLUS, IconLook::Plain)
+        });
+        icon_button(&mut self.stop, t, "field", || {
+            (icons::STOP, IconLook::Round)
+        });
+        let (message, files) = (self.message.clone(), self.has_attachments.clone());
+        icon_button(&mut self.send, t, "field", move || {
+            let ready = files.get() || !message.value().trim().is_empty();
+            let look = if ready {
+                IconLook::Accent
+            } else {
+                IconLook::Round
+            };
+            (icons::SEND, look)
+        });
+        icon_button(&mut self.chat_menu, t, "bg", || {
+            (icons::MENU, IconLook::Plain)
+        });
+        icon_button(&mut self.emoji_btn, t, "bg", || {
+            (icons::EMOJI, IconLook::Plain)
+        });
+        let edit = self.edit_mode.clone();
+        icon_button(&mut self.expand, t, "bg", move || {
+            if edit.get() {
+                (icons::COLLAPSE, IconLook::On)
+            } else {
+                (icons::EXPAND, IconLook::Plain)
+            }
+        });
         {
             let theme = t.clone();
             let drag = self.drag_state.clone();
@@ -905,25 +941,43 @@ impl Ui {
             let theme = t.clone();
             let msg = self.message.clone();
             let edit = self.edit_mode.clone();
+            let mut above = [
+                self.thumbs.frame.as_base_widget(),
+                self.message.as_base_widget(),
+                self.attach.as_base_widget(),
+                self.compare_toggle.as_base_widget(),
+                self.stop.as_base_widget(),
+                self.send.as_base_widget(),
+            ];
             self.compose_box.set_frame(FrameType::NoBox);
             self.compose_box.draw(move |f| {
+                // The box covers what lies on it. These come later in the window, so they are
+                // drawn again in the same pass.
+                for w in &mut above {
+                    w.redraw();
+                }
                 let (x, y, w, h) = (f.x(), f.y(), f.w(), f.h());
                 let focused = msg.has_focus() || edit.get();
+                let line = theme.color("outline");
                 let line = if focused {
-                    theme.color("ring")
+                    crate::theme::mix(theme.color("ring"), line, 0.5)
                 } else {
-                    theme.color("outline")
+                    line
                 };
-                paint::surface(x, y, w, h, theme.color("field"), line, theme.radius);
+                paint::surface(x, y, w, h, theme.color("field"), line, CARD_RADIUS);
             });
         }
-        paint::input(&mut self.cwd, t);
+        paint::restyle_input(&mut self.cwd, t);
+        self.cwd.set_frame(FrameType::FlatBox);
+        paint::button_field(&mut self.cwd_box, &self.folder, &self.cwd, t);
+        icon_button(&mut self.folder, t, "field", || {
+            (icons::FOLDER, IconLook::Plain)
+        });
         paint::restyle_input(&mut self.filter, t);
         self.filter.set_frame(FrameType::FlatBox);
         paint::search_box(&mut self.filter_box, &self.filter, t);
         paint::placeholder(&mut self.filter, t, "Filter chats");
-        self.model.apply_theme(t);
-        paint::choice(&mut self.agent, t);
+        paint::flat_button(&mut self.model_btn, t);
         self.message.set_frame(FrameType::FlatBox);
         self.message.set_text_font(Font::Times);
         self.message.set_text_size(t.chat_size);
@@ -940,24 +994,8 @@ impl Ui {
             frame.set_label_size(t.size - 2);
         }
         paint::menu_bar(&mut self.menu, t, &MENUS);
-        for choice in [&mut self.backend, &mut self.mode, &mut self.effort] {
-            paint::choice_with(choice, t, |w| {
-                let value = w.choice().unwrap_or_default();
-                match value.as_str() {
-                    "workspace-write" => "Workspace write",
-                    "read-only" => "Read only",
-                    "danger-full-access" => "Full access",
-                    "default" => "Ask first",
-                    "acceptEdits" | "accept-edits" => "Accept edits",
-                    "auto_edit" => "Auto edit",
-                    "yolo" => "YOLO",
-                    "bypassPermissions" => "Bypass",
-                    "auto" => "Auto",
-                    "plan" => "Plan",
-                    _ => return value,
-                }
-                .into()
-            });
+        for choice in [&mut self.backend, &mut self.mode, &mut self.agent] {
+            paint::flat_choice(choice, t);
         }
     }
 
@@ -986,30 +1024,17 @@ impl Ui {
             .map(String::as_str)
     }
 
-    pub fn update_models(&mut self, tab: &Tab, cfg: &serde_json::Value) {
-        let names = model_list_for(tab, cfg);
-        self.model.set_models(names);
+    /// The model of the chat, or an empty string for the default one.
+    pub fn model_value(&self) -> &str {
+        &self.model
+    }
+
+    pub fn set_model_value(&mut self, val: &str) {
+        self.model = crate::model_picker::normalize_model_value(val);
     }
 
     pub fn update_efforts(&mut self, s: &crate::session::Session) {
-        let choices: Vec<(String, String)> = effort_choices_for(s, &s.model)
-            .into_iter()
-            .map(|(val, name)| {
-                let label = if val.is_empty() {
-                    "Effort: default".into()
-                } else {
-                    format!("Effort: {name}")
-                };
-                (val, label)
-            })
-            .collect();
-        self.effort.clear();
-        self.effort_values.clear();
-        for (value, label) in choices {
-            let label = escape_menu_label(&label);
-            self.effort.add_choice(&label);
-            self.effort_values.push(value);
-        }
+        self.efforts = effort_choices_for(s, &s.model);
         let current = if matches!(s.backend.as_str(), "acp" | "antigravity") {
             s.acp_effort["current"]
                 .as_str()
@@ -1018,27 +1043,34 @@ impl Ui {
         } else {
             &s.effort
         };
-        self.effort.set_value(
-            self.effort_values
-                .iter()
-                .position(|v| v == current)
-                .unwrap_or(0) as i32,
-        );
+        self.set_effort_value(current);
     }
 
     pub fn set_effort_value(&mut self, val: &str) {
-        let idx = self
-            .effort_values
-            .iter()
-            .position(|v| v == val)
-            .unwrap_or(0);
-        self.effort.set_value(idx as i32);
+        let known = self.efforts.iter().find(|e| e.0 == val);
+        self.effort = known
+            .or(self.efforts.first())
+            .map(|e| e.0.clone())
+            .unwrap_or_default();
     }
 
     pub fn effort_value(&self) -> Option<&str> {
-        self.effort_values
-            .get(self.effort.value() as usize)
-            .map(String::as_str)
+        (!self.efforts.is_empty()).then_some(&self.effort)
+    }
+
+    /// What the button for the model says: the model and, unless it is the default, the effort.
+    fn model_label(&self) -> (String, String) {
+        let model = if self.model.is_empty() {
+            "Default model"
+        } else {
+            &self.model
+        };
+        let effort = self.efforts.iter().find(|e| e.0 == self.effort);
+        let effort = effort.filter(|e| !e.0.is_empty());
+        (
+            model.replace('\t', " "),
+            effort.map_or(String::new(), |e| crate::model_menu::effort_name(&e.1)),
+        )
     }
 
     pub fn update_modes(&mut self, s: &crate::session::Session) {
@@ -1086,12 +1118,7 @@ impl Ui {
         self.last_schema_slug = s.schema.clone();
         self.update_backends(&s.backend, cfg);
         self.cwd.set_value(&s.cwd);
-        self.update_models(tab, cfg);
-        self.model.set_value(if s.model.is_empty() {
-            "Default"
-        } else {
-            &s.model
-        });
+        self.set_model_value(&s.model);
         self.update_efforts(s);
         self.agent.clear();
         self.agent.add_choice("Default agent");
@@ -1141,7 +1168,7 @@ impl Ui {
             }
         }
         let backend = self.backend_value().unwrap_or("").to_string();
-        let model = self.model.normalized_value();
+        let model = self.model.clone();
         let effort = self.effort_value().unwrap_or("").to_string();
         let mode = self.mode_value().unwrap_or("").to_string();
         let agent = self.agent_value();
@@ -1219,18 +1246,16 @@ impl Ui {
     }
 
     fn auto_compose_height(&self, text_w: i32, t: &Theme) -> i32 {
-        let row = t.size + 12;
         let line_h = compose_line_height(t);
         let draft = self.message.value();
         let inner_w = (text_w - 8).max(40) as f64;
         draw::set_font(Font::Times, t.chat_size);
         let lines = count_wrapped_lines(&draft, inner_w, draw::width)
             .clamp(1, MAX_AUTO_COMPOSE_ROWS) as i32;
-        (line_h * lines + 12)
-            .max(row + 4)
-            .max(expand_btn_size(t) + 6)
+        line_h * lines + 8
     }
 
+    /// Height of the text in the message box.
     fn target_compose_height(
         &self,
         compose_bottom: i32,
@@ -1238,10 +1263,9 @@ impl Ui {
         text_w: i32,
         t: &Theme,
     ) -> i32 {
-        let row = t.size + 12;
         let line_h = compose_line_height(t);
-        let min_h = (line_h + 12).max(row + 4).max(expand_btn_size(t) + 6);
-        let max_auto_h = (line_h * MAX_AUTO_COMPOSE_ROWS as i32 + 12).max(min_h);
+        let min_h = line_h + 8;
+        let max_auto_h = line_h * MAX_AUTO_COMPOSE_ROWS as i32 + 8;
         let avail = (compose_bottom - log_top).max(min_h + 40);
         let max_h = (avail - 90).max(max_auto_h.min(avail - 40)).max(min_h);
         if let Some(mh) = self.compose_manual_h {
@@ -1259,12 +1283,11 @@ impl Ui {
         if compose_bottom <= 0 {
             return false;
         }
-        let row = t.size + 12;
-        let line_h = compose_line_height(t);
-        let min_h = (line_h + 12).max(row + 4).max(expand_btn_size(t) + 6);
+        let min_h = compose_line_height(t) + 8;
         let avail = (compose_bottom - log_top).max(min_h + 40);
         let max_h = (avail - 90).max(min_h);
-        let desired = (compose_bottom - mouse_y - COMPOSE_DRAG_H / 2).clamp(min_h, max_h);
+        let desired = (compose_bottom - mouse_y - COMPOSE_DRAG_H / 2 - self.compose_above)
+            .clamp(min_h, max_h);
         let auto_h = self.auto_compose_height(text_w, t);
         if done && !self.edit_mode.get() && desired <= auto_h + 6 {
             self.compose_manual_h = None;
@@ -1275,7 +1298,10 @@ impl Ui {
         next_h != self.compose_last_h
     }
 
-    pub fn compose_height_changed(&self, t: &Theme) -> bool {
+    /// Whether the message box needs another height for its text. Call it after every change of
+    /// the text: the send button lights up when there is something to send.
+    pub fn compose_height_changed(&mut self, t: &Theme) -> bool {
+        self.send.redraw();
         let (compose_bottom, log_top, text_w) = self.compose_bounds;
         if compose_bottom <= 0 {
             return true;
@@ -1344,20 +1370,6 @@ impl Ui {
             s.backend,
             files.replace('@', "@@")
         ));
-        if s.attachments.is_empty() {
-            self.chat_menu.set_label("≡");
-            self.chat_menu
-                .set_tooltip("Chat menu (attach files & chat tools)");
-        } else {
-            self.chat_menu.set_label("≡•");
-            let n = s.attachments.len();
-            self.chat_menu.set_tooltip(&format!(
-                "Chat menu ({n} {} attached)",
-                if n == 1 { "file" } else { "files" }
-            ));
-        }
-        self.send
-            .set_label(if s.running { "Queue" } else { "Send" });
         let subagents_running = s
             .orchestrator
             .as_ref()
@@ -1410,10 +1422,12 @@ impl Ui {
         // The bar has a margin of its own: 3 pixels before its first title, 1 above and below.
         let menu_x = edge + icon_w + 1;
         self.menu.resize(menu_x, 3, menu_w, row + 2);
-        self.folder.resize(menu_x + menu_w, 4, icon_w, row);
-        let cwd_x = menu_x + menu_w + icon_w + 4;
+        let cwd_x = menu_x + menu_w;
+        let cwd_w = (w - cwd_x - icon_w - edge - 4).max(80);
+        self.cwd_box.resize(cwd_x, 4, cwd_w, row);
+        self.folder.resize(cwd_x + 2, 6, icon_w - 2, row - 4);
         self.cwd
-            .resize(cwd_x, 4, (w - cwd_x - icon_w - edge - 4).max(80), row);
+            .resize(cwd_x + icon_w + 7, 6, cwd_w - icon_w - 10, row - 4);
         self.toggle_inspector
             .resize(w - icon_w - edge, 4, icon_w, row);
         let status_h = t.size + 7;
@@ -1467,35 +1481,45 @@ impl Ui {
                 title.hide();
             }
         }
-        let has_atts = !tabs[active].session.attachments.is_empty();
-        let thumb_h = if has_atts { 52 } else { 0 };
-        let expand_sz = expand_btn_size(t);
-        let compose_bottom = options - 4;
-        let text_w = (comp_w - 6 - expand_right_inset(t)).max(60);
-        let log_top_for_bounds = y + thumb_h + COMPOSE_DRAG_H;
+        let attachments = &tabs[active].session.attachments;
+        let has_atts = !attachments.is_empty();
+        self.has_attachments.set(has_atts);
+        self.compose_above = if has_atts {
+            CARD_PAD + crate::thumbs::TILE_H + 6
+        } else {
+            CARD_PAD - 2
+        };
+        let card_bottom = options - 6;
+        let compose_bottom = card_bottom - tools_height(t);
+        let text_w = (comp_w - 2 * CARD_PAD).max(60);
+        let log_top_for_bounds = y + self.compose_above + COMPOSE_DRAG_H;
         self.compose_bounds = (compose_bottom, log_top_for_bounds, text_w);
         let compose_h = self.target_compose_height(compose_bottom, log_top_for_bounds, text_w, t);
         self.compose_last_h = compose_h;
         let compose = compose_bottom - compose_h;
-        let drag_y = compose - COMPOSE_DRAG_H;
-        let log_bottom = if has_atts {
-            self.thumbs.update(&tabs[active].session.attachments);
-            let ty = drag_y - thumb_h;
-            self.thumbs.frame.resize(comp_left, ty, comp_w, thumb_h);
-            self.thumbs.frame.show();
-            ty - 2
+        let card_top = compose - self.compose_above;
+        let drag_y = card_top - COMPOSE_DRAG_H;
+        self.thumbs.update(attachments);
+        let strip = &mut self.thumbs.frame;
+        if has_atts {
+            strip.resize(
+                comp_left + CARD_PAD,
+                card_top + CARD_PAD,
+                text_w,
+                crate::thumbs::TILE_H,
+            );
+            strip.show();
         } else {
-            self.thumbs.update(&[]);
-            self.thumbs.frame.hide();
-            drag_y
-        };
+            strip.hide();
+        }
+        let log_bottom = drag_y;
         let active_id = tabs[active].id;
         let right_active = peer.is_some() && self.right == Some(active_id);
         for tab in tabs.iter_mut() {
             let Some(log) = &mut tab.log else { continue };
             let current = tab.id == active_id;
             if !current && peer != Some(tab.id) {
-                log.display.hide();
+                log.view.group.hide();
                 continue;
             }
             let width = if peer.is_some() {
@@ -1527,38 +1551,35 @@ impl Ui {
                 title.show();
             }
             let new_h = (log_bottom - y).max(40);
-            let follow = (log.display.w() != width || log.display.h() != new_h) && log.following();
-            log.display.resize(pos, y, width, new_h);
-            if follow {
-                log.scroll_to_end();
+            if log.cwd != tab.session.cwd {
+                log.cwd = tab.session.cwd.clone();
             }
-            log.display.show();
+            log.view.resize(pos, y, width, new_h);
+            log.view.group.show();
         }
         self.compose_drag
             .resize(comp_left, drag_y, comp_w, COMPOSE_DRAG_H);
         self.compose_box
-            .resize(comp_left, compose, comp_w, compose_h);
+            .resize(comp_left, card_top, comp_w, card_bottom - card_top);
         self.message
-            .resize(comp_left + 6, compose + 4, text_w, (compose_h - 8).max(16));
-        self.emoji_btn.resize(
-            comp_right - expand_sz * 2 - 7,
-            compose + 3,
-            expand_sz,
-            expand_sz,
-        );
-        self.expand.resize(
-            comp_right - expand_sz - 4,
-            compose + 3,
-            expand_sz,
-            expand_sz,
-        );
+            .resize(comp_left + CARD_PAD, compose, text_w, compose_h);
+
+        // In the box: what goes into the message on the left, what happens to it on the right.
         let tab = &tabs[active];
         let gap = 4;
-        let bw = paint::button_width("Stop", t, false, (t.size * 5).min(72));
-        let send_width = paint::button_width("Queue", t, true, bw + 4);
-        self.send
-            .resize(comp_right - send_width, options, send_width, row);
-        let mut end = comp_right - send_width - gap;
+        let tool = tool_size(t);
+        let tools = card_bottom - CARD_PAD + 2 - tool;
+        self.attach
+            .resize(comp_left + CARD_PAD - 2, tools, tool, tool);
+        let mut end = comp_right - CARD_PAD + 2 - tool;
+        self.send.resize(end, tools, tool, tool);
+        if tab.session.running {
+            end -= tool + gap + 2;
+            self.stop.resize(end, tools, tool, tool);
+            self.stop.show();
+        } else {
+            self.stop.hide();
+        }
         if tab.session.compare_group.is_some() {
             let cmp_lbl = if tab.session.broadcast {
                 "⇄ All"
@@ -1566,52 +1587,66 @@ impl Ui {
                 "⇄ This"
             };
             let cmp_w = paint::button_width(cmp_lbl, t, false, 60);
-            end -= cmp_w;
-            self.compare_toggle.resize(end, options, cmp_w, row);
+            end -= cmp_w + gap + 2;
+            self.compare_toggle
+                .resize(end, tools + (tool - row) / 2, cmp_w, row);
             self.compare_toggle.set_label(cmp_lbl);
             self.compare_toggle.show();
-            end -= gap;
         } else {
             self.compare_toggle.hide();
         }
-        if tab.session.running {
-            end -= bw;
-            self.stop.resize(end, options, bw, row);
-            self.stop.show();
-            end -= gap;
-        } else {
-            self.stop.hide();
+
+        // Below it: the settings of the chat, and the tools for writing.
+        self.expand
+            .resize(comp_right - icon_w, options, icon_w, row);
+        self.emoji_btn
+            .resize(comp_right - 2 * icon_w - 2, options, icon_w, row);
+        self.chat_menu.resize(comp_left, options, icon_w, row);
+        let left = comp_left + icon_w + 2;
+        let room = comp_right - 2 * icon_w - 2 - gap - left;
+        let (model, effort) = self.model_label();
+        self.model_btn.set_label(&format!("{model}\t{effort}"));
+        let of =
+            |c: &Choice| paint::flat_width(&c.choice().unwrap_or_default(), "", t).min(t.size * 16);
+        let mut widths = [
+            of(&self.backend),
+            paint::flat_width(&model, &effort, t).min(t.size * 26),
+            of(&self.mode),
+            of(&self.agent),
+        ];
+        let sum = |w: &[i32]| w.iter().sum::<i32>() + 2 * w.len() as i32;
+        let show_agent = tab.session.backend == "claude" && sum(&widths) <= room;
+        if !show_agent {
+            widths[3] = 0;
         }
-        let menu_btn_w = icon_w;
-        self.chat_menu.resize(comp_left, options, menu_btn_w, row);
-        let mut pos = comp_left + menu_btn_w + gap;
-        let show_agent = tab.session.backend == "claude" && end - pos > t.size * 44;
-        let show_effort = !self.effort_values.is_empty();
-        let slots = 2 + i32::from(show_agent) + i32::from(show_effort);
-        let backend_w = (bw + 14).min(((end - pos - 160) / 2).max(74));
-        self.backend.resize(pos, options, backend_w, row);
-        pos += backend_w + gap;
-        let field = ((end - pos - gap * (slots - 1)) / slots)
-            .min(t.size * 11)
-            .max(48);
-        self.model.resize(pos, options, field, row);
-        self.model.show();
-        pos += field + gap;
-        if show_effort {
-            self.effort.resize(pos, options, field, row);
-            self.effort.show();
-            pos += field + gap;
-        } else {
-            self.effort.hide();
+        let over = sum(&widths[..3]) - room;
+        if over > 0 {
+            // The model has the longest name, so it gives way first.
+            let cut = over.min((widths[1] - 90).max(0));
+            widths[1] -= cut;
+            let rest = (over - cut + 2) / 3;
+            for w in &mut widths[..3] {
+                *w = (*w - rest).max(40);
+            }
+        }
+        let mut pos = left;
+        for (w, width) in [
+            self.backend.as_base_widget(),
+            self.model_btn.as_base_widget(),
+            self.mode.as_base_widget(),
+            self.agent.as_base_widget(),
+        ]
+        .iter_mut()
+        .zip(widths)
+        {
+            w.resize(pos, options, width, row);
+            pos += width + 2;
         }
         if show_agent {
-            self.agent.resize(pos, options, field, row);
             self.agent.show();
-            pos += field + gap;
         } else {
             self.agent.hide();
         }
-        self.mode.resize(pos, options, field, row);
         let mem_width = 17 * t.size;
         self.status.resize(0, h - status_h, w - mem_width, status_h);
         self.memory

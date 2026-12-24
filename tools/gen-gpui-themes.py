@@ -26,13 +26,15 @@ TAILWIND = {
     'cyan-300': '#67e8f9', 'cyan-400': '#22d3ee', 'cyan-500': '#06b6d4', 'cyan-600': '#0891b2',
 }
 
-# Changes to converted themes. Default Dark keeps its black, white and grays and gets the accents of One Dark
-# (https://github.com/atom/one-dark-syntax, MIT).
+# Changes to converted themes. Default Dark keeps its black, white and grays and gets brighter accents and
+# syntax colors.
 OVERRIDES = {
     'default-dark': {
-        'good': '#98c379', 'bad': '#e06c75', 'dir': '#e5c07b', 'exec': '#98c379', 'archive': '#d19a66',
-        'image': '#c678dd', 'media': '#61afef', 'doc': '#e5c07b', 'code': '#56b6c2',
-        'syn_property': '#e06c75', 'syn_attribute': '#d19a66',
+        'good': '#9be963', 'bad': '#ff7a85', 'dir': '#ffd014', 'exec': '#9be963', 'archive': '#fbad60',
+        'image': '#cc7bf4', 'media': '#70b8ff', 'doc': '#ffd014', 'code': '#5eeded',
+        'syn_plain': '#eaecf0', 'syn_punctuation': '#eaecf0', 'syn_comment': '#818898',
+        'syn_number': '#5eeded', 'syn_type': '#fbad60', 'syn_attribute': '#fbad60', 'syn_property': '#ff7a85',
+        'syn_bracket1': '#ffd014', 'syn_bracket2': '#f6c3d7', 'syn_bracket3': '#2bc6a5',
     },
 }
 

@@ -21,9 +21,7 @@ impl Desktop {
                 return self.handle(Action::Backend);
             }
             InspectorCommand::SetModel(val) => {
-                self.ui
-                    .model
-                    .set_value(if val.is_empty() { "Default" } else { &val });
+                self.ui.set_model_value(&val);
                 return self.handle(Action::Model);
             }
             InspectorCommand::SetEffort(val) => {

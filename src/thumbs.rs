@@ -1,6 +1,13 @@
-//! Compact inline thumbnail & attachment chip strip above the composer.
-//! Decodes each attached image at thumbnail size (44×44) once and caches it.
-use crate::{backends::Attachment, paint, preview, theme::Theme, Action, Sender};
+//! The attachments at the top of the message box: pictures as tiles, other files as an icon and a
+//! name. Decodes each picture at tile size once and caches it.
+use crate::{
+    backends::Attachment,
+    chat_layout::fit,
+    file_icons::{self, FileKind},
+    icons, paint, preview,
+    theme::{mix, Theme},
+    Action, Sender,
+};
 use fltk::{
     app,
     draw::*,
@@ -11,37 +18,31 @@ use fltk::{
 };
 use std::{cell::RefCell, path::Path, rc::Rc};
 
-const THUMB_SIZE: i32 = 44;
-const CHIP_H: i32 = 46;
-const GAP: i32 = 6;
+/// Height of a tile.
+pub const TILE_H: i32 = 58;
+const TILE_W: i32 = 84;
+const GAP: i32 = 8;
+/// The button that removes a tile, in its corner.
+const CLOSE: i32 = 16;
 const CACHE: usize = 24;
 
 /// A small private copy of an image; the full-size pixels are released.
-struct Thumb {
+pub struct Thumb {
     /// Display size.
-    w: i32,
-    h: i32,
+    pub w: i32,
+    pub h: i32,
     /// Size of the pixels kept, twice the display size for sharp HiDPI drawing.
     #[cfg(test)]
     pixels: (i32, i32),
-    draw: Box<dyn FnMut(i32, i32)>,
+    pub draw: Box<dyn FnMut(i32, i32)>,
 }
 
-fn fit(w: i32, h: i32, max: i32) -> (i32, i32) {
-    let (w, h) = (w.max(1) as i64, h.max(1) as i64);
-    let long = w.max(h);
-    let max = (max as i64).min(long);
-    (
-        (w * max / long).max(1) as i32,
-        (h * max / long).max(1) as i32,
-    )
-}
-
-fn shrink<I: ImageExt + 'static>(full: I) -> Thumb {
-    let (pw, ph) = fit(full.data_w(), full.data_h(), THUMB_SIZE * 2);
+fn shrink<I: ImageExt + 'static>(full: I, max_w: i32, max_h: i32) -> Thumb {
+    let (fw, fh) = (full.data_w(), full.data_h());
+    let (pw, ph) = fit(fw, fh, max_w * 2, max_h * 2);
     let mut small = full.copy_sized(pw, ph);
     drop(full);
-    let (w, h) = fit(pw, ph, THUMB_SIZE);
+    let (w, h) = fit(fw, fh, max_w, max_h);
     small.scale(w, h, false, true);
     Thumb {
         w,
@@ -52,20 +53,34 @@ fn shrink<I: ImageExt + 'static>(full: I) -> Thumb {
     }
 }
 
+/// Decodes a picture to fit in `w` by `h`.
 /// Uses the format loaders directly: `SharedImage` would share pixels with the preview.
-fn load_thumb(path: &Path) -> Result<Thumb, &'static str> {
+pub fn load_thumb(path: &Path, w: i32, h: i32) -> Result<Thumb, &'static str> {
     let kind = preview::check_image(path).map_err(|e| match e {
         preview::Refused::TooLarge(..) => "Too large",
         preview::Refused::Unreadable => "",
     })?;
     RgbImage::set_scaling_algorithm(RgbScaling::Bilinear);
     match kind {
-        preview::Kind::Png => PngImage::load(path).map(shrink),
-        preview::Kind::Jpeg => JpegImage::load(path).map(shrink),
-        preview::Kind::Gif => GifImage::load(path).map(shrink),
-        preview::Kind::Bmp => BmpImage::load(path).map(shrink),
+        preview::Kind::Png => PngImage::load(path).map(|i| shrink(i, w, h)),
+        preview::Kind::Jpeg => JpegImage::load(path).map(|i| shrink(i, w, h)),
+        preview::Kind::Gif => GifImage::load(path).map(|i| shrink(i, w, h)),
+        preview::Kind::Bmp => BmpImage::load(path).map(|i| shrink(i, w, h)),
     }
     .map_err(|_| "")
+}
+
+/// A picture that covers a tile, or nearly so where it is very long.
+fn load_tile(path: &Path) -> Result<Thumb, &'static str> {
+    let (w, h) = preview::image_size(path).unwrap_or((TILE_W, TILE_H));
+    let (w, h) = cover(w, h);
+    load_thumb(path, w, h)
+}
+
+fn cover(w: i32, h: i32) -> (i32, i32) {
+    let scale = (TILE_W as f64 / w as f64).max(TILE_H as f64 / h as f64);
+    let side = |v: i32, max: i32| ((v as f64 * scale).ceil() as i32).min(max);
+    (side(w, TILE_W * 8), side(h, TILE_H * 8))
 }
 
 /// Holds up to `CACHE` thumbnails (and failures), dropping the oldest unused one.
@@ -114,6 +129,28 @@ struct Item {
 struct State {
     items: Vec<Item>,
     cache: Cache<Result<Thumb, &'static str>>,
+    /// How far the tiles are scrolled to the left, when they do not all fit.
+    offset: i32,
+}
+
+impl State {
+    /// The tile at a point of the strip, and whether it is on the button that removes it.
+    fn at(&self, x: i32, y: i32) -> Option<(usize, bool)> {
+        let x = x + self.offset;
+        let i = self
+            .items
+            .iter()
+            .position(|t| (t.x..t.x + t.w).contains(&x))?;
+        let edge = self.items[i].x + self.items[i].w;
+        (0..TILE_H)
+            .contains(&y)
+            .then_some((i, x >= edge - CLOSE - 6 && y < CLOSE + 6))
+    }
+
+    fn scroll(&mut self, by: i32, room: i32) {
+        let end = self.items.last().map_or(0, |t| t.x + t.w);
+        self.offset = (self.offset + by).clamp(0, (end - room).max(0));
+    }
 }
 
 pub struct ThumbStrip {
@@ -126,25 +163,35 @@ impl ThumbStrip {
         let mut frame = Frame::default();
         let state = Rc::new(RefCell::new(State::default()));
         let click_state = state.clone();
+        let mut pushed = None;
         frame.handle(move |f, ev| {
-            if ev == Event::Released && app::event_button() == 1 {
-                let (mx, my) = app::event_coords();
-                let rx = mx - f.x();
-                let ry = my - f.y();
-                let s = click_state.borrow();
-                for (i, item) in s.items.iter().enumerate() {
-                    if rx >= item.x && rx < item.x + item.w && (2..2 + CHIP_H).contains(&ry) {
-                        // Top-right 16×16 corner removes the attachment.
-                        if rx >= item.x + item.w - 18 && ry <= 18 {
-                            tx.send(Action::RemoveAttachment(i));
-                        } else {
-                            tx.send(Action::PreviewAttachment(i));
-                        }
-                        return true;
-                    }
+            let (mx, my) = app::event_coords();
+            let mut s = click_state.borrow_mut();
+            let at = s.at(mx - f.x(), my - f.y());
+            match ev {
+                Event::Push if app::event_button() == 1 => {
+                    pushed = at;
+                    at.is_some()
                 }
+                Event::Released if pushed.is_some() => {
+                    if pushed.take() == at {
+                        match at {
+                            Some((i, true)) => tx.send(Action::RemoveAttachment(i)),
+                            Some((i, false)) => tx.send(Action::PreviewAttachment(i)),
+                            None => {}
+                        }
+                    }
+                    true
+                }
+                Event::Drag => pushed.is_some(),
+                Event::MouseWheel => {
+                    let by = app::event_dy_value() + app::event_dx_value();
+                    s.scroll(by * 30, f.w());
+                    f.redraw();
+                    true
+                }
+                _ => false,
             }
-            false
         });
         frame.hide();
         Self { frame, state }
@@ -155,67 +202,53 @@ impl ThumbStrip {
         let theme = t.clone();
         self.frame.draw(move |f| {
             let (fx, fy, fw, fh) = (f.x(), f.y(), f.w(), f.h());
+            let back = theme.color("field");
+            let (text, line) = (theme.color("text"), theme.color("outline"));
             push_clip(fx, fy, fw, fh);
-            draw_rect_fill(fx, fy, fw, fh, theme.color("bg"));
+            draw_rect_fill(fx, fy, fw, fh, back);
             let mut s = state.borrow_mut();
-            let items = s.items.clone();
-            for item in &items {
-                let x = fx + item.x;
-                let y = fy + 2;
-                paint::surface(
-                    x,
-                    y,
-                    item.w,
-                    CHIP_H,
-                    theme.color("panel"),
-                    theme.color("outline"),
-                    theme.radius,
-                );
-                if item.is_image {
-                    let entry = s.cache.get_mut(&item.path);
-                    if let Some(Ok(thumb)) = entry {
-                        (thumb.draw)(
-                            x + (THUMB_SIZE - thumb.w) / 2 + 1,
-                            y + (CHIP_H - thumb.h) / 2,
-                        );
-                    } else {
-                        let why = match entry {
-                            Some(Err(why)) if !why.is_empty() => *why,
-                            _ => &item.name,
-                        };
-                        set_font(Font::Helvetica, theme.size - 2);
-                        paint::label(
-                            &paint::truncate(why, item.w - 8),
-                            x + 4,
-                            y,
-                            item.w - 8,
-                            CHIP_H,
-                            theme.color("dim"),
-                            Align::Left,
-                        );
-                    }
+            s.scroll(0, fw);
+            let offset = s.offset;
+            for item in &s.items.clone() {
+                let (x, y, w) = (fx + item.x - offset, fy, item.w);
+                let r = theme.radius + 2;
+                let fill = mix(text, back, 0.06);
+                paint::surface(x, y, w, TILE_H, fill, line, r);
+                let entry = s.cache.get_mut(&item.path).filter(|_| item.is_image);
+                if let Some(Ok(thumb)) = entry {
+                    push_clip(x, y, w, TILE_H);
+                    (thumb.draw)(x + (w - thumb.w) / 2, y + (TILE_H - thumb.h) / 2);
+                    pop_clip();
+                    paint::round_corners(x, y, w, TILE_H, r, back);
+                    set_draw_color(line);
+                    draw_rounded_rect(x, y, w, TILE_H, r);
                 } else {
-                    set_font(Font::Helvetica, theme.size - 2);
-                    paint::label(
-                        &paint::truncate(&item.name, item.w - 24),
-                        x + 8,
-                        y,
-                        item.w - 24,
-                        CHIP_H,
-                        theme.color("text"),
-                        Align::Left,
-                    );
+                    let kind = FileKind::of(&item.name);
+                    let color = theme.color(kind.theme_key());
+                    file_icons::draw(kind, x + 11, y + (TILE_H - 22) / 2, 22, color);
+                    let what = match entry {
+                        Some(Err(why)) if !why.is_empty() => why,
+                        _ if item.is_image => "Image",
+                        _ => "File",
+                    };
+                    let (left, room) = (x + 42, w - 42 - CLOSE - 8);
+                    set_font(Font::Helvetica, paint::control_size(&theme));
+                    let name = paint::truncate(&item.name, room);
+                    let middle = y + TILE_H / 2;
+                    paint::label(&name, left, middle - 18, room, 18, text, Align::Left);
+                    set_font(Font::Helvetica, paint::hint_size(&theme));
+                    let dim = theme.color("dim");
+                    paint::label(what, left, middle, room, 17, dim, Align::Left);
                 }
-                // Close button (×) in top-right corner
-                set_font(Font::HelveticaBold, theme.size - 2);
-                paint::label(
-                    "×",
-                    x + item.w - 16,
-                    y + 2,
-                    14,
-                    14,
-                    theme.color("dim"),
-                    Align::Center,
+                let (cx, cy) = (x + w - CLOSE - 4, y + 4);
+                set_draw_color(theme.color("menu"));
+                draw_pie(cx, cy, CLOSE, CLOSE, 0., 360.);
+                icons::draw(
+                    icons::CLOSE,
+                    cx + 3,
+                    cy + 3,
+                    CLOSE - 6,
+                    theme.color("menu_fg"),
                 );
             }
             pop_clip();
@@ -232,14 +265,10 @@ impl ThumbStrip {
                 "image/png" | "image/jpeg" | "image/gif" | "image/bmp"
             );
             if is_image {
-                s.cache
-                    .add(&a.path, atts, || load_thumb(Path::new(&a.path)));
+                s.cache.add(&a.path, atts, || load_tile(Path::new(&a.path)));
             }
-            let w = if is_image {
-                THUMB_SIZE + 18
-            } else {
-                (a.name.len() as i32 * 7 + 30).clamp(72, 180)
-            };
+            let shown = is_image && matches!(s.cache.get_mut(&a.path), Some(Ok(_)));
+            let w = if shown { TILE_W } else { 190 };
             s.items.push(Item {
                 path: a.path.clone(),
                 name: a.name.clone(),
@@ -277,10 +306,17 @@ mod tests {
     }
 
     #[test]
+    fn pictures_cover_their_tile() {
+        assert_eq!(cover(840, 580), (TILE_W, TILE_H));
+        assert_eq!(cover(1160, 580), (2 * TILE_H, TILE_H));
+        assert_eq!(cover(10, 5000), (TILE_W, TILE_H * 8));
+    }
+
+    #[test]
     fn keeps_only_small_pixels() {
         let path = std::env::temp_dir().join(format!("fc-thumb-{}.bmp", std::process::id()));
         std::fs::write(&path, bmp(600, 300)).unwrap();
-        let thumb = load_thumb(&path).unwrap();
+        let thumb = load_thumb(&path, 44, 44).unwrap();
         assert_eq!((thumb.w, thumb.h), (44, 22));
         assert_eq!(thumb.pixels, (88, 44));
         std::fs::remove_file(path).unwrap();

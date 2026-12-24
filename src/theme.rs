@@ -357,7 +357,7 @@ pub fn mix(a: Color, b: Color, weight: f64) -> Color {
 
 /// The syntax roles, the theme colors they come from and their lowest contrast on code blocks.
 /// A theme can set `syn_<role>` to choose its own.
-pub const SYNTAX: [(&str, &str, f64); 10] = [
+pub const SYNTAX: [(&str, &str, f64); 13] = [
     ("plain", "text", 4.5),
     ("keyword", "image", 4.5),
     ("string", "exec", 4.5),
@@ -368,6 +368,9 @@ pub const SYNTAX: [(&str, &str, f64); 10] = [
     ("property", "link", 4.5),
     ("attribute", "doc", 4.5),
     ("punctuation", "dim", 4.0),
+    ("bracket1", "dir", 4.0),
+    ("bracket2", "image", 4.0),
+    ("bracket3", "media", 4.0),
 ];
 
 #[derive(Clone)]

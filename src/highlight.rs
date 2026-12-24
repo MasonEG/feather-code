@@ -6,7 +6,7 @@ use crate::markdown::{CODE, DIFF_ADD, DIFF_DEL, DIFF_HUNK};
 use serde_json::Value;
 
 /// Theme roles, in the order each bank lists them.
-pub const ROLES: [&str; 10] = [
+pub const ROLES: [&str; 13] = [
     "keyword",
     "string",
     "comment",
@@ -17,6 +17,9 @@ pub const ROLES: [&str; 10] = [
     "attribute",
     "punctuation",
     "plain",
+    "bracket1",
+    "bracket2",
+    "bracket3",
 ];
 pub const KEYWORD: u8 = 0;
 pub const STRING: u8 = 1;
@@ -28,6 +31,9 @@ pub const PROPERTY: u8 = 6;
 pub const ATTRIBUTE: u8 = 7;
 pub const PUNCT: u8 = 8;
 pub const PLAIN: u8 = 9;
+/// The first of the colors that nested brackets take in turn.
+const BRACKET: u8 = 10;
+const BRACKETS: usize = ROLES.len() - BRACKET as usize;
 
 /// First style character of each bank: plain background, added and removed lines.
 pub const NORMAL: u8 = b'W';
@@ -224,6 +230,43 @@ fn paint(out: &mut [u8], from: usize, to: usize, role: u8) {
 }
 
 fn scan(lang: &str, b: &[u8], out: &mut [u8]) {
+    tokens(lang, b, out);
+    if lang != "markdown" {
+        brackets(b, out);
+    }
+}
+
+/// Colors matching brackets alike and nested ones differently. Brackets in strings, comments and
+/// the like are not marked as punctuation, and one that closes nothing stays as it is.
+fn brackets(b: &[u8], out: &mut [u8]) {
+    let mut open: Vec<usize> = Vec::new();
+    // How many of each kind are open.
+    let mut counts = [0usize; 3];
+    for (&c, o) in b.iter().zip(out) {
+        if *o != NORMAL + PUNCT {
+            continue;
+        }
+        if let Some(kind) = b"([{".iter().position(|&x| x == c) {
+            *o = NORMAL + BRACKET + (open.len() % BRACKETS) as u8;
+            open.push(kind);
+            counts[kind] += 1;
+        } else if let Some(kind) = b")]}".iter().position(|&x| x == c) {
+            if counts[kind] == 0 {
+                continue;
+            }
+            // Brackets left open inside this pair end with it.
+            while let Some(top) = open.pop() {
+                counts[top] -= 1;
+                if top == kind {
+                    break;
+                }
+            }
+            *o = NORMAL + BRACKET + (open.len() % BRACKETS) as u8;
+        }
+    }
+}
+
+fn tokens(lang: &str, b: &[u8], out: &mut [u8]) {
     match lang {
         "html" => html(b, out),
         "yaml" => yaml(b, out),
@@ -340,6 +383,11 @@ fn listed(list: &str, word: &[u8]) -> bool {
 fn listed_any_case(list: &str, word: &[u8]) -> bool {
     list.split(' ')
         .any(|k| k.as_bytes().eq_ignore_ascii_case(word))
+}
+
+/// Whether a word is written like `MAX_SIZE`. A single letter is a type parameter.
+fn constant(word: &[u8]) -> bool {
+    word.len() > 1 && !word.iter().any(u8::is_ascii_lowercase)
 }
 
 /// The scanner for languages built from comments, strings, words and punctuation.
@@ -659,6 +707,23 @@ fn general(lang: &str, b: &[u8], out: &mut [u8]) {
             continue;
         }
 
+        // Unquoted arguments of a command, and commands given by their path.
+        let path = matches!(c, b'/' | b'.' | b'~');
+        if lang == "bash"
+            && (path
+                || (!was_command && (ident_start(c) || matches!(c, b'*' | b'?' | b'%' | b'+'))))
+        {
+            let end = run(b, i, |c| {
+                !c.is_ascii_whitespace() && !b"|;&()<>[]{}$\"'`\\!".contains(&c)
+            });
+            let word = &b[i..end];
+            if !listed(words, word) && !listed(CONSTANTS, word) {
+                paint(out, i, end, if was_command { FUNCTION } else { STRING });
+                i = end;
+                continue;
+            }
+        }
+
         // Words.
         if ident_start(c) {
             i = run(b, i, |c| {
@@ -722,11 +787,14 @@ fn general(lang: &str, b: &[u8], out: &mut [u8]) {
             } else if lang == "rust" && next == Some(b'!') && b.get(i + 1) != Some(&b'=') {
                 i += 1;
                 FUNCTION
+            } else if lang == "rust" && next == Some(b'(') && c.is_ascii_uppercase() {
+                // A tuple struct or an enum variant.
+                TYPE
             } else if next == Some(b'(') || (power && word.contains(&b'-')) {
                 FUNCTION
             } else if matches!(lang, "json" | "toml" | "ini" | "sql" | "makefile") {
                 PLAIN
-            } else if listed(PRIMITIVES, word) || c.is_ascii_uppercase() {
+            } else if listed(PRIMITIVES, word) || (c.is_ascii_uppercase() && !constant(word)) {
                 TYPE
             } else {
                 PLAIN
@@ -1037,7 +1105,7 @@ fn html(b: &[u8], out: &mut [u8]) {
                     {
                         end += 1;
                     }
-                    scan(lang, &b[i..end], &mut out[i..end]);
+                    tokens(lang, &b[i..end], &mut out[i..end]);
                     i = end;
                 }
             }
@@ -1331,6 +1399,43 @@ mod tests {
     }
 
     #[test]
+    fn nested_brackets_take_turns() {
+        let t = "fn f(a: [u8; 2]) { g(\"(\", [(1)]); } ) x";
+        let s = code("rust", t);
+        let at = |i: usize| (s.as_bytes()[i] - NORMAL) as usize;
+        let level = |i: usize| at(i) - BRACKET as usize;
+        assert_eq!((level(4), level(8), level(14), level(15)), (0, 1, 1, 0));
+        let body = t.find('{').unwrap();
+        let call = body + 3;
+        let list = t.find("[(1").unwrap();
+        assert_eq!((level(body), level(call), level(list)), (0, 1, 2));
+        // The fourth level starts over.
+        assert_eq!((level(list + 1), level(list + 3)), (0, 0));
+        assert_eq!((level(list + 4), level(list + 5)), (2, 1));
+        assert_eq!(level(t.find('}').unwrap()), 0);
+        assert_eq!(at(t.find("\"(").unwrap() + 1), STRING as usize);
+        assert_eq!(at(t.rfind(')').unwrap()), PUNCT as usize);
+        // An open bracket ends with the pair around it.
+        let t = "{ ( } {";
+        let s = code("js", t);
+        assert_eq!(s.as_bytes()[4], s.as_bytes()[0]);
+        assert_eq!(s.as_bytes()[6], s.as_bytes()[0]);
+        // Each side of a diff has its own.
+        let t = "@@ -1,2 +1,2 @@\n-f(\n+g(\n a)\n";
+        let s = diff_lang("js", t);
+        assert_eq!(s.as_bytes()[t.find(')').unwrap()], NORMAL + BRACKET);
+    }
+
+    #[test]
+    fn rust_constants_and_variants() {
+        let t = "const MAX_ROWS: T = Some(1);";
+        let s = code("rust", t);
+        assert_eq!(role(&s, t, "MAX_ROWS"), PLAIN);
+        assert_eq!(s.as_bytes()[t.find("T =").unwrap()], NORMAL + TYPE);
+        assert_eq!(role(&s, t, "Some"), TYPE);
+    }
+
+    #[test]
     fn shell_scripts_js_and_markup() {
         let t = "# note\ngit log --oneline \"$HOME/a#b\" | grep x\ncat <<'EOF' > f\nit's here\nEOF\necho done";
         let s = code("bash", t);
@@ -1342,6 +1447,13 @@ mod tests {
         assert_eq!(role(&s, t, "grep"), FUNCTION);
         assert_eq!(role(&s, t, "it's here"), STRING);
         assert_eq!(role(&s, t, "echo"), FUNCTION);
+
+        let t = "cd /var/a-b.c && ./x.sh y=1; if [ -f z ]; then :; fi";
+        let s = code("bash", t);
+        assert_eq!(role(&s, t, "/var/a-b.c"), STRING);
+        assert_eq!(role(&s, t, "./x.sh"), FUNCTION);
+        assert_eq!(role(&s, t, "y=1"), STRING);
+        assert_eq!(role(&s, t, "then"), KEYWORD);
 
         let t = "const u = \"http://x\"; `a // ${b}`; /[\"]/.test(u) // end";
         let s = code("js", t);
@@ -1428,6 +1540,6 @@ mod tests {
     fn style_table_covers_every_character() {
         const { assert!(REMOVED as usize + ROLES.len() <= b'~' as usize) };
         let entries = (REMOVED - b'A') as usize + ROLES.len();
-        assert!(entries < 60);
+        assert!(entries < 127);
     }
 }

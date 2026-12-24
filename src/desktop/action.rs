@@ -50,11 +50,13 @@ pub(crate) enum Action {
     TabNumber(usize),
     /// Up (true) or Down pressed in the message box with the caret at this position.
     Recall(bool, i32),
-    TranscriptClick(usize, i32),
+    TranscriptClick(usize, crate::doc::Spot),
     Send,
     Stop,
     Attach,
     ChatMenu,
+    /// Opens the menu for the model and its effort.
+    PickModel,
     ToggleEditMode,
     ComposeChanged,
     ComposeResize(i32, bool),

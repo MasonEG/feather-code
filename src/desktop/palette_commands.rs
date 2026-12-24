@@ -8,7 +8,6 @@ impl Desktop {
         self.ui.style(&self.theme);
         self.ui
             .update_backends(&self.tabs[self.active].session.backend, &self.cfg);
-        self.ui.update_models(&self.tabs[self.active], &self.cfg);
         for t in &mut self.tabs {
             if let Some(log) = &mut t.log {
                 log.apply_theme(&self.theme);

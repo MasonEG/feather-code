@@ -1,21 +1,20 @@
-//! One selectable text buffer per transcript. FLTK draws the visible lines and
-//! keeps selection and search offsets in UTF-8 bytes, as it does for styles.
+//! The messages of one chat, kept as their source text. `Block::render` turns a message into a
+//! document and `chat_view.rs` shows it.
+use crate::chat_view::{ChatView, Pos};
+use crate::doc::{Doc, Part, Progress, Spot, SMALL, UI, UI_BOLD};
 use crate::highlight;
 use crate::theme::Theme;
 use fltk::{
-    enums::{Font, FrameType},
-    prelude::*,
-    text::{StyleTableEntryExt, TextAttr, TextBuffer, TextDisplay, WrapMode},
+    enums::Font,
+    text::{StyleTableEntryExt, TextAttr},
 };
 use serde_json::Value;
 
 use crate::markdown::*;
 use std::{
     borrow::Cow,
-    cell::Cell,
     collections::HashMap,
     ops::Range,
-    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -33,60 +32,29 @@ pub enum ClickAction {
 }
 
 pub struct Transcript {
-    pub display: TextDisplay,
-    buffer: TextBuffer,
-    styles: TextBuffer,
+    pub view: ChatView,
+    /// The folder that relative links start from.
+    pub cwd: String,
     chat: Conversation,
     dirty: Option<usize>,
-    /// Whether the view was at the end the last time it was on screen.
-    follow: Rc<Cell<bool>>,
-    /// The buffer's length, shared with the draw callback. Asking the display for
-    /// its buffer there would leak a handle on every frame.
-    length: Rc<Cell<i32>>,
     rendered: Option<Instant>,
     cost: Duration,
 }
 
 impl Transcript {
     pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
-        let mut display = TextDisplay::new(x, y, w, h, None);
-        let mut buffer = TextBuffer::default();
-        let mut styles = TextBuffer::default();
-        buffer.can_undo(false);
-        styles.can_undo(false);
-        display.set_frame(FrameType::FlatBox);
-        display.set_buffer(buffer.clone());
-        display.wrap_mode(WrapMode::AtBounds, 0);
-        display.set_scrollbar_size(11);
-        display.show_cursor(false);
-        let follow = Rc::new(Cell::new(true));
-        let length = Rc::new(Cell::new(0));
-        let (seen, end) = (follow.clone(), length.clone());
-        // Drawn only while visible, including after every scroll.
-        display.draw(move |d| seen.set(at_end(d, end.get())));
         Self {
-            display,
-            buffer,
-            styles,
+            view: ChatView::new(x, y, w, h),
+            cwd: String::new(),
             chat: Conversation::default(),
             dirty: None,
-            follow,
-            length,
             rendered: None,
             cost: Duration::ZERO,
         }
     }
 
     pub fn apply_theme(&mut self, theme: &Theme) {
-        self.display.set_color(theme.color("bg"));
-        self.display.set_text_color(theme.color("text"));
-        self.display.set_text_font(Font::Times);
-        self.display.set_text_size(theme.chat_size);
-        self.display.set_selection_color(theme.color("sel_bg"));
-        self.display
-            .set_highlight_data_ext(self.styles.clone(), style_table(theme));
-        crate::paint::text_scrollbars(&mut self.display, theme, theme.color("bg"));
-        self.display.redraw();
+        self.view.apply_theme(theme);
     }
 
     pub fn block_count(&self) -> usize {
@@ -95,23 +63,11 @@ impl Transcript {
 
     pub fn truncate_blocks(&mut self, keep: usize) {
         self.flush_now();
-        if keep >= self.chat.blocks.len() {
-            return;
+        if keep < self.chat.blocks.len() {
+            self.chat.truncate(keep);
+            self.dirty = None;
+            self.view.truncate(keep);
         }
-        let start_pos = if keep == 0 {
-            0
-        } else {
-            self.chat.blocks[keep - 1].end
-        };
-        let end_pos = self.buffer.length();
-        self.chat.truncate(keep);
-        self.dirty = None;
-        self.buffer.unselect();
-        if start_pos < end_pos {
-            self.styles.remove(start_pos, end_pos);
-            self.buffer.remove(start_pos, end_pos);
-        }
-        self.length.set(self.buffer.length());
     }
 
     pub fn export_blocks_summary(&self, max_chars: usize) -> String {
@@ -122,25 +78,12 @@ impl Transcript {
         self.chat.export()
     }
 
-    pub fn close(mut self) {
-        // Widget deletion runs on the next event loop iteration. Remove FLTK's
-        // callbacks before Rust drops the buffers at the end of this call.
-        self.display.hide();
-        self.display.set_buffer(None);
-        fltk::app::delete_widget(self.display);
-    }
-
-    pub fn following(&self) -> bool {
-        if self.display.visible_r() {
-            self.follow.set(at_end(&self.display, self.buffer.length()));
-        }
-        self.follow.get()
+    pub fn close(self) {
+        self.view.close();
     }
 
     pub fn scroll_to_end(&mut self) {
-        self.follow.set(true);
-        self.display.set_insert_position(self.buffer.length());
-        self.display.show_insert_position();
+        self.view.scroll_to_end();
     }
 
     /// Selects the next match after the selection, wrapping around.
@@ -155,53 +98,63 @@ impl Transcript {
 
     fn select_match(&mut self, query: &str, backward: bool) {
         if query.is_empty() {
-            self.buffer.unselect();
+            self.view.unselect();
             return;
         }
         self.flush_now();
         // Expand matching details only, so the search result can be selected.
         for i in 0..self.chat.blocks.len() {
             let b = &mut self.chat.blocks[i];
-            if b.folded == Some(true) && b.contains(query) {
-                b.folded = Some(false);
+            let hidden = b.folded == Some(true) || !b.closed.is_empty();
+            if hidden && b.contains(query) {
+                b.folded = b.folded.map(|_| false);
+                b.closed.clear();
                 self.render(i);
             }
         }
-        let selected = self.buffer.selection_position();
-        let from = match selected {
-            Some((start, end)) => (if backward { start } else { end }) as usize,
-            None if backward => self.buffer.length() as usize,
+        let (text, starts) = self.view.all_text();
+        let from = match self.view.selection() {
+            Some((start, end)) => {
+                let p = if backward { start } else { end };
+                starts[p.item] + p.at
+            }
+            None if backward => text.len(),
             None => 0,
         };
-        if let Some(m) = search(&self.buffer.text(), query, from, backward) {
-            self.buffer.select(m.start as i32, m.end as i32);
-            self.display.set_insert_position(m.start as i32);
-            self.display.show_insert_position();
+        if let Some(m) = search(&text, query, from, backward) {
+            let place = |at: usize| {
+                let item = starts.partition_point(|s| *s <= at) - 1;
+                Pos {
+                    item,
+                    at: at - starts[item],
+                }
+            };
+            self.view.select(place(m.start), place(m.end));
         } else {
-            self.buffer.unselect();
+            self.view.unselect();
         }
     }
 
     fn render(&mut self, i: usize) {
-        let blocks = &mut self.chat.blocks;
-        let start = if i == 0 { 0 } else { blocks[i - 1].end };
-        let end = blocks[i].end;
-        let rich = blocks[i].compose(i == 0);
-        blocks[i].hits = rich.hits;
-        let diff = rich.text.len() as i32 - (end - start);
-        for block in &mut blocks[i..] {
-            block.end += diff;
-        }
-        debug_assert_eq!(rich.text.len(), rich.styles.len());
-        self.styles.replace(start, end, &rich.styles);
-        self.buffer.replace(start, end, &rich.text);
-        self.length.set(self.buffer.length());
+        let blocks = &self.chat.blocks;
+        let b = &blocks[i];
+        // The steps of a turn form a compact list.
+        let step = |b: &Block| b.folded.is_some();
+        let gap = match i.checked_sub(1).map(|i| &blocks[i]) {
+            // An open one ends in a card.
+            Some(above) if above.folded == Some(true) && step(b) => 4,
+            _ if b.is_from_user() => 18,
+            Some(above) if above.is_from_user() => 14,
+            _ => 9,
+        };
+        self.view.set(i, b.render(&self.cwd), b.is_from_user(), gap);
     }
 
     /// Draws streamed text, at a limited rate: every redraw re-parses the whole block.
     /// The caller's event loop retries, so nothing stays pending.
     pub fn flush(&mut self) {
-        if due(self.rendered.map(|t| t.elapsed()), self.cost) {
+        let cost = self.cost + self.view.cost();
+        if due(self.rendered.map(|t| t.elapsed()), cost) {
             self.flush_now();
         }
     }
@@ -209,11 +162,7 @@ impl Transcript {
     fn flush_now(&mut self) {
         if let Some(i) = self.dirty.take() {
             let started = Instant::now();
-            let follow = self.following() && !self.buffer.selected();
             self.render(i);
-            if follow {
-                self.scroll_to_end();
-            }
             self.cost = started.elapsed();
             self.rendered = Some(Instant::now());
         }
@@ -224,26 +173,34 @@ impl Transcript {
         if !delta {
             self.flush_now();
         }
-        let len = self.chat.blocks.len();
         let Some(i) = self.chat.update(ev) else {
             return;
         };
         if self.dirty.is_some_and(|j| j != i) {
             self.flush_now();
         }
-        if i == len {
-            self.chat.blocks[i].end = self.buffer.length();
-        }
         self.dirty = Some(i);
         if !delta {
             self.flush_now();
         }
+        if ev["kind"] == "user" {
+            self.view.scroll_to_end();
+        }
     }
 
+    /// The pictures of the chat, in the order they are shown.
     pub fn all_images(&self) -> Vec<String> {
         let mut out = Vec::new();
         for b in &self.chat.blocks {
-            out.extend(b.images.iter().cloned());
+            if b.markdown {
+                for seg in b.render(&self.cwd).segs {
+                    if let Part::Images(paths) = seg.part {
+                        out.extend(paths);
+                    }
+                }
+            } else {
+                out.extend(b.images.iter().cloned());
+            }
             for child in &b.lane_children {
                 out.extend(child.images.iter().cloned());
             }
@@ -251,39 +208,45 @@ impl Transcript {
         out
     }
 
-    pub fn click(&mut self, pos: i32, cwd: &str) -> Result<ClickAction, String> {
-        let Some((i, start, hit)) = hit_at(&self.chat.blocks, pos) else {
-            return Ok(ClickAction::None);
-        };
-        let blocks = &mut self.chat.blocks;
-        match hit {
-            Hit::Fold => {
+    pub fn click(&mut self, spot: Spot, cwd: &str) -> Result<ClickAction, String> {
+        match spot {
+            Spot::Fold(i) => {
+                let Some(b) = self.chat.blocks.get_mut(i) else {
+                    return Ok(ClickAction::None);
+                };
                 let mut load_lane = None;
-                if let Some(closed) = &mut blocks[i].folded {
+                if let Some(closed) = &mut b.folded {
                     *closed = !*closed;
                     if !*closed
-                        && !blocks[i].lane_id.is_empty()
-                        && !blocks[i].lane_loaded
-                        && blocks[i].lane_children.is_empty()
+                        && !b.lane_id.is_empty()
+                        && !b.lane_loaded
+                        && b.lane_children.is_empty()
                     {
-                        blocks[i].lane_loaded = true;
-                        load_lane = Some(blocks[i].lane_id.clone());
+                        b.lane_loaded = true;
+                        load_lane = Some(b.lane_id.clone());
                     }
                 }
+                self.view.hold();
                 self.render(i);
                 if let Some(id) = load_lane {
                     return Ok(ClickAction::LoadSubagent(id));
                 }
             }
-            Hit::Copy(range) => {
-                if let Some(text) = self
-                    .buffer
-                    .text_range(start + range.start as i32, start + range.end as i32)
-                {
-                    fltk::app::copy(&text);
+            Spot::FoldCode(i, number) => {
+                let Some(b) = self.chat.blocks.get_mut(i) else {
+                    return Ok(ClickAction::None);
+                };
+                match b.closed.iter().position(|n| *n == number) {
+                    Some(at) => {
+                        b.closed.remove(at);
+                    }
+                    None => b.closed.push(number),
                 }
+                self.view.hold();
+                self.render(i);
             }
-            Hit::Link(url) => {
+            Spot::CopyCode(i, number) => self.view.copy_code(i, number),
+            Spot::Link(url) => {
                 let gallery = self.all_images();
                 open_target(&url, cwd, &gallery)?;
             }
@@ -426,23 +389,9 @@ pub fn not_an_option(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-fn at_end(display: &TextDisplay, end: i32) -> bool {
-    end == 0 || display.position_to_xy(end) != (0, 0)
-}
-
 fn due(since: Option<Duration>, cost: Duration) -> bool {
     // Slow blocks are redrawn less often.
     since.is_none_or(|s| s >= (cost * 4).clamp(FRAME, Duration::from_millis(500)))
-}
-
-/// The block, its buffer offset and the action under a buffer position.
-fn hit_at(blocks: &[Block], pos: i32) -> Option<(usize, i32, Hit)> {
-    let i = blocks.partition_point(|b| b.end <= pos);
-    let block = blocks.get(i)?;
-    let start = if i == 0 { 0 } else { blocks[i - 1].end + 2 };
-    let relative = usize::try_from(pos - start).ok()?;
-    let (_, hit) = block.hits.iter().find(|(r, _)| r.contains(&relative))?;
-    Some((i, start, hit.clone()))
 }
 
 /// Case-insensitive search by whole characters, so a match never splits one even when
@@ -632,8 +581,8 @@ struct Block {
     lane_dropped: usize,
     /// The start of `raw` was dropped to save memory.
     cut: bool,
-    end: i32,
-    hits: Vec<(Range<usize>, Hit)>,
+    /// The code blocks that are folded, by number.
+    closed: Vec<usize>,
     /// How to colour `raw`, for tool calls and their results.
     code: Option<Code>,
 }
@@ -653,6 +602,17 @@ struct Code {
 }
 
 const OUTPUT_RULE: &str = "\n────────\n";
+
+/// The state that the name of a step starts with, and the rest of the name.
+fn progress_of(name: &str) -> (Progress, &str) {
+    if let Some(rest) = name.strip_prefix("✓  ") {
+        (Progress::Done, rest)
+    } else if let Some(rest) = name.strip_prefix("Failed · ") {
+        (Progress::Failed, rest.trim_start())
+    } else {
+        (Progress::Pending, name)
+    }
+}
 
 impl Block {
     fn append(&mut self, text: &str, max: usize) {
@@ -704,18 +664,8 @@ impl Block {
         Some(styles)
     }
 
-    /// What goes into the buffer: the rendered block and the gap before it.
-    fn compose(&self, first: bool) -> Rich {
-        let mut rich = self.render();
-        if !first {
-            // Actions stay relative to the text after the gap.
-            rich.text.insert_str(0, "\n\n");
-            rich.styles.insert_str(0, "AA");
-        }
-        if rich.text.contains('\0') {
-            rich.text = rich.text.replace('\0', "?");
-        }
-        rich
+    fn is_from_user(&self) -> bool {
+        self.style == USER
     }
 
     fn export(&self, out: &mut String) {
@@ -753,111 +703,176 @@ impl Block {
         }
     }
 
-    fn render(&self) -> Rich {
-        let mut r = Rich::default();
+    fn render(&self, cwd: &str) -> Doc {
+        let mut d = Doc::new(cwd, &self.closed);
+        if self.is_from_user() {
+            d.typed(&self.raw);
+            d.images(&self.images);
+            return d;
+        }
         if let Some(closed) = self.folded {
-            let arrow = if closed { "▸" } else { "▾" };
-            let mut label = format!("{arrow}  {}", self.name);
-            if !self.lane_id.is_empty() {
-                if self.lane_tools > 0 {
-                    label.push_str(&format!(" · {} tools", self.lane_tools));
-                }
-                if !self.lane_status.is_empty() {
-                    label.push_str(&format!(" · {}", self.lane_status));
-                }
+            self.render_row(&mut d, closed);
+            if closed {
+                d.images(&self.images);
+                return d;
             }
-            r.action(&label, self.style, Hit::Fold);
-            if let Some(secs) = self.elapsed {
-                r.push(&format!(" · {secs:.0}s"), DIM);
-            }
-        } else if !self.name.is_empty() {
-            r.push(&self.name, self.style);
+        } else if self.name.starts_with("Done") {
+            d.line(&self.name, SMALL);
+        } else if !self.name.is_empty() && self.name != "Assistant" {
+            let style = if self.style == ERROR { ERROR } else { HEADING };
+            d.line(&self.name, style);
         }
-        if !self.raw.is_empty() && self.folded != Some(true) {
-            if !self.name.is_empty() {
-                r.push("\n", BODY);
+        if self.cut {
+            d.line(CUT_NOTE, SMALL);
+        }
+        if self.raw.is_empty() {
+        } else if self.markdown {
+            d.markdown(&self.raw);
+        } else if self.code.is_some() {
+            self.render_code(&mut d);
+        } else if self.name == "Plan" {
+            for line in self.raw.lines() {
+                let (mark, rest) = line.split_at(line.find(' ').unwrap_or(0));
+                let (tint, ink) = match mark {
+                    "✓" => (GOOD, DIM),
+                    "→" => (TOOL, HEADING),
+                    _ => (DIM, BODY),
+                };
+                let mark = format!("{mark} ");
+                let seg = d.line(&mark, tint);
+                (seg.marker, seg.indent, seg.tight) = (mark.len(), 1, true);
+                d.extend(rest.trim_start(), ink);
             }
-            if self.cut {
-                r.push(CUT_NOTE, DIM);
-                r.push("\n", BODY);
+        } else if self.style == ERROR {
+            d.callout(&self.raw);
+        } else {
+            let quoted = usize::from(self.folded.is_some());
+            d.line(self.raw.trim(), DIM).quote = quoted;
+        }
+        self.render_children(&mut d);
+        d.images(&self.images);
+        d
+    }
+
+    /// The line of a tool call or another step: its state, its name and what it works on.
+    fn render_row(&self, d: &mut Doc, closed: bool) {
+        let mut name = self.name.as_str();
+        let card = self.code.is_some();
+        let (bold, small) = if card {
+            (UI_BOLD, UI)
+        } else {
+            (HEADING, SMALL)
+        };
+        let mut pieces: Vec<(&str, char)> = vec![];
+        let mut progress = None;
+        if card {
+            let (state, rest) = progress_of(name);
+            (progress, name) = (Some(state), rest);
+        }
+        match name.split_once("  ") {
+            Some((tool, about)) => {
+                pieces.push((tool, bold));
+                pieces.push(("  ", BODY));
+                pieces.push((about, small));
             }
-            if self.markdown {
-                r.markdown(&self.raw);
-            } else if let Some(styles) = self.code_styles() {
-                r.push_styled(&self.raw, &styles);
-            } else if self.name == "Plan" {
-                for line in self.raw.split_inclusive('\n') {
-                    let (mark, rest) = line.split_at(line.find(' ').unwrap_or(0));
-                    r.push(mark, if mark == "✓" { GOOD } else { self.style });
-                    r.push(rest, self.style);
-                }
+            None => pieces.push((name, if card { bold } else { DIM })),
+        }
+        let mut more = String::new();
+        if self.lane_tools > 0 {
+            more.push_str(&format!(" · {} tools", self.lane_tools));
+        }
+        if !self.lane_status.is_empty() {
+            more.push_str(&format!(" · {}", self.lane_status));
+        }
+        if let Some(secs) = self.elapsed {
+            more.push_str(&format!(" · {secs:.0}s"));
+        }
+        pieces.push((&more, small));
+        d.row(&pieces, closed, card).progress = progress;
+    }
+
+    /// The input and the output of a tool call: sections of its card, or cards of their own where
+    /// it cannot be folded.
+    fn render_code(&self, d: &mut Doc) {
+        let (Some(code), Some(styles)) = (&self.code, self.code_styles()) else {
+            return;
+        };
+        let len = self.raw.len();
+        let cut = |i: usize| self.raw.floor_char_boundary(i.min(len));
+        let output = code.output_at.map_or(len, cut);
+        let before = &self.raw[..output];
+        let input_end = before.strip_suffix(OUTPUT_RULE).unwrap_or(before).len();
+        let head = cut(code.head).min(input_end);
+        // The line above names the file already, unless it was cut there.
+        let about = self.raw[..head].trim_end();
+        if about.contains("  (") || about.len() > 90 {
+            if self.folded.is_some() {
+                d.note(about);
             } else {
-                r.push(
-                    &self.raw,
-                    match self.style {
-                        USER => BODY,
-                        TOOL | GOOD => CODE,
-                        c => c,
-                    },
-                );
+                d.line(about, SMALL).tight = true;
             }
         }
-        if !self.lane_children.is_empty() && self.folded != Some(true) {
-            if self.lane_dropped > 0 {
-                r.push("\n  │ ", DIM);
-                r.push(&dropped_note(self.lane_dropped), DIM);
+        let parts = [
+            ("Input", code.input_lang, head..input_end),
+            ("Output", code.output_lang, output..len),
+        ];
+        for (title, lang, range) in parts {
+            let text = &self.raw[range.clone()];
+            if text.trim().is_empty() {
+                continue;
             }
-            for child in &self.lane_children {
-                r.push("\n  │ ", DIM);
-                if !child.name.is_empty() {
-                    r.push(&child.name, child.style);
-                }
-                if child.cut {
-                    r.push("\n  │   ", DIM);
-                    r.push(CUT_NOTE, DIM);
-                }
-                if !child.raw.is_empty() {
-                    let styles = child.code_styles().filter(|_| child.style != ERROR);
-                    let mut at = 0;
-                    for whole in child.raw.split_inclusive('\n') {
-                        let line = whole.trim_end_matches(['\n', '\r']);
-                        r.push("\n  │   ", DIM);
-                        if let Some(styles) = &styles {
-                            r.push_styled(line, &styles[at..at + line.len()]);
-                        } else {
-                            r.push(
-                                line,
-                                if child.style == ERROR {
-                                    ERROR
-                                } else if child.style == TOOL || child.style == GOOD {
-                                    CODE
-                                } else {
-                                    BODY
-                                },
-                            );
-                        }
-                        at += whole.len();
-                    }
-                }
-                for path in &child.images {
-                    r.push("\n  │   ", DIM);
-                    let name = std::path::Path::new(path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(path);
-                    r.action(&format!("Image · {name}"), LINK, Hit::Link(path.clone()));
-                }
+            let styles = &styles[range];
+            if self.folded.is_some() {
+                d.section(title, lang, text, styles);
+            } else {
+                d.code(if lang.is_empty() { title } else { lang }, text, styles);
             }
         }
-        for path in &self.images {
-            r.push("\n", BODY);
-            let name = std::path::Path::new(path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(path);
-            r.action(&format!("Image · {name}"), LINK, Hit::Link(path.clone()));
+    }
+
+    /// The steps of a subagent, beside a bar.
+    fn render_children(&self, d: &mut Doc) {
+        if self.lane_dropped > 0 {
+            d.line(&dropped_note(self.lane_dropped), SMALL).quote = 1;
         }
-        r
+        for child in &self.lane_children {
+            let first = d.segs.len();
+            let mut step = 0;
+            if !child.name.is_empty() {
+                let (progress, name) = progress_of(&child.name);
+                let seg = d.line(name, child.style);
+                seg.tight = child.folded.is_some();
+                if child.style != DIM && (child.code.is_some() || progress != Progress::Pending) {
+                    seg.progress = Some(progress);
+                    step = 1;
+                }
+            }
+            if child.cut {
+                d.line(CUT_NOTE, SMALL);
+            }
+            let raw = child.raw.trim_end();
+            if !raw.is_empty() {
+                let styles = child.code_styles().filter(|_| child.style != ERROR);
+                let seg = match styles {
+                    Some(styles) => d.styled(raw, &styles[..raw.len()]),
+                    None => d.line(
+                        raw,
+                        match child.style {
+                            ERROR => ERROR,
+                            TOOL | GOOD => CODE,
+                            DIM => DIM,
+                            _ => BODY,
+                        },
+                    ),
+                };
+                seg.tight = true;
+            }
+            d.images(&child.images);
+            for seg in &mut d.segs[first..] {
+                seg.quote = 1;
+                seg.indent += step;
+            }
+        }
     }
 
     fn push_child(&mut self, ev: &Value) {
@@ -1462,7 +1477,7 @@ mod tests {
             c.update(&e);
         }
         assert_eq!(c.blocks.len(), 2);
-        assert_eq!(c.blocks[0].render().text, "Assistant\nhello");
+        assert_eq!(c.blocks[0].render("").text, "hello");
         assert!(c.export().contains("**hello**"));
         c.update(&json!({"kind":"block","key":"k","text":"final"}));
         assert_eq!(c.blocks[0].raw, "final");
@@ -1475,7 +1490,7 @@ mod tests {
         c.update(&json!({"kind":"tool","id":"2","name":"Read","input":{"path":"file"}}));
         c.update(&json!({"kind":"tool_result","id":"1","is_error":true,"content":format!("{}failed","🐈".repeat(5000))}));
         assert_eq!(c.blocks.len(), 2);
-        let body = c.blocks[0].render().text;
+        let body = c.blocks[0].render("").text;
         assert!(body.ends_with("failed") && body.contains("output shortened") && body.len() < 8500);
         assert_eq!(c.blocks[1].folded, Some(true));
     }
@@ -1507,75 +1522,57 @@ mod tests {
     }
 
     #[test]
-    fn transcript_truncate_blocks_syncs_buffers_and_flushes_pending() {
-        let mut buf = TextBuffer::default();
-        let mut styles = TextBuffer::default();
-        buf.set_text("hello world");
-        styles.set_text("AAAAAAAAAAA");
-        assert_eq!(buf.length(), styles.length());
-
+    fn messages_have_no_speaker_labels() {
         let mut c = Conversation::default();
-        c.update(&json!({"kind":"user","text":"One"}));
-        c.update(&json!({"kind":"block","key":"a","text":"Two"}));
-        assert_eq!(c.blocks.len(), 2);
-
-        // Simulate buffer/styles tracking via Conversation + TextBuffer directly (headless safe)
-        let r0 = c.blocks[0].render();
-        let r1 = c.blocks[1].render();
-        c.blocks[0].end = r0.text.len() as i32;
-        c.blocks[1].end = c.blocks[0].end + 2 + r1.text.len() as i32;
-
-        let mut t_buf = TextBuffer::default();
-        let mut t_sty = TextBuffer::default();
-        t_buf.set_text(&format!("{}\n\n{}", r0.text, r1.text));
-        t_sty.set_text(&format!("{}AA{}", r0.styles, r1.styles));
-        assert_eq!(t_buf.length(), t_sty.length());
-
-        let keep_end = c.blocks[0].end;
-        t_sty.remove(keep_end, t_buf.length());
-        t_buf.remove(keep_end, t_buf.length());
-        c.truncate(1);
-        assert_eq!(t_buf.text(), r0.text);
-        assert_eq!(t_sty.text(), r0.styles);
-        assert_eq!(t_buf.length(), t_sty.length());
-    }
-
-    /// Lays blocks out as `render` does, without a display.
-    fn layout(c: &mut Conversation) -> String {
-        let mut buffer = String::new();
-        for (i, block) in c.blocks.iter_mut().enumerate() {
-            let rich = block.compose(i == 0);
-            assert_eq!(rich.text.len(), rich.styles.len());
-            buffer.push_str(&rich.text);
-            block.hits = rich.hits;
-            block.end = buffer.len() as i32;
-        }
-        buffer
+        c.update(&json!({"kind":"user","text":"こんにちは 🐈"}));
+        c.update(&json!({"kind":"block","key":"a","text":"漢字 [リンク](https://one.test)"}));
+        let texts: Vec<_> = c.blocks.iter().map(|b| b.render("").text).collect();
+        assert_eq!(texts, ["こんにちは 🐈", "漢字 リンク"]);
+        assert!(c.blocks[0].is_from_user() && !c.blocks[1].is_from_user());
+        // The saved text still tells who said what.
+        assert!(c.export().starts_with("You\n") && c.export().contains("Assistant\n"));
     }
 
     #[test]
-    fn click_and_copy_offsets_across_blocks_with_wide_text() {
+    fn tool_calls_show_input_and_output_apart() {
         let mut c = Conversation::default();
-        c.update(&json!({"kind":"user","text":"こんにちは 🐈"}));
-        c.update(&json!({"kind":"block","key":"a","text":"漢字 [リンク](https://one.test) 🎉\n\n```\necho 'é🐈'\n```"}));
-        c.update(&json!({"kind":"block","key":"b","text":"```\n二番目\n```\n\n🦀 https://two.test/_next/x"}));
-        let buffer = layout(&mut c);
-        let at = |needle: &str, nth: usize| buffer.match_indices(needle).nth(nth).unwrap().0 as i32;
-        let link = |pos| match hit_at(&c.blocks, pos) {
-            Some((_, _, Hit::Link(url))) => url,
-            _ => panic!("no link at {pos}"),
-        };
-        assert_eq!(link(at("リンク", 0)), "https://one.test");
-        assert_eq!(link(at("https://two", 0)), "https://two.test/_next/x");
-        for (nth, code) in [(0, "echo 'é🐈'"), (1, "二番目")] {
-            let Some((_, start, Hit::Copy(r))) = hit_at(&c.blocks, at("Copy code", nth)) else {
-                panic!("no copy button")
-            };
-            assert_eq!(&buffer[start as usize..][r], code);
+        c.update(&json!({"kind":"tool","id":"1","name":"Bash","input":{"command":"ls"}}));
+        c.update(&json!({"kind":"tool_result","id":"1","content":"a\0b\n"}));
+        let b = &mut c.blocks[0];
+        assert_eq!(b.render("").text, "Bash  ls");
+        assert_eq!(b.render("").segs[0].progress, Some(Progress::Done));
+        b.folded = Some(false);
+        let d = b.render("");
+        assert_eq!(d.text, "Bash  ls\n\nls\n\na?b");
+        assert_eq!(d.text.len(), d.styles.len());
+        let titles: Vec<_> = d
+            .segs
+            .iter()
+            .filter_map(|s| match &s.part {
+                Part::Section { title, lang, .. } => Some((*title, lang.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, [("Input", "bash"), ("Output", "")]);
+    }
+
+    #[test]
+    fn plans_and_subagents_have_one_style_per_byte() {
+        let mut c = Conversation::default();
+        c.update(&json!({"kind":"plan","entries":[{"content":"é","status":"completed"},{"content":"b"}]}));
+        c.update(&json!({"kind":"tool","id":"a","name":"Task","input":{"prompt":"look"}}));
+        c.update(
+            &json!({"kind":"tool","parent":"a","id":"b","name":"Bash","input":{"command":"ls é"}}),
+        );
+        for b in &mut c.blocks {
+            b.folded = b.folded.map(|_| false);
+            let d = b.render("");
+            assert_eq!(d.text.len(), d.styles.len());
         }
-        // The gap between blocks has no action.
-        assert!(hit_at(&c.blocks, c.blocks[0].end).is_none());
-        assert!(hit_at(&c.blocks, buffer.len() as i32).is_none());
+        let plan = c.blocks[0].render("");
+        assert_eq!(plan.segs.len(), 3);
+        assert!(plan.text.contains("✓") && plan.text.contains('é'));
+        assert!(c.blocks[1].render("").segs.iter().any(|s| s.quote == 1));
     }
 
     #[test]
@@ -1706,7 +1703,7 @@ mod tests {
         assert_eq!(of(b, "let é"), highlight::ADDED + highlight::KEYWORD);
         for block in &mut c.blocks {
             block.folded = Some(false);
-            let rich = block.render();
+            let rich = block.render("");
             assert_eq!(rich.text.len(), rich.styles.len());
         }
     }

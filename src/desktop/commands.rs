@@ -18,12 +18,12 @@ impl Desktop {
 
     fn act(&mut self, a: Action) -> Result<(), String> {
         match a {
-            Action::TranscriptClick(id, pos) => {
+            Action::TranscriptClick(id, spot) => {
                 let mut load_lane: Option<(String, String)> = None;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     if let Some(log) = &mut tab.log {
                         if let transcript::ClickAction::LoadSubagent(tool_use_id) =
-                            log.click(pos, &tab.session.cwd)?
+                            log.click(spot, &tab.session.cwd)?
                         {
                             let path = if !tab.session.history_path.is_empty() {
                                 tab.session.history_path.clone()
@@ -103,6 +103,29 @@ impl Desktop {
                     }
                 }
                 self.ui.message.take_focus().ok();
+                return Ok(());
+            }
+            Action::PickModel => {
+                let tab = &self.tabs[self.active];
+                let b = &self.ui.model_btn;
+                let effort = self.ui.effort_value().unwrap_or("").to_owned();
+                let old = self.ui.model_value().to_owned();
+                let (model, new_effort) = crate::model_menu::pick(
+                    &self.ui.window,
+                    crate::chat_layout::Rect::new(b.x(), b.y(), b.w(), b.h()),
+                    (&old, &effort),
+                    &crate::ui::model_list_for(tab, &self.cfg),
+                    |model| crate::ui::effort_choices_for(&tab.session, model),
+                    &self.theme,
+                );
+                self.ui.message.take_focus().ok();
+                if model != old {
+                    return self.handle(Action::ModelEffort(model, new_effort));
+                }
+                if new_effort != effort {
+                    self.ui.set_effort_value(&new_effort);
+                    return self.handle(Action::Effort);
+                }
                 return Ok(());
             }
             Action::InsertEmoji => {
@@ -324,9 +347,7 @@ impl Desktop {
             }
         }
         if let Action::ModelEffort(model, effort) = a {
-            self.ui
-                .model
-                .set_value(if model.is_empty() { "Default" } else { &model });
+            self.ui.set_model_value(&model);
             let s = &mut self.tabs[self.active].session;
             let model_res = s.set_model(&model);
             let effort_res = if model_res.is_ok() {
@@ -770,9 +791,6 @@ impl Desktop {
                 if res.ok && !res.models.is_empty() {
                     connections::store_models(&mut self.cfg, &res.backend, &res.models);
                     let _ = self.persist();
-                    if self.tabs[self.active].session.backend == res.backend {
-                        self.ui.update_models(&self.tabs[self.active], &self.cfg);
-                    }
                 }
                 if notify_user {
                     if res.ok {

@@ -139,7 +139,6 @@ impl Feed {
                     crate::prompt::alert(&e);
                 }
             }
-            Hit::Fold => {}
         }
     }
 }

@@ -45,30 +45,26 @@ impl Desktop {
         self.ui.window.begin();
         let mut log = Transcript::new(0, 0, 400, 300);
         self.ui.window.end();
+        log.cwd = tab.session.cwd.clone();
         log.apply_theme(&self.theme);
         if i != self.active && self.peer != Some(tab.id) {
-            log.display.hide();
+            log.view.group.hide();
         }
         let id = tab.id;
         let tx = self.tx;
         let mut files = ui::file_drop(tx);
-        log.display.handle(move |view, e| {
-            if files(e) {
-                return true;
-            }
-            if e == fltk::enums::Event::Released
-                && app::event_button() == 1
-                && app::event_is_click()
-            {
-                let (x, y) = app::event_coords();
-                let pos = view.xy_to_position(x, y, fltk::text::PositionType::Character);
-                tx.send(Action::TranscriptClick(id, pos));
-            }
-            if e == fltk::enums::Event::Push {
-                tx.send(Action::Tab(id));
-            }
-            false
-        });
+        log.view.on_event(
+            move |e| {
+                if files(e) {
+                    return true;
+                }
+                if e == fltk::enums::Event::Push {
+                    tx.send(Action::Tab(id));
+                }
+                false
+            },
+            move |spot| tx.send(Action::TranscriptClick(id, spot)),
+        );
         tab.log = Some(log);
         self.start_replay(i);
     }
@@ -84,7 +80,7 @@ impl Desktop {
     pub(crate) fn select(&mut self, i: usize) {
         self.sync_draft();
         if let Some(log) = self.tabs[self.active].log.as_mut() {
-            log.display.hide();
+            log.view.group.hide();
         }
         let previous = self.tabs[self.active].id;
         let next = self.tabs[i].id;
@@ -96,7 +92,7 @@ impl Desktop {
         self.active = i;
         self.tabs[i].unread = false;
         self.ensure_tab_log(i);
-        self.tabs[i].log.as_mut().unwrap().display.show();
+        self.tabs[i].log.as_mut().unwrap().view.group.show();
         self.ui.set_edit_mode(false);
         self.ui.load(&self.tabs[i], &self.cfg);
         self.draft_box.shows(&self.tabs[i]);

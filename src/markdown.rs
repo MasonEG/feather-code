@@ -38,7 +38,6 @@ pub const DIFF_HUNK: char = 'V';
 pub enum Hit {
     Link(String),
     Copy(Range<usize>),
-    Fold,
 }
 
 #[derive(Default)]

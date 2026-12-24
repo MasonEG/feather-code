@@ -44,7 +44,7 @@ pub fn normalize_model_value(raw: &str) -> String {
     }
 }
 
-fn display_model_value(model: &str) -> &str {
+pub fn display_model_value(model: &str) -> &str {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         "Default"

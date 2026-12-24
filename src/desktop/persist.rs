@@ -20,7 +20,7 @@ impl Desktop {
             s.cwd = self.ui.cwd.value();
             s.agent = self.ui.agent_value();
         }
-        let model = self.ui.model.normalized_value();
+        let model = self.ui.model_value().to_owned();
         if s.model != model {
             s.set_model(&model)?;
             s.set_effort("")?;

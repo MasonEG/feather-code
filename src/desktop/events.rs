@@ -72,7 +72,6 @@ impl Desktop {
                 false
             };
             if i == self.active {
-                self.ui.update_models(tab, &self.cfg);
                 self.ui.update_efforts(&tab.session);
                 self.sync_inspector_status();
             }

@@ -21,11 +21,22 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Changed
 
+- The chat reads like a document. Your messages are in bubbles on the right, replies run down the page, and neither is labelled. Exports still say who wrote what.
+- Code blocks are rounded cards with a **Copy** button that fold when you click their header. Each tool call is one such card, with its headline in the header and an **Input** and an **Output** section below. `Code in backticks` has a rounded background, and tables wrap inside their cells.
+- The steps of a chat show their state as a small icon: a green dot when done, a red circle with an exclamation mark when failed, an open ring before that.
+- The message box is one rounded card with attachments at its top and the buttons to attach, stop and send at its bottom. Pictures are shown as tiles, other files as an icon and a name. The emoji picker and text edit mode are in the row below, next to the menus.
+- The button that chooses the working folder is part of the path field.
+- One button sets the model and the effort. Changing the model keeps the effort if the new one has it.
+- Pictures in messages, and local ones in replies, appear as thumbnails. A click shows them large over the dimmed window, and a click beside them or `Esc` closes them.
+- File links have an icon and a colour for their type and show the file's name instead of its path. Pointing at one shows the path. Names of existing files in backticks are links too.
+- The highlight in pickers and lists lines up with its row.
+- The thumb of a scrollbar has a minimum length, so it stays easy to grab in a long chat.
 - All themes share one set of controls. A theme sets colours only, so `radius`, `caps`, `mono`, `lines` and `font` in `.theme` files are ignored. Bloomberg, for example, no longer has square corners and its own font.
 - Buttons, fields, dropdowns, lists, scrollbars, tabs, menus and tooltips look the same everywhere, and dialogs size themselves from the interface font.
 - The sidebar has the same margins as the inspector, with the filter field at its top and the scrollbar beside the rows. Chat tabs start clear of it.
 - **Session**, **View** and **Agent** look like the other buttons.
-- The Default Dark theme has the accent and syntax colours of One Dark. Its blacks, whites and grays are unchanged.
+- The Default Dark theme has brighter accent and syntax colours. Its blacks, whites and grays are unchanged.
+- Nested brackets in code take different colours in every theme, so that pairs are easy to find. Arguments of shell commands are coloured too.
 - Questions and alerts use the app's theme and answer to Enter and Escape.
 - Tool calls show the command, file content or edit itself instead of raw JSON.
 

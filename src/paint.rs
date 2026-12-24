@@ -1,5 +1,6 @@
 //! Native controls share the theme's metrics, border and focus treatment.
 use crate::Theme;
+use fltk::app::WindowPtr;
 use fltk::{
     app,
     browser::HoldBrowser,
@@ -97,7 +98,9 @@ thread_local! {
         })
     };
     /// FLTK draws a scrollbar's track right before its thumb, and the arrow buttons after both.
-    static TRACK_DRAWN: Cell<bool> = const { Cell::new(false) };
+    static TRACK_DRAWN: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
+    /// The scrollbar whose thumb is dragged: its address, its real thumb size and the drawn one.
+    static GRABBED: Cell<Option<(usize, f32, f32)>> = const { Cell::new(None) };
 }
 
 /// Fields, lists and text views. The one that has the keyboard gets the focus ring.
@@ -146,14 +149,117 @@ fn mark(x: i32, y: i32, w: i32, h: i32, c: Color) {
 
 fn track(x: i32, y: i32, w: i32, h: i32, c: Color) {
     draw_rect_fill(x, y, w, h, c);
-    TRACK_DRAWN.set(true);
+    TRACK_DRAWN.set(Some((x, y, w, h)));
 }
 
 fn thumb_box(x: i32, y: i32, w: i32, h: i32, _: Color) {
     // Without a fresh track this is an arrow button. They stay clickable but are not drawn.
-    if TRACK_DRAWN.replace(false) {
-        thumb(x, y, w, h);
+    let Some((tx, ty, tw, th)) = TRACK_DRAWN.take() else {
+        return;
+    };
+    if tw > th {
+        let (start, len) = track_span(tx, tw, th);
+        let (x, w) = grown(x - start, w, len);
+        thumb(start + x, y, w, h);
+    } else {
+        let (start, len) = track_span(ty, th, tw);
+        let (y, h) = grown(y - start, h, len);
+        thumb(x, start + y, w, h);
     }
+}
+
+/// Shortest thumb of a scrollbar, so that a long page leaves something to grab.
+const MIN_THUMB: i32 = 44;
+
+/// The part of a scrollbar between its arrow buttons.
+fn track_span(start: i32, len: i32, across: i32) -> (i32, i32) {
+    if len >= 3 * across {
+        (start + across, len - 2 * across)
+    } else {
+        (start, len)
+    }
+}
+
+/// The offset and length of a thumb in a track of `len`, made long enough. It still touches both
+/// ends of the track at both ends of the page, so it only moves more slowly.
+fn grown(offset: i32, size: i32, len: i32) -> (i32, i32) {
+    let least = MIN_THUMB.min(len / 2);
+    if size >= least || size >= len {
+        return (offset, size);
+    }
+    let part = offset.max(0) as f64 / (len - size) as f64;
+    let offset = (part * (len - least) as f64).round() as i32;
+    (offset.min(len - least), least)
+}
+
+/// Passes events on to FLTK. FLTK takes the thumb of a scrollbar to be as short as the page is
+/// long, so a scrollbar grabbed by its drawn thumb gets that size until it is let go.
+fn dispatch(e: Event, window: WindowPtr) -> bool {
+    match e {
+        Event::Push => GRABBED.set(app::belowmouse::<fltk::widget::Widget>().and_then(grab)),
+        Event::Drag => {
+            if let Some((bar, _, drawn)) = GRABBED.get() {
+                with_pushed(bar, |b| b.set_slider_size(drawn));
+            }
+        }
+        _ => {}
+    }
+    // SAFETY: FLTK passes the window it is about to handle the event for.
+    let used = unsafe { app::handle_raw(e, window) };
+    if e == Event::Released {
+        if let Some((bar, real, _)) = GRABBED.take() {
+            if let Some(w) = app::belowmouse::<fltk::widget::Widget>() {
+                if w.as_widget_ptr() as usize == bar {
+                    as_scrollbar(&w).set_slider_size(real);
+                }
+            }
+        }
+    }
+    used
+}
+
+fn as_scrollbar(w: &fltk::widget::Widget) -> Scrollbar {
+    // SAFETY: only scrollbars have the frame `TRACK`, which the callers check.
+    unsafe { Scrollbar::from_widget_ptr(w.as_widget_ptr() as _) }
+}
+
+fn with_pushed(bar: usize, f: impl FnOnce(&mut Scrollbar)) {
+    if let Some(w) = app::pushed() {
+        if w.as_widget_ptr() as usize == bar && w.frame() == TRACK {
+            // SAFETY: only scrollbars have the frame `TRACK`.
+            f(&mut unsafe { Scrollbar::from_widget_ptr(w.as_widget_ptr() as _) });
+        }
+    }
+}
+
+/// The scrollbar under the pointer, when the pointer is on a thumb drawn longer than it is.
+fn grab(w: fltk::widget::Widget) -> Option<(usize, f32, f32)> {
+    if w.frame() != TRACK || app::event_button() != 1 {
+        return None;
+    }
+    let mut bar = as_scrollbar(&w);
+    let (mx, my) = app::event_coords();
+    let ((start, len), at, across) = if w.w() > w.h() {
+        (track_span(w.x(), w.w(), w.h()), mx, w.h())
+    } else {
+        (track_span(w.y(), w.h(), w.w()), my, w.w())
+    };
+    let real = bar.slider_size();
+    // The same sums as in `Fl_Slider::draw`.
+    let size = ((real as f64 * len as f64 + 0.5) as i32).max(across / 2 + 1);
+    let range = bar.maximum() - bar.minimum();
+    let part = if range == 0. {
+        0.5
+    } else {
+        ((bar.value() - bar.minimum()) / range).clamp(0., 1.)
+    };
+    let (offset, drawn) = grown((part * (len - size) as f64 + 0.5) as i32, size, len);
+    if drawn == size || !(offset..offset + drawn).contains(&(at - start)) {
+        return None;
+    }
+    let drawn = drawn as f32 / len as f32;
+    bar.set_slider_size(drawn);
+    Some((w.as_widget_ptr() as usize, real, drawn))
 }
 
 /// The scrollbar thumb: a slim pill centered in its track.
@@ -176,6 +282,8 @@ pub fn thumb(x: i32, y: i32, w: i32, h: i32) {
 fn nothing(_: i32, _: i32, _: i32, _: i32, _: Color) {}
 
 pub fn install(t: &Theme) {
+    // SAFETY: `dispatch` hands every window on as it got it.
+    unsafe { app::event_dispatch(dispatch) };
     let panel = t.color("panel");
     let mut thumb = t.color("scroll");
     if crate::theme::contrast(thumb, panel) < 1.5 {
@@ -358,7 +466,7 @@ pub fn list(b: &mut HoldBrowser, t: &Theme) {
             return;
         }
         set_font(Font::Helvetica, size);
-        let row = height() + 2;
+        let row = height();
         let bar = |s: &Scrollbar, v: i32| if s.visible() { v } else { 0 };
         let (x, y) = (b.x() + 5, b.y() + 2);
         let w = b.w() - 10 - bar(&b.scrollbar(), b.scrollbar_size());
@@ -563,6 +671,24 @@ pub fn search_box(f: &mut Frame, input: &fltk::input::Input, t: &Theme) {
     });
 }
 
+/// The outline of a field with a `button` at its left end, in front of the `input`.
+pub fn button_field(f: &mut Frame, button: &Button, input: &fltk::input::Input, t: &Theme) {
+    let (mut button, mut input, theme) = (button.clone(), input.clone(), t.clone());
+    f.set_frame(FrameType::NoBox);
+    f.draw(move |f| {
+        let (x, y, h) = (f.x(), f.y(), f.h());
+        let line = if input.has_focus() { "ring" } else { "outline" };
+        let field = theme.color("field");
+        surface(x, y, f.w(), h, field, theme.color(line), theme.radius);
+        set_draw_color(theme.color("outline"));
+        let edge = button.x() + button.w() + 2;
+        draw_line(edge, y + 5, edge, y + h - 6);
+        // They lie on the field and come later in the window, so this pass draws them again.
+        button.redraw();
+        input.redraw();
+    });
+}
+
 /// A modal window with the standard background, centered on the window it belongs to.
 pub fn dialog(w: i32, h: i32, title: &str, t: &Theme) -> Window {
     fltk::group::Group::set_current(None::<&fltk::group::Group>);
@@ -731,19 +857,10 @@ pub fn button(b: &mut Button, t: &Theme, primary: bool) {
                     draw_circle_fill(x + w - 8, y + 4, 5, accent);
                 }
             }
-            "…" => {
-                draw_line(cx - 8, cy - 5, cx - 2, cy - 5);
-                draw_line(cx - 2, cy - 5, cx, cy - 3);
-                draw_line(cx - 8, cy - 5, cx - 8, cy);
-                draw_rounded_rect(cx - 8, cy - 3, 17, 10, 2);
-            }
-            "≡" | "≡•" => {
+            "≡" => {
                 draw_line(cx - 6, cy - 4, cx + 6, cy - 4);
                 draw_line(cx - 6, cy, cx + 6, cy);
                 draw_line(cx - 6, cy + 4, cx + 6, cy + 4);
-                if b.label() == "≡•" {
-                    draw_circle_fill(x + w - 8, y + 4, 5, accent);
-                }
             }
             text => {
                 let font = if primary {
@@ -770,95 +887,62 @@ pub fn button(b: &mut Button, t: &Theme, primary: bool) {
     });
 }
 
-/// Subtle floating icon button inside the top-right corner of the composer box.
-/// Draws an outward expand icon in normal mode and an inward collapse icon in text edit mode.
-pub fn expand_button(b: &mut Button, t: &Theme, edit_mode: std::rc::Rc<std::cell::Cell<bool>>) {
-    let field = t.color("field");
-    let fg = t.color("field_fg");
-    let dim = t.color("dim");
-    let border = t.color("outline");
-    let accent = t.color("accent");
-    let ring = t.color("ring");
-    let r = t.radius.min(4);
-    b.set_frame(FrameType::NoBox);
-    b.super_draw(false);
-    b.handle(|w, e| {
-        if matches!(
-            e,
-            Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
-        ) {
-            w.redraw();
-        }
-        false
-    });
+/// The look of an [`icon_button`].
+#[derive(Clone, Copy, PartialEq)]
+pub enum IconLook {
+    /// Only the icon, until the pointer is over it.
+    Plain,
+    /// A plain one that is switched on.
+    On,
+    /// A round button.
+    Round,
+    /// A round button in the accent color.
+    Accent,
+}
+
+/// A button that shows an icon on `back`, the color behind it.
+pub fn icon_button(
+    b: &mut Button,
+    t: &Theme,
+    back: &'static str,
+    look: impl Fn() -> (&'static str, IconLook) + 'static,
+) {
+    use crate::theme::mix;
+    let t = t.clone();
+    redraw_on_hover(b);
     b.draw(move |b| {
         let (x, y, w, h) = (b.x(), b.y(), b.w(), b.h());
-        let hover = app::event_inside_widget(b) && b.active();
-        let active = edit_mode.get();
-        // Always clear with field background so hover/leave leaves no artifacts.
-        draw_rect_fill(x, y, w, h, field);
-        if hover || active || b.value() || b.has_focus() {
-            let fill = if b.value() {
-                Color::color_average(field, accent, 0.72)
-            } else if active {
-                Color::color_average(field, accent, if hover { 0.78 } else { 0.87 })
-            } else if hover {
-                Color::color_average(field, fg, 0.90)
-            } else {
-                field
-            };
-            let stroke = if b.has_focus() {
-                ring
-            } else if active {
-                Color::color_average(field, accent, 0.55)
-            } else if hover {
-                Color::color_average(field, border, 0.45)
-            } else {
-                fill
-            };
-            surface(x, y, w, h, fill, stroke, r);
-        }
-        let ink = if active {
-            accent
-        } else if hover {
-            fg
-        } else {
-            Color::color_average(dim, field, 0.72)
+        let hover = b.active() && app::event_inside_widget(b);
+        let (icon, look) = look();
+        let (back, text, accent) = (t.color(back), t.color("text"), t.color("accent"));
+        let idle = t.color(if b.active() { "dim" } else { "faint" });
+        draw_rect_fill(x, y, w, h, back);
+        let (fill, ink) = match look {
+            IconLook::Plain => (back, if hover { text } else { idle }),
+            IconLook::On => (mix(accent, back, 0.18), accent),
+            IconLook::Round => (mix(text, back, 0.12), text),
+            IconLook::Accent => (t.color("accent_bg"), t.color("accent_fg")),
         };
-        set_draw_color(ink);
-        let (cx, cy) = (x + w / 2, y + h / 2);
-        if active {
-            // Inward collapse arrows
-            draw_line(cx + 5, cy - 5, cx + 1, cy - 1);
-            draw_line(cx + 1, cy - 1, cx + 5, cy - 1);
-            draw_line(cx + 1, cy - 1, cx + 1, cy - 5);
-            draw_line(cx - 5, cy + 5, cx - 1, cy + 1);
-            draw_line(cx - 5, cy + 1, cx - 1, cy + 1);
-            draw_line(cx - 1, cy + 1, cx - 1, cy + 5);
-        } else {
-            // Outward expand arrows
-            draw_line(cx + 1, cy - 5, cx + 5, cy - 5);
-            draw_line(cx + 5, cy - 5, cx + 5, cy - 1);
-            draw_line(cx + 5, cy - 5, cx + 1, cy - 1);
-            draw_line(cx - 5, cy + 5, cx - 1, cy + 5);
-            draw_line(cx - 5, cy + 1, cx - 5, cy + 5);
-            draw_line(cx - 5, cy + 5, cx - 1, cy + 1);
+        let press = if b.value() { 0.2 } else { 0.1 };
+        let fill = if hover { mix(ink, fill, press) } else { fill };
+        let line = if b.has_focus() { t.color("ring") } else { fill };
+        if matches!(look, IconLook::Round | IconLook::Accent) {
+            set_draw_color(fill);
+            draw_pie(x, y, w, h, 0., 360.);
+            set_draw_color(line);
+            draw_arc(x, y, w, h, 0., 360.);
+        } else if fill != back || line != back {
+            surface(x, y, w, h, fill, line, t.radius);
         }
+        let size = (t.size + 3).min(h - 6);
+        crate::icons::draw(icon, x + (w - size) / 2, y + (h - size) / 2, size, ink);
     });
 }
 
-/// Subtle floating emoji picker button inside the top-right corner of the composer box.
-pub fn emoji_button(b: &mut Button, t: &Theme) {
-    let field = t.color("field");
-    let fg = t.color("field_fg");
-    let dim = t.color("dim");
-    let border = t.color("outline");
-    let accent = t.color("accent");
-    let ring = t.color("ring");
-    let r = t.radius.min(4);
-    b.set_frame(FrameType::NoBox);
-    b.super_draw(false);
-    b.handle(|w, e| {
+fn redraw_on_hover<W: WidgetBase>(w: &mut W) {
+    w.set_frame(FrameType::NoBox);
+    w.super_draw(false);
+    w.handle(|w, e| {
         if matches!(
             e,
             Event::Enter | Event::Leave | Event::Focus | Event::Unfocus
@@ -867,40 +951,84 @@ pub fn emoji_button(b: &mut Button, t: &Theme) {
         }
         false
     });
+}
+
+/// Width of a control with [`flat`] around its text.
+pub fn flat_width(text: &str, more: &str, t: &Theme) -> i32 {
+    let gap = if more.is_empty() { 0 } else { 6 };
+    set_font(Font::Helvetica, control_size(t));
+    (width(text) + width(more)).ceil() as i32 + gap + 31
+}
+
+/// A dropdown without a border, for the row under the message box. `more` is dimmer.
+fn flat<W: WidgetExt>(w: &W, text: &str, more: &str, t: &Theme) {
+    let (x, y, bw, h) = (w.x(), w.y(), w.w(), w.h());
+    let (back, ink) = (t.color("bg"), t.color("text"));
+    let active = w.active();
+    let hover = active && app::event_inside_widget(w);
+    draw_rect_fill(x, y, bw, h, back);
+    if hover || w.has_focus() {
+        let fill = crate::theme::mix(ink, back, if hover { 0.1 } else { 0. });
+        let line = if w.has_focus() { t.color("ring") } else { fill };
+        surface(x, y, bw, h, fill, line, t.radius);
+    }
+    set_font(Font::Helvetica, control_size(t));
+    let room = bw - 29;
+    let text = truncate(text, room);
+    let used = width(&text).ceil() as i32;
+    let ink = t.color(if active { "text" } else { "faint" });
+    label(&text, x + 8, y, room.min(used + 2), h, ink, Align::Left);
+    let left = room - used - 6;
+    if !more.is_empty() && left > 12 {
+        let more = truncate(more, left);
+        label(
+            &more,
+            x + 14 + used,
+            y,
+            left + 2,
+            h,
+            t.color("dim"),
+            Align::Left,
+        );
+    }
+    let (cx, cy) = (x + bw - 12, y + h / 2);
+    set_draw_color(t.color(if active { "dim" } else { "faint" }));
+    draw_line(cx - 3, cy - 1, cx, cy + 2);
+    draw_line(cx, cy + 2, cx + 3, cy - 1);
+}
+
+/// A [`flat`] dropdown.
+pub fn flat_choice(c: &mut Choice, t: &Theme) {
+    redraw_on_hover(c);
+    menu(c, t);
+    let theme = t.clone();
+    c.draw(move |w| flat(w, &w.choice().unwrap_or_default(), "", &theme));
+}
+
+/// A [`flat`] button. A tab in its label starts the dimmer part.
+pub fn flat_button(b: &mut Button, t: &Theme) {
+    redraw_on_hover(b);
+    let theme = t.clone();
     b.draw(move |b| {
-        let (x, y, w, h) = (b.x(), b.y(), b.w(), b.h());
-        let hover = app::event_inside_widget(b) && b.active();
-        draw_rect_fill(x, y, w, h, field);
-        if hover || b.value() || b.has_focus() {
-            let fill = if b.value() {
-                Color::color_average(field, accent, 0.72)
-            } else if hover {
-                Color::color_average(field, fg, 0.90)
-            } else {
-                field
-            };
-            let stroke = if b.has_focus() {
-                ring
-            } else if hover {
-                Color::color_average(field, border, 0.45)
-            } else {
-                fill
-            };
-            surface(x, y, w, h, fill, stroke, r);
-        }
-        let ink = if hover {
-            fg
-        } else {
-            Color::color_average(dim, field, 0.72)
-        };
-        set_draw_color(ink);
-        let (cx, cy) = (x + w / 2, y + h / 2);
-        // Clean vector smiley icon (crisp at all DPIs and themes)
-        draw_arc(cx - 6, cy - 6, 13, 13, 0.0, 360.0);
-        draw_circle_fill(cx - 3, cy - 3, 2, ink);
-        draw_circle_fill(cx + 2, cy - 3, 2, ink);
-        draw_arc(cx - 3, cy - 2, 7, 6, 200.0, 340.0);
+        let text = b.label();
+        let (text, more) = text.split_once('\t').unwrap_or((&text, ""));
+        flat(b, text, more, &theme);
     });
+}
+
+/// Covers the corners of a picture with the color behind it.
+pub fn round_corners(x: i32, y: i32, w: i32, h: i32, r: i32, back: Color) {
+    set_draw_color(back);
+    for row in 0..r {
+        let up = r as f64 - row as f64 - 0.5;
+        let gap = r - ((r * r) as f64 - up * up).max(0.).sqrt().round() as i32;
+        if gap > 0 {
+            for y in [y + row, y + h - 1 - row] {
+                draw_rectf(x, y, gap, 1);
+                draw_rectf(x + w - gap, y, gap, 1);
+            }
+        }
+    }
 }
 
 /// Shared custom-drawn rounded dropdown surface used by `Choice` widgets across toolbars,
@@ -970,4 +1098,18 @@ pub fn choice_with(c: &mut Choice, t: &Theme, text: impl Fn(&Choice) -> String +
     c.draw(move |w| {
         draw_choice_surface(w, &text(w), &theme);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_thumb_grows_and_still_reaches_both_ends() {
+        assert_eq!(grown(0, 7, 500), (0, MIN_THUMB));
+        assert_eq!(grown(493, 7, 500), (500 - MIN_THUMB, MIN_THUMB));
+        assert_eq!(grown(100, 200, 500), (100, 200));
+        // A tiny track keeps room to move in.
+        assert_eq!(grown(0, 5, 40), (0, 20));
+    }
 }

@@ -1,11 +1,15 @@
-//! Load an image only when its link or thumbnail is clicked. Supports zoom, pan,
-//! fit (0 / double-click), 100% (1), prev/next (←/→), copy path (c) and open (o).
+//! Shows an image over the dimmed window when its link or thumbnail is clicked. A click beside it
+//! or Escape closes it. Supports zoom, pan, fit (0 / double-click), 100% (1), prev/next (←/→),
+//! copy path (c) and open (o).
+use crate::{chat_layout::Rect, paint, theme::Theme};
 use fltk::{
     app,
-    enums::{Event, Key},
+    draw::*,
+    enums::{Align, Color, ColorDepth, Cursor, Event, Font, Key},
     frame::Frame,
-    image::SharedImage,
+    image::{RgbImage, SharedImage},
     prelude::*,
+    surface::ImageSurface,
     window::Window,
 };
 use std::{
@@ -166,12 +170,29 @@ pub fn check_image(path: &Path) -> Result<Kind, Refused> {
     }
 }
 
+/// The size of an image that can be shown, from its header.
+pub fn image_size(path: &Path) -> Option<(i32, i32)> {
+    check_image(path).ok()?;
+    let mut file = std::io::BufReader::with_capacity(512, File::open(path).ok()?);
+    let (_, w, h) = dimensions(&mut file)?;
+    Some((w.try_into().ok()?, h.try_into().ok()?))
+}
+
 fn load_checked(path: &Path) -> Result<SharedImage, String> {
     check_image(path).map_err(|e| e.to_string())?;
     SharedImage::load(path).map_err(|e| format!("Cannot preview {}: {e}", path.display()))
 }
 
-#[derive(Clone)]
+/// What a click on the overlay hits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    Beside,
+    Image,
+    Close,
+    Previous,
+    Next,
+}
+
 struct State {
     paths: Vec<PathBuf>,
     index: usize,
@@ -184,42 +205,150 @@ struct State {
     y: i32,
 }
 
+const BUTTON: i32 = 36;
+
+fn button_at(which: Target, w: i32, h: i32) -> Rect {
+    let middle = (h - BUTTON) / 2;
+    match which {
+        Target::Previous => Rect::new(14, middle, BUTTON, BUTTON),
+        Target::Next => Rect::new(w - 14 - BUTTON, middle, BUTTON, BUTTON),
+        _ => Rect::new(w - 14 - BUTTON, 14, BUTTON, BUTTON),
+    }
+}
+
+/// Where an image of `size` lies in a window, moved by `pan`.
+fn place(size: (i32, i32), zoom: f64, fit: bool, pan: (i32, i32), w: i32, h: i32) -> Rect {
+    let (iw, ih) = (size.0 as f64, size.1 as f64);
+    let fit = if fit {
+        let (rw, rh) = ((w - 128).max(80) as f64, (h - 120).max(80) as f64);
+        (rw / iw).min(rh / ih).min(1.)
+    } else {
+        1.
+    };
+    let width = (iw * fit * zoom).round().max(1.) as i32;
+    let height = (ih * fit * zoom).round().max(1.) as i32;
+    Rect::new(
+        (w - width) / 2 + pan.0,
+        (h - height) / 2 + pan.1,
+        width,
+        height,
+    )
+}
+
 impl State {
-    fn title(&self) -> String {
+    fn caption(&self) -> String {
         let p = &self.paths[self.index];
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         let nav = if self.paths.len() > 1 {
-            format!(
-                " [{}/{}]   ·   ←/→ switch   ·  ",
-                self.index + 1,
-                self.paths.len()
-            )
+            format!("   {} of {}", self.index + 1, self.paths.len())
         } else {
             String::new()
         };
-        format!(
-            "{name}{nav} {} × {}   ·   Scroll zoom, drag pan, 0 fit, 1 100%, c copy, o open",
-            self.iw, self.ih
-        )
+        format!("{name}   {} × {}{nav}", self.iw, self.ih)
     }
 
-    fn load_index(&mut self, idx: usize) -> bool {
-        let Some(path) = self.paths.get(idx) else {
-            return false;
-        };
-        let Ok(img) = load_checked(path) else {
-            return false;
+    fn reset(&mut self, fit: bool) {
+        (self.zoom, self.fit_mode, self.x, self.y) = (1., fit, 0, 0);
+    }
+
+    fn load_index(&mut self, idx: usize) {
+        let Some(img) = self.paths.get(idx).and_then(|p| load_checked(p).ok()) else {
+            return;
         };
         self.iw = img.data_w().max(1);
         self.ih = img.data_h().max(1);
         self.image = img;
         self.index = idx;
-        self.zoom = 1.;
-        self.fit_mode = true;
-        self.x = 0;
-        self.y = 0;
-        true
+        self.reset(true);
     }
+
+    fn step(&mut self, forward: bool) {
+        let n = self.paths.len();
+        if n > 1 {
+            self.load_index((self.index + if forward { 1 } else { n - 1 }) % n);
+        }
+    }
+
+    fn rect(&self, w: i32, h: i32) -> Rect {
+        let pan = (self.x, self.y);
+        place((self.iw, self.ih), self.zoom, self.fit_mode, pan, w, h)
+    }
+
+    fn target(&self, x: i32, y: i32, w: i32, h: i32) -> Target {
+        let mut buttons = vec![Target::Close];
+        if self.paths.len() > 1 {
+            buttons.extend([Target::Previous, Target::Next]);
+        }
+        for b in buttons {
+            if button_at(b, w, h).has(x, y) {
+                return b;
+            }
+        }
+        if self.rect(w, h).has(x, y) {
+            Target::Image
+        } else {
+            Target::Beside
+        }
+    }
+
+    fn draw(&mut self, w: i32, h: i32, over: Target, t: &Theme) {
+        let r = self.rect(w, h);
+        // Behind images that are partly transparent.
+        draw_rect_fill(r.x, r.y, r.w, r.h, t.color("bg"));
+        self.image.scale(r.w, r.h, true, true);
+        self.image.draw(r.x, r.y, r.w, r.h);
+
+        let (back, ink) = (t.color("menu"), t.color("menu_fg"));
+        let line = t.color("outline");
+        set_font(Font::Helvetica, paint::control_size(t));
+        let text = paint::truncate(&self.caption(), w - 80);
+        let tw = width(&text) as i32 + 28;
+        let (x, y) = ((w - tw) / 2, h - 46);
+        paint::surface(x, y, tw, 30, back, line, 15);
+        paint::label(&text, x + 14, y, tw - 14, 30, ink, Align::Left);
+
+        let mut signs = vec![(Target::Close, [(0, 0), (10, 10), (5, 5), (10, 0), (0, 10)])];
+        if self.paths.len() > 1 {
+            signs.push((
+                Target::Previous,
+                [(7, 0), (2, 5), (7, 10), (7, 10), (7, 10)],
+            ));
+            signs.push((Target::Next, [(3, 0), (8, 5), (3, 10), (3, 10), (3, 10)]));
+        }
+        for (which, points) in signs {
+            let b = button_at(which, w, h);
+            let fill = if over == which {
+                crate::theme::mix(ink, back, 0.2)
+            } else {
+                back
+            };
+            paint::surface(b.x, b.y, b.w, b.h, fill, line, BUTTON / 2);
+            set_draw_color(ink);
+            set_line_style(LineStyle::Solid | LineStyle::CapRound, 2);
+            begin_line();
+            for (px, py) in points {
+                vertex((b.x + 13 + px) as f64, (b.y + 13 + py) as f64);
+            }
+            end_line();
+            set_line_style(LineStyle::Solid, 0);
+        }
+    }
+}
+
+/// The window as it looks now, darkened by `shade` of 255.
+pub fn backdrop(win: &Window, shade: u8) -> Option<SharedImage> {
+    let (w, h) = (win.w(), win.h());
+    let surface = ImageSurface::new(w, h, true);
+    ImageSurface::push_current(&surface);
+    surface.draw(win, 0, 0);
+    if let Ok(mut shade) = RgbImage::new(&[0, 0, 0, shade].repeat(4), 2, 2, ColorDepth::Rgba8) {
+        shade.scale(w, h, false, true);
+        shade.draw(0, 0, w, h);
+    }
+    ImageSurface::pop_current();
+    let mut image = surface.highres_image()?;
+    image.scale(w, h, false, true);
+    Some(image)
 }
 
 pub fn show_gallery(path: &Path, all: &[String]) -> Result<(), String> {
@@ -242,9 +371,15 @@ pub fn show_gallery(path: &Path, all: &[String]) -> Result<(), String> {
         paths.len() - 1
     };
 
-    let (sw, sh) = app::screen_size();
-    let w = iw.max(440).min((sw * 0.84) as i32);
-    let h = ih.max(280).min((sh * 0.84) as i32);
+    let first = app::first_window().ok_or("No window to show the image in")?;
+    // SAFETY: the topmost parent of a window is a window.
+    let parent = match first.top_window() {
+        Some(top) => unsafe { Window::from_widget_ptr(top.as_widget_ptr() as _) },
+        None => unsafe { Window::from_widget_ptr(first.as_widget_ptr() as _) },
+    };
+    let (w, h) = (parent.w(), parent.h());
+    let mut back = backdrop(&parent, 170);
+    let focused = Rc::new(RefCell::new(app::focus()));
 
     let state = Rc::new(RefCell::new(State {
         paths,
@@ -258,121 +393,124 @@ pub fn show_gallery(path: &Path, all: &[String]) -> Result<(), String> {
         y: 0,
     }));
 
-    let mut win = Window::new(0, 0, w, h, None).center_screen();
-    win.set_label(&state.borrow().title());
+    // A window of its own inside the main one: what goes on below is never drawn over it.
+    parent.begin();
+    let mut win = Window::new(0, 0, w, h, None);
     let mut canvas = Frame::new(0, 0, w, h, None);
+    win.end();
+    parent.end();
 
-    let draw_state = state.clone();
+    let theme = Theme::current();
+    let over = Rc::new(std::cell::Cell::new(Target::Beside));
+    let (draw_state, draw_over) = (state.clone(), over.clone());
     canvas.draw(move |f| {
+        draw_rect_fill(0, 0, f.w(), f.h(), Color::Black);
+        if let Some(back) = &mut back {
+            back.draw(0, 0, f.w(), f.h());
+        }
         let mut s = draw_state.borrow_mut();
-        let fit = if s.fit_mode {
-            (f.w() as f64 / s.iw as f64)
-                .min(f.h() as f64 / s.ih as f64)
-                .min(1.)
-        } else {
-            1.
-        };
-        let width = (s.iw as f64 * fit * s.zoom).round().max(1.) as i32;
-        let height = (s.ih as f64 * fit * s.zoom).round().max(1.) as i32;
-        s.image.scale(width, height, true, true);
-        fltk::draw::draw_rect_fill(0, 0, f.w(), f.h(), fltk::enums::Color::Black);
-        let (dx, dy) = (s.x, s.y);
-        s.image.draw(
-            (f.w() - width) / 2 + dx,
-            (f.h() - height) / 2 + dy,
-            width,
-            height,
-        );
+        s.draw(f.w(), f.h(), draw_over.get(), &theme);
     });
 
+    let close = {
+        let win = win.clone();
+        move || {
+            let mut win = win.clone();
+            if win.was_deleted() || !win.shown() {
+                return;
+            }
+            win.hide();
+            app::delete_widget(win);
+            if let Some(mut f) = focused.borrow_mut().take() {
+                if !f.was_deleted() {
+                    f.take_focus().ok();
+                }
+            }
+        }
+    };
+    let on_resize = close.clone();
+
     let mut last = (0, 0);
+    let mut pressed = None;
     canvas.handle(move |f, e| {
         let (x, y) = app::event_coords();
+        let (w, h) = (f.w(), f.h());
         let mut s = state.borrow_mut();
         match e {
+            Event::Focus | Event::Unfocus => return true,
+            Event::Enter | Event::Move => {
+                let now = s.target(x, y, w, h);
+                set_cursor(match now {
+                    Target::Beside => Cursor::Default,
+                    Target::Image => Cursor::Move,
+                    _ => Cursor::Hand,
+                });
+                if over.replace(now) == now {
+                    return true;
+                }
+            }
             Event::Push => {
                 last = (x, y);
-                if app::event_clicks() {
-                    s.zoom = 1.;
-                    s.fit_mode = true;
-                    s.x = 0;
-                    s.y = 0;
+                let target = s.target(x, y, w, h);
+                pressed = Some(target);
+                if app::event_clicks() && target == Target::Image {
+                    s.reset(true);
                 }
             }
             Event::Drag => {
+                if pressed != Some(Target::Image) {
+                    return true;
+                }
                 s.x += x - last.0;
                 s.y += y - last.1;
                 last = (x, y);
             }
+            Event::Released => match pressed.take() {
+                Some(target) if target == s.target(x, y, w, h) => match target {
+                    Target::Image => return true,
+                    Target::Previous => s.step(false),
+                    Target::Next => s.step(true),
+                    Target::Close | Target::Beside => {
+                        drop(s);
+                        set_cursor(Cursor::Default);
+                        close();
+                        return true;
+                    }
+                },
+                _ => return true,
+            },
             Event::MouseWheel => {
                 let old = s.zoom;
                 let zoom = (old * 1.2_f64.powi(-app::event_dy_value())).clamp(0.2, 8.);
                 let anchor =
                     |p: i32, offset: i32| p - ((p - offset) as f64 * zoom / old).round() as i32;
-                s.x = anchor(x - f.w() / 2, s.x);
-                s.y = anchor(y - f.h() / 2, s.y);
+                s.x = anchor(x - w / 2, s.x);
+                s.y = anchor(y - h / 2, s.y);
                 s.zoom = zoom;
             }
-            Event::KeyDown | Event::Shortcut => {
-                let key = app::event_key();
-                let txt = app::event_text();
-                match key {
-                    Key::Escape => {
-                        drop(s);
-                        f.window().unwrap().do_callback();
-                        return true;
-                    }
-                    Key::Left if s.paths.len() > 1 => {
-                        let n = s.paths.len();
-                        let next = (s.index + n - 1) % n;
-                        if s.load_index(next) {
-                            let t = s.title();
-                            if let Some(mut win) = f.window() {
-                                win.set_label(&t);
-                            }
-                        }
-                    }
-                    Key::Right if s.paths.len() > 1 => {
-                        let next = (s.index + 1) % s.paths.len();
-                        if s.load_index(next) {
-                            let t = s.title();
-                            if let Some(mut win) = f.window() {
-                                win.set_label(&t);
-                            }
-                        }
-                    }
-                    _ => match txt.as_str() {
-                        "0" => {
-                            s.zoom = 1.;
-                            s.fit_mode = true;
-                            s.x = 0;
-                            s.y = 0;
-                        }
-                        "1" => {
-                            s.zoom = 1.;
-                            s.fit_mode = false;
-                            s.x = 0;
-                            s.y = 0;
-                        }
-                        "+" | "=" => {
-                            s.zoom = (s.zoom * 1.25).clamp(0.2, 8.);
-                        }
-                        "-" => {
-                            s.zoom = (s.zoom / 1.25).clamp(0.2, 8.);
-                        }
-                        "c" | "C" => {
-                            app::copy(&s.paths[s.index].to_string_lossy());
-                        }
-                        "o" | "O" => {
-                            let cmd = crate::platform::open_command(
-                                crate::transcript::not_an_option(&s.paths[s.index]),
-                            );
-                            let _ = crate::sys::spawn_detached(cmd);
-                        }
-                        _ => return false,
-                    },
+            Event::KeyDown | Event::Shortcut => match app::event_key() {
+                Key::Escape => {
+                    drop(s);
+                    close();
+                    return true;
                 }
-            }
+                Key::Left => s.step(false),
+                Key::Right => s.step(true),
+                _ => match app::event_text().as_str() {
+                    "0" => s.reset(true),
+                    "1" => s.reset(false),
+                    "+" | "=" => s.zoom = (s.zoom * 1.25).clamp(0.2, 8.),
+                    "-" => s.zoom = (s.zoom / 1.25).clamp(0.2, 8.),
+                    "c" | "C" => app::copy(&s.paths[s.index].to_string_lossy()),
+                    "o" | "O" => {
+                        let cmd = crate::platform::open_command(crate::transcript::not_an_option(
+                            &s.paths[s.index],
+                        ));
+                        let _ = crate::sys::spawn_detached(cmd);
+                    }
+                    _ => return false,
+                },
+            },
             _ => return false,
         }
         drop(s);
@@ -380,13 +518,14 @@ pub fn show_gallery(path: &Path, all: &[String]) -> Result<(), String> {
         true
     });
 
-    win.end();
-    win.resizable(&canvas);
-    win.set_callback(|w| {
-        w.hide();
-        app::delete_widget(w.clone());
-    });
     win.show();
+    canvas.take_focus().ok();
+    // The picture of the window behind no longer fits another size.
+    win.resize_callback(move |_, _, _, w1, h1| {
+        if (w1, h1) != (w, h) {
+            on_resize();
+        }
+    });
     Ok(())
 }
 
@@ -428,6 +567,15 @@ mod tests {
 
         assert_eq!(dims(b"<svg width='1'/>"), None);
         assert_eq!(dims(&[0xff, 0xd8, 0xff]), None);
+    }
+
+    #[test]
+    fn large_images_fit_and_small_ones_keep_their_size() {
+        let r = place((4000, 1000), 1., true, (0, 0), 1128, 800);
+        assert_eq!((r.x, r.w, r.h), (64, 1000, 250));
+        let r = place((100, 50), 1., true, (5, 0), 1128, 800);
+        assert_eq!((r.x, r.w, r.h), (519, 100, 50));
+        assert_eq!(place((4000, 1000), 1., false, (0, 0), 1128, 800).w, 4000);
     }
 
     #[test]

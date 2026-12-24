@@ -26,6 +26,16 @@ TAILWIND = {
     'cyan-300': '#67e8f9', 'cyan-400': '#22d3ee', 'cyan-500': '#06b6d4', 'cyan-600': '#0891b2',
 }
 
+# Changes to converted themes. Default Dark keeps its black, white and grays and gets the accents of One Dark
+# (https://github.com/atom/one-dark-syntax, MIT).
+OVERRIDES = {
+    'default-dark': {
+        'good': '#98c379', 'bad': '#e06c75', 'dir': '#e5c07b', 'exec': '#98c379', 'archive': '#d19a66',
+        'image': '#c678dd', 'media': '#61afef', 'doc': '#e5c07b', 'code': '#56b6c2',
+        'syn_property': '#e06c75', 'syn_attribute': '#d19a66',
+    },
+}
+
 
 def parse(value):
     """'#rgb', '#rrggbb', '#rrggbbaa' or a Tailwind name with optional '/opacity' -> (r, g, b, a)."""
@@ -187,7 +197,9 @@ def main():
             assert ident not in themes, f'duplicate theme id {ident}'
             lines = [f"name={theme['name']}", f"appearance={theme['mode']}",
                      f"radius={theme.get('radius', 6)}", 'caps=no', 'mono=no', 'lines=no']
-            lines += [f'{k}=#{v[0]:02x}{v[1]:02x}{v[2]:02x}' for k, v in convert(theme).items()]
+            colors = {k: f'#{v[0]:02x}{v[1]:02x}{v[2]:02x}' for k, v in convert(theme).items()}
+            colors.update(OVERRIDES.get(ident, {}))
+            lines += [f'{k}={v}' for k, v in colors.items()]
             themes[ident] = '\n'.join(lines) + '\n'
     if not themes:
         sys.exit(f'No themes matched in {KIT}. assets/themes-gpui.js was not changed.')

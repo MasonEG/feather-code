@@ -16,12 +16,16 @@ All notable changes to feather-code are documented here. The format follows
 - Two optional group chats, both off by default: **Group chat for workers of the same parent** (`#siblings`) and **Group chat for all agents** (`#global`, within one tab). Agents post and read with `send_message` and `read_messages`, and an @mention notifies the agent it names. You can read and post in them from the Subagents tab.
 - Syntax highlighting in the theme's colours for code blocks, JSON, tool calls and their output, diffs, permission requests, and context and rule files. Diffs keep their red and green tint behind the code. A `.theme` file can set its own colours with `syn_keyword`, `syn_string` and so on.
 - The Subagents tab shows logs and group chats like the main chat: Markdown, highlighted code and JSON, coloured tool, error and check lines, links, **Copy code**, and @mentions.
+- **Send messages with** in Settings: **Enter** (default) or **Ctrl+Enter**, which leaves Enter for new lines.
 - Empty fields say what they are for.
 
 ### Changed
 
 - All themes share one set of controls. A theme sets colours only, so `radius`, `caps`, `mono`, `lines` and `font` in `.theme` files are ignored. Bloomberg, for example, no longer has square corners and its own font.
 - Buttons, fields, dropdowns, lists, scrollbars, tabs, menus and tooltips look the same everywhere, and dialogs size themselves from the interface font.
+- The sidebar has the same margins as the inspector, with the filter field at its top and the scrollbar beside the rows. Chat tabs start clear of it.
+- **Session**, **View** and **Agent** look like the other buttons.
+- The Default Dark theme has the accent and syntax colours of One Dark. Its blacks, whites and grays are unchanged.
 - Questions and alerts use the app's theme and answer to Enter and Escape.
 - Tool calls show the command, file content or edit itself instead of raw JSON.
 

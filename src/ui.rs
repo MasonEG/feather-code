@@ -272,6 +272,10 @@ pub fn mode_choices_for(s: &crate::session::Session) -> Vec<(String, String)> {
     }
 }
 
+/// The titles of the menu bar, in the order their first entries are added. FLTK sizes a title by its text, so the
+/// spaces are its padding.
+const MENUS: [&str; 3] = [" Session ", " View ", " Agent "];
+
 pub struct Ui {
     pub window: Window,
     pub message: MultilineInput,
@@ -301,6 +305,7 @@ pub struct Ui {
     pub attention_unread: usize,
     memory: Frame,
     menu: MenuBar,
+    filter_box: Frame,
     pane_titles: [Frame; 2],
     toggle: Button,
     compose_drag: Frame,
@@ -308,6 +313,8 @@ pub struct Ui {
     pub emoji_btn: Button,
     expand: Button,
     edit_mode: Rc<Cell<bool>>,
+    /// Only Ctrl+Enter sends; Enter adds a line.
+    ctrl_enter: Rc<Cell<bool>>,
     drag_state: Rc<Cell<(bool, bool)>>,
     compose_manual_h: Option<i32>,
     compose_last_h: i32,
@@ -531,12 +538,22 @@ impl Ui {
         ] {
             menu.add_emit(label, key, MenuFlag::Normal, tx, action);
         }
+        for title in MENUS {
+            if let Some(mut item) = menu.find_item(title.trim()) {
+                item.set_label(title);
+            }
+        }
+        // The filter field lies on the top of the sidebar.
+        let nav = Navigation::new(tx);
+        let filter_box = Frame::default();
         let mut filter = Input::default();
         filter.set_tooltip("Filter saved sessions (Ctrl+F)");
         filter.set_trigger(CallbackTrigger::Changed);
         filter.emit(tx, Action::Filter);
+        let mut outline = filter_box.clone();
         filter.handle(move |f, e| {
             if matches!(e, Event::Focus | Event::Unfocus) {
+                outline.redraw();
                 f.redraw();
             }
             let key = app::event_key();
@@ -551,7 +568,6 @@ impl Ui {
             }
             e == Event::KeyDown && field_shortcut(tx)
         });
-        let nav = Navigation::new(tx);
         let thumbs = ThumbStrip::new(tx);
         let pane_titles = std::array::from_fn(|_| {
             let mut title = Frame::default();
@@ -563,6 +579,7 @@ impl Ui {
         let mut memory = Frame::default();
         memory.set_align(Align::Right | Align::Inside | Align::Clip);
         let edit_mode = Rc::new(Cell::new(false));
+        let ctrl_enter = Rc::new(Cell::new(false));
         let drag_state = Rc::new(Cell::new((false, false)));
 
         let mut compose_drag = Frame::default();
@@ -654,6 +671,7 @@ impl Ui {
 
         let mut message_drop = file_drop(tx);
         let edit_mode_key = edit_mode.clone();
+        let ctrl_enter_key = ctrl_enter.clone();
         let mut box_focus = compose_box.clone();
         let mut emoji_focus = emoji_btn.clone();
         let mut expand_focus = expand.clone();
@@ -696,7 +714,7 @@ impl Ui {
                         tx.send(Action::SendBroadcastSplit);
                         return true;
                     }
-                    if ctrl || (!edit_mode_key.get() && !shift) {
+                    if ctrl || (!edit_mode_key.get() && !ctrl_enter_key.get() && !shift) {
                         tx.send(Action::Send);
                         return true;
                     }
@@ -797,6 +815,7 @@ impl Ui {
             effort,
             effort_values: Vec::new(),
             filter,
+            filter_box,
             nav,
             thumbs,
             inspector,
@@ -819,6 +838,7 @@ impl Ui {
             emoji_btn,
             expand,
             edit_mode,
+            ctrl_enter,
             drag_state,
             compose_manual_h: None,
             compose_last_h: 0,
@@ -899,6 +919,8 @@ impl Ui {
         }
         paint::input(&mut self.cwd, t);
         paint::restyle_input(&mut self.filter, t);
+        self.filter.set_frame(FrameType::FlatBox);
+        paint::search_box(&mut self.filter_box, &self.filter, t);
         paint::placeholder(&mut self.filter, t, "Filter chats");
         self.model.apply_theme(t);
         paint::choice(&mut self.agent, t);
@@ -917,9 +939,7 @@ impl Ui {
             frame.set_label_color(t.color("dim"));
             frame.set_label_size(t.size - 2);
         }
-        paint::menu(&mut self.menu, t);
-        self.menu.set_color(t.color("panel"));
-        self.menu.set_text_color(t.color("text"));
+        paint::menu_bar(&mut self.menu, t, &MENUS);
         for choice in [&mut self.backend, &mut self.mode, &mut self.effort] {
             paint::choice_with(choice, t, |w| {
                 let value = w.choice().unwrap_or_default();
@@ -1148,18 +1168,40 @@ impl Ui {
         }
         if on {
             self.expand.set_tooltip("Exit text edit mode");
-            self.message
-                .set_tooltip("Text edit mode — Enter adds a line, Ctrl+Enter sends");
-            self.send.set_tooltip("Send or queue (Ctrl+Enter)");
         } else {
             self.expand.set_tooltip("Text edit mode");
-            self.message
-                .set_tooltip("Enter sends, Shift+Enter adds a line");
-            self.send.set_tooltip("Send or queue (Enter)");
         }
+        self.show_send_key();
         self.compose_box.redraw();
         self.message.redraw();
         self.expand.redraw();
+    }
+
+    /// Chooses between Enter and Ctrl+Enter for sending a message.
+    pub fn set_ctrl_enter(&mut self, on: bool) {
+        self.ctrl_enter.set(on);
+        self.show_send_key();
+    }
+
+    fn show_send_key(&mut self) {
+        let (message, send) = if self.edit_mode.get() {
+            (
+                "Text edit mode — Enter adds a line, Ctrl+Enter sends",
+                "Send or queue (Ctrl+Enter)",
+            )
+        } else if self.ctrl_enter.get() {
+            (
+                "Ctrl+Enter sends, Enter adds a line",
+                "Send or queue (Ctrl+Enter)",
+            )
+        } else {
+            (
+                "Enter sends, Shift+Enter adds a line",
+                "Send or queue (Enter)",
+            )
+        };
+        self.message.set_tooltip(message);
+        self.send.set_tooltip(send);
     }
 
     pub fn toggle_edit_mode(&mut self) {
@@ -1362,14 +1404,18 @@ impl Ui {
         };
         let top = bar + 5;
         let icon_w = (t.size + 19).max(28);
-        let menu_w = 13 * t.size + 12;
-        self.toggle.resize(5, 4, icon_w, row);
-        self.menu.resize(9 + icon_w, 4, menu_w, row);
-        self.folder.resize(13 + icon_w + menu_w, 4, icon_w, row);
-        let cwd_x = 17 + 2 * icon_w + menu_w;
+        let edge = crate::navigation::MARGIN;
+        let menu_w = paint::menu_bar_width(&MENUS, t);
+        self.toggle.resize(edge, 4, icon_w, row);
+        // The bar has a margin of its own: 3 pixels before its first title, 1 above and below.
+        let menu_x = edge + icon_w + 1;
+        self.menu.resize(menu_x, 3, menu_w, row + 2);
+        self.folder.resize(menu_x + menu_w, 4, icon_w, row);
+        let cwd_x = menu_x + menu_w + icon_w + 4;
         self.cwd
-            .resize(cwd_x, 4, (w - cwd_x - icon_w - 10).max(80), row);
-        self.toggle_inspector.resize(w - icon_w - 5, 4, icon_w, row);
+            .resize(cwd_x, 4, (w - cwd_x - icon_w - edge - 4).max(80), row);
+        self.toggle_inspector
+            .resize(w - icon_w - edge, 4, icon_w, row);
         let status_h = t.size + 7;
         let show_insp = self.inspector_open && (w - x) >= 640;
         let iw = if show_insp {
@@ -1395,9 +1441,16 @@ impl Ui {
             self.inspector.layout(0, 0, 0, 0);
         }
         if side {
-            self.filter.resize(5, top + 2, x - 10, bar - 4);
+            let right = crate::navigation::sidebar_right(x, paint::scrollbar_size(t));
+            let (fw, fh) = (right - edge, bar - 4);
+            self.filter_box.resize(edge, top + 2, fw, fh);
+            self.filter_box.show();
+            let icon = 26;
+            self.filter
+                .resize(edge + icon, top + 4, fw - icon - 3, fh - 4);
             self.filter.show();
         } else {
+            self.filter_box.hide();
             self.filter.hide();
         }
         let left = x + 9;

@@ -118,14 +118,6 @@ impl Rect {
     fn contains(self, x: i32, y: i32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
-    fn of<W: WidgetExt>(w: &W) -> Self {
-        Self {
-            x: w.x(),
-            y: w.y(),
-            w: w.w(),
-            h: w.h(),
-        }
-    }
 }
 #[derive(Default)]
 struct State {
@@ -148,6 +140,14 @@ struct State {
     resize_hover: bool,
     side_total_w: i32,
     sb_w: i32,
+}
+
+/// Space left of the sidebar's rows, and between the sidebar and the first chat tab.
+pub const MARGIN: i32 = 8;
+
+/// The right end of the sidebar's rows. Like in the inspector, the scrollbar has the margin beside them to itself.
+pub fn sidebar_right(total_w: i32, sb_w: i32) -> i32 {
+    total_w - sb_w - 7
 }
 
 impl State {
@@ -355,12 +355,31 @@ impl State {
         ))
     }
 
+    /// The line between the sidebar and the chat, which is also the handle to resize the sidebar.
+    fn draw_edge(&self, right: i32, y: i32, h: i32, t: &Theme) {
+        if self.resize_hover || self.resizing {
+            draw_rect_fill(right - 2, y, 2, h, t.color("accent"));
+        } else {
+            draw_rect_fill(right - 1, y, 1, h, t.color("grid"));
+        }
+    }
+
     fn draw(&self, side: bool, t: &Theme) {
         let area = if side { self.side } else { self.strip };
         let Rect { x, y, w, h } = area;
-        let clip_w = if side { self.side_total_w.max(w) } else { w };
-        push_clip(x, y, clip_w, h);
-        draw_rect_fill(x, y, clip_w, h, t.color("panel"));
+        let (clip_x, clip_w, back) = if side {
+            (x, self.side_total_w.max(w), "panel")
+        } else {
+            (x - MARGIN, w + MARGIN, "bg")
+        };
+        push_clip(clip_x, y, clip_w, h);
+        draw_rect_fill(clip_x, y, clip_w, h, t.color(back));
+        let left = x + MARGIN;
+        let w = if side {
+            sidebar_right(self.side_total_w, self.sb_w) - MARGIN
+        } else {
+            w
+        };
         if side {
             for (index, r) in self
                 .rows
@@ -374,24 +393,25 @@ impl State {
                 let selected = self.cursor.map_or(r.active, |i| i == index + self.offset);
                 let height = self.row;
                 if r.header() {
-                    draw_rect_fill(x, top, w, height, t.color("row_alt"));
-                    set_draw_color(t.color("grid"));
-                    draw_line(x, top, x + w, top);
+                    if index > 0 {
+                        set_draw_color(t.color("grid"));
+                        draw_line(left, top, left + w - 1, top);
+                    }
                     set_font(Font::HelveticaBold, t.size - 1);
                     let cy = top + height / 2;
                     set_draw_color(t.color("faint"));
                     if r.folded {
-                        draw_line(x + 10, cy - 4, x + 14, cy);
-                        draw_line(x + 14, cy, x + 10, cy + 4)
+                        draw_line(left + 5, cy - 4, left + 9, cy);
+                        draw_line(left + 9, cy, left + 5, cy + 4)
                     } else {
-                        draw_line(x + 8, cy - 2, x + 12, cy + 2);
-                        draw_line(x + 12, cy + 2, x + 16, cy - 2)
+                        draw_line(left + 3, cy - 2, left + 7, cy + 2);
+                        draw_line(left + 7, cy + 2, left + 11, cy - 2)
                     }
-                    let avail_w = (w - 68).max(20);
+                    let avail_w = (w - 58).max(20);
                     let title_text = truncate(&r.title, avail_w);
                     label(
                         &title_text,
-                        x + 23,
+                        left + 18,
                         top,
                         avail_w,
                         height,
@@ -407,7 +427,7 @@ impl State {
                             let sub_text = truncate(&r.subtitle, rem_w);
                             label(
                                 &sub_text,
-                                x + 23 + title_w + gap,
+                                left + 18 + title_w + gap,
                                 top,
                                 rem_w,
                                 height,
@@ -419,7 +439,7 @@ impl State {
                     set_font(Font::Helvetica, t.size - 2);
                     label(
                         &r.count.to_string(),
-                        x + w - 43,
+                        left + w - 36,
                         top,
                         30,
                         height,
@@ -434,37 +454,24 @@ impl State {
                         } else {
                             fill
                         };
-                        crate::paint::surface(
-                            x + 5,
-                            top + 1,
-                            w - 10,
-                            height - 1,
-                            fill,
-                            line,
-                            t.radius,
-                        );
+                        crate::paint::surface(left, top + 1, w, height - 1, fill, line, t.radius);
                     }
                     if let Some(col_key) = row_dot_color_key(r) {
-                        draw_circle_fill(x + 10, top + height / 2 - 3, 6, t.color(col_key));
+                        draw_circle_fill(left + 6, top + height / 2 - 3, 6, t.color(col_key));
                     }
                     set_font(Font::Helvetica, t.size - 1);
                     label(
-                        &truncate(&r.title, w - 36),
-                        x + 23,
+                        &truncate(&r.title, w - 26),
+                        left + 18,
                         top,
-                        w - 34,
+                        w - 24,
                         height,
                         t.color(if selected { "sel_fg" } else { "text" }),
                         Align::Left,
                     );
                 }
             }
-            let total_w = self.side_total_w.max(w);
-            if self.resize_hover || self.resizing {
-                draw_rect_fill(x + total_w - 2, y, 2, h, t.color("accent"));
-            } else {
-                draw_rect_fill(x + total_w - 1, y, 1, h, t.color("grid"));
-            }
+            self.draw_edge(x + self.side_total_w, y, h, t);
         } else {
             let mut left = x;
             for r in self.tabs.iter().skip(self.first).take(self.capacity()) {
@@ -538,7 +545,7 @@ fn compute_side_scrollbar(s: &mut State) -> ScrollbarLayout {
     }
     let sb_w = s.sb_w;
     // Leaves the edge free for resizing the sidebar.
-    let edge_gap = 4;
+    let edge_gap = 3;
     let sx = (total_w - sb_w - edge_gap).max(0);
     s.side.w = sx;
     Some((
@@ -564,6 +571,8 @@ fn apply_side_scrollbar(scroll: &mut Scrollbar, layout: ScrollbarLayout) {
 }
 
 pub struct Navigation {
+    /// What the filter field lies on: the top of the sidebar.
+    head: Frame,
     side: Frame,
     side_scroll: Scrollbar,
     strip: Frame,
@@ -572,6 +581,7 @@ pub struct Navigation {
 impl Navigation {
     pub fn new(tx: Sender) -> Self {
         let state = Rc::new(RefCell::new(State::default()));
+        let head = Frame::default();
         let mut side = Frame::default();
         let mut side_scroll = Scrollbar::default();
         side_scroll.set_type(ScrollbarType::Vertical);
@@ -623,6 +633,8 @@ impl Navigation {
                                 let on_edge = s.side_total_w > 0 && x >= s.side_total_w - 5;
                                 if on_edge != s.resize_hover {
                                     s.resize_hover = on_edge;
+                                    // The line goes on beside the filter field.
+                                    redraw_win = true;
                                     if !s.resizing {
                                         cursor = Some(if on_edge {
                                             Cursor::WE
@@ -659,6 +671,8 @@ impl Navigation {
                         Event::Leave => {
                             if is_side && s.resize_hover {
                                 s.resize_hover = false;
+                                // The line goes on beside the filter field.
+                                redraw_win = true;
                                 if !s.resizing {
                                     cursor = Some(Cursor::Default);
                                 }
@@ -806,6 +820,7 @@ impl Navigation {
             });
         }
         Self {
+            head,
             side,
             side_scroll,
             strip,
@@ -829,6 +844,13 @@ impl Navigation {
     pub fn style(&mut self, t: &Theme) {
         self.state.borrow_mut().sb_w = crate::paint::scrollbar_size(t);
         crate::paint::scrollbar(&mut self.side_scroll, t.color("panel"));
+        let (data, theme) = (self.state.clone(), t.clone());
+        self.head.draw(move |f| {
+            draw_rect_fill(f.x(), f.y(), f.w(), f.h(), theme.color("panel"));
+            if let Ok(s) = data.try_borrow() {
+                s.draw_edge(f.x() + f.w(), f.y(), f.h(), &theme);
+            }
+        });
         for (side, f) in [(true, &mut self.side), (false, &mut self.strip)] {
             let data = self.state.clone();
             let theme = t.clone();
@@ -891,9 +913,12 @@ impl Navigation {
     ) {
         let bar = t.size + 15;
         if x == 0 {
+            self.head.hide();
             self.side.hide();
             self.side_scroll.hide();
         } else {
+            self.head.show();
+            self.head.resize(0, y, x, bar);
             self.side.show();
             self.side.resize(0, y + bar, x, h - bar);
         }
@@ -901,7 +926,12 @@ impl Navigation {
         let mut s = self.state.borrow_mut();
         s.sb_w = crate::paint::scrollbar_size(t);
         s.side_total_w = x;
-        s.strip = Rect::of(&self.strip);
+        s.strip = Rect {
+            x: x + MARGIN,
+            y,
+            w: w - x - MARGIN,
+            h: bar,
+        };
         s.side = Rect {
             x: 0,
             y: y + bar,
@@ -925,7 +955,7 @@ impl Navigation {
                 r
             })
             .collect();
-        s.tab_width = ((w - x - 38) / tabs.len() as i32).clamp(t.size * 7, t.size * 14);
+        s.tab_width = ((w - x - MARGIN - 38) / tabs.len() as i32).clamp(t.size * 7, t.size * 14);
         s.peer = peer;
         if s.active != tabs[active].id || active < s.first || active >= s.first + s.capacity() {
             s.first = active.saturating_sub(s.capacity() / 2);

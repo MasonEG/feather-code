@@ -245,7 +245,7 @@ Most actions are also in the menu bar.
 
 | Key | Action |
 |---|---|
-| `Enter` / `Shift+Enter` | Send message / insert newline |
+| `Enter` / `Shift+Enter` | Send message / insert newline (**Settings → Send messages with** can make `Enter` insert a newline, so that only `Ctrl+Enter` sends) |
 | `Ctrl+Enter` | Send, or queue while an agent is running |
 | `Ctrl+Shift+Enter` | Send to every tab in the compare group, or to both split panes |
 | `Esc` | Interrupt running agent |
@@ -278,7 +278,7 @@ Most actions are also in the menu bar.
 
 - `Codex Dark`, `Codex Light` and `Claude Dark`.
 - All 19 themes from [feather-fm](https://github.com/MasonEG/feather-fm), including `Blender Dark/Light`, `Bloomberg`, `Fjord`, `Phosphor`, `Salmon Press`, `Synthwave` and `Tailwind`.
-- 38 themes converted from [gpui-kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), including `Ayu`, `Catppuccin`, `Everforest`, `Flexoki`, `Gruvbox`, `Solarized` and `Tokyo Night`.
+- 38 themes converted from [gpui-kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), including `Default Dark` (black and white with One Dark accents), `Ayu`, `Catppuccin`, `Everforest`, `Flexoki`, `Gruvbox`, `Solarized` and `Tokyo Night`.
 
 Press `Ctrl+Shift+K` (**View → Choose theme…**) to search them with a live preview. `Enter` keeps the highlighted theme and `Esc` restores the previous one.
 

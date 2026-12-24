@@ -740,6 +740,11 @@ pub fn composer_max_width_pct_from_config(cfg: &Value) -> i32 {
         .unwrap_or(DEFAULT_COMPOSER_MAX_WIDTH_PCT)
 }
 
+/// Whether only Ctrl+Enter sends a message, so that Enter adds a line.
+pub fn ctrl_enter_sends_from_config(cfg: &Value) -> bool {
+    cfg["send_key"] == "ctrl_enter"
+}
+
 /// The Cancel and main button at the bottom right of a dialog.
 fn footer(win_w: i32, y: i32, main: &str, theme: &Theme) -> (Button, Button) {
     use crate::paint;
@@ -771,6 +776,7 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
         "Chat font",
         "Code font",
         "Composer max width (%)",
+        "Send messages with",
         "Default folder",
         "On start",
     ];
@@ -802,6 +808,8 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     let y_mono_font = y;
     y += step_y + 4;
     let y_comp_w = y;
+    y += step_y;
+    let y_send = y;
     y += step_y;
     let y_cwd = y;
     y += step_y;
@@ -961,6 +969,17 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
         5.0,
         composer_max_width_pct_from_config(cfg) as f64,
         "Maximum width of the chat input and its buttons as a percentage of window width (35%–100%)",
+    );
+    select(
+        col,
+        y_send,
+        "send_key",
+        "Send messages with",
+        &[
+            ("enter", "Enter (Shift+Enter adds a line)"),
+            ("ctrl_enter", "Ctrl+Enter (Enter adds a line)"),
+        ],
+        "enter",
     );
     make_input(col, y_cwd, field_w, "cwd", "Default folder", None);
     select(
@@ -1328,6 +1347,17 @@ mod tests {
                 let got = ratio(&t[fg], &t[bg]);
                 assert!(got >= min, "{id}: {fg} on {bg} is {got:.2}");
             }
+        }
+    }
+
+    #[test]
+    fn enter_sends_unless_ctrl_enter_was_chosen() {
+        for (cfg, ctrl) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"send_key": "enter"}), false),
+            (serde_json::json!({"send_key": "ctrl_enter"}), true),
+        ] {
+            assert_eq!(ctrl_enter_sends_from_config(&cfg), ctrl, "{cfg}");
         }
     }
 

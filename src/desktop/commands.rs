@@ -888,6 +888,8 @@ impl Desktop {
                 }
                 self.ui.composer_max_width_pct =
                     theme::composer_max_width_pct_from_config(&self.cfg);
+                self.ui
+                    .set_ctrl_enter(theme::ctrl_enter_sends_from_config(&self.cfg));
                 self.persist()?;
                 self.ensure_orchestrator(self.active);
                 self.restyle(Theme::from_config(&self.cfg));

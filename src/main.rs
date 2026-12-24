@@ -126,6 +126,7 @@ fn main() {
     let mut ui = Ui::new(tx);
     ui.sidebar_width = cfg["side_width"].as_i64().map(|v| v.clamp(150, 520) as i32);
     ui.composer_max_width_pct = theme::composer_max_width_pct_from_config(&cfg);
+    ui.set_ctrl_enter(theme::ctrl_enter_sends_from_config(&cfg));
     ui.inspector_width = cfg["inspector_width"]
         .as_i64()
         .unwrap_or(inspector::DEFAULT_INSPECTOR_WIDTH as i64)

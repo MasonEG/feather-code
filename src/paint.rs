@@ -8,7 +8,7 @@ use fltk::{
     enums::{Align, Color, Event, Font, FrameType},
     frame::Frame,
     group::Scroll,
-    menu::Choice,
+    menu::{Choice, MenuBar},
     misc::{Spinner, Tooltip},
     prelude::*,
     valuator::Scrollbar,
@@ -22,6 +22,8 @@ pub const POPUP: FrameType = FrameType::PlasticUpBox;
 const POPUP_WINDOW: FrameType = FrameType::PlasticDownBox;
 /// Small raised box with next to no inset, for the arrows of a spinner.
 const MINI: FrameType = FrameType::PlasticThinUpBox;
+/// The highlighted entry of a menu, and the open title in a menu bar.
+const MARK: FrameType = FrameType::GleamThinUpBox;
 /// Track and thumb of every scrollbar. FLTK draws the arrow buttons with the thumb's frame.
 const TRACK: FrameType = FrameType::GleamThinDownBox;
 const THUMB: FrameType = FrameType::GleamUpBox;
@@ -75,6 +77,7 @@ pub fn label_width(text: &str, size: i32) -> i32 {
 // FLTK box callbacks are function pointers. Keep only the active drawing parameters.
 #[derive(Clone, Copy)]
 struct Look {
+    bg: Color,
     outline: Color,
     ring: Color,
     menu: Color,
@@ -85,6 +88,7 @@ struct Look {
 thread_local! {
     static LOOK: Cell<Look> = const {
         Cell::new(Look {
+            bg: Color::Background,
             outline: Color::Foreground,
             ring: Color::Foreground,
             menu: Color::Background,
@@ -129,6 +133,17 @@ fn popup_box(x: i32, y: i32, w: i32, h: i32, _: Color) {
     popup_window(x, y, w, h, LOOK.get().menu);
 }
 
+fn mark(x: i32, y: i32, w: i32, h: i32, c: Color) {
+    let look = LOOK.get();
+    if (x, y) == (0, 0) {
+        // FLTK shows the open title of a menu bar in a window of its own, right over the title.
+        draw_rect_fill(x, y, w, h, look.bg);
+        surface(x, y, w, h, c, c, look.radius);
+    } else {
+        surface(x + 1, y, w - 2, h, c, c, look.radius);
+    }
+}
+
 fn track(x: i32, y: i32, w: i32, h: i32, c: Color) {
     draw_rect_fill(x, y, w, h, c);
     TRACK_DRAWN.set(true);
@@ -167,6 +182,7 @@ pub fn install(t: &Theme) {
         thumb = crate::theme::mix(thumb, t.color("text"), 0.7);
     }
     LOOK.set(Look {
+        bg: t.color("bg"),
         outline: t.color("outline"),
         ring: t.color("ring"),
         menu: t.color("menu"),
@@ -185,6 +201,7 @@ pub fn install(t: &Theme) {
     app::set_frame_type_cb(FrameType::PlasticThinDownBox, mini, 2, 1, 4, 2);
     app::set_frame_type_cb(POPUP, popup_box, 1, 1, 2, 2);
     app::set_frame_type_cb(POPUP_WINDOW, popup_window, 1, 1, 2, 2);
+    app::set_frame_type_cb(MARK, mark, 0, 0, 0, 0);
     app::set_frame_type_cb(TRACK, track, 0, 0, 0, 0);
     app::set_frame_type_cb(THUMB, thumb_box, 0, 0, 0, 0);
     app::set_frame_type_cb(THUMB_DOWN, thumb_box, 0, 0, 0, 0);
@@ -478,12 +495,72 @@ pub fn spinner(s: &mut Spinner, t: &Theme) {
 /// A menu that pops up at the pointer.
 pub fn menu<M: MenuExt>(m: &mut M, t: &Theme) {
     m.set_menu_frame(POPUP);
-    // The highlighted entry. A dropdown would use a border box.
-    m.set_down_frame(FrameType::FlatBox);
+    m.set_down_frame(MARK);
     m.set_color(t.color("menu"));
     m.set_text_color(t.color("menu_fg"));
     m.set_selection_color(t.color("sel_bg"));
     m.set_text_size(control_size(t));
+}
+
+/// Width of a [`menu_bar`] with these titles.
+pub fn menu_bar_width(titles: &[&str], t: &Theme) -> i32 {
+    let size = control_size(t);
+    3 + titles
+        .iter()
+        .map(|s| measure_text(s, Font::Helvetica, size) + 16)
+        .sum::<i32>()
+}
+
+/// Draws the titles of a menu bar as buttons. The numbers are where FLTK looks for a title and opens it.
+pub fn menu_bar(m: &mut MenuBar, t: &Theme, titles: &'static [&'static str]) {
+    menu(m, t);
+    m.set_frame(FrameType::NoBox);
+    m.super_draw(false);
+    m.handle(|m, e| {
+        if matches!(e, Event::Enter | Event::Move | Event::Leave) {
+            m.redraw();
+        }
+        false
+    });
+    let (back, fill, ink) = (t.color("bg"), t.color("button"), t.color("button_fg"));
+    let (border, r, size) = (t.color("outline"), t.radius, control_size(t));
+    m.draw(move |m| {
+        let (y, h) = (m.y() + 1, m.h() - 2);
+        draw_rect_fill(m.x(), m.y(), m.w(), m.h(), back);
+        set_font(Font::Helvetica, size);
+        let mut x = m.x() + 3;
+        for title in titles {
+            let w = width(title).ceil() as i32 + 12;
+            let hover = m.active() && app::event_inside(x, y, w, h);
+            let (fill, line) = if hover {
+                (
+                    Color::color_average(fill, ink, 0.91),
+                    Color::color_average(border, ink, 0.65),
+                )
+            } else {
+                (fill, border)
+            };
+            surface(x, y, w, h, fill, line, r);
+            label(title, x + 6, y, w - 6, h, ink, Align::Left);
+            x += w + 4;
+        }
+    });
+}
+
+/// The outline of a search field, with a magnifier in front of the `input` that lies in it.
+pub fn search_box(f: &mut Frame, input: &fltk::input::Input, t: &Theme) {
+    let (input, theme) = (input.clone(), t.clone());
+    f.set_frame(FrameType::NoBox);
+    f.draw(move |f| {
+        let (x, y, h) = (f.x(), f.y(), f.h());
+        let line = if input.has_focus() { "ring" } else { "outline" };
+        let field = theme.color("field");
+        surface(x, y, f.w(), h, field, theme.color(line), theme.radius);
+        set_draw_color(theme.color("dim"));
+        let (cx, cy) = (x + 13, y + h / 2 - 1);
+        draw_circle(cx as f64, cy as f64, 4.0);
+        draw_line(cx + 3, cy + 3, cx + 7, cy + 7);
+    });
 }
 
 /// A modal window with the standard background, centered on the window it belongs to.

@@ -1,68 +1,58 @@
-<div align="center">
-
-<img src="assets/icon.png" alt="" width="96" />
-
 # feather-code
 
-### All your coding agents. One tiny window. No browser hiding inside.
+feather-code is a native desktop app for coding agents, written in Rust with FLTK. You can run Claude Code, Codex, Antigravity, Gemini CLI and ACP agents in separate tabs, or connect directly to an OpenAI-compatible API.
 
-[![Alpha](https://img.shields.io/badge/alpha-mostly_harmless-f59e0b?style=flat-square)](#where-its-at)
-[![Rust](https://img.shields.io/badge/rust-native-dea584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Memory](https://img.shields.io/badge/idle-~14.5_MiB-22c55e?style=flat-square)](#light-on-purpose)
-[![Themes](https://img.shields.io/badge/themes-60-a855f7?style=flat-square)](#60-moods)
-[![License](https://img.shields.io/badge/license-GPL--3.0-3b82f6?style=flat-square)](LICENSE)
+[Installation](#installation) · [Supported agents](#supported-agents) · [Keyboard shortcuts](#keyboard-shortcuts) · [Themes](#themes) · [Memory usage](#memory-usage) · [Configuration and usage](#configuration-and-usage)
 
-[**Look**](#look-around) · [**Agents**](#bring-your-own-agent) · [**Install**](#get-it) · [**Keys**](#keys) · [**Themes**](#60-moods) · [**Handbook**](#the-handbook)
+**Status:** [Alpha](#status). Linux is the primary platform. The macOS and Windows builds are experimental.
 
-<br />
+## Chat layouts
 
-<img src="docs/screenshots/codex-dark.png" alt="A chat in the Codex Dark theme: a message bubble, three finished tool calls, a highlighted code card, a table, and a message box with an image and a PDF attached" width="100%" />
+### Chat with both sidebars open
 
-</div>
+The left sidebar groups saved chats by project folder. The inspector on the right shows session settings, token usage, subagents and Git changes. Press `Ctrl+B` to toggle the sidebar and `Ctrl+Shift+B` to toggle the inspector.
 
-<br />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo/open-dark.png" />
+  <img src="docs/screenshots/demo/open-light.png" alt="A gallery project with saved chats on the left, a conversation in the centre and the Status inspector on the right." width="100%" />
+</picture>
 
-Coding agents are brilliant. The apps around them tend to weigh as much as a browser, usually because they are one.
+[Dark](docs/screenshots/demo/open-dark.png) · [Light](docs/screenshots/demo/open-light.png)
 
-**feather-code is the other option.** It's a native desktop app for Claude Code, Codex, Gemini and friends, written in Rust. It opens fast, stays out of the way and leaves your RAM for the compiler.
+### Chat with both sidebars hidden
 
-It wraps your agent, it doesn't replace it. The real CLI does the work, so your tools, skills, hooks, `CLAUDE.md`, MCP servers and subscription sign-in all keep working like they did before.
+Drag files into the message box to attach them. On Linux, you can also paste images from the clipboard. Image previews appear above your message. Click a tool call to see its input and output. Failed calls expand automatically. Code blocks include syntax highlighting and a **Copy** button.
 
-> [!NOTE]
-> This is alpha software. It works, it's fun, and now and then something moves. Bug reports and pull requests are welcome.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo/focus-dark.png" />
+  <img src="docs/screenshots/demo/focus-light.png" alt="Two image previews above a user request, collapsed Read and Edit calls, expanded Bash output and a CSS reply." width="100%" />
+</picture>
 
-## The good stuff
+[Dark](docs/screenshots/demo/focus-dark.png) · [Light](docs/screenshots/demo/focus-light.png)
 
-| | |
-|---|---|
-| **Chats that read like a page** | Replies flow down the window, your messages sit in bubbles. Code comes in cards with highlighting and a **Copy** button. File links get an icon and a short name. |
-| **Tool calls that mind their manners** | One tidy row each. Click for the input and output. Failed ones open themselves. |
-| **A message box with room for things** | Drop in files, paste images, see them before you send. Model and effort live behind one button. |
-| **Everyone in one window** | Run different agents in tabs, or two side by side. Send the same prompt to several and compare. |
-| **Agents with agents** | A chat can start workers in their own git worktrees, with their own tools, checks and group chats. |
-| **An undo that means it** | **Rewind** takes your files and the chat back to before any turn. Then you can undo the rewind. |
-| **Keys for nearly everything** | `Ctrl+K` finds the rest. |
+### Split view
 
-## Look around
+Press `Ctrl+\` or drag a chat to the right edge to show two tabs side by side. In this example, Codex edits the gallery layout while Claude Code checks the photo captions. Press `Ctrl+Shift+Enter` to send the same prompt to both panes or to every tab in a compare group.
 
-**Two chats, one window.** `Ctrl+\` splits it. So does dragging a chat to the right edge.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo/split-dark.png" />
+  <img src="docs/screenshots/demo/split-light.png" alt="Codex shows the gallery CSS on the left. Claude Code shows test results and a table of photo credits on the right." width="100%" />
+</picture>
 
-<img src="docs/screenshots/split-view-light.png" alt="Split view in the Codex Light theme, with two chats side by side" width="100%" />
+[Dark](docs/screenshots/demo/split-dark.png) · [Light](docs/screenshots/demo/split-light.png)
 
-**Claude Dark.** Warm charcoal, a bit of clay. Good after 10 pm.
+## Supported agents
 
-<img src="docs/screenshots/claude-dark.png" alt="A chat in the Claude Dark theme" width="100%" />
+Open **Agent → Connections…** to find installed CLIs, configure executable paths, add API endpoints or test a connection. CLI sessions use the agent’s own sign-in and configuration. Support for tools, hooks, project instructions and MCP servers depends on the agent.
 
-## Bring your own agent
-
-Use one, use all of them. **Agent → Connections…** finds the CLIs you have and tests them for you.
-
-**Claude Code** · **OpenAI Codex** · **Antigravity** · **Gemini CLI** · **OpenClaw and any ACP agent** · **any OpenAI-compatible API**, such as OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio or vLLM
+- **Command-line agents** include Claude Code, OpenAI Codex, Antigravity (`agy`) and Gemini CLI.
+- **Agent Client Protocol (ACP)** connections support OpenClaw and other ACP-compatible commands.
+- **OpenAI-compatible API** connections include OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio and vLLM. You can save multiple endpoints with separate names and default models.
 
 <details>
-<summary><b>How each one is driven</b></summary>
+<summary><b>Backend commands and permissions</b></summary>
 
-| Back end | How it is driven | Permission prompts | Notes |
+| Backend | Command or protocol | Permission prompts | Notes |
 |---|---|---|---|
 | **Claude Code** | `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` | Yes | Supports subagent lanes, background tasks, MCP config overrides, and saved session replay from `~/.claude/projects` |
 | **OpenAI Codex** | `codex exec --json` (`resume <thread>` after turn 1) | Sandbox mode | Choose `Read only`, `Workspace write`, or `Full access` from the composer bar |
@@ -77,11 +67,11 @@ If a provider rejects tools, feather-code shows the error. Choose **Chat only** 
 
 </details>
 
-## Get it
+## Installation
 
-Grab a package from the [**releases page**](https://github.com/MasonEG/feather-code/releases). Linux is home. macOS and Windows builds exist, and they're experimental.
+Download the package for your system from [GitHub Releases](https://github.com/MasonEG/feather-code/releases).
 
-| System | How |
+| System | Installation |
 |---|---|
 | Debian 12, Ubuntu 22.04 or newer | `sudo apt install ./feather-code_*_amd64.deb` |
 | Fedora | `sudo dnf install ./feather-code-*.x86_64.rpm` |
@@ -93,30 +83,29 @@ Grab a package from the [**releases page**](https://github.com/MasonEG/feather-c
 Linux packages are x86_64 and need glibc 2.35 or newer. Each release comes with a `SHA256SUMS` file.
 
 <details>
-<summary><b>The fine print for Flatpak, macOS and Windows</b></summary>
+<summary><b>Platform requirements and limitations</b></summary>
 
-- **Flatpak is not sandboxed.** The app has to start your agents, git and shell, so the Flatpak runs it on the host. It is only a way to install it.
-- **macOS and Windows builds are not tested by hand.** GitHub builds them and checks that the window opens (not for the Apple silicon build, which is never started); nothing more. They are not signed, so macOS wants you to allow the app under **System Settings → Privacy & Security**, and Windows shows a SmartScreen warning.
+- **Flatpak runs on the host without sandboxing** so it can start agent CLIs, Git and the shell.
+- **macOS and Windows builds are unsigned.** On macOS, you may need to allow the app in **System Settings → Privacy & Security**. Windows may show a SmartScreen warning. CI checks that the window opens on Windows and Intel Macs. The Apple silicon build is compiled only. Neither platform has been tested manually.
+
 - **Windows** needs [Git for Windows](https://git-scm.com/download/win), whose shell also runs plugin hooks and the API agents' commands. Stopping an agent ends it at once. Desktop notifications, pasting images, memory figures and the MCP companions are missing.
 - **macOS** lacks pasting images, memory figures and `pdf-mcp`, and processes that leave their agent's process group are not found when it stops.
 
 </details>
 
-### Or build it
+### Build from source
 
-With **Rust**, a **C++ compiler**, **CMake 3.28+** and the FLTK libraries in place:
+The default build requires Rust 1.91 or newer, a C++ compiler, CMake 3.28 or newer and the development libraries listed below.
 
 ```bash
 cargo build --release --locked
 ./target/release/feather-code
 ```
 
-No recent CMake? Add `--features fltk/fltk-bundled` to use prebuilt FLTK libraries.
+If CMake is missing or too old, add `--features fltk/fltk-bundled` to use prebuilt FLTK libraries.
 
 <details>
 <summary><b>Packages you need on Ubuntu, Debian and Fedora</b></summary>
-
-You need **Rust**, a **C++ compiler**, and the **FLTK Wayland/X11** development libraries (plus **CMake ≥ 3.28** if building FLTK from source).
 
 On Ubuntu / Debian:
 
@@ -141,7 +130,7 @@ sudo dnf install gcc-c++ cmake pkgconf-pkg-config \
 </details>
 
 <details>
-<summary><b>Building in a container, without CMake</b></summary>
+<summary><b>Build in a container with Podman or Docker</b></summary>
 
 fltk-sys builds FLTK from source with CMake (3.28 or newer). If your system CMake is missing or older, either use the `fltk/fltk-bundled` feature above, or build in a container. The Ubuntu 24.04 package provides CMake 3.28.3:
 
@@ -155,7 +144,7 @@ podman run --rm -v "$PWD":/src:Z -w /src docker.io/library/ubuntu:24.04 bash -c 
   . "$HOME/.cargo/env" && cargo build --release --locked'
 ```
 
-Docker works the same way (`docker run`). The binary lands in `target/release/` of your checkout. The container's `target/` is owned by your user, so you can rebuild on the host.
+For Docker, replace `podman run` with `docker run`. The build writes the binary to `target/release/feather-code` in your checkout.
 
 </details>
 
@@ -184,22 +173,9 @@ Run `update-desktop-database ~/.local/share/applications` if your desktop does n
 
 </details>
 
-## Keys
+## Keyboard shortcuts
 
-The ones your fingers will learn first:
-
-| Key | What it does |
-|---|---|
-| `Ctrl+K` | Finds any command (`/` in an empty message box works too) |
-| `Enter` · `Shift+Enter` | Sends · adds a line |
-| `Esc` | Interrupts the agent |
-| `Ctrl+T` · `Ctrl+W` · `Ctrl+Tab` | New tab · close it · next one |
-| `Ctrl+\` | Splits the window |
-| `Ctrl+J` | Jumps to the chat that needs you |
-| `Ctrl+Shift+K` | Changes the mood |
-
-<details>
-<summary><b>All the shortcuts</b></summary>
+Press `Ctrl+K` or type `/` in an empty message box to search the command palette.
 
 | Key | Action |
 |---|---|
@@ -230,24 +206,22 @@ The ones your fingers will learn first:
 | `Ctrl+Q` | Quit |
 | Image preview gallery | `←` `→` switch, scroll zoom, drag pan, `0` fit, `1` 100%, `c` copy path, `o` open externally, `Esc` or a click beside the image closes |
 
-</details>
+## Themes
 
-## 60 moods
+Press `Ctrl+Shift+L` to switch between light and dark mode. Open **View → Choose theme…** (`Ctrl+Shift+K`) to search and preview themes. Press `Enter` to apply the selection or `Esc` to restore the previous theme.
 
-<img src="docs/screenshots/themes-gallery.png" alt="The same chat in the Fjord, Synthwave, Bloomberg and Salmon Press themes" width="100%" />
-
-*Fjord, Synthwave, Bloomberg, Salmon Press.* Press `Ctrl+Shift+K` and scroll, the whole app changes as you go. `Enter` keeps it, `Esc` pretends nothing happened.
+The screenshots above use Codex Dark and Codex Light with enlarged text. Use `Ctrl+=` and `Ctrl+-` to adjust the size or `Ctrl+0` to reset it.
 
 <details>
-<summary><b>The full set, and making your own</b></summary>
+<summary><b>Built-in and custom themes</b></summary>
 
-`feather-code` includes **60 built-in themes**:
+The app includes 60 themes from three sources.
 
 - `Codex Dark`, `Codex Light` and `Claude Dark`.
 - All 19 themes from [feather-fm](https://github.com/MasonEG/feather-fm), including `Blender Dark/Light`, `Bloomberg`, `Fjord`, `Phosphor`, `Salmon Press`, `Synthwave` and `Tailwind`.
 - 38 themes converted from [gpui-kit](https://github.com/longbridge/gpui-kit) (Apache-2.0), including `Default Dark` (black and white with bright accents), `Ayu`, `Catppuccin`, `Everforest`, `Flexoki`, `Gruvbox`, `Solarized` and `Tokyo Night`.
 
-Press `Ctrl+Shift+K` (**View → Choose theme…**) to search them with a live preview. `Enter` keeps the highlighted theme and `Esc` restores the previous one.
+### Custom themes
 
 - Custom themes live in `~/.config/feather-code/themes/NAME.theme` (and `~/.config/feather-fm/themes` is read automatically so themes work in both apps).
 - Theme format documentation: [feather-fm `docs/theming.md`](https://github.com/MasonEG/feather-fm/blob/main/docs/theming.md). `feather-code` uses a theme's colours only: `radius`, `caps`, `mono`, `lines` and `font` are ignored, so every theme has the same controls.
@@ -257,23 +231,21 @@ Press `Ctrl+Shift+K` (**View → Choose theme…**) to search them with a live p
 
 </details>
 
-## Light on purpose
+## Memory usage
 
 | Front end | Idle memory (PSS) |
 |---|---|
 | **feather-code** | **~14.5 MiB** |
-| Its own retired WebKitGTK version | ~127 MiB |
+| Previous WebKitGTK frontend | ~127 MiB |
 
 <sub>Linux, release build, one empty tab, Codex Dark, no agent running, display server not counted. The first row was measured on X11 in December 2026, the second when that version was retired.</sub>
 
-Your MCP servers can go on the same diet. Claude Code starts a private copy of every local server for every open chat. feather-code can share one between them, or swap in a small native one.
+Claude Code normally starts a separate process for each local MCP server in each session. In **Agent → MCP servers…**, you can share a server across sessions or use the native PDF server. Sessions that share a server also share its state, including any open Blender scene or ComfyUI workflow.
 
 <details>
-<summary><b>What sharing MCP servers saves</b></summary>
+<summary><b>MCP server memory usage across four sessions</b></summary>
 
-Claude Code spawns a private copy of every local MCP server for every open session. **Agent → MCP servers…** lets you fix that per server via `--mcp-config`:
-
-| MCP server | 4 sessions (stock) | 4 sessions (with `feather-code` MCP fixes) |
+| MCP server | Separate processes | Shared or native server |
 |---|---|---|
 | PDF server | 4 × 190 MB ≈ **760 MB** | **native `pdf-mcp`**: 4 × ~3 MB · or **shared** Node: ~200 MB |
 | `mcp-for-blender` (Python) | ~256 MB | **shared**: ~76 MB |
@@ -281,16 +253,14 @@ Claude Code spawns a private copy of every local MCP server for every open sessi
 
 - **Shared** runs a single server behind `mcp-share` (~0.6 MB Rust multiplexer, ~2.4 MB per-session proxy).
 - **Native** swaps in a Rust rewrite (`pdf-mcp`).
-- Remote (URL) servers cost no local RAM. See [`mcp/README.md`](mcp/README.md) for architecture details and caveats.
+- See [`mcp/README.md`](mcp/README.md) for architecture details and caveats.
 
 </details>
 
-## The handbook
-
-Everything else, folded up until you need it.
+## Configuration and usage
 
 <details>
-<summary><b>Settings and where things are kept</b></summary>
+<summary><b>Settings and file locations</b></summary>
 
 - **Settings:** `~/.config/feather-code/config.json` (including `composer_max_width_pct`, `api_endpoints`, and `inspector_folds`)
 - **API keys:** `~/.config/feather-code/secrets.json` (written `0600` from the first byte; never stored in `config.json`)
@@ -306,21 +276,23 @@ Everything else, folded up until you need it.
 <details>
 <summary><b>Plugins and project trust</b></summary>
 
-Plugins, schemas and agents can come with a project folder: `.feather-code/plugins`, `.feather-code/schemas`, `.feather-code/agents` and `.claude/agents`. They can run commands and instruct the agent, so nothing from a project is used until you trust it.
+Projects can define plugins, schemas, rules and agents in `.feather-code/plugins`, `.feather-code/schemas`, `.feather-code/rules`, `.feather-code/agents` and `.claude/agents`. These files can instruct the agent or run commands.
 
-When a project brings content that is new or has changed, **Trust this project?** lists it. **Trust project** accepts that exact content. **Don't trust** leaves it out, and the session works without it. Any later change to the content asks again, and a project hook is checked once more right before it runs. The commands of a trusted plugin can run other files of the project, which are not checked. A plugin that keeps logs or state must write them to the folder in `FEATHER_PLUGIN_DATA`: writing into its own folder counts as a change. You can decide later in **Agent → Plugins…**, where untrusted items show **Trust…**. Plugin installs and updates are staged and shown before they take effect.
+**Trust this project?** lists new or changed content. Choose **Trust project** to approve the listed versions or **Don't trust** to continue without them. You can review that decision later under **Agent → Plugins…**. The app also shows staged plugin installs and updates before applying them.
+
+Changes require approval again. The app rechecks project hooks before running them, but a trusted plugin can call other project files without further checks. Plugins should write logs and state to `FEATHER_PLUGIN_DATA` because writing to the plugin directory triggers another trust prompt.
 
 </details>
 
 <details>
 <summary><b>Rewind</b></summary>
 
-Before each turn the working folder is saved. Rewind restores the files and the transcript to before a chosen turn, from the palette (`Rewind: …`) or the inspector's **Rewind to Before Turn** button.
+feather-code saves a checkpoint before each turn. To restore the files and transcript, choose `Rewind: …` in the command palette or **Rewind to Before Turn** in the inspector.
 
 - Files that did not exist at that checkpoint go to the Trash. Nothing is deleted outright.
 - Files come back byte for byte, line endings included. Files behind Git LFS, git-annex, git-crypt or transcrypt are restored through git's own filters instead.
 - The present state is saved first, in git (a private ref) or as a folder copy. **Undo last rewind (files)** in the palette restores it.
-- Rewind needs the agent to have exited, and no other chat working in that folder. Unsent text survives.
+- Stop the agent and any other chats working in that folder before rewinding. The message box keeps your draft.
 - Branches, commits and the stash are never touched. The home folder and very large folders are not saved, and rewind says so.
 
 </details>
@@ -338,7 +310,7 @@ The inspector's Status tab and the status bar show how full the agent's context 
 <details>
 <summary><b>Workers: messages, group chats, tools and checks</b></summary>
 
-Workers are subagents that a chat starts. Each one can be limited, checked and followed.
+A chat can start subagents (workers) in separate Git worktrees. Each worker slot can specify tool permissions, messaging rules and a command to check the result.
 
 - **Messages.** A worker can message its parent, its siblings (workers started by the same parent) and its own subagents, with `send_message` and `read_messages`. Scripts and Gemini use `--orch-ctl send` and `inbox`. A busy worker gets a message when it reads its messages or when its turn ends. An idle one starts a new turn for it. Messages to the main chat end its `wait_subagents`, show as a note, and go along with your next prompt. Agents can start at most 10 turns of one worker before its parent has to give it work again.
 - **Trust.** Messages are marked as coming from an agent, not from you. A worker with fewer permissions can still influence one with more, so keep that in mind. The schema switch **Workers can message each other and their parent** is on by default.
@@ -354,7 +326,7 @@ Workers are subagents that a chat starts. Each one can be limited, checked and f
 <details>
 <summary><b>Kept worktrees</b></summary>
 
-A subagent runs in its own git worktree. When the tab closes, the worktree is removed only if git proves it holds nothing you have not kept. Files that git ignores count too, except build output such as `target` or `node_modules`. Otherwise it stays on disk, is announced when the app closes, and is listed under **Kept worktrees…** in the palette. From there you can open it in your file manager or discard it.
+When you close a tab, feather-code removes a worker’s worktree only if Git confirms it is clean. Ignored files count as changes, except for build output such as `target` or `node_modules`. The app lists retained worktrees when it closes. Open **Kept worktrees…** in the command palette to inspect or discard them.
 
 </details>
 
@@ -365,12 +337,12 @@ The first copy holds a lock on `~/.config/feather-code/instance.lock` and keeps 
 
 </details>
 
-## Where it's at
+## Status
 
-Alpha, and moving fast.
+feather-code is in alpha. Automated tests cover parts of the interface. Some interactions still require manual testing.
 
 <details>
-<summary><b>What has been tested, and how</b></summary>
+<summary><b>Test coverage by component</b></summary>
 
 - **Native FLTK-rs app:** Unit tests (`cargo test --locked`) cover Markdown & `:shortcode:` emoji rendering, emoji grapheme clustering, searchable model pickers, composer width layout, sidebar folder labels, transcript folding/clipping, session state/system prompt inheritance, navigation/drag-and-drop, command palette filtering, and connection probes.
 - **OpenAI-compatible API endpoints:** Unit tests cover SSE streaming, coding tools and approval modes, native multi-agent orchestration RPCs over `FEATHER_ORCH_SOCK`, multi-endpoint configuration, and trust-gated workspace rule loading with symlink containment.
@@ -382,13 +354,8 @@ Alpha, and moving fast.
 
 </details>
 
-Hacking on it? [`AGENTS.md`](AGENTS.md) is the map, for people too. [`CHANGELOG.md`](CHANGELOG.md) has the news.
+See [AGENTS.md](AGENTS.md) for the source layout, build instructions and test commands. [CHANGELOG.md](CHANGELOG.md) lists changes by release.
 
 ## License
 
-Licensed under **GPL-3.0-only** (see [LICENSE](LICENSE); themes originate from `feather-fm`). `mcp/pdf-mcp` embeds MIT-licensed assets — see its notice.
-
-<div align="center">
-<br />
-<sub>Sibling of <a href="https://github.com/MasonEG/feather-fm">feather-fm</a>, a file manager with the same diet.</sub>
-</div>
+feather-code is licensed under [GPL-3.0-only](LICENSE). The theme catalogue includes themes from [feather-fm](https://github.com/MasonEG/feather-fm) and [gpui-kit](https://github.com/longbridge/gpui-kit). `mcp/pdf-mcp` embeds MIT-licensed assets. See the [third-party notice](mcp/pdf-mcp/assets/LICENSE-server-pdf) for details.

@@ -375,6 +375,7 @@ pub const SYNTAX: [(&str, &str, f64); 13] = [
 
 #[derive(Clone)]
 pub struct Theme {
+    pub dark: bool,
     pub size: i32,
     pub chat_size: i32,
     pub mono_size: i32,
@@ -420,6 +421,7 @@ impl Theme {
             }
         }
         Self {
+            dark: values.get("appearance").is_none_or(|v| v != "light"),
             radius: RADIUS,
             size: font_size_from_config(cfg),
             chat_size: chat_font_size_from_config(cfg),
@@ -1371,10 +1373,12 @@ mod tests {
         let light = gallery.choose(&cfg, "ayu-light");
         assert_eq!(light["theme_light"], "ayu-light");
         assert_eq!(light["appearance"], "light");
+        assert!(!Theme::from_config(&light).dark);
         let dark = gallery.choose(&light, "ayu-dark");
         assert_eq!(dark["theme_dark"], "ayu-dark");
         assert_eq!(dark["theme_light"], "ayu-light");
         assert_eq!(gallery.current(&dark), "ayu-dark");
+        assert!(Theme::from_config(&dark).dark);
         assert_eq!(gallery.choose(&cfg, "no-such-theme"), cfg);
     }
 

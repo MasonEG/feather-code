@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon.png" />
+    <img src="assets/icon-light.png" alt="" width="96" height="96" />
+  </picture>
+</p>
+
 # feather-code
 
 feather-code is a native desktop app for coding agents, written in Rust with FLTK. You can run Claude Code, Codex, Antigravity, Gemini CLI and ACP agents in separate tabs, or connect directly to an OpenAI-compatible API.
@@ -12,34 +19,40 @@ feather-code is a native desktop app for coding agents, written in Rust with FLT
 
 The left sidebar groups saved chats by project folder. The inspector on the right shows session settings, token usage, subagents and Git changes. Press `Ctrl+B` to toggle the sidebar and `Ctrl+Shift+B` to toggle the inspector.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo/open-dark.png" />
-  <img src="docs/screenshots/demo/open-light.png" alt="A gallery project with saved chats on the left, a conversation in the centre and the Status inspector on the right." width="100%" />
-</picture>
+<img src="docs/screenshots/demo/open-dark.png" alt="A gallery project with saved chats on the left, a conversation in the centre and the Status inspector on the right." width="100%" />
 
-[Dark](docs/screenshots/demo/open-dark.png) · [Light](docs/screenshots/demo/open-light.png)
+<details>
+<summary>Show this layout in light mode</summary>
+
+<img src="docs/screenshots/demo/open-light.png" alt="A gallery project with saved chats on the left, a conversation in the centre and the Status inspector on the right." width="100%" />
+
+</details>
 
 ### Chat with both sidebars hidden
 
 Drag files into the message box to attach them. On Linux, you can also paste images from the clipboard. Image previews appear above your message. Click a tool call to see its input and output. Failed calls expand automatically. Code blocks include syntax highlighting and a **Copy** button.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo/focus-dark.png" />
-  <img src="docs/screenshots/demo/focus-light.png" alt="Two image previews above a user request, collapsed Read and Edit calls, expanded Bash output and a CSS reply." width="100%" />
-</picture>
+<img src="docs/screenshots/demo/focus-dark.png" alt="Two image previews above a user request, collapsed Read and Edit calls, expanded Bash output and a CSS reply." width="100%" />
 
-[Dark](docs/screenshots/demo/focus-dark.png) · [Light](docs/screenshots/demo/focus-light.png)
+<details>
+<summary>Show this layout in light mode</summary>
+
+<img src="docs/screenshots/demo/focus-light.png" alt="Two image previews above a user request, collapsed Read and Edit calls, expanded Bash output and a CSS reply." width="100%" />
+
+</details>
 
 ### Split view
 
 Press `Ctrl+\` or drag a chat to the right edge to show two tabs side by side. In this example, Codex edits the gallery layout while Claude Code checks the photo captions. Press `Ctrl+Shift+Enter` to send the same prompt to both panes or to every tab in a compare group.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo/split-dark.png" />
-  <img src="docs/screenshots/demo/split-light.png" alt="Codex shows the gallery CSS on the left. Claude Code shows test results and a table of photo credits on the right." width="100%" />
-</picture>
+<img src="docs/screenshots/demo/split-dark.png" alt="Codex shows the gallery CSS on the left. Claude Code shows test results and a table of photo credits on the right." width="100%" />
 
-[Dark](docs/screenshots/demo/split-dark.png) · [Light](docs/screenshots/demo/split-light.png)
+<details>
+<summary>Show this layout in light mode</summary>
+
+<img src="docs/screenshots/demo/split-light.png" alt="Codex shows the gallery CSS on the left. Claude Code shows test results and a table of photo credits on the right." width="100%" />
+
+</details>
 
 ## Supported agents
 
@@ -210,7 +223,11 @@ Press `Ctrl+K` or type `/` in an empty message box to search the command palette
 
 Press `Ctrl+Shift+L` to switch between light and dark mode. Open **View → Choose theme…** (`Ctrl+Shift+K`) to search and preview themes. Press `Enter` to apply the selection or `Esc` to restore the previous theme.
 
-The screenshots above use Codex Dark and Codex Light with enlarged text. Use `Ctrl+=` and `Ctrl+-` to adjust the size or `Ctrl+0` to reset it.
+The chat layouts above use Codex Dark and Codex Light with enlarged text. Use `Ctrl+=` and `Ctrl+-` to adjust the size or `Ctrl+0` to reset it.
+
+The same conversation appears below in six built-in themes. Each theme sets the colours for messages, tool calls and syntax highlighting.
+
+<img src="docs/screenshots/demo/themes.png" alt="The same TypeScript edit in Synthwave, Fjord and Phosphor across the top, with Salmon Press, Solarized Light and Catppuccin Latte below." width="100%" />
 
 <details>
 <summary><b>Built-in and custom themes</b></summary>

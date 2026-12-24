@@ -283,6 +283,7 @@ const MENUS: [&str; 3] = [" Session ", " View ", " Agent "];
 
 pub struct Ui {
     pub window: Window,
+    icon_dark: Option<bool>,
     pub message: MultilineInput,
     pub cwd: Input,
     pub agent: Choice,
@@ -386,7 +387,6 @@ pub fn file_drop(tx: Sender) -> impl FnMut(Event) -> bool {
 impl Ui {
     pub fn new(tx: Sender) -> Self {
         let mut window = Window::new(90, 90, 1150, 730, "feather-code");
-        window.set_icon(PngImage::from_data(include_bytes!("../assets/icon.png")).ok());
         window.size_range(740, 410, 0, 0);
         window.make_resizable(true);
         window.resize_callback(move |_, _, _, _, _| tx.send(Action::Resize));
@@ -808,6 +808,7 @@ impl Ui {
         window.end();
         Self {
             window,
+            icon_dark: None,
             message,
             cwd,
             agent,
@@ -863,6 +864,16 @@ impl Ui {
     }
 
     pub fn style(&mut self, t: &Theme) {
+        // Theme previews also restyle the window. Decode only when the appearance changes.
+        if self.icon_dark != Some(t.dark) {
+            let data: &[u8] = if t.dark {
+                include_bytes!("../assets/icon.png")
+            } else {
+                include_bytes!("../assets/icon-light.png")
+            };
+            self.window.set_icon(PngImage::from_data(data).ok());
+            self.icon_dark = Some(t.dark);
+        }
         self.window.set_color(t.color("bg"));
         for mut widget in self.window.clone().into_iter() {
             widget.set_label_size(t.size);

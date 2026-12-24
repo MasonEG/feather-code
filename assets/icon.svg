@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>feather-code</title>
+  <rect x="32" y="32" width="448" height="448" rx="88" fill="#21262e"/>
+  <path d="M132 201 77 256 132 311 M380 201 435 256 380 311"
+        fill="none" stroke="#d6e7ff" stroke-width="25" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(251 256) rotate(30) scale(.84 1.04)">
+    <path fill="#69a5fa" d="M0-175 Q-36-145-54-99 L-7-73 V-59 L-59-86
+      Q-66-66-68-44 L-7-11 V3 L-69-30 Q-70-6-66 13 L-7 45 V59 L-63 29
+      Q-49 83 0 125 Q49 83 63 29 L7 59 V45 L66 13 Q70-6 69-30
+      L7 3 V-11 L68-44 Q66-66 59-86 L7-59 V-73 L54-99 Q36-145 0-175Z"/>
+    <g fill="#f1f6ff" stroke="#f1f6ff">
+      <path d="M0-175 V171" stroke-width="18" stroke-linecap="round"/>
+      <circle cy="171" r="17"/>
+    </g>
+  </g>
+</svg>

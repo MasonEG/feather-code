@@ -11,11 +11,10 @@ use fltk::{
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs,
     path::PathBuf,
     rc::Rc,
-    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -475,9 +474,9 @@ impl Theme {
         //   - Helvetica* = Interface (UI) font
         //   - Times*     = Chat font (transcript prose + composer input)
         //   - Courier*   = Code / Monospace font
-        let ui = with_emoji_fallback(&self.ui, "sans-serif");
-        let chat = with_emoji_fallback(&self.chat, "sans-serif");
-        let mono = with_emoji_fallback(&self.mono, "monospace");
+        let ui = font_families(&self.ui, "sans-serif");
+        let chat = font_families(&self.chat, "sans-serif");
+        let mono = font_families(&self.mono, "monospace");
         for (slot, family) in [
             (Font::Helvetica, ui.clone()),
             (Font::HelveticaBold, format!("{ui} Bold")),
@@ -512,89 +511,30 @@ fn looks_like_emoji_family(name: &str) -> bool {
     lower.contains("emoji") || lower.contains("twemoji") || lower.contains("symbola")
 }
 
-/// Queries Fontconfig once per pattern for its resolved concrete font family name.
-fn resolve_fc_family(pattern: &str) -> Option<String> {
-    if cfg!(test) {
-        return None;
-    }
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(pattern).cloned() {
-        return hit;
-    }
-    let resolved = std::process::Command::new("fc-match")
-        .args(["-f", "%{family}", pattern])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    cache
-        .lock()
-        .unwrap()
-        .insert(pattern.to_string(), resolved.clone());
-    resolved
-}
-
-/// Pure helper that appends a concrete installed primary fallback (when needed) and a concrete
-/// color emoji family to a Pango font family list without duplicating entries.
-pub(crate) fn compose_font_chain(
-    spec: &str,
-    concrete_primary: Option<&str>,
-    concrete_emoji: Option<&str>,
-) -> String {
-    let mut families: Vec<String> = spec
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    let push_unique = |list: &mut Vec<String>, candidate: &str| {
-        let trimmed = candidate.trim();
-        if trimmed.is_empty() {
-            return;
+/// The Pango family list for a font setting, or `generic` if nothing in it is usable.
+///
+/// Emoji fonts are left out, because Pango finds the system's color emoji font by itself. Named
+/// in the list, such a font also supplies the digits, and an emoji font made of bitmaps (as on
+/// Debian and Ubuntu) then gives FLTK a line height of a few pixels, which misplaces all text.
+fn font_families(spec: &str, generic: &str) -> String {
+    // Appending " Bold Italic" must stay within FLTK's 128-byte Fl_Fontdesc::fontname buffer.
+    const MAX_BYTES: usize = 110;
+    let mut list = String::new();
+    for family in spec.split(',').map(str::trim) {
+        if family.is_empty() || looks_like_emoji_family(family) {
+            continue;
         }
-        if !list.iter().any(|f| f.eq_ignore_ascii_case(trimmed)) {
-            list.push(trimmed.to_string());
+        let separator = if list.is_empty() { "" } else { ", " };
+        if list.len() + separator.len() + family.len() > MAX_BYTES {
+            break;
         }
-    };
-    if let Some(primary) = concrete_primary {
-        push_unique(&mut families, primary);
+        list.push_str(separator);
+        list.push_str(family);
     }
-    // Only append a concrete emoji family when we know a concrete text family precedes it
-    // (otherwise Fontconfig ranks an exact emoji family match ahead of generic aliases for digits).
-    if let Some(emoji) = concrete_emoji.filter(|e| looks_like_emoji_family(e)) {
-        if concrete_primary.is_some_and(|p| !looks_like_emoji_family(p)) {
-            push_unique(&mut families, emoji);
-        }
+    if list.is_empty() {
+        list.push_str(generic);
     }
-    // Keep the family list within 110 bytes so appending " Bold Italic" never approaches
-    // FLTK's internal 128-byte Fl_Fontdesc::fontname buffer.
-    let mut joined = families.join(", ");
-    if joined.len() > 110 {
-        let mut compact = Vec::new();
-        if let Some(primary) = concrete_primary {
-            compact.push(primary.trim().to_string());
-        } else if let Some(first) = families.first() {
-            compact.push(first.clone());
-        }
-        if let Some(emoji) = concrete_emoji.filter(|e| looks_like_emoji_family(e)) {
-            if !compact.iter().any(|f| f.eq_ignore_ascii_case(emoji.trim())) {
-                compact.push(emoji.trim().to_string());
-            }
-        }
-        joined = compact.join(", ");
-    }
-    joined
-}
-
-fn with_emoji_fallback(spec: &str, generic_fallback: &str) -> String {
-    let primary = resolve_fc_family(spec)
-        .filter(|f| !looks_like_emoji_family(f))
-        .or_else(|| resolve_fc_family(generic_fallback).filter(|f| !looks_like_emoji_family(f)));
-    let emoji = resolve_fc_family("emoji").filter(|f| looks_like_emoji_family(f));
-    compose_font_chain(spec, primary.as_deref(), emoji.as_deref())
+    list
 }
 
 pub fn is_dark(cfg: &Value) -> bool {
@@ -1403,33 +1343,20 @@ mod tests {
     }
 
     #[test]
-    fn font_chain_places_concrete_primary_before_color_emoji_and_deduplicates() {
+    fn font_families_leave_out_emoji_fonts_and_fit_fltks_buffer() {
+        let ui = "Inter, Noto Sans, DejaVu Sans";
+        assert_eq!(font_families(ui, "sans-serif"), ui);
         assert_eq!(
-            compose_font_chain(
-                "DejaVu Sans Mono",
-                Some("Noto Sans Mono"),
-                Some("Noto Color Emoji")
-            ),
-            "DejaVu Sans Mono, Noto Sans Mono, Noto Color Emoji"
+            font_families("Noto Color Emoji, Noto Sans,, Twemoji", "sans-serif"),
+            "Noto Sans"
         );
-        assert_eq!(
-            compose_font_chain(
-                "Inter, Noto Sans, DejaVu Sans",
-                Some("Noto Sans"),
-                Some("Noto Color Emoji")
-            ),
-            "Inter, Noto Sans, DejaVu Sans, Noto Color Emoji"
-        );
-        // Without a concrete non-emoji primary, do not append emoji (prevents digit shadowing).
-        assert_eq!(
-            compose_font_chain("DejaVu Sans Mono", None, Some("Noto Color Emoji")),
-            "DejaVu Sans Mono"
-        );
-        // Long font chains are compacted so appending " Bold Italic" stays under FLTK's 128-byte buffer.
-        let long = "Very Long Font Name One, Very Long Font Name Two, Very Long Font Name Three, Very Long Font Name Four, Very Long Font Name Five";
-        let compacted = compose_font_chain(long, Some("Noto Sans"), Some("Noto Color Emoji"));
-        assert!(compacted.len() <= 110);
-        assert_eq!(compacted, "Noto Sans, Noto Color Emoji");
+        assert_eq!(font_families("Noto Color Emoji", "monospace"), "monospace");
+        assert_eq!(font_families(" ", "sans-serif"), "sans-serif");
+        let long = ["Some Long Font Name"; 9].join(", ");
+        let short = font_families(&long, "sans-serif");
+        assert!(short.len() <= 110 && long.starts_with(&short));
+        assert!(short.ends_with("Some Long Font Name"));
+        assert_eq!(font_families(&"x".repeat(111), "monospace"), "monospace");
     }
 
     #[test]

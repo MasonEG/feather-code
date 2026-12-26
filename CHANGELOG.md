@@ -42,6 +42,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Fixed
 
+- Text no longer sits too low, overlaps or shows widely spaced digits on systems whose color emoji font is made of bitmaps, such as Debian, Ubuntu and Pop!_OS.
 - Status tab content stopped short of the right edge of the tab buttons.
 - Text with `@` was drawn as `@@` in chat titles and other places.
 - Turning the mouse wheel over a short chat scrolled the inspector.

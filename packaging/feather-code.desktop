@@ -8,6 +8,6 @@ Exec=feather-code
 Icon=feather-code
 Terminal=false
 Categories=Development;
-Keywords=AI;agent;coding;Claude;Codex;Gemini;
+Keywords=AI;agent;coding;Claude;Codex;Antigravity;
 StartupNotify=true
 StartupWMClass=feather-code

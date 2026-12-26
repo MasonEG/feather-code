@@ -163,6 +163,9 @@ impl Session {
             .as_str()
             .or(cfg["backend"].as_str())
             .unwrap_or("claude");
+        // A tab or setting from a version that ran another agent. Its thread and options mean nothing to Claude.
+        let retired = !backends::is_known(backend);
+        let backend = if retired { "claude" } else { backend };
         let cwd = s["cwd"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -287,10 +290,14 @@ impl Session {
             rewound_draft: String::new(),
             rewind_undo: None,
         };
-        tab.select(backend, s, cfg);
+        if retired {
+            tab.select(backend, &json!({"fork": s["fork"]}), cfg);
+        } else {
+            tab.select(backend, s, cfg);
+        }
         // A few older snapshots kept the Claude transcript ID after switching CLIs.
         // Only clear `resume` when `history_path` is a Claude `.claude/projects` path,
-        // preserving resume IDs for local archive and Codex/Gemini/Antigravity/ACP transcripts.
+        // preserving resume IDs for local archive and Codex/Antigravity/ACP transcripts.
         if backend != "claude" && is_claude_transcript_path(&tab.history_path) {
             let transcript_id = Path::new(&tab.history_path)
                 .file_stem()
@@ -341,10 +348,6 @@ impl Session {
                 .as_str()
                 .unwrap_or("default")
                 .to_string(),
-            "gemini" => cfg["gemini_mode"]
-                .as_str()
-                .unwrap_or("auto_edit")
-                .to_string(),
             "antigravity" => cfg["antigravity_mode"]
                 .as_str()
                 .unwrap_or("default")
@@ -390,6 +393,25 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_of_a_retired_agent_opens_on_claude_without_its_thread() {
+        let cfg = json!({"backend": "retired", "claude_model": "opus"});
+        let saved = json!({
+            "backend": "retired", "resume": "r-1", "model": "old", "mode": "odd",
+            "draft": "Hello", "historyPath": "/archive/retired/r-1.jsonl"
+        });
+        let tab = Session::restore(&saved, &cfg);
+        assert_eq!(
+            (tab.backend.as_str(), tab.model.as_str()),
+            ("claude", "opus")
+        );
+        assert_eq!(tab.mode, "default");
+        assert!(tab.resume.is_empty());
+        assert_eq!(tab.draft, "Hello");
+        assert_eq!(tab.history_path, "/archive/retired/r-1.jsonl");
+        assert_eq!(Session::new(&cfg).backend, "claude");
+    }
 
     #[test]
     fn switching_preserves_the_right_thread_and_model() {
@@ -452,13 +474,8 @@ mod tests {
         assert!(codex_rt.broadcast);
         assert_eq!(codex_rt.budget.warn_tokens, Some(1000));
 
-        // Gemini, ACP, Antigravity paths with stem == resume MUST NOT clear resume.
+        // ACP, Antigravity paths with stem == resume MUST NOT clear resume.
         for (backend, path, id) in [
-            (
-                "gemini",
-                "/home/u/.gemini/tmp/hash/chats/session-g1.json",
-                "session-g1",
-            ),
             ("acp", "/home/u/.openclaw/sessions/acp-42.jsonl", "acp-42"),
             (
                 "antigravity",

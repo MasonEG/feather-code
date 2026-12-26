@@ -3,7 +3,7 @@ use super::*;
 
 /// Scan external backend directories for importable plugins, skills, and extensions.
 ///
-/// `backend_filter`: `Some("claude" | "antigravity" | "gemini" | "codex")` or `None` for all.
+/// `backend_filter`: `Some("claude" | "antigravity" | "codex")` or `None` for all.
 pub fn scan_importable(backend_filter: Option<&str>) -> Vec<ImportCandidate> {
     let h = home();
     let installed_dir = user_plugins_dir();
@@ -82,66 +82,7 @@ pub fn scan_importable(backend_filter: Option<&str>) -> Vec<ImportCandidate> {
         );
     }
 
-    // 3. Gemini CLI extensions
-    if want("gemini") {
-        let ext_dir = h.join(".gemini/extensions");
-        if let Ok(rd) = std::fs::read_dir(&ext_dir) {
-            let mut dirs: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs.sort();
-            for dir in dirs {
-                let fallback = dir
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if fallback.is_empty() {
-                    continue;
-                }
-                let ext_json = std::fs::read_to_string(dir.join("gemini-extension.json"))
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-                let name = ext_json
-                    .as_ref()
-                    .and_then(|v| v.get("name").and_then(Value::as_str))
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or(fallback);
-                let version = ext_json
-                    .as_ref()
-                    .and_then(|v| v.get("version").and_then(Value::as_str))
-                    .unwrap_or("")
-                    .to_string();
-                let description = ext_json
-                    .as_ref()
-                    .and_then(|v| v.get("description").and_then(Value::as_str))
-                    .unwrap_or("")
-                    .to_string();
-                let already_installed = installed_dir
-                    .join(sanitize_id(&name))
-                    .join(".feather-code")
-                    .join("plugin.json")
-                    .is_file();
-                let summary = summarize_plugin_dir(&dir);
-                if seen.insert(("gemini".to_string(), sanitize_id(&name))) {
-                    out.push(ImportCandidate {
-                        backend: "gemini".to_string(),
-                        name,
-                        version,
-                        description,
-                        source_path: dir,
-                        kind: "extension".to_string(),
-                        summary,
-                        already_installed,
-                    });
-                }
-            }
-        }
-    }
-
-    // 4. Codex plugins & skills
+    // 3. Codex plugins & skills
     if want("codex") {
         scan_generic_plugins_dir(
             "codex",

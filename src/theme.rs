@@ -469,6 +469,11 @@ impl Theme {
         app::foreground(r, g, b);
         let (r, g, b) = self.color("sel_bg").to_rgb();
         app::set_color(Color::Selection, r, g, b);
+        // FLTK draws the line between menu entries as a groove of these two. In its own greys it cannot be seen.
+        for (slot, name) in [(Color::Dark3, "outline"), (Color::Light3, "menu")] {
+            let (r, g, b) = self.color(name).to_rgb();
+            app::set_color(slot, r, g, b);
+        }
         // The Wayland/Cairo driver passes the family list and style to Pango.
         // Bind three distinct font families:
         //   - Helvetica* = Interface (UI) font

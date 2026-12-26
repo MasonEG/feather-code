@@ -126,22 +126,10 @@ impl Desktop {
                 tag: "cmp:opus+sonnet".into(),
             },
             palette::Entry {
-                title: "Claude + Gemini".into(),
-                group: "compare".into(),
-                shortcut: "Side-by-side".into(),
-                tag: "cmp:claude+gemini".into(),
-            },
-            palette::Entry {
                 title: "Claude + Antigravity".into(),
                 group: "compare".into(),
                 shortcut: "Side-by-side".into(),
                 tag: "cmp:claude+antigravity".into(),
-            },
-            palette::Entry {
-                title: "Codex + Gemini".into(),
-                group: "compare".into(),
-                shortcut: "Side-by-side".into(),
-                tag: "cmp:codex+gemini".into(),
             },
         ];
         if self.peer.is_some() {
@@ -175,9 +163,7 @@ impl Desktop {
         let (b1, m1, b2, m2) = match tag.as_str() {
             "cmp:claude+codex" => ("claude", "", "codex", ""),
             "cmp:opus+sonnet" => ("claude", "opus", "claude", "sonnet"),
-            "cmp:claude+gemini" => ("claude", "", "gemini", ""),
             "cmp:claude+antigravity" => ("claude", "", "antigravity", ""),
-            "cmp:codex+gemini" => ("codex", "", "gemini", ""),
             _ => return,
         };
         let cwd = self.tabs[self.active].session.cwd.clone();

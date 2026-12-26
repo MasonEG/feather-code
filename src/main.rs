@@ -283,6 +283,7 @@ fn main() {
                     | Action::ComposeReset
                     | Action::ToggleEditMode
                     | Action::ChatMenu
+                    | Action::MainMenu
                     | Action::ChangesLoaded(_, _, _)
                     | Action::InspectorCmd(
                         InspectorCommand::WidthPreview(_)

@@ -661,9 +661,7 @@ impl Navigation {
                                 }
                             }
                             let next_hover = Some((is_side, target));
-                            if e == Event::Move && s.hovered == next_hover {
-                                redraw_self = redraw_self || false;
-                            } else {
+                            if e != Event::Move || s.hovered != next_hover {
                                 s.hovered = next_hover;
                                 redraw_self = true;
                             }

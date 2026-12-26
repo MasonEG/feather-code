@@ -457,7 +457,7 @@ pub fn fetch_plugin_update(
             .arg(opt),
     )?;
     reject_escaping_links(&tree)?;
-    // Files this app generated for a Claude or Gemini plugin are not part of its repository.
+    // Files this app generated for a Claude plugin or an extension are not part of its repository.
     for own in [".feather-code/plugin.json", ".mcp.json"] {
         let (from, to) = (root.join(own), tree.join(own));
         if from.is_file() && to.symlink_metadata().is_err() {

@@ -35,21 +35,13 @@ pub struct ProbeResult {
     pub models: Vec<String>,
 }
 
-fn looks_like_agy(program: &str) -> bool {
-    let base = Path::new(program)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(program);
-    base == "agy" || base.starts_with("agy-")
-}
-
 /// Fast, non-blocking check (no subprocess) for status-bar warnings when selecting a backend.
 pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
     match backend {
         "claude" => {
             let explicit = expand(cfg["claude_path"].as_str().unwrap_or("").trim());
             if backends::claude::locate(&explicit).is_none() {
-                Some("Claude CLI not found — configure in Agent → Connections…".into())
+                Some("Claude CLI not found — configure in Menu → Connections…".into())
             } else {
                 None
             }
@@ -57,7 +49,7 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
         "codex" => {
             let explicit = expand(cfg["codex_path"].as_str().unwrap_or("").trim());
             if backends::codex::locate(&explicit).is_none() {
-                Some("Codex CLI not found — configure in Agent → Connections…".into())
+                Some("Codex CLI not found — configure in Menu → Connections…".into())
             } else {
                 None
             }
@@ -65,20 +57,7 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
         "antigravity" => {
             let explicit = expand(cfg["agy_path"].as_str().unwrap_or("").trim());
             if explicit.is_empty() && backends::acp::locate_agy("").is_none() {
-                Some("Antigravity CLI (agy) not found — configure in Agent → Connections…".into())
-            } else {
-                None
-            }
-        }
-        "gemini" => {
-            let explicit = expand(cfg["gemini_path"].as_str().unwrap_or("").trim());
-            if !explicit.is_empty() && looks_like_agy(&explicit) {
-                return Some(
-                    "Gemini path points to 'agy' — switch this tab to Antigravity instead".into(),
-                );
-            }
-            if backends::gemini::locate(&explicit).is_none() {
-                Some("Gemini CLI not found — install @google/gemini-cli or use Antigravity".into())
+                Some("Antigravity CLI (agy) not found — configure in Menu → Connections…".into())
             } else {
                 None
             }
@@ -86,7 +65,7 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
         "acp" => {
             let cmd = cfg["acp_command"].as_str().unwrap_or("").trim();
             if cmd.is_empty() && backends::acp::locate_openclaw("").is_none() {
-                Some("No ACP agent configured — set command in Agent → Connections…".into())
+                Some("No ACP agent configured — set command in Menu → Connections…".into())
             } else {
                 None
             }
@@ -97,7 +76,7 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
             }
             let base_url = backends::api::resolve_base_url(b, cfg);
             if base_url.is_empty() {
-                return Some("No API base URL configured — set URL in Agent → Connections…".into());
+                return Some("No API base URL configured — set URL in Menu → Connections…".into());
             }
             if backends::api::requires_api_key_url(&base_url)
                 && backends::api::resolve_api_key_for_cfg(&crate::config_dir(), b, cfg, None)
@@ -108,7 +87,7 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| backends::api::env_hint(b).to_string());
                 return Some(format!(
-                    "No API key set — configure in Agent → Connections… or export {ep_env}"
+                    "No API key set — configure in Menu → Connections… or export {ep_env}"
                 ));
             }
             None
@@ -504,72 +483,6 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
             };
             probe_acp("antigravity", &argv, &cwd)
         }
-        "gemini" => {
-            let explicit = expand(cfg["gemini_path"].as_str().unwrap_or("").trim());
-            if !explicit.is_empty() && looks_like_agy(&explicit) {
-                return ProbeResult {
-                    backend: "gemini".into(),
-                    ok: false,
-                    status: "Wrong CLI (this is agy)".into(),
-                    warning: Some(
-                        "This path is Antigravity (agy), which uses ACP — configure it under Antigravity instead."
-                            .into(),
-                    ),
-                    models: vec![],
-                };
-            }
-            let Some(prog) = backends::gemini::locate(&explicit) else {
-                return ProbeResult {
-                    backend: "gemini".into(),
-                    ok: false,
-                    status: "Not found".into(),
-                    warning: Some(
-                        "Gemini CLI not found. Install @google/gemini-cli, or use the Antigravity connection for agy."
-                            .into(),
-                    ),
-                    models: vec![],
-                };
-            };
-            match run_timeout(&prog, &["--version"], Duration::from_secs(5)) {
-                Ok((true, out, err)) => {
-                    let combined = format!("{out}\n{err}");
-                    if combined.contains("Usage of agy") {
-                        return ProbeResult {
-                            backend: "gemini".into(),
-                            ok: false,
-                            status: "Wrong CLI (this is agy)".into(),
-                            warning: Some(
-                                "This binary is Antigravity (agy) — use the Antigravity connection instead.".into(),
-                            ),
-                            models: vec![],
-                        };
-                    }
-                    let ver = out.lines().next().unwrap_or("").trim().to_owned();
-                    let models = backends::gemini::models();
-                    ProbeResult {
-                        backend: "gemini".into(),
-                        ok: true,
-                        status: format!("Connected · {ver} · {} models", models.len()),
-                        warning: None,
-                        models,
-                    }
-                }
-                Ok((false, _, err)) => ProbeResult {
-                    backend: "gemini".into(),
-                    ok: false,
-                    status: "Failed".into(),
-                    warning: Some(err.lines().next().unwrap_or("Non-zero exit").into()),
-                    models: vec![],
-                },
-                Err(e) => ProbeResult {
-                    backend: "gemini".into(),
-                    ok: false,
-                    status: "Failed".into(),
-                    warning: Some(e),
-                    models: vec![],
-                },
-            }
-        }
         "acp" => {
             let cmd = cfg["acp_command"].as_str().unwrap_or("").trim();
             let argv: Vec<String> = if cmd.is_empty() {
@@ -742,22 +655,6 @@ const CARDS: &[CardSpec] = &[
             ("danger-full-access", "Full access"),
         ],
         default_mode: "workspace-write",
-    },
-    CardSpec {
-        id: "gemini",
-        title: "Gemini CLI",
-        path_key: "gemini_path",
-        path_label: "Program (auto: gemini)",
-        args_key: Some("gemini_args"),
-        model_key: "gemini_model",
-        mode_key: Some("gemini_mode"),
-        modes: &[
-            ("auto_edit", "Auto edit"),
-            ("default", "Ask first"),
-            ("yolo", "YOLO"),
-            ("plan", "Plan"),
-        ],
-        default_mode: "auto_edit",
     },
     CardSpec {
         id: "acp",
@@ -1831,16 +1728,6 @@ fn apply_probe_to_widgets(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn gemini_warns_when_pointed_at_agy() {
-        let cfg = json!({"gemini_path": "/home/user/.local/bin/agy"});
-        let warn = quick_warning("gemini", &cfg).unwrap();
-        assert!(warn.contains("Antigravity"));
-        let res = probe("gemini", &cfg);
-        assert!(!res.ok);
-        assert!(res.status.contains("agy"));
-    }
 
     #[test]
     fn api_backends_warn_when_unconfigured() {

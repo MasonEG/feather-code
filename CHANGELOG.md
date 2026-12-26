@@ -7,7 +7,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
-- Workers can message their parent, their siblings (workers started by the same parent) and their own subagents, with the new `send_message` and `read_messages` tools (`--orch-ctl send` and `inbox` for scripts and Gemini). Messages to the main chat end `wait_subagents` and go along with your next prompt. Switch: **Workers can message each other and their parent** (on by default).
+- Workers can message their parent, their siblings (workers started by the same parent) and their own subagents, with the new `send_message` and `read_messages` tools (`--orch-ctl send` and `inbox` for scripts). Messages to the main chat end `wait_subagents` and go along with your next prompt. Switch: **Workers can message each other and their parent** (on by default).
 - Worker slots have **Allowed tools** and **Blocked tools**, enforced for Claude and API workers. A worker never gets a tool its starter lacks, and an allowlist also limits MCP servers.
 - Worker slots have a **Check command** with retries (default 2, max 5). It runs in the worker's folder, outside the sandbox, for up to 10 minutes, and its failure output goes back to the worker.
 - Run records: each session that starts workers writes a private JSON-lines file in `~/.config/feather-code/orchestrator-runs` (newest 200 kept). Turn off with `"orch_run_records": false`. **Show run record** is in the Subagents tab.
@@ -21,6 +21,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Changed
 
+- One menu button (☰, `F10`) at the top left replaces the Session, View and Agent menus. It is shorter: it has the settings and what concerns the whole chat or window. **All commands…** opens the command palette, which still lists everything.
 - The chat reads like a document. Your messages are in bubbles on the right, replies run down the page, and neither is labelled. Exports still say who wrote what.
 - Code blocks are rounded cards with a **Copy** button that fold when you click their header. Each tool call is one such card, with its headline in the header and an **Input** and an **Output** section below. `Code in backticks` has a rounded background, and tables wrap inside their cells.
 - The steps of a chat show their state as a small icon: a green dot when done, a red circle with an exclamation mark when failed, an open ring before that.
@@ -40,8 +41,14 @@ All notable changes to feather-code are documented here. The format follows
 - Questions and alerts use the app's theme and answer to Enter and Escape.
 - Tool calls show the command, file content or edit itself instead of raw JSON.
 
+### Removed
+
+- The Gemini CLI backend. Google replaced Gemini CLI with Antigravity CLI (`agy`), which feather-code already runs. Saved tabs that used it open on Claude Code, and worker slots that used it need another backend.
+
 ### Fixed
 
+- The lines between groups of menu entries could not be seen.
+- The list of active rule files for Antigravity includes `AGENTS.md`, and the files in `.agents` and `~/.gemini/config`.
 - Text no longer sits too low, overlaps or shows widely spaced digits on systems whose color emoji font is made of bitmaps, such as Debian, Ubuntu and Pop!_OS.
 - Status tab content stopped short of the right edge of the tab buttons.
 - Text with `@` was drawn as `@@` in chat titles and other places.

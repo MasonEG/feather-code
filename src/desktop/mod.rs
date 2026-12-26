@@ -6,6 +6,7 @@ mod events;
 mod inspector_actions;
 mod inspector_sync;
 mod interviews;
+mod main_menu;
 mod menus;
 mod notify;
 mod orchestration;

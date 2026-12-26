@@ -103,11 +103,10 @@ pub(crate) fn count_wrapped_lines(
     total.max(1)
 }
 
-const CLI_BACKENDS: [(&str, &str); 5] = [
+const CLI_BACKENDS: [(&str, &str); 4] = [
     ("claude", "Claude"),
     ("codex", "Codex"),
     ("antigravity", "Antigravity"),
-    ("gemini", "Gemini"),
     ("acp", "ACP"),
 ];
 
@@ -144,7 +143,6 @@ pub fn model_list_for(tab: &Tab, cfg: &serde_json::Value) -> Vec<String> {
     } else {
         match s.backend.as_str() {
             "codex" => backends::codex::models(),
-            "gemini" => backends::gemini::models(),
             "claude" => vec![
                 "opus".into(),
                 "sonnet".into(),
@@ -158,7 +156,7 @@ pub fn model_list_for(tab: &Tab, cfg: &serde_json::Value) -> Vec<String> {
 }
 
 pub fn effort_choices_for(s: &crate::session::Session, model: &str) -> Vec<(String, String)> {
-    if s.backend == "gemini" || backends::api::is_api_backend(&s.backend) {
+    if backends::api::is_api_backend(&s.backend) {
         Vec::new()
     } else if matches!(s.backend.as_str(), "acp" | "antigravity") {
         let live_choices: Vec<(String, String)> = s.acp_effort["choices"]
@@ -225,12 +223,6 @@ pub fn mode_choices_for(s: &crate::session::Session) -> Vec<(String, String)> {
             ("workspace-write".into(), "Workspace write".into()),
             ("danger-full-access".into(), "Full access".into()),
         ],
-        "gemini" => vec![
-            ("auto_edit".into(), "Auto edit".into()),
-            ("default".into(), "Ask first".into()),
-            ("yolo".into(), "YOLO".into()),
-            ("plan".into(), "Plan".into()),
-        ],
         "claude" => vec![
             ("default".into(), "Ask first".into()),
             ("acceptEdits".into(), "Accept edits".into()),
@@ -277,9 +269,50 @@ pub fn mode_choices_for(s: &crate::session::Session) -> Vec<(String, String)> {
     }
 }
 
-/// The titles of the menu bar, in the order their first entries are added. FLTK sizes a title by its text, so the
-/// spaces are its padding.
-const MENUS: [&str; 3] = [" Session ", " View ", " Agent "];
+/// The keys that work anywhere in the window. The window itself takes those for zooming and for tabs by number, and
+/// `composer::field_shortcut` those that a text field would swallow.
+fn shortcuts() -> Vec<(Shortcut, Action)> {
+    let ctrl = Shortcut::Ctrl;
+    let shift = ctrl | Shortcut::Shift;
+    vec![
+        (Shortcut::None | Key::F10, Action::MainMenu),
+        (ctrl | 't', Action::New),
+        (ctrl | 'k', Action::Palette),
+        (ctrl | 'w', Action::Close),
+        (shift | 't', Action::Reopen),
+        (ctrl | Key::Tab, Action::Next),
+        (shift | Key::Tab, Action::Previous),
+        (shift | 'a', Action::Attach),
+        (shift | 'e', Action::InsertEmoji),
+        (ctrl | 's', Action::Save),
+        (ctrl | 'q', Action::Quit),
+        (ctrl | '\\', Action::Split),
+        (shift | 'm', Action::MovePane),
+        (Shortcut::Shift | Key::F10, Action::TabMenu),
+        (ctrl | 'b', Action::Sidebar),
+        (shift | 'b', Action::ToggleInspector),
+        (ctrl | 'j', Action::JumpAttention),
+        (ctrl | 'f', Action::FocusFilter),
+        (shift | 'f', Action::Find),
+        (Shortcut::None | Key::F3, Action::FindAgain(true)),
+        (Shortcut::Shift | Key::F3, Action::FindAgain(false)),
+        (shift | 'l', Action::ToggleTheme),
+        (shift | 'k', Action::PickTheme),
+        (ctrl | '=', Action::ZoomIn),
+        (ctrl | '-', Action::ZoomOut),
+        (ctrl | '0', Action::ZoomReset),
+        (ctrl | ',', Action::Settings),
+    ]
+}
+
+/// The key to show beside a menu entry that does `action`.
+pub fn shortcut_of(action: &Action) -> Option<Shortcut> {
+    let kind = std::mem::discriminant(action);
+    shortcuts()
+        .into_iter()
+        .find(|(_, a)| std::mem::discriminant(a) == kind)
+        .map(|(key, _)| key)
+}
 
 pub struct Ui {
     pub window: Window,
@@ -312,7 +345,9 @@ pub struct Ui {
     pub attention_perms: usize,
     pub attention_unread: usize,
     memory: Frame,
-    menu: MenuBar,
+    /// Opens the main menu.
+    pub menu_btn: Button,
+    keys: MenuBar,
     filter_box: Frame,
     pane_titles: [Frame; 2],
     toggle: Button,
@@ -453,108 +488,14 @@ impl Ui {
             tx,
             Action::ToggleInspector,
         );
-        let mut menu = MenuBar::default();
-        let ctrl = Shortcut::Ctrl;
-        let shift = ctrl | Shortcut::Shift;
-        for (label, key, action) in [
-            ("Session/New tab", ctrl | 't', Action::New),
-            ("Session/Command palette…", ctrl | 'k', Action::Palette),
-            ("Session/Close tab", ctrl | 'w', Action::Close),
-            ("Session/Reopen closed tab", shift | 't', Action::Reopen),
-            ("Session/Next tab", ctrl | Key::Tab, Action::Next),
-            ("Session/Previous tab", shift | Key::Tab, Action::Previous),
-            ("Session/Rename tab", Shortcut::None, Action::Rename),
-            ("Session/Attach files", shift | 'a', Action::Attach),
-            (
-                "Session/Paste image from clipboard",
-                Shortcut::None,
-                Action::PasteImage,
-            ),
-            ("Session/Insert emoji…", shift | 'e', Action::InsertEmoji),
-            ("Session/Clear attachments", Shortcut::None, Action::Clear),
-            ("Session/Copy transcript", Shortcut::None, Action::Copy),
-            ("Session/Save transcript", ctrl | 's', Action::Save),
-            ("Session/Quit", ctrl | 'q', Action::Quit),
-            (
-                "View/Refresh saved sessions",
-                Shortcut::None,
-                Action::Refresh,
-            ),
-            ("View/Toggle split", ctrl | '\\', Action::Split),
-            ("View/Move to other pane", shift | 'm', Action::MovePane),
-            (
-                "Session/Tab actions",
-                Shortcut::Shift | Key::F10,
-                Action::TabMenu,
-            ),
-            ("View/Toggle sidebar", ctrl | 'b', Action::Sidebar),
-            (
-                "View/Toggle inspector",
-                shift | 'b',
-                Action::ToggleInspector,
-            ),
-            ("View/Jump to attention", ctrl | 'j', Action::JumpAttention),
-            ("View/Compare in parallel…", Shortcut::None, Action::Compare),
-            ("View/Filter sessions", ctrl | 'f', Action::FocusFilter),
-            ("View/Find in transcript", shift | 'f', Action::Find),
-            (
-                "View/Find next",
-                Shortcut::None | Key::F3,
-                Action::FindAgain(true),
-            ),
-            (
-                "View/Find previous",
-                Shortcut::Shift | Key::F3,
-                Action::FindAgain(false),
-            ),
-            (
-                "View/Switch light and dark",
-                shift | 'l',
-                Action::ToggleTheme,
-            ),
-            ("View/Choose theme…", shift | 'k', Action::PickTheme),
-            ("View/Zoom in", ctrl | '=', Action::ZoomIn),
-            ("View/Zoom out", ctrl | '-', Action::ZoomOut),
-            ("View/Reset zoom", ctrl | '0', Action::ZoomReset),
-            ("Agent/Interrupt", Shortcut::None, Action::Stop),
-            (
-                "Agent/Send work to background",
-                Shortcut::None,
-                Action::BackgroundWork,
-            ),
-            ("Agent/Compact context", Shortcut::None, Action::Compact),
-            (
-                "Agent/Continue in a new chat",
-                Shortcut::None,
-                Action::ContinueInNewChat,
-            ),
-            ("Agent/Restart", Shortcut::None, Action::Restart),
-            (
-                "Agent/System prompt…",
-                Shortcut::None,
-                Action::OpenSystemPrompt,
-            ),
-            (
-                "Agent/Multi-agent schemas…",
-                Shortcut::None,
-                Action::OpenSchemas,
-            ),
-            ("Agent/Connections…", Shortcut::None, Action::Connections),
-            (
-                "Agent/Test current connection",
-                Shortcut::None,
-                Action::TestConnection,
-            ),
-            ("Agent/Plugins…", Shortcut::None, Action::Plugins),
-            ("Agent/MCP servers…", Shortcut::None, Action::McpSettings),
-            ("Agent/Settings and themes", ctrl | ',', Action::Settings),
-        ] {
-            menu.add_emit(label, key, MenuFlag::Normal, tx, action);
-        }
-        for title in MENUS {
-            if let Some(mut item) = menu.find_item(title.trim()) {
-                item.set_label(title);
-            }
+        let mut menu_btn = button("", "Menu (F10)", tx, Action::MainMenu);
+        // Typing goes on in the message box after the menu closes.
+        menu_btn.clear_visible_focus();
+        // Never drawn: FLTK looks through the entries of a menu bar for the shortcut that was pressed.
+        let mut keys = MenuBar::default();
+        keys.super_draw(false);
+        for (i, (key, action)) in shortcuts().into_iter().enumerate() {
+            keys.add_emit(&i.to_string(), key, MenuFlag::Normal, tx, action);
         }
         // The filter field lies on the top of the sidebar.
         let nav = Navigation::new(tx);
@@ -837,7 +778,8 @@ impl Ui {
             attention_perms: 0,
             attention_unread: 0,
             memory,
-            menu,
+            menu_btn,
+            keys,
             pane_titles,
             toggle,
             compose_drag,
@@ -894,6 +836,10 @@ impl Ui {
         }
         use crate::icons;
         use paint::{icon_button, IconLook};
+        icon_button(&mut self.menu_btn, t, "bg", || {
+            (icons::MENU, IconLook::Raised)
+        });
+        self.keys.set_frame(FrameType::NoBox);
         icon_button(&mut self.attach, t, "field", || {
             (icons::PLUS, IconLook::Plain)
         });
@@ -1004,7 +950,6 @@ impl Ui {
             frame.set_label_color(t.color("dim"));
             frame.set_label_size(t.size - 2);
         }
-        paint::menu_bar(&mut self.menu, t, &MENUS);
         for choice in [&mut self.backend, &mut self.mode, &mut self.agent] {
             paint::flat_choice(choice, t);
         }
@@ -1428,12 +1373,10 @@ impl Ui {
         let top = bar + 5;
         let icon_w = (t.size + 19).max(28);
         let edge = crate::navigation::MARGIN;
-        let menu_w = paint::menu_bar_width(&MENUS, t);
-        self.toggle.resize(edge, 4, icon_w, row);
-        // The bar has a margin of its own: 3 pixels before its first title, 1 above and below.
-        let menu_x = edge + icon_w + 1;
-        self.menu.resize(menu_x, 3, menu_w, row + 2);
-        let cwd_x = menu_x + menu_w;
+        self.menu_btn.resize(edge, 4, icon_w, row);
+        let toggle_x = edge + icon_w + 4;
+        self.toggle.resize(toggle_x, 4, icon_w, row);
+        let cwd_x = toggle_x + icon_w + 4;
         let cwd_w = (w - cwd_x - icon_w - edge - 4).max(80);
         self.cwd_box.resize(cwd_x, 4, cwd_w, row);
         self.folder.resize(cwd_x + 2, 6, icon_w - 2, row - 4);

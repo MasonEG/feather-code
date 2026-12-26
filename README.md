@@ -7,7 +7,7 @@
 
 # feather-code
 
-feather-code is a native desktop app for coding agents, written in Rust with FLTK. You can run Claude Code, Codex, Antigravity, Gemini CLI and ACP agents in separate tabs, or connect directly to an OpenAI-compatible API.
+feather-code is a native desktop app for coding agents, written in Rust with FLTK. You can run Claude Code, Codex, Antigravity and ACP agents in separate tabs, or connect directly to an OpenAI-compatible API.
 
 [Installation](#installation) · [Supported agents](#supported-agents) · [Keyboard shortcuts](#keyboard-shortcuts) · [Themes](#themes) · [Memory usage](#memory-usage) · [Configuration and usage](#configuration-and-usage)
 
@@ -56,9 +56,9 @@ Press `Ctrl+\` or drag a chat to the right edge to show two tabs side by side. I
 
 ## Supported agents
 
-Open **Agent → Connections…** to find installed CLIs, configure executable paths, add API endpoints or test a connection. CLI sessions use the agent’s own sign-in and configuration. Support for tools, hooks, project instructions and MCP servers depends on the agent.
+Open **Menu → Connections…** to find installed CLIs, configure executable paths, add API endpoints or test a connection. CLI sessions use the agent’s own sign-in and configuration. Support for tools, hooks, project instructions and MCP servers depends on the agent.
 
-- **Command-line agents** include Claude Code, OpenAI Codex, Antigravity (`agy`) and Gemini CLI.
+- **Command-line agents** include Claude Code, OpenAI Codex and Antigravity (`agy`).
 - **Agent Client Protocol (ACP)** connections support OpenClaw and other ACP-compatible commands.
 - **OpenAI-compatible API** connections include OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio and vLLM. You can save multiple endpoints with separate names and default models.
 
@@ -70,9 +70,8 @@ Open **Agent → Connections…** to find installed CLIs, configure executable p
 | **Claude Code** | `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` | Yes | Supports subagent lanes, background tasks, MCP config overrides, and saved session replay from `~/.claude/projects` |
 | **OpenAI Codex** | `codex exec --json` (`resume <thread>` after turn 1) | Sandbox mode | Choose `Read only`, `Workspace write`, or `Full access` from the composer bar |
 | **Antigravity (`agy`)** | `agy acp` (Agent Client Protocol over stdio) | Yes | Auto-loads available models, reasoning effort (`thought_level`), and approval modes (`default`, `accept-edits`, `auto`, `plan`) |
-| **Gemini CLI** | `gemini --output-format stream-json` (`--resume <id>` after turn 1) | Approval mode | Uses `--approval-mode` (`auto_edit`, `default`, `yolo`, `plan`) |
-| **OpenClaw / Custom ACP** | `openclaw acp` or any JSON-RPC 2.0 ACP agent command | Yes | Configure any ACP-compliant CLI in **Agent → Connections…** |
-| **OpenAI-compatible endpoints** | HTTPS/HTTP SSE (`/chat/completions` & `/models`) via `curl` | Yes | Add multiple named endpoints in **Agent → Connections…** (presets for OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, or custom `/v1` URLs); API keys stored `0600` in `secrets.json` or read from configurable env vars; supports streaming reasoning/text, image attachments, built-in coding tools (`Ask first`, `Accept edits`, `Auto`, `Plan`, `Chat only`), and native multi-agent orchestration tools |
+| **OpenClaw / Custom ACP** | `openclaw acp` or any JSON-RPC 2.0 ACP agent command | Yes | Configure any ACP-compliant CLI in **Menu → Connections…** |
+| **OpenAI-compatible endpoints** | HTTPS/HTTP SSE (`/chat/completions` & `/models`) via `curl` | Yes | Add multiple named endpoints in **Menu → Connections…** (presets for OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, or custom `/v1` URLs); API keys stored `0600` in `secrets.json` or read from configurable env vars; supports streaming reasoning/text, image attachments, built-in coding tools (`Ask first`, `Accept edits`, `Auto`, `Plan`, `Chat only`), and native multi-agent orchestration tools |
 
 For a worker on a named API connection, leave the model blank to use the connection’s default. Enable **Inherit parent** to follow the parent’s current backend, model and effort. Set **System prompt** separately to use the agent default, inherit the immediate parent’s prompt, supply custom instructions, or append them to the parent’s prompt. Clear **Inherit orchestrator instructions** to prevent that worker from spawning more workers.
 
@@ -188,7 +187,7 @@ Run `update-desktop-database ~/.local/share/applications` if your desktop does n
 
 ## Keyboard shortcuts
 
-Press `Ctrl+K` or type `/` in an empty message box to search the command palette.
+Press `Ctrl+K` or type `/` in an empty message box to search the command palette. It lists every command; the main menu (☰ at the top left, or `F10`) has the most used ones. **Menu → …** in this guide means that button.
 
 | Key | Action |
 |---|---|
@@ -215,13 +214,14 @@ Press `Ctrl+K` or type `/` in an empty message box to search the command palette
 | `Ctrl+Shift+K` | Choose theme (searchable, live preview) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset text size |
 | `Ctrl+,` | Open Settings and themes |
+| `F10` | Open the main menu (the ☰ button at the top left) |
 | `Shift+F10` / Menu key | Context menu for active tab or selected sidebar row |
 | `Ctrl+Q` | Quit |
 | Image preview gallery | `←` `→` switch, scroll zoom, drag pan, `0` fit, `1` 100%, `c` copy path, `o` open externally, `Esc` or a click beside the image closes |
 
 ## Themes
 
-Press `Ctrl+Shift+L` to switch between light and dark mode. Open **View → Choose theme…** (`Ctrl+Shift+K`) to search and preview themes. Press `Enter` to apply the selection or `Esc` to restore the previous theme.
+Press `Ctrl+Shift+L` to switch between light and dark mode. Open **Menu → View → Choose theme…** (`Ctrl+Shift+K`) to search and preview themes. Press `Enter` to apply the selection or `Esc` to restore the previous theme.
 
 The chat layouts above use Codex Dark and Codex Light with enlarged text. Use `Ctrl+=` and `Ctrl+-` to adjust the size or `Ctrl+0` to reset it.
 
@@ -257,7 +257,7 @@ The app includes 60 themes from three sources.
 
 <sub>Linux, release build, one empty tab, Codex Dark, no agent running, display server not counted. The first row was measured on X11 in December 2026, the second when that version was retired.</sub>
 
-Claude Code normally starts a separate process for each local MCP server in each session. In **Agent → MCP servers…**, you can share a server across sessions or use the native PDF server. Sessions that share a server also share its state, including any open Blender scene or ComfyUI workflow.
+Claude Code normally starts a separate process for each local MCP server in each session. In **Menu → MCP servers…**, you can share a server across sessions or use the native PDF server. Sessions that share a server also share its state, including any open Blender scene or ComfyUI workflow.
 
 <details>
 <summary><b>MCP server memory usage across four sessions</b></summary>
@@ -282,10 +282,10 @@ Claude Code normally starts a separate process for each local MCP server in each
 - **Settings:** `~/.config/feather-code/config.json` (including `composer_max_width_pct`, `api_endpoints`, and `inspector_folds`)
 - **API keys:** `~/.config/feather-code/secrets.json` (written `0600` from the first byte; never stored in `config.json`)
 - **Session state:** `~/.config/feather-code/native-state.json` (unsent queued messages reopen as drafts)
-- **Connections:** **Agent → Connections…** to configure CLI paths, manage OpenAI-compatible endpoints and their default system prompts, test connections live, and auto-load models
-- **System prompt:** **Agent → System prompt…** (or Inspector **Session Config → Prompt**) to view the effective prompt and edit per-session or endpoint-default instructions
-- **Appearance & defaults:** **Agent → Settings and themes** (`Ctrl+,`) to configure themes, UI scale, fonts, default folder, and composer max width (`35%–100%`, default `60%`)
-- **MCP servers:** **Agent → MCP servers…** to enable/disable, share via `mcp-share`, or use native Rust replacements
+- **Connections:** **Menu → Connections…** to configure CLI paths, manage OpenAI-compatible endpoints and their default system prompts, test connections live, and auto-load models
+- **System prompt:** **Menu → This chat → System prompt…** (or Inspector **Session Config → Prompt**) to view the effective prompt and edit per-session or endpoint-default instructions
+- **Appearance & defaults:** **Menu → Settings…** (`Ctrl+,`) to configure themes, UI scale, fonts, default folder, and composer max width (`35%–100%`, default `60%`)
+- **MCP servers:** **Menu → MCP servers…** to enable/disable, share via `mcp-share`, or use native Rust replacements
 - **Run records:** `~/.config/feather-code/orchestrator-runs/` holds one private JSON-lines file per session that starts workers. The newest 200 are kept. Turn them off with `"orch_run_records": false` in `config.json`
 
 </details>
@@ -295,7 +295,7 @@ Claude Code normally starts a separate process for each local MCP server in each
 
 Projects can define plugins, schemas, rules and agents in `.feather-code/plugins`, `.feather-code/schemas`, `.feather-code/rules`, `.feather-code/agents` and `.claude/agents`. These files can instruct the agent or run commands.
 
-**Trust this project?** lists new or changed content. Choose **Trust project** to approve the listed versions or **Don't trust** to continue without them. You can review that decision later under **Agent → Plugins…**. The app also shows staged plugin installs and updates before applying them.
+**Trust this project?** lists new or changed content. Choose **Trust project** to approve the listed versions or **Don't trust** to continue without them. You can review that decision later under **Menu → Plugins…**. The app also shows staged plugin installs and updates before applying them.
 
 Changes require approval again. The app rechecks project hooks before running them, but a trusted plugin can call other project files without further checks. Plugins should write logs and state to `FEATHER_PLUGIN_DATA` because writing to the plugin directory triggers another trust prompt.
 
@@ -317,9 +317,9 @@ feather-code saves a checkpoint before each turn. To restore the files and trans
 <details>
 <summary><b>Context and long chats</b></summary>
 
-The inspector's Status tab and the status bar show how full the agent's context is, for agents that report it: Claude, ACP agents that send usage, and Codex. Gemini CLI does not.
+The inspector's Status tab and the status bar show how full the agent's context is, for agents that report it: Claude, ACP agents that send usage, and Codex.
 
-- **Compact** (inspector, **Agent** menu, palette) sends the agent's own compact command: `/compact` for Claude, and for ACP agents the one they list. Your unsent text stays in the message box.
+- **Compact** (inspector, **Menu → This chat**, palette) sends the agent's own compact command: `/compact` for Claude, and for ACP agents the one they list. Your unsent text stays in the message box.
 - **Continue in a new chat** opens a second chat with the same settings. Your first message there goes out with the first request and the newest messages of the old one, shortened to about 12,000 characters. The old chat stays as it is. Agents that cannot compact from here use this instead.
 
 </details>
@@ -329,7 +329,7 @@ The inspector's Status tab and the status bar show how full the agent's context 
 
 A chat can start subagents (workers) in separate Git worktrees. Each worker slot can specify tool permissions, messaging rules and a command to check the result.
 
-- **Messages.** A worker can message its parent, its siblings (workers started by the same parent) and its own subagents, with `send_message` and `read_messages`. Scripts and Gemini use `--orch-ctl send` and `inbox`. A busy worker gets a message when it reads its messages or when its turn ends. An idle one starts a new turn for it. Messages to the main chat end its `wait_subagents`, show as a note, and go along with your next prompt. Agents can start at most 10 turns of one worker before its parent has to give it work again.
+- **Messages.** A worker can message its parent, its siblings (workers started by the same parent) and its own subagents, with `send_message` and `read_messages`. Scripts use `--orch-ctl send` and `inbox`. A busy worker gets a message when it reads its messages or when its turn ends. An idle one starts a new turn for it. Messages to the main chat end its `wait_subagents`, show as a note, and go along with your next prompt. Agents can start at most 10 turns of one worker before its parent has to give it work again.
 - **Trust.** Messages are marked as coming from an agent, not from you. A worker with fewer permissions can still influence one with more, so keep that in mind. The schema switch **Workers can message each other and their parent** is on by default.
 - **Contacts.** Each worker slot has **Contacts**. The default, **Parent, siblings and own subagents**, is the same as above. **Every agent in the session** also lets the worker message any agent, and `list_subagents` lists everyone under `contacts`. An agent that was messaged can always answer. Wider contacts let a worker with few permissions influence one with more. Needs **Workers can message each other and their parent**.
 - **Group chats.** Two schema switches, both off by default, add shared chats. **Group chat for workers of the same parent** (`#siblings`) and **Group chat for all agents** (`#global`, which includes the main chat, only within one tab). Agents post with `send_message` to those names and read with `read_messages`. Posts wake nobody: agents see them when they read their messages or with their next turn. An @mention (`@sub-3`, `@main`) notifies that agent and starts a turn if it is idle, within the same limit of 10 turns. Reads give at most the newest 20 unseen posts. The main chat gets only mentions, along with your next prompt. Every agent reads every post, so chats cost more tokens as the number of agents grows. Needs **Workers can message each other and their parent**.
@@ -366,7 +366,6 @@ feather-code is in alpha. Automated tests cover parts of the interface. Some int
 - **Claude Code:** Tested end-to-end (streaming, tool rows, permission round trips, subagent replay, and results).
 - **Antigravity (`agy`):** Live ACP `initialize` + `session/new` handshake, model discovery, reasoning effort (`thought_level`), and approval mode switching verified against `agy acp`.
 - **Codex:** Fresh prompts and CLI thread resume tested end-to-end.
-- **Gemini CLI:** Headless `stream-json` event mapping and `@` attachment formatting covered by unit tests.
 - **MCP tools:** `mcp-share` integration-tested across concurrent Claude sessions with idle shutdown; `pdf-mcp` validated against the Node PDF server across 920+ scripted/fuzzed calls (HTTP mode not ported).
 
 </details>

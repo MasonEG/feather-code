@@ -1,4 +1,4 @@
-//! Tasks tab: callbacks, layout and the selected subagent's details.
+//! Subagents tab: callbacks, layout and the selected subagent's details.
 
 use super::drafts::apply_input_draft;
 use super::format::{esc, format_duration_ms, format_subagent_badges};
@@ -27,7 +27,7 @@ impl Inspector {
                 }
             });
         }
-        // 5. Tasks tab callbacks
+        // 5. Subagents tab callbacks
         {
             let st = self.state.clone();
             self.btn_sub_run_log.set_callback(move |_| {
@@ -423,9 +423,9 @@ impl Inspector {
 
         let running_count = data.items.iter().filter(|i| i.status == "running").count();
         self.tab_subagents.set_label(&if running_count == 0 {
-            "Tasks".to_string()
+            "Subagents".to_string()
         } else {
-            format!("Tasks ({running_count})")
+            format!("Subagents ({running_count})")
         });
 
         let (old_shape, was_chat) = {
@@ -444,7 +444,7 @@ impl Inspector {
         }
 
         let prev_key = self.state.borrow().selected_subagent_key.clone();
-        self.list_subagents.clear();
+        let mut rows = Vec::with_capacity(data.items.len());
         for item in &data.items {
             let glyph = match item.status.as_str() {
                 _ if item.needs_approval => "⚑",
@@ -463,7 +463,7 @@ impl Inspector {
             } else {
                 ""
             };
-            self.list_subagents.add(&esc(&format!(
+            rows.push(esc(&format!(
                 "{glyph} [{scope}] {} · {} · {}t{wt}{}",
                 item.label,
                 if item.needs_approval {
@@ -515,9 +515,7 @@ impl Inspector {
             self.relayout();
         }
 
-        if let Some(idx) = selected_idx {
-            self.list_subagents.select((idx + 1) as i32);
-        }
+        super::widgets::refill(&mut self.list_subagents, &rows, selected_idx, switched);
         if !showing_chat {
             self.restore_message_controls();
         }

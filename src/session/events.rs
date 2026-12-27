@@ -1,4 +1,5 @@
 //! Applies the events a backend posts to its tab.
+use super::traces::is_agent_task;
 use super::*;
 
 static TURN_COMPLETED_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -263,6 +264,8 @@ impl Session {
                 let id = ev["task_id"].as_str().unwrap_or("");
                 let op = ev["op"].as_str().unwrap_or("");
                 let tuid = ev["tool_use_id"].as_str().unwrap_or("");
+                let agent = is_agent_task(ev);
+                let background = ev["background"] == true || ev["patch"]["is_backgrounded"] == true;
                 if !id.is_empty() {
                     let status = match op {
                         "end" => ev["status"].as_str().unwrap_or("completed"),
@@ -277,6 +280,8 @@ impl Session {
                         .trim();
                     if let Some(t) = self.bg_tasks.iter_mut().find(|t| t.id == id) {
                         t.status = status.into();
+                        t.agent = agent.unwrap_or(t.agent);
+                        t.background |= background;
                         if !label.is_empty() {
                             t.label = label.chars().take(60).collect();
                         }
@@ -293,6 +298,8 @@ impl Session {
                             },
                             status: status.into(),
                             tool_use_id: tuid.into(),
+                            agent: agent.unwrap_or(self.native_subagents.contains_key(tuid)),
+                            background,
                         });
                     }
                 }
@@ -311,6 +318,7 @@ impl Session {
                 if let Some(key) = trace_key {
                     if !self.native_subagents.contains_key(&key)
                         && ev["ambient"] != true
+                        && agent == Some(true)
                         && matches!(op, "start" | "started" | "progress" | "")
                     {
                         let sub_type = ev["subagent_type"]
@@ -414,6 +422,7 @@ impl Session {
             }
             Some("tasks") => {
                 if let Some(arr) = ev["tasks"].as_array() {
+                    let known = std::mem::take(&mut self.bg_tasks);
                     self.bg_tasks = arr
                         .iter()
                         .filter_map(|v| {
@@ -423,7 +432,11 @@ impl Session {
                                 .as_str()
                                 .or(v["summary"].as_str())
                                 .unwrap_or(id);
+                            let was = known.iter().find(|t| t.id == id);
+                            let agent = is_agent_task(v).or(was.map(|t| t.agent));
                             Some(BgTask {
+                                agent: agent.unwrap_or(false),
+                                background: true,
                                 id: id.into(),
                                 label: label.chars().take(60).collect(),
                                 status: status.into(),

@@ -1029,14 +1029,31 @@ pub fn flat_button(b: &mut Button, t: &Theme) {
 
 /// Covers the corners of a picture with the color behind it.
 pub fn round_corners(x: i32, y: i32, w: i32, h: i32, r: i32, back: Color) {
+    round_ends(x, y, w, h, r, back, (true, true));
+}
+
+/// [`round_corners`] on the left side, the right side or both.
+pub fn round_ends(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+    back: Color,
+    (left, right): (bool, bool),
+) {
     set_draw_color(back);
     for row in 0..r {
         let up = r as f64 - row as f64 - 0.5;
         let gap = r - ((r * r) as f64 - up * up).max(0.).sqrt().round() as i32;
         if gap > 0 {
             for y in [y + row, y + h - 1 - row] {
-                draw_rectf(x, y, gap, 1);
-                draw_rectf(x + w - gap, y, gap, 1);
+                if left {
+                    draw_rectf(x, y, gap, 1);
+                }
+                if right {
+                    draw_rectf(x + w - gap, y, gap, 1);
+                }
             }
         }
     }

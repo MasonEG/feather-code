@@ -32,7 +32,6 @@ pub struct Token {
     pub query: String,
 }
 
-/// Commands count only at the start of a message, as when it is sent. A file can be named anywhere.
 pub fn token(text: &str, caret: usize) -> Option<Token> {
     let caret = text.floor_char_boundary(caret);
     let before = text[..caret].char_indices().rev();
@@ -40,18 +39,24 @@ pub fn token(text: &str, caret: usize) -> Option<Token> {
         .take_while(|(_, c)| !c.is_whitespace())
         .last()
         .map_or(caret, |(i, _)| i);
-    let end = text[caret..]
+    let word_end = text[caret..]
         .find(char::is_whitespace)
         .map_or(text.len(), |i| caret + i);
+    // A path in quotes goes on behind its spaces.
+    let quoted = text[from..]
+        .strip_prefix("@\"")
+        .filter(|_| caret > from + 1);
+    let closed = quoted.and_then(|q| q.find(['"', '\n']).filter(|&i| q[i..].starts_with('"')));
+    let end = closed.map_or(word_end, |i| (from + i + 3).max(word_end));
     let kind = match text[from..caret].chars().next()? {
-        '/' if text[..from].trim().is_empty() => Kind::Command,
+        '/' => Kind::Command,
         '@' => Kind::File,
         _ => return None,
     };
     Some(Token {
         kind,
         range: from..end,
-        query: text[from + 1..caret].into(),
+        query: text[from + 1..caret].trim_matches('"').into(),
     })
 }
 
@@ -428,10 +433,11 @@ mod tests {
         assert_eq!(found("/", 1), Some((Command, 0..1, "".into())));
         assert_eq!(found("/plan it", 3), Some((Command, 0..5, "pl".into())));
         assert_eq!(found("\n /pl", 5), Some((Command, 2..5, "pl".into())));
-        // Before the sign, behind the word, or not at the start.
+        assert_eq!(found("see /pl", 7), Some((Command, 4..7, "pl".into())));
+        // Before the sign, or behind the word.
         assert_eq!(found("/plan it", 0), None);
         assert_eq!(found("/plan it", 6), None);
-        assert_eq!(found("see /plan", 9), None);
+        assert_eq!(found("src/plan", 8), None);
         assert_eq!(found("see @", 5), Some((File, 4..5, "".into())));
         assert_eq!(found("@src/ma x", 5), Some((File, 0..7, "src/".into())));
         assert_eq!(found("a@b.c", 5), None);
@@ -440,6 +446,10 @@ mod tests {
         assert_eq!(found("é\u{3000}@é", 7), Some((File, 5..8, "".into())));
         assert_eq!(found("@a", 99), Some((File, 0..2, "a".into())));
         assert_eq!(found("", 0), None);
+        // All of a path in quotes.
+        let quoted = "see @\"my docs/a b.md\" x";
+        assert_eq!(found(quoted, 8), Some((File, 4..21, "my".into())));
+        assert_eq!(found("@\"my x", 4), Some((File, 0..4, "my".into())));
     }
 
     #[test]

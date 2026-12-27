@@ -84,6 +84,8 @@ struct State {
     top: i32,
     follow: bool,
     reveal: Option<Pos>,
+    /// The line at the top of the view, when its message changed since the last layout, and where it was.
+    place: Option<(Pos, i32)>,
     sel: Option<(Pos, Pos)>,
     faces: Vec<Face>,
     kinds: HashMap<FileKind, Color>,
@@ -96,6 +98,9 @@ struct State {
     loading: bool,
     hover: Option<(usize, usize)>,
     pressed: Option<Spot>,
+    /// The pointer is on the button that leads to the end, and the mouse button went down there.
+    on_jump: bool,
+    jump_pressed: bool,
     dragging: bool,
     /// How far the pointer is outside while selecting.
     beyond: i32,
@@ -143,6 +148,7 @@ impl State {
             top: 0,
             follow: true,
             reveal: None,
+            place: None,
             sel: None,
             faces: vec![],
             kinds: HashMap::new(),
@@ -170,6 +176,8 @@ impl State {
             loading: false,
             hover: None,
             pressed: None,
+            on_jump: false,
+            jump_pressed: false,
             dragging: false,
             beyond: 0,
             copied: None,
@@ -356,8 +364,19 @@ impl State {
             self.top = i32::MAX;
         } else if let (Some((offset, old)), Some(item)) = (anchor, self.items.get(first)) {
             let k = if narrower { item.h as f64 / old } else { 1. };
-            self.top = item.y + (offset * k) as i32;
+            self.top = match self.place.filter(|_| !narrower).and_then(|(pos, was)| {
+                let laid = self.items.get(pos.item)?;
+                let mut lines = laid.laid.as_ref()?.lines.iter();
+                // Where a long word is split, a line starts where the one above it ends.
+                let line =
+                    lines.rfind(|l| (l.start as usize..=l.end as usize).contains(&pos.at))?;
+                Some(self.top + laid.y + line.y - was)
+            }) {
+                Some(top) => top,
+                None => item.y + (offset * k) as i32,
+            };
         }
+        self.place = None;
         if let Some(pos) = self.reveal.take() {
             if let Some((y, h)) = self.line_at(pos) {
                 if y < self.top.min(self.last()) + 10
@@ -375,6 +394,36 @@ impl State {
         self.hover = None;
     }
 
+    /// Remembers the line at the top of the view before `new` replaces message `i`, if that is where the line is.
+    /// The steps of a subagent, for one, lose their oldest ones while someone reads the later ones.
+    fn keep_place(&mut self, i: usize, new: &Doc) {
+        let top = self.top;
+        let Some(item) = self.items.get(i) else {
+            return;
+        };
+        let old = match &item.laid {
+            Some(laid) => {
+                if !(item.y..item.y + item.h).contains(&top) {
+                    return;
+                }
+                let line = laid.lines.iter().find(|l| item.y + l.y + l.h > top);
+                line.map(|l| (l.start as usize, item.y + l.y))
+            }
+            // Changed again before it was laid out.
+            None => {
+                let place = self.place.filter(|p| p.0.item == i);
+                if place.is_none() {
+                    return;
+                }
+                place.map(|(pos, was)| (pos.at, was))
+            }
+        };
+        self.place = old.and_then(|(at, was)| {
+            let at = crate::util::find_again(&item.doc.text, at, &new.text)?;
+            Some((Pos { item: i, at }, was))
+        });
+    }
+
     fn last(&self) -> i32 {
         (self.total - self.view).max(0)
     }
@@ -389,6 +438,48 @@ impl State {
         self.clamp();
         self.follow = self.top >= self.last() - 3;
         self.top != old
+    }
+
+    /// The round button that leads back to the end, in the canvas. Only there when the end is out of view.
+    fn jump_button(&self) -> Option<Rect> {
+        let size = self.size + 18;
+        let away = self.last() - self.top > self.size * 4;
+        (away && self.view > size * 3)
+            .then(|| Rect::new((self.width - size) / 2, self.view - size - 10, size, size))
+    }
+
+    /// Notes whether the pointer, at a place in the canvas, is on that button. Returns whether that changed.
+    fn point_at_jump(&mut self, x: i32, y: i32) -> bool {
+        let on = self.jump_button().is_some_and(|r| r.has(x, y));
+        std::mem::replace(&mut self.on_jump, on) != on
+    }
+
+    fn jump_to_end(&mut self) {
+        // A selection would keep the view from following new text.
+        self.sel = None;
+        self.on_jump = false;
+        self.scroll_to(self.last());
+    }
+
+    fn draw_jump_button(&self, x: i32, y: i32) {
+        let Some(r) = self.jump_button() else {
+            return;
+        };
+        let c = &self.colors;
+        let (x, y) = (x + r.x, y + r.y);
+        let press = if self.jump_pressed { 0.2 } else { 0.1 };
+        let fill = if self.on_jump {
+            mix(c.menu_fg, c.menu, press)
+        } else {
+            c.menu
+        };
+        set_draw_color(fill);
+        draw_pie(x, y, r.w, r.h, 0., 360.);
+        set_draw_color(c.line);
+        draw_arc(x, y, r.w, r.h, 0., 360.);
+        let icon = self.size + 3;
+        let gap = (r.w - icon) / 2;
+        icons::draw(icons::DOWN, x + gap, y + gap, icon, c.menu_fg);
     }
 
     fn line_at(&self, pos: Pos) -> Option<(i32, i32)> {
@@ -544,6 +635,7 @@ impl State {
             self.items[i].laid = Some(laid);
         }
         self.draw_target(fx, fy + fh, fw);
+        self.draw_jump_button(fx, fy);
         pop_clip();
         missing
     }
@@ -985,6 +1077,9 @@ impl ChatView {
     /// Shows `doc` as message `i`, which may be the next new one.
     pub fn set(&mut self, i: usize, doc: Doc, bubble: bool, gap: i32) {
         let mut s = self.state.borrow_mut();
+        if !s.follow {
+            s.keep_place(i, &doc);
+        }
         let old = s.items.get(i).map(|i| (i.y, i.h));
         let (y, h) = old.unwrap_or((s.total, 0));
         let item = Item {
@@ -1012,6 +1107,7 @@ impl ChatView {
     pub fn truncate(&mut self, keep: usize) {
         let mut s = self.state.borrow_mut();
         s.items.truncate(keep);
+        s.place = None;
         s.sel = None;
         s.hover = None;
         // Forces a pass: the total has changed.
@@ -1194,8 +1290,10 @@ fn handle(f: &mut Frame, e: Event, state: &Rc<RefCell<State>>) -> bool {
     match e {
         Event::Enter | Event::Move => {
             let (x, y) = point(&s);
-            let hover = s.area_at(x, y);
+            let jump_changed = s.point_at_jump(ex - f.x(), ey - f.y());
+            let hover = s.area_at(x, y).filter(|_| !s.on_jump);
             let cursor = match hover {
+                _ if s.on_jump => Cursor::Hand,
                 Some(_) => Cursor::Hand,
                 None => {
                     let i = s.items.partition_point(|i| i.y + i.h <= y);
@@ -1213,7 +1311,7 @@ fn handle(f: &mut Frame, e: Event, state: &Rc<RefCell<State>>) -> bool {
                 }
             };
             set_cursor(cursor);
-            if s.hover != hover {
+            if s.hover != hover || jump_changed {
                 s.hover = hover;
                 f.redraw();
             }
@@ -1221,7 +1319,8 @@ fn handle(f: &mut Frame, e: Event, state: &Rc<RefCell<State>>) -> bool {
         }
         Event::Leave => {
             set_cursor(Cursor::Default);
-            if s.hover.take().is_some() {
+            let left = std::mem::take(&mut s.on_jump);
+            if s.hover.take().is_some() || left {
                 f.redraw();
             }
             true
@@ -1231,6 +1330,12 @@ fn handle(f: &mut Frame, e: Event, state: &Rc<RefCell<State>>) -> bool {
             s.pressed = None;
             if app::event_button() != 1 {
                 return false;
+            }
+            s.point_at_jump(ex - f.x(), ey - f.y());
+            if s.on_jump {
+                s.jump_pressed = true;
+                f.redraw();
+                return true;
             }
             let (x, y) = point(&s);
             let clicks = app::event_clicks_num();
@@ -1296,6 +1401,21 @@ fn handle(f: &mut Frame, e: Event, state: &Rc<RefCell<State>>) -> bool {
             f.redraw();
             true
         }
+        Event::Drag if s.jump_pressed => {
+            if s.point_at_jump(ex - f.x(), ey - f.y()) {
+                f.redraw();
+            }
+            true
+        }
+        Event::Released if s.jump_pressed => {
+            s.jump_pressed = false;
+            s.point_at_jump(ex - f.x(), ey - f.y());
+            if s.on_jump {
+                s.jump_to_end();
+            }
+            f.redraw();
+            true
+        }
         Event::Released => {
             s.dragging = false;
             s.beyond = 0;
@@ -1310,6 +1430,7 @@ fn handle(f: &mut Frame, e: Event, state: &Rc<RefCell<State>>) -> bool {
             let top = s.top + app::event_dy_value() * s.size * 3;
             s.scroll_to(top);
             s.hover = None;
+            s.point_at_jump(ex - f.x(), ey - f.y());
             drop(s);
             f.redraw();
             true
@@ -1355,6 +1476,29 @@ fn handle(f: &mut Frame, e: Event, state: &Rc<RefCell<State>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_button_to_the_end_shows_only_away_from_it() {
+        let mut s = State::new(&Theme::current());
+        (s.width, s.view, s.total) = (600, 400, 2000);
+        s.scroll_to(1600);
+        assert!(s.follow && s.jump_button().is_none());
+        // One notch of the wheel is no reason yet.
+        s.scroll_to(1600 - 3 * s.size);
+        assert!(!s.follow && s.jump_button().is_none());
+        s.scroll_to(500);
+        let r = s.jump_button().unwrap();
+        assert!(s.point_at_jump(r.x + r.w / 2, r.y + r.h / 2) && s.on_jump);
+        let at = Pos { item: 0, at: 0 };
+        s.sel = Some((at, at));
+        s.jump_to_end();
+        assert_eq!((s.top, s.follow, s.on_jump), (1600, true, false));
+        assert!(s.sel.is_none() && s.jump_button().is_none());
+        // A chat that fits has no end to go to.
+        s.total = 300;
+        s.scroll_to(0);
+        assert!(s.jump_button().is_none());
+    }
 
     #[test]
     fn only_steps_of_the_running_turn_turn() {

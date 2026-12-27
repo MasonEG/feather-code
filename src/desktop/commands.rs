@@ -4,6 +4,7 @@ use super::*;
 impl Desktop {
     /// Has every tab look at the plugins, agents and schemas again.
     fn reload_plugins(&mut self) {
+        self.links_of = None;
         self.ui.load(&self.tabs[self.active], &self.cfg);
         self.ensure_orchestrator(self.active);
         for i in 0..self.tabs.len() {
@@ -156,7 +157,7 @@ impl Desktop {
                     new_text.push_str(&text[replace_end..]);
                     let new_cursor = (replace_start + glyph.len()) as i32;
                     self.ui.message.set_value(&new_text);
-                    let _ = self.ui.message.set_position(new_cursor);
+                    self.ui.message.set_position(new_cursor);
                     self.tabs[self.active].session.draft = new_text;
                     if self.ui.compose_height_changed(&self.theme) {
                         self.ui.layout(
@@ -196,7 +197,7 @@ impl Desktop {
                         text.len()
                     };
                     self.ui.message.set_value(&text);
-                    let _ = self.ui.message.set_position(caret as i32);
+                    self.ui.message.set_position(caret as i32);
                     tab.session.draft = text;
                     let result = self.handle(Action::ComposeChanged);
                     // The next Up or Down is for the message after it.

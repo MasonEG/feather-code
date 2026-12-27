@@ -127,6 +127,8 @@ pub(crate) struct Desktop {
     pub(crate) draft_box: DraftBox,
     pub(crate) inspector_scan: Option<std::rc::Rc<InspectorScan>>,
     pub(crate) suggest: suggest::Suggesting,
+    /// The tab, folder and backend whose commands the message box knows.
+    pub(crate) links_of: Option<(usize, String, String)>,
 }
 
 pub(crate) fn scan(tx: Sender) {

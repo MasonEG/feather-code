@@ -20,6 +20,7 @@ macro_rules! spinner_frames {
 pub const PLUS: &str = r#"<path d="M8 2.500V13.500M2.500 8H13.500"/>"#;
 pub const MENU: &str = r#"<path d="M2.800 4.500H13.200M2.800 8H13.200M2.800 11.500H13.200"/>"#;
 pub const SEND: &str = r#"<path stroke-width="1.700" d="M8 13V3M3.800 7.200L8 3L12.200 7.200"/>"#;
+pub const DOWN: &str = r#"<path d="M8 3V13M3.800 8.800L8 13L12.200 8.800"/>"#;
 pub const STOP: &str =
     r#"<rect x="4" y="4" width="8" height="8" rx="1.800" fill="COLOR" stroke="none"/>"#;
 pub const EMOJI: &str = r#"<circle cx="8" cy="8" r="6.300"/><path d="M5.300 9.600C6.400 11.500 9.600 11.500 10.700 9.600"/>

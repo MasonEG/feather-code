@@ -986,7 +986,11 @@ struct Conversation {
     blocks: Vec<Block>,
     streams: HashMap<(String, String), usize>,
     tools: HashMap<String, usize>,
+    /// Every tool call. One can go on in the background after its result.
+    calls: HashMap<String, usize>,
     tasks: HashMap<String, usize>,
+    /// The calls that running tasks belong to, by task.
+    commands: HashMap<String, usize>,
     lanes: HashMap<String, usize>,
 }
 
@@ -1158,7 +1162,9 @@ impl Conversation {
         self.blocks.truncate(keep);
         self.streams.retain(|_, idx| *idx < keep);
         self.tools.retain(|_, idx| *idx < keep);
+        self.calls.retain(|_, idx| *idx < keep);
         self.tasks.retain(|_, idx| *idx < keep);
+        self.commands.retain(|_, idx| *idx < keep);
         self.lanes.clear();
         for (idx, b) in self.blocks.iter().enumerate() {
             if !b.lane_id.is_empty() {
@@ -1286,6 +1292,7 @@ impl Conversation {
                 } else {
                     if !id.is_empty() {
                         self.tools.insert(id.into(), i);
+                        self.calls.insert(id.into(), i);
                     }
                     b.folded = Some(true);
                 }
@@ -1347,6 +1354,31 @@ impl Conversation {
                     }
                 }
                 let task = field("task_id");
+                // A command: the call is in the chat already.
+                let call = if tuid.is_empty() {
+                    self.commands.get(task)
+                } else {
+                    self.calls.get(tuid)
+                };
+                if let Some(&at) = call {
+                    if !task.is_empty() {
+                        self.commands.insert(task.into(), at);
+                    }
+                    let status = &mut self.blocks[at].lane_status;
+                    let moved = ev["background"] == true || ev["patch"]["is_backgrounded"] == true;
+                    if field("op") == "end" {
+                        self.commands.remove(task);
+                        if status.is_empty() {
+                            return None;
+                        }
+                        *status = format!("background, {}", field("status"));
+                    } else if moved {
+                        *status = "running in the background".into();
+                    } else {
+                        return None;
+                    }
+                    return Some(at);
+                }
                 if !task.is_empty() {
                     i = *self.tasks.entry(task.into()).or_insert(next);
                 }
@@ -1466,6 +1498,30 @@ impl Conversation {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_command_in_the_background_stays_one_card() {
+        let mut c = Conversation::default();
+        c.update(&json!({"kind":"tool","id":"t1","name":"Bash","input":{"command":"sleep 9"}}));
+        let task = |op: &str, more: Value| {
+            let mut ev = json!({"kind":"task","op":op,"task_id":"k1"});
+            ev.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            ev
+        };
+        // The turn waits for it: nothing to add.
+        let start = task("start", json!({"tool_use_id":"t1","background":false}));
+        assert_eq!(c.update(&start), None);
+        let moved = task("update", json!({"patch":{"is_backgrounded":true}}));
+        assert_eq!(c.update(&moved), Some(0));
+        c.update(&json!({"kind":"tool_result","id":"t1","content":"Running in background"}));
+        assert_eq!(c.blocks[0].lane_status, "running in the background");
+        let end = task("end", json!({"tool_use_id":"t1","status":"completed"}));
+        assert_eq!(c.update(&end), Some(0));
+        assert_eq!(c.blocks[0].lane_status, "background, completed");
+        assert_eq!(c.blocks.len(), 1);
+    }
+
     #[test]
     fn interleaved_streams_keep_source_and_replace_final_blocks() {
         let mut c = Conversation::default();

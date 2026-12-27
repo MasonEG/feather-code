@@ -93,25 +93,30 @@ impl Desktop {
             },
         };
         // Text that fits nothing is just text.
-        let note = if token.query.is_empty() && items.is_empty() {
-            note
-        } else {
-            ""
-        };
+        let alone = token.query.is_empty() && (token.kind == Kind::File || token.range.start == 0);
+        let note = if alone && items.is_empty() { note } else { "" };
         self.ui.suggest.set(items, note);
         self.ui.place_suggest(&self.theme);
     }
 
-    /// Follows changes that were not typed, such as another tab, a moved caret or a sent message.
+    /// Follows changes that were not typed, such as another tab, a moved caret or a sent message. They can close
+    /// the list but not open it, or going through a message would stop at each link.
     pub(crate) fn sync_suggest(&mut self) {
-        // A closed list may open again once the message it was closed for is gone.
         if !self.ui.suggest.shown() && !self.suggest.closed {
             return;
         }
         let tab = self.tabs[self.active].id;
+        let token = self.typed_token();
         let same_tab = self.suggest.of.is_some_and(|of| of.0 == tab);
-        if !same_tab || self.typed_token() != self.suggest.token {
+        if same_tab && token == self.suggest.token {
+            return;
+        }
+        if self.suggest.of == token.map(|t| (tab, t.kind, t.range.start)) {
             self.update_suggest();
+        } else {
+            // One that was closed may open again for the next text.
+            self.suggest = Default::default();
+            self.ui.suggest.hide();
         }
     }
 
@@ -127,20 +132,35 @@ impl Desktop {
     /// The agent named its commands.
     pub(super) fn commands_changed(&mut self) {
         self.suggest.commands = None;
+        self.links_of = None;
         if self.ui.suggest.shown() {
             self.update_suggest();
         }
     }
 
-    /// Starts a command from the menu. The palette puts one in front of text that is already there.
+    /// Starts a command at the caret, from the menu.
     pub(super) fn browse_commands(&mut self) -> Result<(), String> {
-        if !self.ui.message.value().is_empty() {
-            return self.handle(Action::Palette);
-        }
         self.ui.message.take_focus().ok();
-        self.ui.message.replace(0, 0, "/").ok();
-        self.reopen_suggest();
-        Ok(())
+        self.ui.message.insert_word("/");
+        self.suggest = Default::default();
+        self.handle(Action::ComposeChanged)
+    }
+
+    /// Tells the message box which commands there are when the chat, its folder or its agent changed.
+    pub(crate) fn sync_links(&mut self) {
+        let tab = &self.tabs[self.active];
+        let s = &tab.session;
+        let same = |(id, cwd, backend): &(usize, String, String)| {
+            *id == tab.id && *cwd == s.cwd && *backend == s.backend
+        };
+        if self.links_of.as_ref().is_some_and(same) {
+            return;
+        }
+        self.links_of = Some((tab.id, s.cwd.clone(), s.backend.clone()));
+        let cwd = s.cwd.clone();
+        let all = self.slash_commands(self.active).into_iter();
+        let names = all.map(|c| c.0.trim_start_matches('/').to_owned());
+        self.ui.message.set_known(names.collect(), &cwd);
     }
 
     /// Opens the list again after Escape.
@@ -176,14 +196,14 @@ impl Desktop {
                 return self.handle(Action::Send);
             }
             let (a, b) = (self.ui.message.position(), self.ui.message.mark());
-            self.ui.message.replace(a, b, "\n").ok();
+            self.ui.message.replace(a, b, "\n");
             return self.handle(Action::ComposeChanged);
         };
         let (start, end) = (token.range.start as i32, token.range.end as i32);
         let (new, caret) = suggest::insertion(&item, &text[token.range.end..]);
         // Unlike a new value, this can be undone.
-        self.ui.message.replace(start, end, &new).ok();
-        self.ui.message.set_position(start + caret as i32).ok();
+        self.ui.message.replace(start, end, &new);
+        self.ui.message.set_position(start + caret as i32);
         self.handle(Action::ComposeChanged)
     }
 }

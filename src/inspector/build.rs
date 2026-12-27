@@ -39,7 +39,7 @@ impl Inspector {
         resize_handle.set_tooltip("Drag to resize inspector");
 
         let mut tab_status = Button::default().with_label("Status");
-        let mut tab_subagents = Button::default().with_label("Tasks");
+        let mut tab_subagents = Button::default().with_label("Subagents");
         let mut tab_changes = Button::default().with_label("Changes");
         for b in [&mut tab_status, &mut tab_subagents, &mut tab_changes] {
             b.clear_visible_focus();
@@ -155,7 +155,7 @@ impl Inspector {
 
         status_scroll.end();
 
-        // --- Tasks tab ---
+        // --- Subagents tab ---
         let mut subagents_group = Group::default();
         subagents_group.begin();
 

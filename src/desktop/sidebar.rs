@@ -94,7 +94,7 @@ impl Desktop {
                 r.unread = t.unread;
                 open.push(r);
                 for bg in &t.session.bg_tasks {
-                    if bg.status == "running" {
+                    if bg.listed() {
                         let mut br =
                             Row::new(BgTask(t.id, bg.id.clone()), format!("  ↳ {}", bg.label));
                         br.running = true;

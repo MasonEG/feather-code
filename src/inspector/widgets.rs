@@ -7,6 +7,7 @@ use crate::{paint, Theme};
 use fltk::prelude::*;
 use fltk::{
     app,
+    browser::HoldBrowser,
     button::Button,
     draw,
     enums::{Align, Font, FrameType},
@@ -185,6 +186,40 @@ pub(super) fn sync_choice_items(
         if rebuild || choice.value() != idx {
             choice.set_value(idx);
         }
+    }
+}
+
+/// Brings a list up to date without scrolling it, however often that is. `selected` counts from 0. The list goes to
+/// that row only when it is `another` entry than before.
+pub(super) fn refill(
+    list: &mut HoldBrowser,
+    rows: &[String],
+    selected: Option<usize>,
+    another: bool,
+) {
+    let line = selected.map_or(0, |i| i as i32 + 1);
+    if list.size() as usize == rows.len() && (line > 0 || list.value() == 0) {
+        for (i, row) in (1..).zip(rows) {
+            if list.text(i).as_ref() != Some(row) {
+                list.set_text(i, row);
+            }
+        }
+        if list.value() != line {
+            list.select(line);
+        }
+        return;
+    }
+    let place = list.position();
+    // This, and selecting, scrolls.
+    list.clear();
+    for row in rows {
+        list.add(row);
+    }
+    if line > 0 {
+        list.select(line);
+    }
+    if !another {
+        list.set_position(place);
     }
 }
 

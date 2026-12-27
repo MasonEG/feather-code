@@ -1,4 +1,4 @@
-//! Collapsible, drag-resizable Right Inspector Sidebar (`Status`, `Tasks`, `Changes`),
+//! Collapsible, drag-resizable Right Inspector Sidebar (`Status`, `Subagents`, `Changes`),
 //! async/background git status + worktree diff collector, safe revert helpers, and
 //! agent file attribution tracking.
 //!
@@ -110,7 +110,7 @@ struct SharedState {
     raw_rate_limits_text: String,
     raw_context_summary_text: String,
 
-    // Tasks tab state
+    // Subagents tab state
     subagents: Vec<SubagentListItem>,
     run_log: Option<PathBuf>,
     selected_subagent_key: Option<(bool, String)>,
@@ -279,7 +279,7 @@ pub struct Inspector {
     btn_ctx_reveal: Button,
     status_bottom_spacer: Frame,
 
-    // Tasks tab widgets
+    // Subagents tab widgets
     subagents_group: Group,
     sub_empty: EmptyState,
     card_sub_usage: Frame,

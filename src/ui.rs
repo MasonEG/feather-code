@@ -1,6 +1,7 @@
 use crate::{
     app, backends,
     inspector::{Inspector, DEFAULT_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH},
+    message_box::MessageBox,
     navigation::Navigation,
     orchestrator_schema::DEFAULT_SCHEMA_SLUG,
     paint,
@@ -15,7 +16,7 @@ use fltk::{
     enums::{Align, CallbackTrigger, Color, Cursor, Event, Font, FrameType, Shortcut},
     frame::Frame,
     image::PngImage,
-    input::{Input, MultilineInput},
+    input::Input,
     menu::{Choice, MenuBar, MenuFlag},
     prelude::*,
     window::Window,
@@ -328,7 +329,7 @@ pub fn shortcut_of(action: &Action) -> Option<Shortcut> {
 pub struct Ui {
     pub window: Window,
     icon_dark: Option<bool>,
-    pub message: MultilineInput,
+    pub message: MessageBox,
     pub cwd: Input,
     pub agent: Choice,
     agent_values: Vec<String>,
@@ -615,11 +616,8 @@ impl Ui {
 
         let mut compose_box = Frame::default();
         let thumbs = ThumbStrip::new(tx);
-        let mut message = MultilineInput::default();
-        message.set_wrap(true);
+        let mut message = MessageBox::new(tx);
         message.set_tooltip("Enter sends, Shift+Enter adds a line");
-        message.set_trigger(CallbackTrigger::Changed);
-        message.emit(tx, Action::ComposeChanged);
 
         let mut box_drop = file_drop(tx);
         let mut box_msg = message.clone();
@@ -643,6 +641,7 @@ impl Ui {
         let mut backspace_held = false;
         // The keys below are not for the field, which would add a line or a control character first.
         message.super_handle_first(false);
+        let mut field = message.clone();
         message.handle(move |inp, ev| {
             if message_drop(ev) {
                 return true;
@@ -663,14 +662,17 @@ impl Ui {
                 if plain && matches!(key, Key::Up | Key::Down) {
                     // FLTK moves the caret after this. If it cannot, the caret was on the first or
                     // last row and Recall steps through the sent messages.
-                    tx.send(Action::Recall(key == Key::Up, inp.position()));
+                    tx.send(Action::Recall(key == Key::Up, field.position()));
                 }
                 if key == Key::BackSpace {
                     // Holding the key to clear the text must not go on to the attachments.
-                    if plain && !backspace_held && inp.value().is_empty() {
+                    if plain && !backspace_held && field.value().is_empty() {
                         tx.send(Action::RemoveLastAttachment);
                     }
                     backspace_held = true;
+                }
+                if field.delete_key() {
+                    return true;
                 }
                 if matches!(key, Key::Enter | Key::KPEnter) {
                     let ctrl = app::is_event_ctrl();
@@ -943,17 +945,7 @@ impl Ui {
         paint::search_box(&mut self.filter_box, &self.filter, t);
         paint::placeholder(&mut self.filter, t, "Filter chats");
         paint::flat_button(&mut self.model_btn, t);
-        self.message.set_frame(FrameType::FlatBox);
-        self.message.set_text_font(Font::Times);
-        self.message.set_text_size(t.chat_size);
-        self.message.set_color(t.color("field"));
-        self.message.set_cursor_color(t.color("cursor"));
-        self.message.set_text_color(t.color("field_fg"));
-        paint::placeholder(
-            &mut self.message,
-            t,
-            "Message the agent, / for commands, @ for files",
-        );
+        self.message.style(t);
         for frame in [&mut self.status, &mut self.memory] {
             frame.set_label_color(t.color("dim"));
             frame.set_label_size(t.size - 2);

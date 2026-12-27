@@ -82,7 +82,7 @@ pub enum InspectorCommand {
     WidthPreview(i32),
     WidthCommitted(i32),
     TabChanged(InspectorTab),
-    /// The Tasks tab switched between worker output and group chat, or between chats.
+    /// The Subagents tab switched between worker output and group chat, or between chats.
     RefreshSubagents,
     PostToChat {
         channel: String,

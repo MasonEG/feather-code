@@ -9,6 +9,7 @@ impl Desktop {
         }
         if plugins_ui::ask_project_trust(cwd, &mut self.cfg, &mut self.declined_hook_projects) {
             self.inspector_scan = None;
+            self.links_of = None;
             if let Err(e) = self.persist() {
                 self.push_tab_error(self.active, &e);
             }

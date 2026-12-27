@@ -6,8 +6,8 @@ use super::format::{
     format_extensions_badge, format_rss_kb, next_permission_selection, permission_detail,
     permission_row,
 };
-use super::types::{BudgetInputValues, InspectorStatusData};
-use super::widgets::sync_choice_items;
+use super::types::{BudgetInputValues, InspectorStatusData, PendingPermissionItem};
+use super::widgets::{refill, sync_choice_items};
 use super::Inspector;
 use crate::highlight;
 use fltk::prelude::*;
@@ -347,10 +347,6 @@ impl Inspector {
             format!("Pending Permissions ({n_perms})")
         });
 
-        self.list_perms.clear();
-        for p in &data.pending_permissions {
-            self.list_perms.add(&esc(&permission_row(p)));
-        }
         let idx = next_permission_selection(
             selected.as_ref(),
             was_empty,
@@ -358,6 +354,11 @@ impl Inspector {
             &data.pending_permissions,
         );
         let item = idx.map(|i| data.pending_permissions[i].clone());
+        let rows = data.pending_permissions.iter();
+        let rows: Vec<String> = rows.map(|p| esc(&permission_row(p))).collect();
+        let id = |p: Option<&PendingPermissionItem>| p.map(|p| p.request_id.clone());
+        let another = id(selected.as_ref()) != id(item.as_ref());
+        refill(&mut self.list_perms, &rows, idx, another);
         let detail = match &item {
             Some(item) => permission_detail(item),
             None if n_perms > 0 => "Select a request to review and answer it.".to_string(),
@@ -368,8 +369,7 @@ impl Inspector {
             self.perm_styles.set_text(&detail_styles(&detail));
             self.perm_buf.set_text(&detail);
         }
-        if let Some(i) = idx {
-            self.list_perms.select((i + 1) as i32);
+        if idx.is_some() {
             self.btn_perm_allow.activate();
             self.btn_perm_always.activate();
             self.btn_perm_deny.activate();
@@ -385,20 +385,24 @@ impl Inspector {
             let mut st = self.state.borrow_mut();
             st.checkpoints = data.checkpoints.clone();
         }
-        self.list_checkpoints.clear();
-        for cp in &data.checkpoints {
-            self.list_checkpoints.add(&esc(&format_checkpoint_row(cp)));
-        }
+        let rows = data.checkpoints.iter();
+        let rows: Vec<String> = rows.map(|cp| esc(&format_checkpoint_row(cp))).collect();
         if !data.checkpoints.is_empty() {
             let prev_turn = self.state.borrow().selected_checkpoint_turn;
             let idx = prev_turn
                 .and_then(|t| data.checkpoints.iter().position(|c| c.turn_index == t))
                 .unwrap_or(data.checkpoints.len() - 1);
-            self.list_checkpoints.select((idx + 1) as i32);
-            self.state.borrow_mut().selected_checkpoint_turn =
-                Some(data.checkpoints[idx].turn_index);
+            let turn = Some(data.checkpoints[idx].turn_index);
+            refill(
+                &mut self.list_checkpoints,
+                &rows,
+                Some(idx),
+                turn != prev_turn,
+            );
+            self.state.borrow_mut().selected_checkpoint_turn = turn;
             self.btn_rewind_checkpoint.activate();
         } else {
+            self.list_checkpoints.clear();
             self.state.borrow_mut().selected_checkpoint_turn = None;
             self.btn_rewind_checkpoint.deactivate();
         }
@@ -415,20 +419,19 @@ impl Inspector {
         self.lbl_context_summary.set_label(&esc(&ctx_summary));
         self.lbl_context_summary.set_tooltip(&ctx_summary);
 
-        self.list_context.clear();
-        for entry in &sorted_ctx {
-            self.list_context
-                .add(&esc(&format_context_row_compact(entry)));
-        }
+        let rows = sorted_ctx.iter();
+        let rows: Vec<String> = rows
+            .map(|entry| esc(&format_context_row_compact(entry)))
+            .collect();
         if !sorted_ctx.is_empty() {
             let prev_path = self.state.borrow().selected_context_path.clone();
-            let idx = prev_path
-                .and_then(|p| sorted_ctx.iter().position(|e| e.path == p))
-                .unwrap_or(0);
-            self.list_context.select((idx + 1) as i32);
+            let same = prev_path.and_then(|p| sorted_ctx.iter().position(|e| e.path == p));
+            let idx = same.unwrap_or(0);
+            refill(&mut self.list_context, &rows, Some(idx), same.is_none());
             self.state.borrow_mut().selected_context_path = Some(sorted_ctx[idx].path.clone());
             self.btn_ctx_reveal.activate();
         } else {
+            self.list_context.clear();
             self.state.borrow_mut().selected_context_path = None;
             self.btn_ctx_reveal.deactivate();
         }

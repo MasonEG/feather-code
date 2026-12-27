@@ -42,6 +42,21 @@ pub(crate) fn escape_menu_label(label: &str) -> String {
 }
 
 /// A new empty folder under the system temp dir, unique within this test run.
+/// Where the text at `at` in `old` is in `new`, for a view that stays at it: what is before it can have changed or
+/// been dropped. None when it is gone.
+pub fn find_again(old: &str, at: usize, new: &str) -> Option<usize> {
+    if new.as_bytes().get(..at) == old.as_bytes().get(..at) && new.is_char_boundary(at) {
+        return Some(at);
+    }
+    let rest = old.get(at..)?;
+    let part = &rest[..rest.floor_char_boundary(200)];
+    if part.trim().is_empty() {
+        return None;
+    }
+    let places = new.match_indices(part).map(|(i, _)| i);
+    places.min_by_key(|i| i.abs_diff(at))
+}
+
 #[cfg(test)]
 pub(crate) fn temp_dir(label: &str) -> PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,4 +66,20 @@ pub(crate) fn temp_dir(label: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_is_found_again_after_what_was_before_it_changed() {
+        let old = "one\ntwo\nthree\nfour";
+        assert_eq!(find_again(old, 4, "one\ntwo\nthree"), Some(4));
+        assert_eq!(find_again(old, 8, "[cut]\nthree\nfour\nfive"), Some(6));
+        let twice = "ä\nthree\nfour. x\nthree\nfour";
+        assert_eq!(find_again(old, 8, twice), Some(3));
+        assert_eq!(find_again(old, 8, "gone"), None);
+        assert_eq!(find_again(old, old.len(), "gone"), None);
+    }
 }

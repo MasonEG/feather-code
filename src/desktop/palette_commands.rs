@@ -196,7 +196,7 @@ impl Desktop {
                 tag: format!("tab:{}", t.id),
             });
             for bg in &t.session.bg_tasks {
-                if bg.status == "running" {
+                if bg.listed() {
                     entries.push(palette::Entry {
                         title: format!("Stop task: {}", bg.label),
                         group: "task".into(),
@@ -210,16 +210,10 @@ impl Desktop {
             return Ok(());
         };
         if let Some(cmd) = tag.strip_prefix("slash:") {
-            let known = |s: &str| {
-                entries
-                    .iter()
-                    .any(|e| e.tag.strip_prefix("slash:") == Some(s))
-            };
-            let text = composer::with_slash_command(cmd, &self.ui.message.value(), &known);
-            self.ui.message.set_value(&text);
-            self.tabs[self.active].session.draft = text;
+            // Typing goes on after the space.
+            self.ui.message.insert_word(&format!("{cmd} "));
             self.ui.message.take_focus().ok();
-            return Ok(());
+            return self.handle(Action::ComposeChanged);
         }
         if tag == "undo-rewind" {
             return self.undo_rewind(self.active);

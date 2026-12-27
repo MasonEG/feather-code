@@ -1,4 +1,4 @@
-//! What the Tasks tab shows in its detail area: a subagent's log or a group chat, rendered like the main chat.
+//! What the Subagents tab shows in its detail area: a subagent's log or a group chat, rendered like the main chat.
 
 use super::format::format_chat_time;
 use super::types::SubagentListItem;
@@ -12,7 +12,7 @@ use fltk::{
     text::{PositionType, TextBuffer, TextDisplay},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     ops::Range,
@@ -38,6 +38,8 @@ pub(super) struct Feed {
     pub(super) styles: TextBuffer,
     buf: TextBuffer,
     shown: Rc<RefCell<Shown>>,
+    /// Until then FLTK does not know its line height, and asking what is at a point divides by zero.
+    drawn: Rc<Cell<bool>>,
 }
 
 impl Feed {
@@ -52,7 +54,10 @@ impl Feed {
             styles,
             buf,
             shown: Default::default(),
+            drawn: Default::default(),
         };
+        let drawn = feed.drawn.clone();
+        display.draw(move |_| drawn.set(true));
         let clicked = feed.clone();
         display.handle(move |view, ev| {
             if ev == Event::Released && app::event_button() == 1 && app::event_is_click() {
@@ -79,10 +84,26 @@ impl Feed {
             || (changed
                 && (self.buf.length() == 0
                     || !self.display.visible_r()
+                    || !self.drawn.get()
                     || self.display.position_to_xy(self.buf.length()) != (0, 0)));
         if changed {
             let rich = render();
+            let old = self.buf.text();
+            let top = if follow {
+                0
+            } else {
+                let (x, y) = (self.display.x() + 8, self.display.y() + 8);
+                let at = self.display.xy_to_position(x, y, PositionType::Character);
+                at.max(0) as usize
+            };
             self.put(&rich.text, &rich.styles);
+            // A long log loses its start now and then.
+            if !follow && same_start(&old, &rich.text) < top {
+                if let Some(at) = crate::util::find_again(&old, top, &rich.text) {
+                    let line = self.display.count_lines(0, at as i32, true);
+                    self.display.scroll(line + 1, 0);
+                }
+            }
             *self.shown.borrow_mut() = Shown {
                 key: Some(key),
                 hits: rich.hits,

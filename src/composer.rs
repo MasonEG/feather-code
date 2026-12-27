@@ -72,18 +72,6 @@ impl SentHistory {
     }
 }
 
-/// Puts a slash command in front of the draft, replacing a command that is already there.
-pub fn with_slash_command(cmd: &str, draft: &str, is_command: &dyn Fn(&str) -> bool) -> String {
-    let draft = draft.trim_start();
-    let first = draft.split_whitespace().next().unwrap_or("");
-    let rest = if first.starts_with('/') && is_command(first) {
-        draft[first.len()..].trim_start()
-    } else {
-        draft
-    };
-    format!("{cmd} {rest}")
-}
-
 /// Sends a copy of a message from another tab, leaving this tab's own draft and files as they were.
 pub fn send_copy(
     s: &mut Session,
@@ -185,24 +173,6 @@ mod tests {
         let mut h = SentHistory::new((0..MAX_SENT + 5).map(|n| n.to_string()));
         assert_eq!(h.items.len(), MAX_SENT);
         assert_eq!(h.step(true, "").as_deref(), Some("104"));
-    }
-
-    #[test]
-    fn slash_command_keeps_the_typed_text() {
-        let known = |s: &str| s == "/review" || s == "/plan";
-        assert_eq!(with_slash_command("/plan", "", &known), "/plan ");
-        assert_eq!(
-            with_slash_command("/plan", "fix it\nnow", &known),
-            "/plan fix it\nnow"
-        );
-        assert_eq!(
-            with_slash_command("/plan", "/review src", &known),
-            "/plan src"
-        );
-        assert_eq!(
-            with_slash_command("/plan", "/etc/hosts is odd", &known),
-            "/plan /etc/hosts is odd"
-        );
     }
 
     fn file(name: &str) -> Attachment {

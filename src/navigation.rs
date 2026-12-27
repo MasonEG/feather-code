@@ -172,6 +172,22 @@ impl State {
                 .min(self.tabs.len().saturating_sub(self.capacity()))
         }
     }
+    /// Takes new rows for the sidebar. Rows that come and go above the view, such as those of subagents, do not
+    /// move what is in it.
+    fn set_rows(&mut self, rows: Vec<Row>) {
+        if self.offset > 0 {
+            let seen = self.offset..(self.offset + self.visible()).min(self.rows.len());
+            let seen = self.rows.get(seen).unwrap_or_default();
+            self.offset = self
+                .offset
+                .saturating_add_signed(moved(seen, self.offset, &rows));
+        }
+        if let Some(at) = self.cursor.filter(|&i| i < self.rows.len()) {
+            let by = moved(&self.rows[at..=at], at, &rows);
+            self.cursor = Some(at.saturating_add_signed(by));
+        }
+        self.rows = rows;
+    }
     fn side_row_at(&self, x: i32, y: i32) -> Option<(&Row, Rect)> {
         if !self.side.contains(x, y) {
             return None;
@@ -400,7 +416,14 @@ impl State {
             (x - MARGIN, w + MARGIN, "bg")
         };
         push_clip(clip_x, y, clip_w, h);
-        draw_rect_fill(clip_x, y, clip_w, h, t.color(back));
+        if side && self.side.w < self.side_total_w {
+            // The scrollbar is a widget of its own. Painted over, it stays away until something else redraws it.
+            let after = self.side.w + self.sb_w;
+            draw_rect_fill(x, y, self.side.w, h, t.color(back));
+            draw_rect_fill(x + after, y, clip_w - after, h, t.color(back));
+        } else {
+            draw_rect_fill(clip_x, y, clip_w, h, t.color(back));
+        }
         let left = x + MARGIN;
         let w = if side {
             sidebar_right(self.side_total_w, self.sb_w) - MARGIN
@@ -573,6 +596,27 @@ impl State {
         }
         pop_clip();
     }
+}
+
+/// How far most of the rows `seen`, which began at `from`, have moved in `rows`. One alone can have gone elsewhere,
+/// as a chat does that was just used.
+fn moved(seen: &[Row], from: usize, rows: &[Row]) -> isize {
+    let mut votes: Vec<(isize, usize)> = Vec::new();
+    for (old, row) in (from..).zip(seen).take(12) {
+        let places = rows.iter().enumerate();
+        let same = places.filter(|(_, r)| r.target == row.target);
+        // A pinned chat is there twice.
+        let by = same.map(|(new, _)| new as isize - old as isize);
+        let Some(by) = by.min_by_key(|by| by.abs()) else {
+            continue;
+        };
+        match votes.iter_mut().find(|v| v.0 == by) {
+            Some(v) => v.1 += 1,
+            None => votes.push((by, 1)),
+        }
+    }
+    let most = votes.iter().map(|v| v.1).max();
+    votes.iter().find(|v| Some(v.1) == most).map_or(0, |v| v.0)
 }
 
 type ScrollbarLayout = Option<(i32, i32, i32, i32, i32, i32, i32)>;
@@ -878,6 +922,8 @@ impl Navigation {
     pub fn style(&mut self, t: &Theme) {
         self.state.borrow_mut().sb_w = crate::paint::scrollbar_size(t);
         crate::paint::scrollbar(&mut self.side_scroll, t.color("panel"));
+        // Its box would cover the scrollbar, which lies on it, each time a row is drawn again.
+        self.side.set_frame(fltk::enums::FrameType::NoBox);
         let (data, theme) = (self.state.clone(), t.clone());
         self.head.draw(move |f| {
             draw_rect_fill(f.x(), f.y(), f.w(), f.h(), theme.color("panel"));
@@ -898,7 +944,7 @@ impl Navigation {
     /// `note` is shown below the last row.
     pub fn rows(&mut self, rows: Vec<Row>, reset: bool, note: &'static str) {
         let mut s = self.state.borrow_mut();
-        s.rows = rows;
+        s.set_rows(rows);
         s.note = note;
         if reset {
             s.cursor = None;
@@ -1051,6 +1097,37 @@ mod tests {
         assert_eq!(s.hit(560, 100).0, Right);
         assert_eq!(s.drop_at(560, 100).unwrap().0, Right);
         assert!(s.drop_at(804, 100).is_none());
+    }
+
+    #[test]
+    fn rows_that_come_and_go_above_leave_the_sidebar_in_place() {
+        let saved = |n: usize| Row::new(Saved(n.to_string()), String::new());
+        let task = |n: usize| Row::new(BgTask(1, n.to_string()), String::new());
+        let chats = || (0..60).map(saved);
+        let mut s = state();
+        s.set_rows(chats().collect());
+        s.offset = 20;
+        s.cursor = Some(25);
+        s.set_rows((0..3).map(task).chain(chats()).collect());
+        assert_eq!((s.offset, s.cursor), (23, Some(28)));
+        s.set_rows((0..1).map(task).chain(chats()).collect());
+        assert_eq!((s.offset, s.cursor), (21, Some(26)));
+        // The first row in view goes to the top, as the latest chat.
+        let latest = [task(0), saved(20)].into_iter();
+        s.set_rows(
+            latest
+                .chain(chats().filter(|r| r.target != saved(20).target))
+                .collect(),
+        );
+        // Those after it are as far down as before.
+        assert_eq!(s.offset, 21);
+        s.set_rows(vec![]);
+        s.scroll(true, 0);
+        assert_eq!(s.offset, 0);
+        // At the top it stays at the top.
+        s.set_rows(chats().collect());
+        s.set_rows((0..3).map(task).chain(chats()).collect());
+        assert_eq!(s.offset, 0);
     }
 
     #[test]

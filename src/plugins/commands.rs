@@ -2,24 +2,54 @@
 use super::*;
 
 impl PluginRegistry {
-    /// Expand a leading `/token [args...]` prompt if it matches an enabled command or skill.
+    /// Expands the plugin commands and skills of a message. One at its start takes the rest as its arguments and
+    /// becomes the prompt. Others, or several, leave the message as it is and add their instructions to it.
     pub fn expand_slash_prompt(&self, raw: &str) -> Option<ExpandedPrompt> {
-        let trimmed = raw.trim_start();
-        let after_slash = trimmed.strip_prefix('/')?;
-        let mut split_idx = after_slash.len();
-        for (i, ch) in after_slash.char_indices() {
-            if ch.is_whitespace() {
-                split_idx = i;
-                break;
+        let raw = raw.trim();
+        let used = crate::links::commands(raw, |name| self.find_slash(name));
+        let first = used.first()?;
+        let leads = first.0.start == 0;
+        if leads && used.len() == 1 {
+            return Some(self.expand_slash(first.1, raw[first.0.end..].trim(), true));
+        }
+        let mut notes: Vec<String> = Vec::new();
+        let mut instructions =
+            String::from("The message uses these commands. Follow their instructions for it:");
+        let mut model_hint = None;
+        for (i, (range, target)) in used.iter().enumerate() {
+            let next = used.get(i + 1).map_or(raw.len(), |n| n.0.start);
+            let one = self.expand_slash(*target, raw[range.end..next].trim(), false);
+            if notes.contains(&one.display_note) {
+                continue;
             }
+            instructions.push_str(&format!(
+                "\n\n<command name=\"{}\">\n{}\n</command>",
+                one.display_note,
+                one.text.trim()
+            ));
+            model_hint = model_hint.or(one.model_hint);
+            notes.push(one.display_note);
         }
-        let token = &after_slash[..split_idx];
-        if token.is_empty() {
-            return None;
-        }
-        let args_str = after_slash[split_idx..].trim();
+        // A command of the agent itself works only at the very start, and one it does not know is an error there.
+        let text = if raw.starts_with('/') && !leads {
+            format!("{raw}\n\n{instructions}")
+        } else {
+            format!("{instructions}\n\nThe message:\n{raw}")
+        };
+        Some(ExpandedPrompt {
+            text,
+            display_note: notes.join(" "),
+            model_hint,
+        })
+    }
 
-        let target = self.find_slash(token)?;
+    /// The body of a command with its arguments, which go below it if it has no place for them and `append` is set.
+    fn expand_slash(
+        &self,
+        target: SlashTarget<'_>,
+        args_str: &str,
+        append: bool,
+    ) -> ExpandedPrompt {
         let (plugin_id, qualified_name, body, model) = match target {
             SlashTarget::Command(c) => (
                 c.plugin_id.as_str(),
@@ -56,7 +86,7 @@ impl PluginRegistry {
         if let Some(root) = plugin_root {
             text = expand_plugin_vars(&text, root);
         }
-        if !has_arguments && !used_positional && !args_str.is_empty() {
+        if append && !has_arguments && !used_positional && !args_str.is_empty() {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
@@ -67,7 +97,7 @@ impl PluginRegistry {
             text.push_str(args_str);
         }
 
-        Some(ExpandedPrompt {
+        ExpandedPrompt {
             text,
             display_note: format!("/{qualified_name}"),
             model_hint: if model.trim().is_empty() {
@@ -75,7 +105,7 @@ impl PluginRegistry {
             } else {
                 Some(model.trim().to_string())
             },
-        })
+        }
     }
 
     /// Format a compact `<available_skills>` summary of enabled model-invocable skills
@@ -183,6 +213,21 @@ mod tests {
             exp3.text,
             "Summarize the target.\n\nUser arguments: README.md"
         );
+
+        // Several, or one inside a sentence, keep the message and add what each of them says.
+        let many = "/explain a.rs then /kit:summarize, and /explain b.rs";
+        let exp4 = reg.expand_slash_prompt(many).unwrap();
+        assert_eq!(exp4.display_note, "/kit:explain /kit:summarize");
+        assert!(exp4.text.starts_with("The message uses these commands."));
+        assert!(exp4.text.contains("Explain: a.rs then"));
+        assert!(exp4.text.contains("Summarize the target.\n</command>"));
+        assert!(exp4.text.ends_with(many));
+        let inside = reg.expand_slash_prompt("please /summarize it").unwrap();
+        assert!(inside.text.ends_with("please /summarize it"));
+        // A command of the agent stays first.
+        let own = reg.expand_slash_prompt("/review and /summarize").unwrap();
+        assert!(own.text.starts_with("/review and /summarize\n\n"));
+        assert!(reg.expand_slash_prompt("see /etc/hosts").is_none());
 
         // Skill catalog contains model-invocable skill
         let catalog = reg.format_skill_catalog().unwrap();

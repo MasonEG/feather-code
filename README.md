@@ -17,7 +17,7 @@ feather-code is a native desktop app for coding agents, written in Rust with FLT
 
 ### Chat with both sidebars open
 
-The left sidebar groups saved chats by project folder. The inspector on the right has three tabs: **Status** (session settings, token usage), **Tasks** (subagents) and **Changes** (Git: diffs, staging, committing and pushing). Press `Ctrl+B` to toggle the sidebar and `Ctrl+Shift+B` to toggle the inspector.
+The left sidebar groups saved chats by project folder. The inspector on the right has three tabs: **Status** (session settings, token usage), **Subagents** and **Changes** (Git: diffs, staging, committing and pushing). Press `Ctrl+B` to toggle the sidebar and `Ctrl+Shift+B` to toggle the inspector.
 
 <img src="docs/screenshots/demo/open-dark.png" alt="A gallery project with saved chats on the left, a conversation in the centre and the Status inspector on the right." width="100%" />
 
@@ -60,7 +60,7 @@ A new chat lists what is left to do:
 
 1. **Connect an agent.** Install Claude Code, Codex or Antigravity and sign in with it, or add an API endpoint in **Menu → Connections…**.
 2. **Choose a project folder.** The agent works in this folder. If it is not a Git repository, **Initialize Git** in the inspector’s **Changes** tab makes it one.
-3. **Write a message.** Type `/` for commands and `@` to mention a file.
+3. **Write a message.** Type `/` for commands and `@` to mention a file, as many as you like.
 
 In the inspector’s **Status** tab, click a heading to open or close it. Each chat remembers its own.
 
@@ -206,7 +206,8 @@ Press `Ctrl+K` to search the command palette. It lists every command; the main m
 | `Ctrl+Shift+Enter` | Send to every tab in the compare group, or to both split panes |
 | `Esc` | Interrupt running agent |
 | `Ctrl+K` or `Ctrl+Shift+P` | Command palette |
-| `/` at the start of a message, `@` anywhere | List of slash commands, or of files and folders, that follows what you type. `↑`/`↓` choose, `Enter` or `Tab` inserts, `Esc` closes. `Enter` on a command typed in full sends it |
+| `/` or `@` at the start of a word in a message | List of slash commands, or of files and folders, that follows what you type. `↑`/`↓` choose, `Enter` or `Tab` inserts, `Esc` closes. `Enter` on a command typed in full sends it. An agent's built-in commands run only at the start of a message; those of plugins work anywhere |
+| `Backspace` / `Delete` at or in a `/command` or `@file` | Remove all of it. `Ctrl+Z` brings it back |
 | `↑` / `↓` (first / last line of composer) | Cycle through previously sent messages |
 | `Ctrl+Space` | Open that list again for the `/command` or `@file` at the cursor |
 | `Ctrl+Shift+E` | Insert emoji (also completes a `:shortcode` prefix at the cursor) |
@@ -422,8 +423,8 @@ A worker gets its own worktree if its slot has **Isolate in git worktree**, whic
 - **Approvals.** A worker that needs your permission stops until you answer in the inspector's **Status** tab (`Ctrl+J`). The chat says so, and a notification reminds you after 2, 15 and 60 minutes. After 30 seconds without an answer, the agent waiting for the worker is told as well. It cannot answer for you.
 - **Auto mode.** Antigravity's Auto mode asks before every tool that changes something, so also before each subagent. feather-code answers that for you, only for its own tools that start and manage subagents and only in Auto mode. **Settings → Subagents in Auto mode** can make it ask again. What a worker does is still subject to its own permissions.
 - **Following and continuing workers.** An agent can see what its workers are doing with `read_subagent_log` (`--orch-ctl log --id <id>`), and continue one that failed or was stopped with `message_subagent`. The worker keeps its conversation, except on ACP agents that cannot reopen one. If you stopped it, it goes on only after you write to it or to the main chat.
-- **Run records.** Each session that starts workers keeps a record of prompts, tool calls and their results, permission requests and answers, messages, checks, results and cost. Open it with **Show run record** in the Tasks tab. It stays on this computer. It is not tamper-proof: an agent with shell access could change it.
-- **Tasks tab.** It shows each worker's cost (where the backend reports it), its check result and its unread messages. You can read the group chats there and post in them with **Group chat**. Posts are in the run record.
+- **Run records.** Each session that starts workers keeps a record of prompts, tool calls and their results, permission requests and answers, messages, checks, results and cost. Open it with **Show run record** in the Subagents tab. It stays on this computer. It is not tamper-proof: an agent with shell access could change it.
+- **Subagents tab.** It shows each worker's cost (where the backend reports it), its check result and its unread messages. You can read the group chats there and post in them with **Group chat**. Posts are in the run record.
 
 </details>
 

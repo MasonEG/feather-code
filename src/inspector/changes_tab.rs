@@ -8,7 +8,7 @@ use super::revert::{
     validate_path_inside_root, StageAction,
 };
 use super::types::{Blocked, ChangeEntry, ChangesSnapshot, InspectorCommand};
-use super::widgets::sync_choice_items;
+use super::widgets::{refill, sync_choice_items};
 use super::Inspector;
 use crate::empty_state::Content;
 use crate::git_push::PushState;
@@ -831,10 +831,9 @@ impl Inspector {
         }
 
         let prev_key = self.state.borrow().selected_change_key.clone();
-        self.list_changes.clear();
+        let mut rows = Vec::with_capacity(count + 1);
         if count > 1 {
-            self.list_changes
-                .add(&esc(&format!("All changes ({count})")));
+            rows.push(esc(&format!("All changes ({count})")));
         }
         for entry in &snap.entries {
             let wt = entry
@@ -847,7 +846,7 @@ impl Inspector {
             } else {
                 format!(" · [{}]", entry.attribution)
             };
-            self.list_changes.add(&esc(&format!(
+            rows.push(esc(&format!(
                 "[{}] {}{}{}",
                 entry.status_code.trim(),
                 entry.rel_path,
@@ -856,6 +855,7 @@ impl Inspector {
             )));
         }
 
+        let had_selection = prev_key.is_some();
         let selected_entry_idx = if count == 0 {
             None
         } else if let Some((ref old_root, ref old_rel)) = prev_key {
@@ -880,9 +880,14 @@ impl Inspector {
         }
         self.sync_push_button();
 
+        let row = match selected_entry_idx {
+            Some(idx) if count > 1 => Some(idx + 1),
+            None if count > 1 => Some(0),
+            row => row,
+        };
+        let lost = had_selection && selected_entry_idx.is_none();
+        refill(&mut self.list_changes, &rows, row, lost);
         if let Some(idx) = selected_entry_idx {
-            let row = if count > 1 { idx + 2 } else { idx + 1 };
-            self.list_changes.select(row as i32);
             let entry = &snap.entries[idx];
             let diff = entry_diff_text(snap, entry);
             if self.state.borrow().last_diff_text != diff {
@@ -904,9 +909,6 @@ impl Inspector {
                 &mut self.btn_chg_stage,
             );
         } else {
-            if count > 1 {
-                self.list_changes.select(1);
-            }
             let (diff, is_diff, is_error) = if !snap.full_diff.is_empty() {
                 (snap.full_diff.clone(), true, false)
             } else if let Some(err) = &snap.error {

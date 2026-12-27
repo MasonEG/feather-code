@@ -28,8 +28,10 @@ mod hooks;
 mod icons;
 mod inspector;
 mod interview_ui;
+mod links;
 mod markdown;
 mod mcp;
+mod message_box;
 mod modal;
 mod model_menu;
 mod model_picker;
@@ -177,6 +179,7 @@ fn main() {
         draft_box: Default::default(),
         inspector_scan: None,
         suggest: Default::default(),
+        links_of: None,
     };
     let mut active = 0;
     let mut peer = state["peer"].as_u64().map(|v| v as usize);
@@ -307,6 +310,7 @@ fn main() {
         }
         desktop.drain_changes_due();
         desktop.sync_welcome();
+        desktop.sync_links();
         desktop.sync_suggest();
         for tab in &mut desktop.tabs {
             if let Some(log) = &mut tab.log {

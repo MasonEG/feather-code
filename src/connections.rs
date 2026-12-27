@@ -9,7 +9,6 @@ use crate::{
 use fltk::{
     app,
     button::Button,
-    dialog,
     enums::Color,
     frame::Frame,
     group::Scroll,
@@ -965,9 +964,9 @@ pub fn dialog(cfg: &mut Value) -> bool {
     }
 
     loop {
-        let (screen_w, screen_h) = app::screen_size();
-        let win_w = (theme.size * 52).max(860).min(screen_w as i32 - 40);
-        let win_h = (theme.size * 44).max(600).min(screen_h as i32 - 80);
+        let (screen_w, screen_h) = paint::screen_size();
+        let win_w = (theme.size * 52).max(860).min(screen_w - 40);
+        let win_h = (theme.size * 44).max(600).min(screen_h - 80);
         let row = paint::row_height(&theme);
         let warn_h = (2 * (paint::hint_size(&theme) + 4)).max(row);
         let head_h = paint::control_size(&theme) + 10;
@@ -1445,13 +1444,8 @@ pub fn dialog(cfg: &mut Value) -> bool {
             while let Some(msg) = rx.recv() {
                 match msg {
                     Msg::Browse(idx) => {
-                        let mut chooser =
-                            dialog::NativeFileChooser::new(dialog::FileDialogType::BrowseFile);
-                        chooser
-                            .set_title(&format!("Select {} executable", cli_cards[idx].spec.title));
-                        chooser.show();
-                        let p = chooser.filename();
-                        if !p.as_os_str().is_empty() {
+                        let title = format!("Select {} executable", cli_cards[idx].spec.title);
+                        if let Some(p) = crate::file_dialog::pick_file(&title) {
                             cli_cards[idx].path.set_value(&p.to_string_lossy());
                         }
                     }

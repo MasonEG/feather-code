@@ -589,7 +589,7 @@ pub fn show_with_deadline(
     let line_h = theme.size + 8;
     let size = paint::control_size(theme);
     let w = (theme.size * 40).max(680);
-    let h = 600.min(app::screen_size().1 as i32 - 80);
+    let h = 600.min(paint::screen_size().1 - 80);
     let inner = w - 2 * PAD;
     let mut win = paint::dialog(w, h, &win_title, theme);
     win.make_resizable(true);

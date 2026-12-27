@@ -518,9 +518,9 @@ pub fn extract_at_token(text: &str, cursor_byte: usize) -> Option<(usize, usize,
 /// Modal FLTK fuzzy file picker reusing `palette.rs` styling and key handling.
 pub fn pick_file(cwd: &str, initial_query: &str, theme: &Theme) -> Option<String> {
     let files = list_workspace_files(cwd, 10_000);
-    let (screen_w, screen_h) = app::screen_size();
-    let win_w = (theme.size * 34).max(580).min(screen_w as i32 - 40);
-    let win_h = (theme.size * 28).max(420).min(screen_h as i32 - 80);
+    let (screen_w, screen_h) = paint::screen_size();
+    let win_w = (theme.size * 34).max(580).min(screen_w - 40);
+    let win_h = (theme.size * 28).max(420).min(screen_h - 80);
     let row = paint::row_height(theme);
     let mut win = paint::dialog(win_w, win_h, "Attach workspace file (@)", theme);
 

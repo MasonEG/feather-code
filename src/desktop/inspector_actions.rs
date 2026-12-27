@@ -291,14 +291,11 @@ impl Desktop {
                 if patch_res.patch.is_empty() {
                     return Err("Worktree has no changes to export as a patch.".into());
                 }
-                let mut chooser =
-                    dialog::NativeFileChooser::new(dialog::FileDialogType::BrowseSaveFile);
-                chooser.set_title("Save worktree patch (.patch)");
-                let _ = chooser.set_directory(&PathBuf::from(&wt.repo_root));
-                chooser.set_preset_file(&format!("{id}.patch"));
-                chooser.show();
-                let save_path = chooser.filename();
-                if !save_path.as_os_str().is_empty() {
+                if let Some(save_path) = crate::file_dialog::save_file(
+                    "Save worktree patch (.patch)",
+                    Path::new(&wt.repo_root),
+                    &format!("{id}.patch"),
+                ) {
                     let final_path = if save_path.extension().is_none() {
                         save_path.with_extension("patch")
                     } else {

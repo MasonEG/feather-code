@@ -682,12 +682,8 @@ impl Desktop {
                 scan(self.tx)
             }
             Action::ChooseFolder => {
-                let mut chooser = dialog::NativeFileChooser::new(dialog::FileDialogType::BrowseDir);
-                chooser.set_title("Working folder");
-                chooser.set_directory(&s.cwd).ok();
-                chooser.show();
-                let dir = chooser.filename();
-                if !dir.as_os_str().is_empty() {
+                let start = PathBuf::from(&s.cwd);
+                if let Some(dir) = crate::file_dialog::pick_folder("Working folder", Some(&start)) {
                     s.cwd = dir.to_string_lossy().into();
                     s.attribution.clear();
                     self.ui.cwd.set_value(&s.cwd);
@@ -697,11 +693,8 @@ impl Desktop {
                 }
             }
             Action::Attach => {
-                let mut chooser =
-                    dialog::NativeFileChooser::new(dialog::FileDialogType::BrowseMultiFile);
-                chooser.set_title("Attach files");
-                chooser.show();
-                for path in chooser.filenames() {
+                let start = PathBuf::from(&s.cwd);
+                for path in crate::file_dialog::pick_files("Attach files", Some(&start)) {
                     if path.is_file() {
                         s.attachments.push(Attachment {
                             path: path.to_string_lossy().into(),

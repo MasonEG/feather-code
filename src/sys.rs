@@ -362,50 +362,128 @@ pub fn prune_old(dir: &std::path::Path, days: u64, in_use: &str) {
     }
 }
 
+/// Folder: opened in the default file manager. File: selected in it if it can do that, else its folder is opened.
+/// Files are looked up on a thread, so the caller never waits.
 #[cfg(not(any(windows, target_os = "macos")))]
-/// Folder: opened in the file manager. File: selected in it through FileManager1.ShowItems, falling back to
-/// opening its folder when no file manager offers that (checked on a thread, so the caller never waits).
 pub fn reveal(p: &std::path::Path) -> Result<(), String> {
     let open = |d: &std::path::Path| {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(d);
-        spawn_detached(c).map_err(|e| format!("xdg-open: {e}"))
+        spawn_detached(crate::platform::open_command(d)).map_err(|e| format!("xdg-open: {e}"))
     };
     if p.is_dir() {
         return open(p);
     }
-    let uri = file_uri(&p.to_string_lossy());
-    let dir = p
-        .parent()
-        .unwrap_or(std::path::Path::new("/"))
-        .to_path_buf();
+    let file = p.to_path_buf();
     std::thread::spawn(move || {
-        let ok = std::process::Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--timeout",
-                "4",
-                "--dest",
-                "org.freedesktop.FileManager1",
-                "--object-path",
-                "/org/freedesktop/FileManager1",
-                "--method",
-                "org.freedesktop.FileManager1.ShowItems",
-            ])
-            .arg(format!("[{}]", gv(&uri)))
-            .arg(gv(""))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            let _ = open(&dir);
+        if !select_in_file_manager(&file) {
+            let _ = open(file.parent().unwrap_or(std::path::Path::new("/")));
         }
     });
     Ok(())
+}
+
+/// Any installed file manager may own the D-Bus name for this, not only the default one, so that is checked first.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn select_in_file_manager(file: &std::path::Path) -> bool {
+    let default = default_file_manager();
+    if default.as_deref() == Some("feather-fm") {
+        let mut c = std::process::Command::new("feather-fm");
+        c.arg("--select").arg(file);
+        return spawn_detached(c).is_ok();
+    }
+    let gdbus = |dest: &str, path: &str, method: &str, args: &[String]| {
+        let out = std::process::Command::new("gdbus")
+            .args(["call", "--session", "--timeout", "4", "--dest", dest])
+            .args(["--object-path", path, "--method", method])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    const FM: &str = "org.freedesktop.FileManager1";
+    const BUS: &str = "org.freedesktop.DBus";
+    if let Some(default) = default {
+        // Fails if it is already running, which is fine.
+        gdbus(
+            BUS,
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.StartServiceByName",
+            &[gv(FM), "0".into()],
+        );
+        let owner = gdbus(
+            BUS,
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.GetConnectionUnixProcessID",
+            &[gv(FM)],
+        )
+        // `(uint32 2868,)`
+        .and_then(|s| {
+            let pid = s.trim().strip_prefix("(uint32 ")?.trim_end_matches(",)");
+            std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        });
+        if owner.is_some_and(|exe| !same_program(&default, &exe)) {
+            return false;
+        }
+    }
+    gdbus(
+        FM,
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1.ShowItems",
+        &[
+            format!("[{}]", gv(&file_uri(&file.to_string_lossy()))),
+            gv(""),
+        ],
+    )
+    .is_some()
+}
+
+/// Whether `exe` belongs to `program`: COSMIC Files, for one, answers from `cosmic-files-applet`.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn same_program(program: &str, exe: &std::path::Path) -> bool {
+    exe.file_name().is_some_and(|n| {
+        n.to_string_lossy()
+            .to_lowercase()
+            .starts_with(&program.to_lowercase())
+    })
+}
+
+/// The program that the desktop opens folders with.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn default_file_manager() -> Option<String> {
+    let out = std::process::Command::new("xdg-mime")
+        .args(["query", "default", "inode/directory"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let entry = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if entry.is_empty() || entry.contains('/') {
+        return None;
+    }
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::backends::home().join(".local/share"));
+    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::iter::once(data_home)
+        .chain(std::env::split_paths(&data_dirs))
+        .find_map(|d| std::fs::read_to_string(d.join("applications").join(&entry)).ok())
+        .and_then(|text| program_of_entry(&text))
+}
+
+/// The program's name in the first `Exec` line of a desktop entry.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn program_of_entry(text: &str) -> Option<String> {
+    let line = text.lines().find_map(|l| l.strip_prefix("Exec="))?;
+    let words = shell_words::split(line).ok()?;
+    let program = words
+        .iter()
+        .find(|w| *w != "env" && !w.contains('='))?
+        .rsplit('/')
+        .next()?;
+    Some(program.to_string())
 }
 
 /// Moves paths to the freedesktop Trash with `gio trash` (per-volume trash included). Never deletes outright.
@@ -576,6 +654,20 @@ pub fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<std::path::PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_file_manager_is_told_from_others() {
+        let entry = "[Desktop Entry]\nName=F\nExec=env A=1 \"/usr/bin/cosmic-files\" %U\n[Desktop Action n]\nExec=x\n";
+        assert_eq!(program_of_entry(entry).as_deref(), Some("cosmic-files"));
+        assert_eq!(program_of_entry("Name=F\n"), None);
+        let exe = std::path::Path::new("/usr/bin/cosmic-files-applet");
+        assert!(same_program("cosmic-files", exe));
+        assert!(!same_program("nautilus", exe));
+        assert!(same_program(
+            "thunar",
+            std::path::Path::new("/usr/bin/Thunar")
+        ));
+    }
     use crate::util::temp_dir;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;

@@ -648,6 +648,37 @@ pub fn button_field(f: &mut Frame, button: &Button, input: &fltk::input::Input, 
     });
 }
 
+/// The size of the screen, for limiting a dialog to it.
+///
+/// FLTK keeps the last of the modes that a Wayland desktop lists for a monitor, and COSMIC lists every one, so that a
+/// large monitor may be reported as 640 x 480. A size too small for any desktop is therefore checked elsewhere.
+pub fn screen_size() -> (i32, i32) {
+    let (w, h) = app::screen_size();
+    let owner = app::first_window().map_or((0, 0), |o| (o.w(), o.h()));
+    let scale = app::first_window()
+        .and_then(|o| Window::from_dyn_widget(&o))
+        .map_or(1.0, |o| o.pixels_per_unit())
+        .max(0.5);
+    let monitor = || {
+        crate::platform::smallest_monitor()
+            .map(|(w, h)| ((w as f32 / scale) as i32, (h as f32 / scale) as i32))
+    };
+    believable_screen((w as i32, h as i32), owner, monitor)
+}
+
+fn believable_screen(
+    told: (i32, i32),
+    owner: (i32, i32),
+    monitor: impl FnOnce() -> Option<(i32, i32)>,
+) -> (i32, i32) {
+    let fits = told.0 >= owner.0 && told.1 >= owner.1;
+    if fits && told.0 >= 1024 && told.1 >= 600 {
+        return told;
+    }
+    let (w, h) = monitor().unwrap_or((1280, 800));
+    (w.max(owner.0).max(told.0), h.max(owner.1).max(told.1))
+}
+
 /// A modal window with the standard background, centered on the window it belongs to.
 pub fn dialog(w: i32, h: i32, title: &str, t: &Theme) -> Window {
     fltk::group::Group::set_current(None::<&fltk::group::Group>);
@@ -1071,6 +1102,25 @@ pub fn choice_with(c: &mut Choice, t: &Theme, text: impl Fn(&Choice) -> String +
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_screen_size_is_not_believed() {
+        let full = || Some((1920, 1080));
+        assert_eq!(believable_screen((640, 480), (0, 0), full), (1920, 1080));
+        assert_eq!(
+            believable_screen((1280, 720), (1150, 700), full),
+            (1280, 720)
+        );
+        // The main window is larger than the screen it is on.
+        assert_eq!(
+            believable_screen((1280, 720), (1900, 1000), full),
+            (1920, 1080)
+        );
+        assert_eq!(
+            believable_screen((640, 480), (900, 900), || None),
+            (1280, 900)
+        );
+    }
 
     #[test]
     fn a_short_thumb_grows_and_still_reaches_both_ends() {

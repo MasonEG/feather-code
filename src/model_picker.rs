@@ -500,18 +500,6 @@ impl ModelField {
         self.group.hide();
     }
 
-    pub fn activate(&mut self) {
-        self.group.activate();
-        self.input.activate();
-        self.trigger.activate();
-    }
-
-    pub fn deactivate(&mut self) {
-        self.group.deactivate();
-        self.input.deactivate();
-        self.trigger.deactivate();
-    }
-
     /// Looks like `paint::choice`, since it is a dropdown that can also be typed into.
     pub fn apply_theme(&mut self, t: &Theme) {
         *self.theme.borrow_mut() = Some(t.clone());
@@ -591,13 +579,6 @@ impl ModelField {
 
     pub fn apply_dialog_theme(&mut self, t: &Theme) {
         self.apply_theme(t);
-    }
-
-    pub fn redraw(&mut self) {
-        self.group.redraw();
-        self.bg.redraw();
-        self.input.redraw();
-        self.trigger.redraw();
     }
 }
 

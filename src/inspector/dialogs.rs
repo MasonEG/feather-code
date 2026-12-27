@@ -28,7 +28,7 @@ const PAD: i32 = 18;
 
 /// `h`, limited to what the screen can show.
 fn fit_height(h: i32) -> i32 {
-    h.min(app::screen_size().1 as i32 - 80)
+    h.min(paint::screen_size().1 - 80)
 }
 
 /// One line of dialog text in the look of `style`.

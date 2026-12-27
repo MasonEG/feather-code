@@ -44,7 +44,7 @@ use crate::{
     ui::Ui,
     worktrees,
 };
-use fltk::{app, dialog, enums::Key, prelude::*};
+use fltk::{app, enums::Key, prelude::*};
 use serde_json::{json, Value};
 use std::{
     collections::{HashSet, VecDeque},

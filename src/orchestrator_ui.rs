@@ -5,6 +5,7 @@ use crate::agent_catalog::{
     AgentChoice, AgentSource,
 };
 use crate::agents::AgentDef;
+use crate::form_layout::{Cell, Form, Width};
 use crate::modal::{self, EmitTo};
 use crate::orchestrator_schema::{
     self, default_schema, delete_schema, discover_schemas_for_editor, save_schema, slugify,
@@ -827,7 +828,18 @@ fn make_check(x: i32, y: i32, w: i32, h: i32, label: &str, theme: &Theme) -> Che
     cb
 }
 
+/// The rows of the form that come and go or change height.
+#[derive(Clone, Copy, PartialEq)]
+enum FormRow {
+    Roles,
+    Catalog,
+    Connection,
+    Model,
+}
+
 struct DialogWidgets {
+    form: std::rc::Rc<std::cell::RefCell<Form<FormRow>>>,
+    role_heading: Frame,
     schema_list: HoldBrowser,
     del_btn: Button,
 
@@ -1024,7 +1036,16 @@ fn sync_team(w: &mut DialogWidgets, state: &EditorState, cfg: &Value) {
         |p| format!("{p}. This cannot be saved yet."),
     );
     w.team_hint.set_label(&esc(&hint));
-    w.team_hint.redraw();
+    let role = entry.schema.workers.get(state.selected_slot);
+    let heading = role.map_or_else(|| "Role".into(), |r| format!("Role: {}", r.id));
+    w.role_heading.set_label(&esc(&heading));
+    let mut form = w.form.borrow_mut();
+    let shown = entry.schema.workers.len().clamp(3, 8) as i32;
+    form.set_height(
+        FormRow::Roles,
+        shown * w.slot_list.text_size() * 17 / 10 + 8,
+    );
+    form.place();
 }
 
 fn sync_enablement(w: &mut DialogWidgets, state: &EditorState) {
@@ -1086,27 +1107,16 @@ fn sync_enablement(w: &mut DialogWidgets, state: &EditorState) {
         catalog && state.selected_choice > 0,
         &mut w.first_choice_btn,
     );
-    if catalog {
-        w.catalog_list.activate();
-    } else {
-        w.catalog_list.deactivate();
+    // What does not apply to this source is left out rather than greyed.
+    {
+        let mut form = w.form.borrow_mut();
+        form.set_visible(FormRow::Catalog, catalog);
+        let fixed = source == AgentSource::Fixed;
+        form.set_visible(FormRow::Connection, catalog || fixed);
+        let any = matches!(source, AgentSource::SameAgent | AgentSource::AnyConnection);
+        form.set_visible(FormRow::Model, !any);
+        form.place();
     }
-    w.catalog_list.redraw();
-    if matches!(source, AgentSource::Catalog | AgentSource::Fixed) {
-        w.backend_choice.activate();
-    } else {
-        w.backend_choice.deactivate();
-    }
-    if matches!(source, AgentSource::SameAgent | AgentSource::AnyConnection) {
-        w.model_choice.deactivate();
-        w.effort_choice.deactivate();
-    } else {
-        w.model_choice.activate();
-        w.effort_choice.activate();
-    }
-    w.backend_choice.redraw();
-    w.model_choice.redraw();
-    w.effort_choice.redraw();
 
     if w.slot_limit_cb.value() {
         w.slot_limit_spin.activate();
@@ -1348,11 +1358,11 @@ fn edit_worker_prompt_dialog(slot_label: &str, initial: &str, theme: &Theme) -> 
     let row = paint::row_height(theme);
     let (w, h) = (
         (theme.size * 36).max(640),
-        460.min(app::screen_size().1 as i32 - 80),
+        460.min(paint::screen_size().1 - 80),
     );
     let mut win = paint::dialog(w, h, &title, theme);
     win.make_resizable(true);
-    win.size_range(420, 280, 1200, 900);
+    win.size_range(420, 280, 0, 0);
 
     let line_h = theme.size + 8;
     let text = "Custom replaces the parent prompt. Append adds instructions below it.";
@@ -1375,12 +1385,17 @@ fn edit_worker_prompt_dialog(slot_label: &str, initial: &str, theme: &Theme) -> 
     let cancel_w = paint::button_width("Cancel", theme, false, 88);
     let save_w = paint::button_width("Save", theme, true, 88);
     let save_x = w - 18 - save_w;
+    // In a group of their own, or they would be stretched along with the editor.
+    let bar = Group::new(18, btn_y, w - 36, row, None);
+    let spacer = Frame::new(18 + clear_w, btn_y, 1, row, None);
     let mut btn_clear = Button::new(18, btn_y, clear_w, row, "Clear");
     let mut btn_cancel = Button::new(save_x - 8 - cancel_w, btn_y, cancel_w, row, "Cancel");
     let mut btn_save = Button::new(save_x, btn_y, save_w, row, "Save");
     paint::button(&mut btn_clear, theme, false);
     paint::button(&mut btn_cancel, theme, false);
     paint::button(&mut btn_save, theme, true);
+    bar.end();
+    bar.resizable(&spacer);
     win.end();
 
     let result: std::rc::Rc<std::cell::RefCell<Option<String>>> =
@@ -1573,6 +1588,7 @@ fn load_slot_to_ui(
         w.slot_id_inp.set_value(&snap.id);
         w.slot_label_inp.set_value(&snap.label);
         w.slot_purpose_inp.set_value(&snap.purpose);
+        let _ = w.slot_purpose_inp.set_position(0);
         let source = source_to_index(snap.source);
         w.source_choice.set_value(source);
         w.source_hint.set_label(&esc(SOURCES[source as usize].2));
@@ -1939,29 +1955,32 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
 
     let lbl_sz = paint::control_size(&theme);
     let row_h = paint::row_height(&theme);
-    let step_y = row_h + 8;
     let line_h = theme.size + 8;
     let spin_w = (theme.size * 5).max(92);
-    let (screen_w, screen_h) = app::screen_size();
-    let win_w = (theme.size * 60).max(980).min(screen_w as i32 - 40);
-    let win_h = 800.min(screen_h as i32 - 80);
+    let (screen_w, screen_h) = paint::screen_size();
+    let win_w = (screen_w * 7 / 8).min(theme.size * 110);
+    let win_h = (screen_h * 7 / 8).min(theme.size * 80);
     let left_buttons =
         ["New", "Duplicate", "Delete"].map(|l| paint::button_width(l, &theme, false, 62));
     let [new_w, dup_w, del_w] = left_buttons;
-    let left_w = (new_w + dup_w + del_w + 16).max(theme.size * 16);
+    let discovered = discover_schemas_for_editor(cwd, config_dir, cfg);
+    let widest = discovered
+        .iter()
+        .map(|l| {
+            let row = format_schema_row(&SchemaEntry::from_loaded(l.clone()));
+            paint::label_width(&row, lbl_sz) + 12
+        })
+        .max()
+        .unwrap_or(0);
+    let left_w = (new_w + dup_w + del_w + 16).max(widest.min(theme.size * 22));
     let right_x = 18 + left_w + 14;
     let right_w = win_w - right_x - 18;
-    let sb_w = paint::scrollbar_size(&theme);
-    let rx = right_x + 14;
-    let rw = right_w - 28 - sb_w;
-    let r_end = rx + rw;
     let body_y = 12 + line_h + 8;
     let footer_y = win_h - 18 - row_h;
     let body_h = footer_y - 14 - body_y;
 
     let mut win = paint::dialog(win_w, win_h, "Multi-Agent Schemas", &theme);
     win.make_resizable(true);
-    win.size_range(880.min(win_w), 480.min(win_h), 0, 0);
 
     let user_dir_disp = shorten_home(&orchestrator_schema::user_schemas_dir(config_dir));
     let proj_dir_disp = if cwd.trim().is_empty() {
@@ -2033,166 +2052,149 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     right_scroll.set_type(ScrollType::Vertical);
     paint::scroll(&mut right_scroll, &theme, true);
 
-    let col_w = [
-        "Name",
-        "Description",
-        "Max depth",
-        "Permission mode",
-        "Warn cost ($)",
-        "Warn tokens",
-        "Role ID",
-        "Runs on",
+    let caption_w = [
         "Main chat may start",
-        "Purpose",
-        "Connection",
-        "Model",
+        "Description",
+        "Permission mode",
+        "Per-session limit",
+        "Warn cost ($)",
         "Agent definition",
         "System prompt",
-        "Allowed tools",
-        "Blocked tools",
         "Check command",
-        "Contacts",
     ]
     .iter()
     .map(|l| paint::label_width(l, lbl_sz))
     .max()
     .unwrap_or(156)
-    .max(152)
-        + 10;
-    let field_x = rx + col_w;
-    let field_w = (r_end - field_x).max(200);
-
-    let mut y = body_y + 14;
-    let _hdr_schema = make_heading(rx, y, rw, line_h, "Schema", &theme);
-    y += line_h + 8;
-
-    let _lbl_name = make_label(rx, y, col_w, row_h, "Name", &theme);
-    let name_inp = make_input(field_x, y, field_w, row_h, &theme);
-    y += step_y;
-
-    let _lbl_desc = make_label(rx, y, col_w, row_h, "Description", &theme);
-    let desc_inp = make_input(field_x, y, field_w, row_h, &theme);
-    y += step_y;
-
-    y += 10;
-    let rem_slot_w = paint::button_width("Remove", &theme, false, 78);
-    let add_slot_w = paint::button_width("Add role", &theme, false, 78);
-    let _hdr_slots = make_heading(
-        rx,
-        y,
-        (rw - rem_slot_w - add_slot_w - 16).max(120),
-        row_h,
-        "Team",
-        &theme,
-    );
-    let mut rem_slot_btn = Button::new(r_end - rem_slot_w, y, rem_slot_w, row_h, "Remove");
-    let mut add_slot_btn = Button::new(
-        r_end - rem_slot_w - 8 - add_slot_w,
-        y,
-        add_slot_w,
-        row_h,
-        "Add role",
-    );
-    paint::button(&mut add_slot_btn, &theme, false);
-    paint::button(&mut rem_slot_btn, &theme, false);
-    add_slot_btn.emit_to(&tx, Msg::AddSlot);
-    rem_slot_btn.emit_to(&tx, Msg::RemoveSlot);
-    y += step_y;
-
-    let _lbl_main = make_label(rx, y, col_w, row_h, "Main chat may start", &theme);
-    let depth_lbl_w = paint::label_width("Max depth", lbl_sz);
-    let main_w = (field_w - depth_lbl_w - spin_w - 18).max(120);
-    let mut main_spawn_btn = Button::new(field_x, y, main_w, row_h, None);
-    paint::button(&mut main_spawn_btn, &theme, false);
-    main_spawn_btn.emit_to(&tx, Msg::MainMayStart);
-    let depth_x = field_x + main_w + 12;
-    let _lbl_depth = make_label(depth_x, y, depth_lbl_w, row_h, "Max depth", &theme);
-    let depth_x = depth_x + depth_lbl_w + 6;
-    let mut max_depth_spin = make_spinner(depth_x, y, spin_w, row_h, 1.0, 8.0, &theme);
-    max_depth_spin.set_tooltip(
-        "1: the main chat starts agents, which start none.\n2: those may start agents too, and so on.",
-    );
-    max_depth_spin.emit_to(&tx, Msg::DepthChanged);
-    y += step_y;
-
-    let mut slot_list = HoldBrowser::new(rx, y, rw, row_h * 4, None);
-    paint::list(&mut slot_list, &theme);
-    slot_list.emit_to(&tx, Msg::SelectSlot);
-    y += row_h * 4 + 4;
-    let mut team_hint = make_line(rx, y, rw, line_h, "");
-    paint::hint(&mut team_hint, &theme);
-    y += line_h + 8;
-
-    let slbl_w = paint::label_width("Label", lbl_sz);
-    let sid_w = ((field_w - slbl_w - 22) / 2).max(110);
-    let _lbl_sid = make_label(rx, y, col_w, row_h, "Role ID", &theme);
-    let slot_id_inp = make_input(field_x, y, sid_w, row_h, &theme);
-    let slbl_x = field_x + sid_w + 12;
-    let _lbl_slbl = make_label(slbl_x, y, slbl_w, row_h, "Label", &theme);
-    let slot_label_inp = make_input(
-        slbl_x + slbl_w + 6,
-        y,
-        (r_end - (slbl_x + slbl_w + 6)).max(110),
-        row_h,
-        &theme,
-    );
-    y += step_y;
-
-    let _lbl_spurp = make_label(rx, y, col_w, row_h, "Purpose", &theme);
-    let slot_purpose_inp = make_input(field_x, y, field_w, row_h, &theme);
-    y += step_y;
-
-    let _lbl_may = make_label(rx, y, col_w, row_h, "May start", &theme);
-    let mut can_spawn_btn = Button::new(field_x, y, field_w, row_h, None);
-    paint::button(&mut can_spawn_btn, &theme, false);
-    can_spawn_btn.emit_to(&tx, Msg::RoleMayStart);
-    y += step_y;
-
-    let _lbl_source = make_label(rx, y, col_w, row_h, "Runs on", &theme);
-    let mut source_choice = make_choice(field_x, y, field_w, row_h, &theme);
-    for (_, label, _) in SOURCES {
-        source_choice.add_choice(&escape_menu_label(label));
-    }
-    source_choice.emit_to(&tx, Msg::SourceChanged);
-    y += row_h + 4;
-    let mut source_hint = make_line(field_x, y, field_w, line_h * 2, "");
-    paint::hint(&mut source_hint, &theme);
-    y += line_h * 2 + 6;
-
-    let choice_btn_w = ["Add", "Remove", "Make default"]
-        .map(|l| paint::button_width(l, &theme, false, 78))
-        .into_iter()
-        .max()
-        .unwrap_or(110);
-    let catalog_h = row_h * 3 + 8;
-    let _lbl_catalog = make_label(rx, y, col_w, row_h, "List", &theme);
-    let mut catalog_list =
-        HoldBrowser::new(field_x, y, field_w - choice_btn_w - 8, catalog_h, None);
-    paint::list(&mut catalog_list, &theme);
-    catalog_list.emit_to(&tx, Msg::SelectChoice);
-    let choice_btn = |row: i32, label: &str, msg: Msg| {
-        let mut b = Button::new(
-            r_end - choice_btn_w,
-            y + row * (row_h + 4),
-            choice_btn_w,
-            row_h,
-            None,
-        );
-        b.set_label(label);
+        + 8;
+    // `Form::place` gives everything its real position and width.
+    let caption = |text: &str| make_label(0, 0, caption_w, row_h, text, &theme);
+    let heading = |text: &str| make_heading(0, 0, 100, row_h, text, &theme);
+    let input = || make_input(0, 0, 100, row_h, &theme);
+    let choice = || make_choice(0, 0, 100, row_h, &theme);
+    let spinner = |min: f64, max: f64| make_spinner(0, 0, spin_w, row_h, min, max, &theme);
+    let check = |text: &str| make_check(0, 0, 100, row_h, text, &theme);
+    let button = |text: &str, msg: Msg| {
+        let mut b = Button::new(0, 0, 100, row_h, None);
+        b.set_label(text);
         paint::button(&mut b, &theme, false);
         b.emit_to(&tx, msg);
         b
     };
-    let add_choice_btn = choice_btn(0, "Add", Msg::AddChoice);
-    let rem_choice_btn = choice_btn(1, "Remove", Msg::RemoveChoice);
-    let first_choice_btn = choice_btn(2, "Make default", Msg::FirstChoice);
-    y += catalog_h + 8;
+    let fill = |min: i32| Width::Fill(min);
+    let caption_cell =
+        |f: &Frame, text: &str| Cell::new(f, Width::Fixed(paint::label_width(text, lbl_sz)));
+    let check_cell =
+        |c: &CheckButton, text: &str| Cell::new(c, Width::Fixed(paint::check_width(text, lbl_sz)));
+    let button_cell = |b: &Button, text: &str| {
+        Cell::new(
+            b,
+            Width::Fixed(paint::button_width(text, &theme, false, 78)),
+        )
+    };
+    let spin_cell = |s: &Spinner| Cell::new(s, Width::Fixed(spin_w));
+    let mut form = Form::new(&right_scroll, caption_w, &theme);
 
-    let eff_lbl_w = paint::label_width("Effort", lbl_sz);
-    let eff_w = (theme.size * 9).max(140);
-    let back_w = (field_w - eff_lbl_w - eff_w - 18).max(150);
-    let _lbl_backend = make_label(rx, y, col_w, row_h, "Connection", &theme);
-    let mut backend_choice = make_choice(field_x, y, back_w, row_h, &theme);
+    // The schema and its team.
+    form.section(false);
+    form.heading(vec![Cell::new(&heading("Schema"), fill(100))]);
+    let name_inp = input();
+    form.field(&caption("Name"), vec![Cell::new(&name_inp, fill(200))]);
+    let desc_inp = input();
+    form.field(
+        &caption("Description"),
+        vec![Cell::new(&desc_inp, fill(200))],
+    );
+
+    let add_slot_btn = button("Add role", Msg::AddSlot);
+    let rem_slot_btn = button("Remove", Msg::RemoveSlot);
+    form.heading(vec![
+        Cell::new(&heading("Team"), fill(100)),
+        button_cell(&add_slot_btn, "Add role"),
+        button_cell(&rem_slot_btn, "Remove"),
+    ]);
+    let main_spawn_btn = button("", Msg::MainMayStart);
+    let mut max_depth_spin = spinner(1.0, 8.0);
+    max_depth_spin.set_tooltip(
+        "1: the main chat starts agents, which start none.\n2: those may start agents too, and so on.",
+    );
+    max_depth_spin.emit_to(&tx, Msg::DepthChanged);
+    form.field(
+        &caption("Main chat may start"),
+        vec![
+            Cell::new(&main_spawn_btn, fill(120)),
+            caption_cell(&caption("Max depth"), "Max depth"),
+            spin_cell(&max_depth_spin),
+        ],
+    );
+    let mut slot_list = HoldBrowser::new(0, 0, 100, row_h * 4, None);
+    paint::list(&mut slot_list, &theme);
+    slot_list.emit_to(&tx, Msg::SelectSlot);
+    form.line(0, vec![Cell::new(&slot_list, fill(200))])
+        .tall(row_h * 4)
+        .key(FormRow::Roles);
+    let mut team_hint = make_line(0, 0, 100, line_h, "");
+    paint::hint(&mut team_hint, &theme);
+    form.hint(&team_hint, false);
+
+    // The selected role.
+    form.section(true);
+    let role_heading = heading("Role");
+    form.heading(vec![Cell::new(&role_heading, fill(100))]);
+    let slot_id_inp = input();
+    let slot_label_inp = input();
+    form.field(
+        &caption("Role ID"),
+        vec![
+            Cell::new(&slot_id_inp, fill(110)),
+            caption_cell(&caption("Label"), "Label"),
+            Cell::new(&slot_label_inp, fill(110)),
+        ],
+    );
+    let slot_purpose_inp = input();
+    form.field(
+        &caption("Purpose"),
+        vec![Cell::new(&slot_purpose_inp, fill(200))],
+    );
+    let can_spawn_btn = button("", Msg::RoleMayStart);
+    form.field(
+        &caption("May start"),
+        vec![Cell::new(&can_spawn_btn, fill(120))],
+    );
+
+    let mut source_choice = choice();
+    for (_, label, _) in SOURCES {
+        source_choice.add_choice(&escape_menu_label(label));
+    }
+    source_choice.emit_to(&tx, Msg::SourceChanged);
+    form.field(
+        &caption("Runs on"),
+        vec![Cell::new(&source_choice, fill(200))],
+    );
+    let mut source_hint = make_line(0, 0, 100, line_h, "");
+    paint::hint(&mut source_hint, &theme);
+    form.hint(&source_hint, true);
+
+    let mut catalog_list = HoldBrowser::new(0, 0, 100, row_h * 3 + 8, None);
+    paint::list(&mut catalog_list, &theme);
+    catalog_list.emit_to(&tx, Msg::SelectChoice);
+    let add_choice_btn = button("Add", Msg::AddChoice);
+    let rem_choice_btn = button("Remove", Msg::RemoveChoice);
+    let first_choice_btn = button("Make default", Msg::FirstChoice);
+    form.field(
+        &caption("List"),
+        vec![
+            Cell::new(&catalog_list, fill(150)),
+            Cell::stack(
+                &[&add_choice_btn, &rem_choice_btn, &first_choice_btn],
+                paint::button_width("Make default", &theme, false, 78),
+            ),
+        ],
+    )
+    .tall(row_h * 3 + 8)
+    .key(FormRow::Catalog);
+
+    let mut backend_choice = choice();
     let backend_opts = available_backends_for_cfg(cfg);
     let mut backend_values = Vec::with_capacity(backend_opts.len());
     for (id, label) in backend_opts {
@@ -2200,76 +2202,85 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         backend_values.push(id);
     }
     backend_choice.emit_to(&tx, Msg::BackendChanged);
+    form.field(
+        &caption("Connection"),
+        vec![Cell::new(&backend_choice, fill(150))],
+    )
+    .key(FormRow::Connection);
 
-    let eff_x = field_x + back_w + 12;
-    let _lbl_effort = make_label(eff_x, y, eff_lbl_w, row_h, "Effort", &theme);
-    let mut effort_choice = make_choice(
-        eff_x + eff_lbl_w + 6,
-        y,
-        (r_end - (eff_x + eff_lbl_w + 6)).max(110),
-        row_h,
-        &theme,
-    );
-    effort_choice.emit_to(&tx, Msg::EffortChanged);
-    y += step_y;
-
-    let _lbl_model = make_label(rx, y, col_w, row_h, "Model", &theme);
-    let mut model_choice = crate::model_picker::ModelField::new(field_x, y, field_w, row_h, None);
+    let mut model_choice = crate::model_picker::ModelField::new(0, 0, 200, row_h, None);
     model_choice.apply_dialog_theme(&theme);
     model_choice.set_tooltip("Model ID (blank or Default for backend default; ↓ to search)");
     {
         let tx_m = tx.clone();
         model_choice.set_on_change(move |_| tx_m.send(Msg::ModelChanged));
     }
-    y += step_y;
+    let mut effort_choice = choice();
+    effort_choice.emit_to(&tx, Msg::EffortChanged);
+    form.field(
+        &caption("Model"),
+        vec![
+            Cell::model(&model_choice, 170),
+            caption_cell(&caption("Effort"), "Effort"),
+            Cell::new(&effort_choice, Width::Fixed((theme.size * 8).max(120))),
+        ],
+    )
+    .key(FormRow::Model);
 
-    // Place per-slot limit & concurrent cap checkboxes on separate rows so spinners never clip labels.
-    let slot_lim_w = paint::check_width("Override session limit", lbl_sz);
-    let mut slot_limit_cb = make_check(rx, y, slot_lim_w, row_h, "Override session limit", &theme);
+    form.heading(vec![Cell::new(
+        &heading("Role limits and permissions"),
+        fill(100),
+    )]);
+    let slot_perm_choice = choice();
+    form.field(
+        &caption("Permission mode"),
+        vec![Cell::new(&slot_perm_choice, fill(160))],
+    );
+    let worktree_cb = check("Isolate in git worktree");
+    form.line(0, vec![Cell::new(&worktree_cb, fill(200))]);
+    let text = "Override session limit";
+    let mut slot_limit_cb = check(text);
     slot_limit_cb.emit_to(&tx, Msg::ToggleSlotLimits);
-    let slot_limit_spin = make_spinner(rx + slot_lim_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
-    y += step_y;
-
-    let slot_cap_w = paint::check_width("Limit how many run at once", lbl_sz);
-    let mut slot_cap_cb = make_check(
-        rx,
-        y,
-        slot_cap_w,
-        row_h,
-        "Limit how many run at once",
-        &theme,
+    let slot_limit_spin = spinner(1.0, 100.0);
+    form.line(
+        0,
+        vec![
+            check_cell(&slot_limit_cb, text),
+            spin_cell(&slot_limit_spin),
+        ],
     );
+    let text = "Limit how many run at once";
+    let mut slot_cap_cb = check(text);
     slot_cap_cb.emit_to(&tx, Msg::ToggleSlotLimits);
-    let slot_cap_spin = make_spinner(rx + slot_cap_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
-    y += step_y;
-
-    let wt_w = paint::check_width("Isolate in git worktree", lbl_sz);
-    let _lbl_slot_perm = make_label(rx, y, col_w, row_h, "Permission mode", &theme);
-    let perm_w = (field_w - wt_w - 12).max(160);
-    let slot_perm_choice = make_choice(field_x, y, perm_w, row_h, &theme);
-    let worktree_cb = make_check(
-        field_x + perm_w + 12,
-        y,
-        wt_w,
-        row_h,
-        "Isolate in git worktree",
-        &theme,
+    let slot_cap_spin = spinner(1.0, 100.0);
+    form.line(
+        0,
+        vec![check_cell(&slot_cap_cb, text), spin_cell(&slot_cap_spin)],
     );
-    y += step_y;
-
-    let _lbl_agent = make_label(rx, y, col_w, row_h, "Agent definition", &theme);
-    let agent_choice = make_choice(field_x, y, field_w, row_h, &theme);
-    y += step_y;
-
-    let _lbl_sp_pol = make_label(rx, y, col_w, row_h, "System prompt", &theme);
-    let edit_sp_w = paint::button_width("Edit prompt ●", &theme, false, 112);
-    let mut slot_sp_policy_choice = make_choice(
-        field_x,
-        y,
-        (field_w - edit_sp_w - 8).max(160),
-        row_h,
-        &theme,
+    let mut contacts_choice = choice();
+    for (_, label) in CONTACT_CHOICES {
+        contacts_choice.add_choice(&escape_menu_label(label));
+    }
+    contacts_choice.set_value(0);
+    contacts_choice.set_tooltip(
+        "Whom this worker may message. Wider contacts let a worker with few permissions\n\
+         influence one with more.",
     );
+    form.field(
+        &caption("Contacts"),
+        vec![Cell::new(&contacts_choice, fill(200))],
+    );
+
+    form.heading(vec![Cell::new(
+        &heading("Role prompt, tools and check"),
+        fill(100),
+    )]);
+    let agent_choice = choice();
+    form.field(
+        &caption("Agent definition"),
+        vec![Cell::new(&agent_choice, fill(200))],
+    );
+    let mut slot_sp_policy_choice = choice();
     for opt in [
         "None (agent default)",
         "Inherit from parent",
@@ -2280,165 +2291,139 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     }
     slot_sp_policy_choice.set_value(0);
     slot_sp_policy_choice.emit_to(&tx, Msg::SlotPromptPolicyChanged);
-    let mut slot_sp_edit_btn = Button::new(r_end - edit_sp_w, y, edit_sp_w, row_h, "Edit prompt…");
-    paint::button(&mut slot_sp_edit_btn, &theme, false);
-    slot_sp_edit_btn.emit_to(&tx, Msg::EditSlotPrompt);
-    y += step_y;
-
-    let inh_orch_w =
-        paint::check_width("Gets the instructions for agents that start others", lbl_sz).min(rw);
-    let mut inherit_orch_cb = make_check(
-        rx,
-        y,
-        inh_orch_w,
-        row_h,
-        "Gets the instructions for agents that start others",
-        &theme,
+    let slot_sp_edit_btn = button("Edit prompt…", Msg::EditSlotPrompt);
+    form.field(
+        &caption("System prompt"),
+        vec![
+            Cell::new(&slot_sp_policy_choice, fill(160)),
+            button_cell(&slot_sp_edit_btn, "Edit prompt ●"),
+        ],
     );
-    inherit_orch_cb.set_tooltip(
-        "Passes on the schema's instructions below. Needs a role that may start others.",
-    );
-    y += step_y;
-
-    let _lbl_contacts = make_label(rx, y, col_w, row_h, "Contacts", &theme);
-    let mut contacts_choice = make_choice(field_x, y, 320.min(field_w), row_h, &theme);
-    for (_, label) in CONTACT_CHOICES {
-        contacts_choice.add_choice(&escape_menu_label(label));
-    }
-    contacts_choice.set_value(0);
-    contacts_choice.set_tooltip(
-        "Whom this worker may message. Wider contacts let a worker with few permissions\n\
-         influence one with more.",
-    );
-    y += step_y;
+    let mut inherit_orch_cb = check("Gets the instructions for agents that start others");
+    inherit_orch_cb
+        .set_tooltip("Passes on the schema's instructions. Needs a role that may start others.");
+    form.line(0, vec![Cell::new(&inherit_orch_cb, fill(200))]);
 
     let limits_tip = "Comma-separated Claude Code tool names (Read, Bash, mcp__server for a whole MCP server).\n\
         Limits work for Claude and API workers; other agents refuse to start with them.";
-    let _lbl_tools = make_label(rx, y, col_w, row_h, "Allowed tools", &theme);
-    let mut tools_inp = make_input(field_x, y, field_w, row_h, &theme);
+    let mut tools_inp = input();
     tools_inp.set_tooltip(&format!("Empty allows all tools.\n{limits_tip}"));
-    y += step_y;
-
-    let _lbl_blocked = make_label(rx, y, col_w, row_h, "Blocked tools", &theme);
-    let mut blocked_inp = make_input(field_x, y, field_w, row_h, &theme);
+    form.field(
+        &caption("Allowed tools"),
+        vec![Cell::new(&tools_inp, fill(200))],
+    );
+    let mut blocked_inp = input();
     blocked_inp.set_tooltip(limits_tip);
-    y += step_y;
-
-    let retries_lbl_w = paint::label_width("Retries", lbl_sz);
-    let check_w = field_w - retries_lbl_w - spin_w - 18;
-    let _lbl_check = make_label(rx, y, col_w, row_h, "Check command", &theme);
-    let mut check_inp = make_input(field_x, y, check_w, row_h, &theme);
+    form.field(
+        &caption("Blocked tools"),
+        vec![Cell::new(&blocked_inp, fill(200))],
+    );
+    let mut check_inp = input();
     check_inp.set_tooltip(
         "Runs in the worker's folder when its turn ends; must succeed before the work counts as completed.",
     );
-    let retries_x = field_x + check_w + 12;
-    let _lbl_retries = make_label(retries_x, y, retries_lbl_w, row_h, "Retries", &theme);
-    let mut retries_spin = make_spinner(
-        retries_x + retries_lbl_w + 6,
-        y,
-        spin_w,
-        row_h,
-        0.0,
-        orchestrator_schema::MAX_CHECK_RETRIES as f64,
-        &theme,
-    );
+    let mut retries_spin = spinner(0.0, orchestrator_schema::MAX_CHECK_RETRIES as f64);
     retries_spin.set_tooltip("How often a failed check sends the worker back to fix it.");
-    y += step_y + 10;
+    form.field(
+        &caption("Check command"),
+        vec![
+            Cell::new(&check_inp, fill(120)),
+            caption_cell(&caption("Retries"), "Retries"),
+            spin_cell(&retries_spin),
+        ],
+    );
 
-    let _hdr_limits = make_heading(rx, y, rw, line_h, "Limits", &theme);
-    y += line_h + 8;
-    let _lbl_sess = make_label(rx, y, col_w, row_h, "Per-session limit", &theme);
-    let session_limit_spin = make_spinner(field_x, y, spin_w, row_h, 1.0, 100.0, &theme);
-    y += step_y;
-
-    let conc_cb_w = paint::check_width("Enable concurrent max cap", lbl_sz);
-    let mut conc_cap_cb = make_check(rx, y, conc_cb_w, row_h, "Enable concurrent max cap", &theme);
+    // What holds for the whole schema.
+    form.section(false);
+    form.heading(vec![Cell::new(
+        &heading("Limits for the whole team"),
+        fill(100),
+    )]);
+    let session_limit_spin = spinner(1.0, 100.0);
+    form.field(
+        &caption("Per-session limit"),
+        vec![spin_cell(&session_limit_spin)],
+    );
+    let text = "Enable concurrent max cap";
+    let mut conc_cap_cb = check(text);
     conc_cap_cb.emit_to(&tx, Msg::ToggleConcurrentCap);
-    let conc_cap_spin = make_spinner(rx + conc_cb_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
-    y += step_y;
+    let conc_cap_spin = spinner(1.0, 100.0);
+    form.line(
+        0,
+        vec![check_cell(&conc_cap_cb, text), spin_cell(&conc_cap_spin)],
+    );
 
-    y += 10;
-    let _hdr_msgs = make_heading(rx, y, rw, line_h, "Messages", &theme);
-    y += line_h + 8;
-    let peer_label = "Workers can message each other and their parent";
-    let peer_w = paint::check_width(peer_label, lbl_sz).min(rw);
-    let mut peer_cb = make_check(rx, y, peer_w, row_h, peer_label, &theme);
+    form.heading(vec![Cell::new(&heading("Messages"), fill(100))]);
+    let mut peer_cb = check("Workers can message each other and their parent");
     peer_cb.emit_to(&tx, Msg::TogglePeer);
-    y += step_y;
-
+    form.line(0, vec![Cell::new(&peer_cb, fill(200))]);
     // Indented under the box they depend on.
     let chat_tip =
         esc("Posts wake nobody; an @mention does. Each agent reads the posts, which costs tokens.");
-    let siblings_label = "Group chat for workers of the same parent";
-    let siblings_w = paint::check_width(siblings_label, lbl_sz).min(rw - 20);
-    let mut siblings_chat_cb = make_check(rx + 20, y, siblings_w, row_h, siblings_label, &theme);
+    let mut siblings_chat_cb = check("Group chat for workers of the same parent");
     siblings_chat_cb.set_tooltip(&chat_tip);
-    y += step_y;
-
-    let global_label = "Group chat for all agents";
-    let global_w = paint::check_width(global_label, lbl_sz).min(rw - 20);
-    let mut global_chat_cb = make_check(rx + 20, y, global_w, row_h, global_label, &theme);
+    form.line(20, vec![Cell::new(&siblings_chat_cb, fill(200))]);
+    let mut global_chat_cb = check("Group chat for all agents");
     global_chat_cb.set_tooltip(&chat_tip);
-    y += step_y;
+    form.line(20, vec![Cell::new(&global_chat_cb, fill(200))]);
 
-    y += 10;
-    let _hdr_defaults = make_heading(rx, y, rw, line_h, "Permissions and budget", &theme);
-    y += line_h + 8;
-    let _lbl_sperm = make_label(rx, y, col_w, row_h, "Permission mode", &theme);
-    let schema_perm_choice = make_choice(field_x, y, 250.min(field_w), row_h, &theme);
-    y += step_y;
-
-    let mcost_lbl_w =
+    form.heading(vec![Cell::new(
+        &heading("Permissions and budget"),
+        fill(100),
+    )]);
+    let schema_perm_choice = choice();
+    form.field(
+        &caption("Permission mode"),
+        vec![Cell::new(&schema_perm_choice, fill(160))],
+    );
+    let max_w =
         paint::label_width("Max cost ($)", lbl_sz).max(paint::label_width("Max tokens", lbl_sz));
-    let half_pair_w = ((field_w - mcost_lbl_w - 26) / 2).max(96);
-    let _lbl_wcost = make_label(rx, y, col_w, row_h, "Warn cost ($)", &theme);
-    let warn_cost_inp = make_input(field_x, y, half_pair_w, row_h, &theme);
-    let mcost_x = field_x + half_pair_w + 14;
-    let _lbl_mcost = make_label(mcost_x, y, mcost_lbl_w, row_h, "Max cost ($)", &theme);
-    let max_cost_inp = make_input(
-        mcost_x + mcost_lbl_w + 6,
-        y,
-        (r_end - (mcost_x + mcost_lbl_w + 6)).max(96),
-        row_h,
-        &theme,
+    let warn_cost_inp = input();
+    let max_cost_inp = input();
+    form.field(
+        &caption("Warn cost ($)"),
+        vec![
+            Cell::new(&warn_cost_inp, fill(96)),
+            Cell::new(&caption("Max cost ($)"), Width::Fixed(max_w)),
+            Cell::new(&max_cost_inp, fill(96)),
+        ],
     );
-    y += step_y;
-
-    let _lbl_wtok = make_label(rx, y, col_w, row_h, "Warn tokens", &theme);
-    let warn_tokens_inp = make_input(field_x, y, half_pair_w, row_h, &theme);
-    let _lbl_mtok = make_label(mcost_x, y, mcost_lbl_w, row_h, "Max tokens", &theme);
-    let max_tokens_inp = make_input(
-        mcost_x + mcost_lbl_w + 6,
-        y,
-        (r_end - (mcost_x + mcost_lbl_w + 6)).max(96),
-        row_h,
-        &theme,
+    let warn_tokens_inp = input();
+    let max_tokens_inp = input();
+    form.field(
+        &caption("Warn tokens"),
+        vec![
+            Cell::new(&warn_tokens_inp, fill(96)),
+            Cell::new(&caption("Max tokens"), Width::Fixed(max_w)),
+            Cell::new(&max_tokens_inp, fill(96)),
+        ],
     );
-    y += step_y;
 
-    y += 8;
-    let _hdr_instr = make_heading(
-        rx,
-        y,
-        rw,
-        line_h,
-        "Instructions for agents that start others",
-        &theme,
-    );
-    y += line_h + 4;
-
+    form.heading(vec![Cell::new(
+        &heading("Instructions for agents that start others"),
+        fill(100),
+    )]);
     let instr_buf = TextBuffer::default();
-    let mut instr_editor = TextEditor::new(rx, y, rw, row_h * 3, None);
+    let mut instr_editor = TextEditor::new(0, 0, 100, row_h * 4, None);
     instr_editor.set_buffer(instr_buf.clone());
     instr_editor.wrap_mode(WrapMode::AtBounds, 0);
     paint::text_view(&mut instr_editor, &theme, false);
-    y += row_h * 3 + 16;
-
-    let _pad = Frame::new(rx, y, 10, 12, None);
+    form.line(0, vec![Cell::new(&instr_editor, fill(200))])
+        .takes_rest(row_h * 4);
 
     right_scroll.end();
     body_group.end();
     body_group.resizable(&right_scroll);
+    let form_min_w = form.min_width();
+    let form = std::rc::Rc::new(std::cell::RefCell::new(form));
+    {
+        let form = form.clone();
+        right_scroll.resize_callback(move |_, _, _, _, _| {
+            if let Ok(mut form) = form.try_borrow_mut() {
+                form.place();
+            }
+        });
+    }
 
     // Footer bar (right-to-left measured button widths)
     let footer_group = Group::new(18, footer_y, win_w - 36, row_h, None);
@@ -2479,6 +2464,8 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
 
     win.end();
     win.resizable(&body_group);
+    let min_w = (right_x + form_min_w + 18).max(18 + win_w - save_user_x + 160);
+    win.size_range(min_w.min(win_w), (row_h * 14).min(win_h), 0, 0);
 
     win.emit_to(&tx, Msg::Cancel);
     let rx = rx_msg;
@@ -2493,11 +2480,10 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         });
     }
 
-    let mut state = EditorState::from_discovered(
-        discover_schemas_for_editor(cwd, config_dir, cfg),
-        active_slug,
-    );
+    let mut state = EditorState::from_discovered(discovered, active_slug);
     let mut widgets = DialogWidgets {
+        form,
+        role_heading,
         schema_list,
         del_btn,
         name_inp,

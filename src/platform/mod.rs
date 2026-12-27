@@ -3,6 +3,8 @@
 
 #[cfg(any(windows, target_os = "macos"))]
 pub mod desktop;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub mod portal;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -78,4 +80,27 @@ pub fn program_file(path: &Path) -> Option<PathBuf> {
             .find(|p| p.is_file());
     }
     path.is_file().then(|| path.to_path_buf())
+}
+
+/// The size in pixels of the smallest monitor in use, in the mode it prefers. Known on Linux only.
+pub fn smallest_monitor() -> Option<(i32, i32)> {
+    #[cfg(target_os = "linux")]
+    {
+        let read = |dir: &Path, name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        std::fs::read_dir("/sys/class/drm")
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|d| read(d, "enabled").is_some_and(|s| s.trim() == "enabled"))
+            .filter_map(|d| {
+                let modes = read(&d, "modes")?;
+                let (w, h) = modes.lines().next()?.split_once('x')?;
+                // Interlaced modes end in a letter.
+                let h = h.trim_end_matches(|c: char| !c.is_ascii_digit());
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .min()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }

@@ -29,6 +29,9 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Changed
 
+- The schema editor uses its whole window at every size: fields grow with it, and there are two columns when there is room. Settings that do not apply to a role are left out.
+- On Linux, files and folders are chosen in the desktop's own dialog (through the XDG portal), not in zenity's.
+- **Reveal** shows a file in the default file manager, even when another one answers for it on D-Bus.
 - The inspector's Subagents tab is now called **Tasks**.
 - The Changes tab groups its buttons: those for the selected file are below the list, and those for the whole repository are below the diff in the order of the work: stage, message, commit, push.
 - The built-in multi-agent schema is now **Default — Same Connection**: a worker still gets the model and effort of the agent that starts it, but that agent may choose others of its own connection. New roles start with the same setting. Schemas saved by the editor behave as before. In a file written by hand, a role with neither `inherit_parent` nor `backend` is now `same_connection`, so its `model` is a default that the spawner can change.
@@ -61,6 +64,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Fixed
 
+- Dialogs open at their intended size on desktops that list every mode of a monitor, such as COSMIC.
 - Interrupting a chat on an API connection no longer makes the model forget the tools that it had already run in that turn.
 - A message to a worker whose check command is running is delivered when the check passes, instead of staying unread.
 - A late idle report of a worker's last turn no longer ends its next one.

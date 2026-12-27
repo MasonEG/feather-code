@@ -13,7 +13,6 @@ use fltk::{
     app,
     browser::HoldBrowser,
     button::{Button, CheckButton},
-    dialog,
     enums::{Align, Event, Font, Key},
     frame::Frame,
     group::Scroll,
@@ -244,14 +243,10 @@ fn empty_plugins_message(cwd: &str) -> String {
 
 /// Window size that grows with the font, at least `min` and no larger than the screen allows.
 fn window_size(theme: &Theme, per_size: (i32, i32), min: (i32, i32)) -> (i32, i32) {
-    let (screen_w, screen_h) = app::screen_size();
+    let (screen_w, screen_h) = paint::screen_size();
     (
-        (theme.size * per_size.0)
-            .max(min.0)
-            .min(screen_w as i32 - 40),
-        (theme.size * per_size.1)
-            .max(min.1)
-            .min(screen_h as i32 - 80),
+        (theme.size * per_size.0).max(min.0).min(screen_w - 40),
+        (theme.size * per_size.1).max(min.1).min(screen_h - 80),
     )
 }
 
@@ -760,12 +755,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                     }
                 }
                 Msg::AddFolder => {
-                    let mut chooser =
-                        dialog::NativeFileChooser::new(dialog::FileDialogType::BrowseDir);
-                    chooser.set_title("Select plugin folder");
-                    chooser.show();
-                    let p = chooser.filename();
-                    if !p.as_os_str().is_empty() {
+                    if let Some(p) = crate::file_dialog::pick_folder("Select plugin folder", None) {
                         if !p.join(".feather-code").join("plugin.json").is_file() {
                             crate::prompt::alert(&format!(
                                 "Selected folder is not a feather-code plugin:\n{}\n\n\

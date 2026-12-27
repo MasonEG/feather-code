@@ -72,6 +72,8 @@ pub(crate) enum Action {
     ComposeReset,
     Clear,
     ChooseFolder,
+    /// The path in the folder field was changed by hand. `capture` reads it.
+    FolderTyped,
     Backend,
     Model,
     ModelEffort(String, String),
@@ -100,7 +102,13 @@ pub(crate) enum Action {
         deadline: Option<Instant>,
     },
     RewindToTurn(usize),
-    AtFileComplete,
+    /// Shows the list of commands or files for the text at the caret, also after it was closed.
+    Suggest,
+    /// Takes the selected row of that list, with this key or by a click.
+    SuggestPick(Option<Key>),
+    SuggestClose,
+    /// The files in the folder of this tab, for that list.
+    FilesListed(usize, String, Vec<String>),
     WindowFocus(bool),
     JumpAttention,
     Compare,

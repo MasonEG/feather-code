@@ -439,6 +439,12 @@ pub fn text_scrollbars<W: DisplayExt>(d: &mut W, t: &Theme, back: Color) {
 
 /// Styles a list with one selected row.
 pub fn list(b: &mut HoldBrowser, t: &Theme) {
+    list_or(b, t, "");
+}
+
+/// A [`list`] that shows `empty` while it has no rows.
+pub fn list_or(b: &mut HoldBrowser, t: &Theme, empty: &'static str) {
+    let dim = t.color("dim");
     let back = t.color("field");
     let sel = t.color("sel_bg");
     b.set_frame(FrameType::ThinDownBox);
@@ -452,6 +458,12 @@ pub fn list(b: &mut HoldBrowser, t: &Theme) {
     let size = control_size(t);
     // FLTK fills the selected row as a plain rectangle: round it like every other selection.
     b.draw(move |b| {
+        if b.size() == 0 && !empty.is_empty() {
+            set_font(Font::Helvetica, size);
+            let (x, y, w, h) = (b.x() + 10, b.y() + 4, b.w() - 20, b.h() - 8);
+            label(empty, x, y, w, h, dim, Align::Center | Align::Wrap);
+            return;
+        }
         let line = b.value();
         if line < 1 {
             return;

@@ -4,7 +4,9 @@ use crate::{
     navigation::Navigation,
     orchestrator_schema::DEFAULT_SCHEMA_SLUG,
     paint,
+    suggest::Suggest,
     thumbs::ThumbStrip,
+    welcome::Welcome,
     Action, Key, Sender, Tab, Theme,
 };
 use fltk::{
@@ -131,6 +133,15 @@ pub fn backend_choices_for(current: &str, cfg: &serde_json::Value) -> Vec<(Strin
         ));
     }
     out
+}
+
+/// The name of an agent or API connection.
+pub fn backend_label(backend: &str, cfg: &serde_json::Value) -> String {
+    let cli = CLI_BACKENDS.iter().find(|(id, _)| *id == backend);
+    cli.map_or_else(
+        || backends::api::endpoint_name(cfg, backend),
+        |(_, label)| (*label).to_string(),
+    )
 }
 
 pub fn model_list_for(tab: &Tab, cfg: &serde_json::Value) -> Vec<String> {
@@ -334,6 +345,10 @@ pub struct Ui {
     pub nav: Navigation,
     pub thumbs: ThumbStrip,
     pub inspector: Inspector,
+    /// Lies where the transcript of the active chat would be while that is empty.
+    pub welcome: Welcome,
+    /// Completes commands and file names above the message box.
+    pub suggest: Suggest,
     pub inspector_open: bool,
     pub inspector_width: i32,
     pub toggle_inspector: Button,
@@ -505,6 +520,7 @@ impl Ui {
         filter.set_trigger(CallbackTrigger::Changed);
         filter.emit(tx, Action::Filter);
         let mut outline = filter_box.clone();
+        filter.super_handle_first(false);
         filter.handle(move |f, e| {
             if matches!(e, Event::Focus | Event::Unfocus) {
                 outline.redraw();
@@ -618,11 +634,15 @@ impl Ui {
             false
         });
 
+        let suggest = Suggest::new(tx);
+        let mut suggest_keys = suggest.clone();
         let mut message_drop = file_drop(tx);
         let edit_mode_key = edit_mode.clone();
         let ctrl_enter_key = ctrl_enter.clone();
         let mut box_focus = compose_box.clone();
         let mut backspace_held = false;
+        // The keys below are not for the field, which would add a line or a control character first.
+        message.super_handle_first(false);
         message.handle(move |inp, ev| {
             if message_drop(ev) {
                 return true;
@@ -635,7 +655,7 @@ impl Ui {
                 inp.redraw();
             }
             if ev == Event::KeyDown {
-                if field_shortcut(tx) {
+                if field_shortcut(tx) || suggest_keys.key(tx) {
                     return true;
                 }
                 let key = app::event_key();
@@ -664,31 +684,11 @@ impl Ui {
                         return true;
                     }
                 }
-                if app::event_text() == "@" {
-                    let val = inp.value();
-                    let pos = (inp.position().max(0) as usize).min(val.len());
-                    let at_boundary = pos == 0
-                        || val
-                            .get(..pos)
-                            .and_then(|s| s.chars().next_back())
-                            .is_some_and(char::is_whitespace);
-                    if at_boundary {
-                        tx.send(Action::AtFileComplete);
-                    }
-                }
                 if app::is_event_ctrl()
                     && !app::is_event_alt()
                     && (key == Key::from_char(' ') || app::event_text() == " ")
                 {
-                    let val = inp.value();
-                    let pos = (inp.position().max(0) as usize).min(val.len());
-                    if crate::files::extract_at_token(&val, pos).is_some() {
-                        tx.send(Action::AtFileComplete);
-                        return true;
-                    }
-                }
-                if app::event_text() == "/" && inp.value().is_empty() {
-                    tx.send(Action::Palette);
+                    tx.send(Action::Suggest);
                     return true;
                 }
                 if app::is_event_ctrl()
@@ -708,6 +708,9 @@ impl Ui {
         let folder = button("", "Choose folder", tx, Action::ChooseFolder);
         let mut cwd = Input::default();
         cwd.set_tooltip("Working folder");
+        // Enter, or going on to something else.
+        cwd.set_trigger(CallbackTrigger::EnterKeyChanged | CallbackTrigger::Release);
+        cwd.emit(tx, Action::FolderTyped);
         let mut outline = cwd_box.clone();
         cwd.handle(move |_, e| {
             if matches!(e, Event::Focus | Event::Unfocus) {
@@ -746,6 +749,7 @@ impl Ui {
             false
         });
         let inspector = Inspector::new(move |cmd| tx.send(Action::InspectorCmd(cmd)));
+        let welcome = Welcome::new(tx);
         window.end();
         Self {
             window,
@@ -767,6 +771,8 @@ impl Ui {
             nav,
             thumbs,
             inspector,
+            welcome,
+            suggest,
             inspector_open: true,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
             toggle_inspector,
@@ -827,6 +833,8 @@ impl Ui {
         self.nav.style(t);
         self.thumbs.style(t);
         self.inspector.apply_theme(t);
+        self.welcome.style(t);
+        self.suggest.style(t);
         for b in [
             &mut self.compare_toggle,
             &mut self.toggle,
@@ -1072,6 +1080,7 @@ impl Ui {
     pub fn load(&mut self, tab: &Tab, cfg: &serde_json::Value) {
         let s = &tab.session;
         self.last_schema_slug = s.schema.clone();
+        self.inspector.set_open_sections(&s.open_sections);
         self.update_backends(&s.backend, cfg);
         self.cwd.set_value(&s.cwd);
         self.set_model_value(&s.model);
@@ -1158,6 +1167,19 @@ impl Ui {
         self.compose_box.redraw();
         self.message.redraw();
         self.expand.redraw();
+    }
+
+    /// Puts the list of commands or files on top of the message box.
+    pub fn place_suggest(&mut self, t: &Theme) {
+        let b = &self.compose_box;
+        let anchor = crate::chat_layout::Rect::new(b.x(), b.y(), b.w(), b.h());
+        let top = self.compose_bounds.1 - self.compose_above - COMPOSE_DRAG_H;
+        self.suggest.place(anchor, top, t);
+    }
+
+    /// Whether Enter adds a line instead of sending.
+    pub fn enter_adds_line(&self) -> bool {
+        self.edit_mode.get() || self.ctrl_enter.get()
     }
 
     /// Chooses between Enter and Ctrl+Enter for sending a message.
@@ -1510,6 +1532,12 @@ impl Ui {
             }
             log.view.resize(pos, y, width, new_h);
             log.view.group.show();
+            if current && tab.is_blank() {
+                tab.log.as_mut().unwrap().view.group.hide();
+                self.welcome.place(pos, y, width, new_h);
+            } else if current {
+                self.welcome.hide();
+            }
         }
         self.compose_drag
             .resize(comp_left, drag_y, comp_w, COMPOSE_DRAG_H);
@@ -1605,6 +1633,9 @@ impl Ui {
         self.status.resize(0, h - status_h, w - mem_width, status_h);
         self.memory
             .resize(w - mem_width, h - status_h, mem_width, status_h);
+        if self.suggest.shown() {
+            self.place_suggest(t);
+        }
         self.window.redraw();
     }
 }

@@ -16,6 +16,7 @@ mod rewind;
 mod saved;
 mod send;
 mod sidebar;
+mod suggest;
 mod tab;
 mod tabs;
 mod view;
@@ -111,6 +112,8 @@ pub(crate) struct Desktop {
     pub(crate) next: usize,
     pub(crate) closed: Vec<Value>,
     pub(crate) history: Vec<Value>,
+    /// The saved chats have been looked for at least once.
+    pub(crate) history_read: bool,
     pub(crate) peer: Option<usize>,
     pub(crate) side: bool,
     pub(crate) memory: String,
@@ -123,6 +126,7 @@ pub(crate) struct Desktop {
     pub(crate) store: store::Store,
     pub(crate) draft_box: DraftBox,
     pub(crate) inspector_scan: Option<std::rc::Rc<InspectorScan>>,
+    pub(crate) suggest: suggest::Suggesting,
 }
 
 pub(crate) fn scan(tx: Sender) {

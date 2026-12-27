@@ -14,6 +14,7 @@ mod connections;
 mod desktop;
 mod doc;
 mod emoji;
+mod empty_state;
 mod file_dialog;
 mod file_icons;
 mod files;
@@ -48,6 +49,7 @@ mod prompt;
 mod session;
 mod signals;
 mod store;
+mod suggest;
 mod sys;
 mod theme;
 mod thumbs;
@@ -56,6 +58,7 @@ mod transcript;
 mod trust;
 mod ui;
 mod util;
+mod welcome;
 mod worktrees;
 
 use backends::Attachment;
@@ -149,14 +152,6 @@ fn main() {
     ui.inspector_open = state["inspector"]
         .as_bool()
         .unwrap_or(ui.window.w() >= 1050);
-    if let Some(folds) = cfg["inspector_folds"].as_object() {
-        let set: std::collections::HashSet<String> = folds
-            .iter()
-            .filter(|(_, v)| *v == true)
-            .map(|(k, _)| k.clone())
-            .collect();
-        ui.inspector.set_folded_sections(set);
-    }
     ui.style(&theme);
     let mut desktop = Desktop {
         ui,
@@ -168,6 +163,7 @@ fn main() {
         next: 0,
         closed: state["closed"].as_array().cloned().unwrap_or_default(),
         history: vec![],
+        history_read: false,
         peer: None,
         side: state["sidebar"].as_bool().unwrap_or(true),
         memory: String::new(),
@@ -180,6 +176,7 @@ fn main() {
         store,
         draft_box: Default::default(),
         inspector_scan: None,
+        suggest: Default::default(),
     };
     let mut active = 0;
     let mut peer = state["peer"].as_u64().map(|v| v as usize);
@@ -309,6 +306,8 @@ fn main() {
             }
         }
         desktop.drain_changes_due();
+        desktop.sync_welcome();
+        desktop.sync_suggest();
         for tab in &mut desktop.tabs {
             if let Some(log) = &mut tab.log {
                 log.view.set_live(tab.session.running);
@@ -359,6 +358,7 @@ fn main() {
                 .ui
                 .status(&desktop.tabs[desktop.active], &desktop.memory, &desktop.cfg);
             desktop.sync_inspector_status();
+            desktop.update_welcome();
             desktop.remind_of_approvals();
             last = Instant::now();
         }

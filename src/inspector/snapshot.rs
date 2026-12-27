@@ -3,7 +3,7 @@
 use super::attribution::AgentAttribution;
 use super::diff::{git_ref_exists, load_entry_diff, DIFF_NOT_LOADED, MAX_DIFF_BYTES};
 use super::status::{cap_text, parse_git_status_porcelain, ParsedStatusLine};
-use super::types::{ChangeEntry, ChangesSnapshot, WorktreeInfo};
+use super::types::{Blocked, ChangeEntry, ChangesSnapshot, WorktreeInfo};
 use crate::git_ops::git_cmd;
 use crate::git_ops::git_has_head;
 use crate::platform::RealPath;
@@ -176,6 +176,41 @@ pub fn collect_changes_snapshot(
     collect_changes_snapshot_with_base(cwd, &converted, attribution)
 }
 
+/// The repository that `cwd` is in, or what is missing and git's own words for it.
+fn find_repository(cwd: &Path) -> Result<PathBuf, (Blocked, String)> {
+    if !cwd.is_dir() {
+        let text = format!("The folder {} does not exist.", cwd.display());
+        return Err((Blocked::NoFolder, text));
+    }
+    let out = git_cmd(cwd)
+        // The answer is read below, so it has to be in English.
+        .env("LC_ALL", "C")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|e| {
+            let why = if e.kind() == std::io::ErrorKind::NotFound {
+                Blocked::NoGit
+            } else {
+                Blocked::Refused
+            };
+            (why, format!("Failed to run git: {e}"))
+        })?;
+    if out.status.success() {
+        return Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()));
+    }
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    // Without "(or any", a `.git` file points to a repository that is gone. A new one would not mend that.
+    Err(if said.contains("not a git repository (or any") {
+        let text = "This folder is not in a git repository.";
+        (Blocked::NoRepository, text.to_string())
+    } else if said.is_empty() {
+        let text = format!("git rev-parse failed with {}", out.status);
+        (Blocked::Refused, text)
+    } else {
+        (Blocked::Refused, said)
+    })
+}
+
 /// Collect git status + per-file/full diffs for `cwd` and isolated worktrees,
 /// diffing each worktree against `base_oid` (with `--binary`) when present.
 /// Each tuple in `worktrees` is `(id, label, worktree_path, base_oid)`.
@@ -192,8 +227,8 @@ pub fn collect_changes_snapshot_with_base(
             full_diff: String::new(),
             error: Some("No working folder set.".to_string()),
             refreshed_label: "—".to_string(),
-            worktrees: Vec::new(),
-            push: None,
+            blocked: Some(Blocked::NoFolder),
+            ..Default::default()
         };
     }
 
@@ -201,26 +236,16 @@ pub fn collect_changes_snapshot_with_base(
     let mut main_error: Option<String> = None;
     let mut main_repo_root: Option<PathBuf> = None;
 
-    let top_out = git_cmd(Path::new(trimmed_cwd))
-        .args(["rev-parse", "--show-toplevel"])
-        .output();
-    match top_out {
-        Ok(o) if o.status.success() => {
-            let repo_root = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-            let canon = repo_root.real_path().unwrap_or_else(|_| repo_root.clone());
+    let mut blocked = None;
+    match find_repository(Path::new(trimmed_cwd)) {
+        Ok(repo_root) => {
+            let canon = repo_root.real_path().unwrap_or(repo_root);
             seen_roots.insert(canon.clone());
             main_repo_root = Some(canon);
         }
-        Ok(o) => {
-            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            main_error = Some(if stderr.is_empty() {
-                "Not a git repository.".to_string()
-            } else {
-                stderr
-            });
-        }
-        Err(e) => {
-            main_error = Some(format!("Failed to run git: {e}"));
+        Err((why, text)) => {
+            blocked = Some(why);
+            main_error = Some(text);
         }
     }
 
@@ -240,10 +265,10 @@ pub fn collect_changes_snapshot_with_base(
             cwd: trimmed_cwd.to_string(),
             entries: Vec::new(),
             full_diff: String::new(),
-            error: main_error.or_else(|| Some("Not a git repository.".to_string())),
+            error: main_error,
             refreshed_label: "Error".to_string(),
-            worktrees: Vec::new(),
-            push: None,
+            blocked,
+            ..Default::default()
         };
     }
 
@@ -333,6 +358,8 @@ pub fn collect_changes_snapshot_with_base(
         push: main_repo_root
             .as_deref()
             .and_then(crate::git_push::push_state),
+        blocked,
+        loading: false,
     }
 }
 
@@ -345,6 +372,36 @@ mod tests {
         revert::revert_changed_file,
         tests_support::{git, repo_with, temp_repo_dir},
     };
+
+    #[test]
+    fn a_folder_without_a_repository_says_so_until_one_is_made() {
+        let dir = temp_repo_dir("blocked");
+        let look = |d: &Path| {
+            let none = AgentAttribution::new();
+            collect_changes_snapshot_with_base(&d.to_string_lossy(), &[], &none)
+        };
+        assert_eq!(look(Path::new("")).blocked, Some(Blocked::NoFolder));
+        let gone = look(&dir.join("gone"));
+        assert_eq!(gone.blocked, Some(Blocked::NoFolder));
+
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let snap = look(&dir);
+        assert_eq!(snap.blocked, Some(Blocked::NoRepository));
+        assert!(!snap.error.unwrap().contains("fatal"));
+
+        crate::git_ops::init_repository(&dir).unwrap();
+        let snap = look(&dir);
+        assert_eq!((snap.blocked, snap.error), (None, None));
+        assert_eq!(snap.entries.len(), 1);
+        assert!(snap.entries[0].is_untracked);
+
+        // Another repository would not mend a link to one that is gone.
+        let link = dir.join("link");
+        std::fs::create_dir(&link).unwrap();
+        std::fs::write(link.join(".git"), "gitdir: /nowhere/at/all\n").unwrap();
+        assert_eq!(look(&link).blocked, Some(Blocked::Refused));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn collect_snapshot_and_revert_tracked_staged_new_and_worktree() {

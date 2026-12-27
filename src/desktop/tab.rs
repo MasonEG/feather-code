@@ -35,6 +35,13 @@ impl Tab {
         }
     }
 
+    /// Nothing has been said or loaded in it, and nothing is on its way.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.replay.is_none()
+            && !self.session.running
+            && self.log.as_ref().is_some_and(|l| l.block_count() == 0)
+    }
+
     /// Loads the rest of the saved history now instead of in the background.
     pub(super) fn finish_replay(&mut self) {
         let (Some(rx), Some(log)) = (self.replay.take(), &mut self.log) else {

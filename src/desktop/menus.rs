@@ -360,10 +360,7 @@ impl Desktop {
                 .is_some_and(|l| l.block_count() > 0);
         let in_compare = s.compare_group.is_some();
         let broadcast_on = s.broadcast;
-        let reg = crate::plugins::PluginRegistry::discover(&s.cwd, &self.cfg);
-        let has_commands = !self.tabs[idx].commands.is_empty()
-            || !reg.commands().is_empty()
-            || !reg.user_invocable_skills().is_empty();
+        let has_commands = !self.slash_commands(idx).is_empty();
         let in_edit_mode = self.ui.in_edit_mode();
 
         let mut options: Vec<(&'static str, String, bool)> = Vec::new();
@@ -453,7 +450,7 @@ impl Desktop {
             "attach" => self.handle(Action::Attach)?,
             "paste-img" => self.handle(Action::PasteImage)?,
             "clear-atts" => self.handle(Action::Clear)?,
-            "slash" => self.handle(Action::Palette)?,
+            "slash" => self.browse_commands()?,
             "emoji" => self.handle(Action::InsertEmoji)?,
             "system-prompt" => self.handle(Action::OpenSystemPrompt)?,
             "agents" => self.handle(Action::Agents)?,

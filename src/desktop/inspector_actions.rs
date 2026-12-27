@@ -12,6 +12,15 @@ fn discard_worktree_prompt(id: &str, wt: Option<&orchestrator::WorktreeRecord>) 
         .to_owned()
 }
 
+/// The question to ask before a repository that would take in the home folder.
+fn wide_repository_warning(dir: &Path, home: &Path) -> Option<&'static str> {
+    use crate::platform::RealPath;
+    let real = |p: &Path| p.real_path().unwrap_or_else(|_| p.to_owned());
+    real(home).starts_with(real(dir)).then_some(
+        "This would put your whole home folder under Git.\nUsually only a project folder gets a repository.",
+    )
+}
+
 impl Desktop {
     /// Carries out what was asked for in the inspector.
     pub(super) fn inspector_command(&mut self, cmd: InspectorCommand) -> Result<(), String> {
@@ -480,10 +489,27 @@ impl Desktop {
                     self.sync_inspector_status();
                 }
             }
-            InspectorCommand::ToggleSectionFold(key, folded) => {
-                self.cfg["inspector_folds"][key] = json!(folded);
-                self.persist()?;
-                self.ui.inspector.relayout();
+            InspectorCommand::ToggleSection(key) => {
+                let s = &mut self.tabs[self.active].session;
+                s.toggle_section(&key);
+                self.ui.inspector.set_open_sections(&s.open_sections);
+            }
+            InspectorCommand::InitRepository(dir) => {
+                if let Some(text) = wide_repository_warning(&dir, &crate::backends::home()) {
+                    if !crate::prompt::confirm(text, "Cancel", "Initialize anyway") {
+                        return Ok(());
+                    }
+                }
+                git_ops::init_repository(&dir)?;
+                self.schedule_changes_refresh(self.active, true);
+                self.drain_changes_due();
+            }
+            InspectorCommand::ChooseFolder => {
+                // A running agent stays in the folder it was started in.
+                if self.tabs[self.active].session.live.is_none() {
+                    return self.handle(Action::ChooseFolder);
+                }
+                return Err("Restart the agent to change its working folder.".into());
             }
             InspectorCommand::WidthPreview(new_w) => {
                 self.ui.inspector_width = new_w.clamp(
@@ -574,6 +600,17 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repository_of_the_whole_home_folder_needs_a_yes() {
+        let home = crate::util::temp_dir("init-home");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(wide_repository_warning(&home, &home).is_some());
+        assert!(wide_repository_warning(home.parent().unwrap(), &home).is_some());
+        assert!(wide_repository_warning(&project, &home).is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn discard_prompt_names_the_worktree() {

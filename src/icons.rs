@@ -27,6 +27,9 @@ pub const EMOJI: &str = r#"<circle cx="8" cy="8" r="6.300"/><path d="M5.300 9.60
 pub const EXPAND: &str = r#"<path d="M9.500 2.500H13.500V6.500M13.300 2.700L9.300 6.700M6.500 13.500H2.500V9.500M2.700 13.300L6.700 9.300"/>"#;
 pub const COLLAPSE: &str = r#"<path d="M13.500 6.500H9.500V2.500M9.700 6.300L13.500 2.500M2.500 9.500H6.500V13.500M6.300 9.700L2.500 13.500"/>"#;
 pub const FOLDER: &str = r#"<path d="M1.500 4C1.500 3.200 2 2.800 2.800 2.800H6L8 4.800H13.200C14 4.800 14.500 5.300 14.500 6.100V12C14.500 12.800 14 13.300 13.200 13.300H2.800C2 13.300 1.500 12.800 1.500 12Z"/>"#;
+pub const CHECK: &str = r#"<circle cx="8" cy="8" r="6.300" fill="COLOR" fill-opacity="0.180"/><path d="M5.200 8.300L7.200 10.200L10.900 6.200"/>"#;
+pub const BRANCH: &str = r#"<circle cx="4.500" cy="3.500" r="1.700"/><circle cx="4.500" cy="12.500" r="1.700"/><circle cx="11.500" cy="5.500" r="1.700"/><path d="M4.500 5.200V10.800M11.500 7.200C11.500 9.500 8 9 4.800 10.800"/>"#;
+pub const TASKS: &str = r#"<rect x="5.500" y="1.800" width="5" height="3.700" rx="1"/><rect x="1.500" y="10.500" width="5" height="3.700" rx="1"/><rect x="9.500" y="10.500" width="5" height="3.700" rx="1"/><path d="M8 5.500V8M4 10.500V8H12V10.500"/>"#;
 pub const CLOSE: &str = r#"<path d="M4 4L12 12M12 4L4 12"/>"#;
 /// The states of a step: a dot in a soft ring, an exclamation mark in a circle, an open ring.
 pub const DONE: &str = r#"<circle cx="8" cy="8" r="6.500" fill="COLOR" fill-opacity="0.220" stroke="none"/>
@@ -85,6 +88,7 @@ mod tests {
     fn every_icon_loads() {
         for body in [
             PLUS, MENU, SEND, STOP, EMOJI, EXPAND, COLLAPSE, FOLDER, CLOSE, DONE, FAILED, PENDING,
+            CHECK, BRANCH, TASKS,
         ]
         .into_iter()
         .chain(SPINNER)

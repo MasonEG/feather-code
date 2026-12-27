@@ -2055,7 +2055,7 @@ pub fn dialog(
     let left_group = Group::new(18, body_y, left_w, body_h, None);
     let list_h = body_h - row_h - 8;
     let mut schema_list = HoldBrowser::new(18, body_y, left_w, list_h, None);
-    paint::list(&mut schema_list, &theme);
+    paint::list_or(&mut schema_list, &theme, "No schemas yet");
     schema_list.emit_to(&tx, Msg::SelectSchema);
 
     let lby = body_y + body_h - row_h;
@@ -2152,7 +2152,7 @@ pub fn dialog(
         ],
     );
     let mut slot_list = HoldBrowser::new(0, 0, 100, row_h * 4, None);
-    paint::list(&mut slot_list, &theme);
+    paint::list_or(&mut slot_list, &theme, "No roles yet");
     slot_list.emit_to(&tx, Msg::SelectSlot);
     form.line(0, vec![Cell::new(&slot_list, fill(200))])
         .tall(row_h * 4)
@@ -2200,7 +2200,7 @@ pub fn dialog(
     form.hint(&source_hint, true);
 
     let mut catalog_list = HoldBrowser::new(0, 0, 100, row_h * 3 + 8, None);
-    paint::list(&mut catalog_list, &theme);
+    paint::list_or(&mut catalog_list, &theme, "No agents listed yet");
     catalog_list.emit_to(&tx, Msg::SelectChoice);
     let add_choice_btn = button("Add", Msg::AddChoice);
     let rem_choice_btn = button("Remove", Msg::RemoveChoice);

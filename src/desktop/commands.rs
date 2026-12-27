@@ -86,35 +86,17 @@ impl Desktop {
                 self.ui.window_focused = focused;
                 return Ok(());
             }
-            Action::AtFileComplete => {
-                let text = self.ui.message.value();
-                let pos = (self.ui.message.position().max(0) as usize).min(text.len());
-                let cwd = self.tabs[self.active].session.cwd.clone();
-                let token = files::extract_at_token(&text, pos);
-                let initial_query = token.as_ref().map(|(_, _, q)| q.as_str()).unwrap_or("");
-                if let Some(chosen) = files::pick_file(&cwd, initial_query, &self.theme) {
-                    let mention = format!("{} ", files::format_at_mention(&chosen));
-                    let (replace_start, replace_end) =
-                        token.map(|(s, e, _)| (s, e)).unwrap_or((pos, pos));
-                    let mut new_text = String::with_capacity(text.len() + mention.len());
-                    new_text.push_str(&text[..replace_start]);
-                    new_text.push_str(&mention);
-                    new_text.push_str(&text[replace_end..]);
-                    let new_cursor = (replace_start + mention.len()) as i32;
-                    self.ui.message.set_value(&new_text);
-                    let _ = self.ui.message.set_position(new_cursor);
-                    self.tabs[self.active].session.draft = new_text;
-                    if self.ui.compose_height_changed(&self.theme) {
-                        self.ui.layout(
-                            &mut self.tabs,
-                            self.active,
-                            self.peer,
-                            self.side,
-                            &self.theme,
-                        );
-                    }
-                }
-                self.ui.message.take_focus().ok();
+            Action::Suggest => {
+                self.reopen_suggest();
+                return Ok(());
+            }
+            Action::SuggestPick(key) => return self.pick_suggest(key),
+            Action::SuggestClose => {
+                self.close_suggest();
+                return Ok(());
+            }
+            Action::FilesListed(tab, cwd, files) => {
+                self.files_listed(tab, cwd, files);
                 return Ok(());
             }
             Action::PickModel => {
@@ -216,7 +198,10 @@ impl Desktop {
                     self.ui.message.set_value(&text);
                     let _ = self.ui.message.set_position(caret as i32);
                     tab.session.draft = text;
-                    return self.handle(Action::ComposeChanged);
+                    let result = self.handle(Action::ComposeChanged);
+                    // The next Up or Down is for the message after it.
+                    self.close_suggest();
+                    return result;
                 }
                 return Ok(());
             }
@@ -263,6 +248,7 @@ impl Desktop {
                         &self.theme,
                     );
                 }
+                self.update_suggest();
                 return Ok(());
             }
             Action::ComposeResize(my, done) => {
@@ -315,6 +301,7 @@ impl Desktop {
             }
             Action::History(items) => {
                 self.history = items;
+                self.history_read = true;
                 self.filter(true);
                 return Ok(());
             }
@@ -449,6 +436,7 @@ impl Desktop {
                 };
                 let name = name.as_str();
                 s.switch_backend(name, &self.cfg);
+                tab.commands.clear();
                 self.ui.load(tab, &self.cfg);
                 self.ensure_orchestrator(i);
                 if connections::cached_models(&self.cfg, name).is_empty()
@@ -698,6 +686,7 @@ impl Desktop {
                 if let Some(dir) = crate::file_dialog::pick_folder("Working folder", Some(&start)) {
                     s.cwd = dir.to_string_lossy().into();
                     s.attribution.clear();
+                    tab.changes_snapshot = None;
                     self.ui.cwd.set_value(&s.cwd);
                     self.ui.load(&self.tabs[self.active], &self.cfg);
                     self.ensure_orchestrator(self.active);

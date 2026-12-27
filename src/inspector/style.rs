@@ -188,7 +188,7 @@ impl Inspector {
             });
             hdr.draw(move |b| {
                 let s = st.borrow();
-                let folded = s.folded_sections.contains(&sec);
+                let folded = !s.open_sections.contains(&sec);
                 let badge = s.section_badges.get(&sec).map(String::as_str).unwrap_or("");
                 draw_section_header(b, folded, badge, &theme);
             });
@@ -272,6 +272,9 @@ impl Inspector {
         ] {
             paint::button(b, t, false);
         }
+
+        self.sub_empty.apply_theme(t, "panel");
+        self.chg_empty.apply_theme(t, "panel");
 
         // Browsers & TextDisplays
         paint::list(&mut self.list_perms, t);

@@ -7,6 +7,11 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
+- Typing `/` or `@` in the message box shows a list above it that follows what you type: commands with what they do, or files and folders of the working folder. `↑`/`↓` choose, `Enter`, `Tab` or a click insert, `Esc` closes it and `Ctrl+Space` opens it again. It replaces the file window and the command palette that opened before. The commands an agent offers are remembered for chats that have not started it yet.
+- An empty chat shows a short welcome screen: connect an agent, choose a project folder, write a message. It ticks off what is done. After your first message, empty chats only point out what is missing.
+- The Changes tab offers **Initialize Git** in a folder without a repository, and says so plainly when the folder is missing, Git is not installed or there are no changes, in place of buttons that cannot do anything.
+- If no agent is connected, sending a message offers to open **Connections…** and keeps your text.
+- The Tasks tab, the sidebar, and the lists for models, plugins, agents and schemas say why they are empty.
 - **Agents…** (menu, message box menu and command palette) views, creates, edits, duplicates and deletes agent definitions of the user and the project, as a form or as Markdown text. It keeps fields it does not know, shows which definition is overridden or untrusted, and shows those of plugins to read or copy. The schema editor opens it with **Manage…**.
 - Roles in a multi-agent schema can offer a choice of agents. **Runs on** can be the spawner's own connection, a list of connections and models, any connection that is set up, one fixed agent, or the spawner's own agent. The agent that starts a worker picks with the new `connection`, `model` and `effort` of `spawn_subagent` (`--connection`, `--model`, `--effort` for `--orch-ctl spawn`), and `list_subagent_profiles` lists the choices, with `search` for long model lists.
 - **May start** and **Main chat may start** decide which roles an agent can start, so that for example Claude starts orchestrators on Codex and only those start workers on Antigravity.
@@ -30,6 +35,9 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Changed
 
+- `/` in an empty message box no longer opens the command palette. `Ctrl+K` does.
+- In the inspector's Status tab, only **Session Config** is open at first. Each chat remembers which cards you opened, also after a restart or when you reopen it. The global `inspector_folds` setting is no longer used.
+- A path typed in the folder field applies when you press Enter or leave the field, and `~` works.
 - In Antigravity's Auto mode, agents start and manage subagents without asking. **Settings → Subagents in Auto mode** turns that off.
 - The schema editor uses its whole window at every size: fields grow with it, and there are two columns when there is room. Settings that do not apply to a role are left out.
 - On Linux, files and folders are chosen in the desktop's own dialog (through the XDG portal), not in zenity's.
@@ -66,6 +74,8 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Fixed
 
+- Clicking a chat tab no longer shifts the tabs when there are more than fit, and a click with a slightly moving mouse selects the tab instead of dragging it. Dragging starts once the pointer has left the tab.
+- `Enter` no longer adds an empty line to the message it sends, and shortcuts such as `Ctrl+Shift+L` no longer type a control character into the message box.
 - **Always** on a permission request of Antigravity counted only once for tools where it offers no lasting permission, such as MCP tools. feather-code now remembers it until the agent restarts: for an MCP tool with any arguments, for anything else the identical call.
 - Workers whose agent definition has `isolation: worktree` could not start outside a git repository, even with isolation off in the schema and `worktree: false` in the call. The call now decides, and the definition's wish applies only inside a repository. `list_subagent_profiles` shows what applies.
 - The schema editor listed the models of the default connection for roles on the "same connection", not those of the chat it was opened from.

@@ -160,7 +160,14 @@ impl Desktop {
                 rows.extend(list);
             }
         }
-        self.ui.nav.rows(rows, reset);
+        let note = if !q.is_empty() && rows.is_empty() {
+            "No matching chats"
+        } else if q.is_empty() && self.history_read && self.history.is_empty() {
+            "Chats you have had appear here, by folder."
+        } else {
+            ""
+        };
+        self.ui.nav.rows(rows, reset, note);
     }
 }
 

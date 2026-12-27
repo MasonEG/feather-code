@@ -6,6 +6,7 @@ use super::subagents_chat::post;
 use super::subagents_feed::{detail, detail_key, Feed};
 use super::types::{InspectorCommand, SubagentListItem, SubagentsViewData};
 use super::Inspector;
+use crate::{empty_state::Content, icons};
 use fltk::prelude::*;
 use fltk::{
     app,
@@ -18,6 +19,14 @@ use fltk::{
 impl Inspector {
     pub(super) fn wire_subagent_callbacks(&mut self) {
         self.wire_chat_callbacks();
+        {
+            let cmd_cb = self.on_cmd.clone();
+            self.sub_empty.secondary.set_callback(move |_| {
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(InspectorCommand::OpenSchemas);
+                }
+            });
+        }
         // 5. Tasks tab callbacks
         {
             let st = self.state.clone();
@@ -266,6 +275,7 @@ impl Inspector {
         sy += usage_h + 6;
 
         let list_h = ((body_h - usage_h - row_h * 2 - line_h - 32) * 35 / 100).clamp(70, 170);
+        let list_y = sy;
         self.list_subagents.resize(cx, sy, cw, list_h);
         sy += list_h + 4;
 
@@ -352,6 +362,38 @@ impl Inspector {
         self.btn_sub_copy.resize(cx + b0_w + 4, sy, b1_w, row_h);
         self.btn_sub_open
             .resize(cx + b0_w + b1_w + 8, sy, b2_w, row_h);
+
+        // A group chat can be read and written to before anyone else is there.
+        let empty = !chat.available && self.state.borrow().subagents.is_empty();
+        let mut always = [
+            self.list_subagents.as_base_widget(),
+            self.sub_feed.display.as_base_widget(),
+            self.input_sub_msg.as_base_widget(),
+            self.btn_sub_msg.as_base_widget(),
+        ];
+        if empty {
+            for w in &mut always {
+                w.hide();
+            }
+            self.lbl_sub_meta.hide();
+            self.btn_sub_stop.hide();
+            self.btn_sub_copy.hide();
+            self.btn_sub_open.hide();
+            self.sub_empty.set(Content {
+                icon: icons::TASKS,
+                title: "No subagents yet",
+                body: "When the agent hands work to a subagent, you can follow it, message it and stop it here.".into(),
+                primary: "",
+                secondary: "Multi-agent schemas…",
+            });
+            self.sub_empty
+                .place(cx, list_y, cw, body_y + body_h - list_y);
+        } else {
+            for w in &mut always {
+                w.show();
+            }
+            self.sub_empty.hide();
+        }
     }
 
     pub fn set_subagents(&mut self, data: &SubagentsViewData) {
@@ -454,6 +496,7 @@ impl Inspector {
         };
 
         let current = self.input_sub_msg.value();
+        let first_or_last = self.state.borrow().subagents.is_empty() != data.items.is_empty();
         let draft = {
             let mut st = self.state.borrow_mut();
             st.subagents = data.items.clone();
@@ -468,6 +511,9 @@ impl Inspector {
             st.subagent_drafts.switch(key, &current)
         };
         apply_input_draft(&mut self.input_sub_msg, draft);
+        if first_or_last {
+            self.relayout();
+        }
 
         if let Some(idx) = selected_idx {
             self.list_subagents.select((idx + 1) as i32);

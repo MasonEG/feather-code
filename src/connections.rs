@@ -95,6 +95,19 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
     }
 }
 
+/// Whether the agent's program or the endpoint's settings are there. It may still need a sign-in.
+pub fn is_ready(backend: &str, cfg: &Value) -> bool {
+    quick_warning(backend, cfg).is_none()
+}
+
+/// Whether any agent or endpoint can be used.
+pub fn any_ready(cfg: &Value) -> bool {
+    CARDS.iter().any(|c| is_ready(c.id, cfg))
+        || backends::api::endpoints_from_cfg(cfg)
+            .iter()
+            .any(|e| is_ready(&e.id, cfg))
+}
+
 /// Runs a short command with a timeout and returns `(success, stdout, stderr)`.
 fn run_timeout(
     prog: &str,
@@ -584,6 +597,48 @@ pub fn store_models(cfg: &mut Value, backend: &str, models: &[String]) {
         cfg["cached_models"] = json!({});
     }
     cfg["cached_models"][backend] = json!(models);
+}
+
+/// Remembers the commands an agent offers, for chats that have not started it yet. True when something changed.
+pub fn store_commands(
+    cfg: &mut Value,
+    backend: &str,
+    cwd: &str,
+    commands: &[(String, String)],
+) -> bool {
+    if commands.is_empty() {
+        return false;
+    }
+    let list: Vec<Value> = commands
+        .iter()
+        .map(|(name, about)| {
+            let about = about.lines().next().unwrap_or("");
+            // Claude Code ends the description of a command from the project like this.
+            let here = about.contains("(project");
+            let short: String = about.chars().take(160).collect();
+            json!([name, short, here])
+        })
+        .collect();
+    let new = json!({"cwd": cwd, "list": list});
+    if !cfg["cached_commands"].is_object() {
+        cfg["cached_commands"] = json!({});
+    }
+    let old = &mut cfg["cached_commands"][backend];
+    if *old == new {
+        return false;
+    }
+    *old = new;
+    true
+}
+
+/// The commands an agent offered last time, without those that belong to the project of another folder.
+pub fn known_commands(cfg: &Value, backend: &str, cwd: &str) -> Vec<(String, String)> {
+    let known = &cfg["cached_commands"][backend];
+    let same = known["cwd"] == cwd;
+    let list = known["list"].as_array().into_iter().flatten();
+    list.filter(|c| same || c[2] != true)
+        .filter_map(|c| Some((c[0].as_str()?.into(), c[1].as_str()?.into())))
+        .collect()
 }
 
 struct CardSpec {
@@ -1724,6 +1779,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_usable_endpoint_is_enough() {
+        // Which programs this machine has is not known here, so only the endpoint is checked.
+        let cfg = json!({"api_endpoints": [{
+            "id": "api-local", "name": "Local", "base_url": "http://127.0.0.1:1/v1"
+        }]});
+        assert!(any_ready(&cfg));
+        assert!(is_ready("api-local", &cfg));
+        assert!(!is_ready(
+            "api-local",
+            &json!({"api_endpoints": [{
+                "id": "api-local", "name": "Local", "base_url": "https://api.openai.com/v1",
+                "env_var": "FEATHER_TEST_UNSET_KEY"
+            }]})
+        ));
+    }
+
+    #[test]
     fn api_backends_warn_when_unconfigured() {
         let cfg = json!({});
         let warn = quick_warning("api", &cfg).unwrap();
@@ -1739,5 +1811,24 @@ mod tests {
             assert!(!res.ok);
             assert_eq!(res.status, "No API key");
         }
+    }
+
+    #[test]
+    fn commands_of_a_project_are_offered_only_there() {
+        let mut cfg = json!({});
+        let all = [
+            ("compact".to_owned(), "Sum up the chat\nmore".to_owned()),
+            ("ship".to_owned(), "Release it (project)".to_owned()),
+        ];
+        assert!(!store_commands(&mut cfg, "claude", "/a", &[]));
+        assert!(store_commands(&mut cfg, "claude", "/a", &all));
+        assert!(!store_commands(&mut cfg, "claude", "/a", &all));
+        let names = |backend, cwd| -> Vec<String> {
+            let known = known_commands(&cfg, backend, cwd);
+            known.into_iter().map(|c| c.0).collect()
+        };
+        assert_eq!(names("claude", "/a"), ["compact", "ship"]);
+        assert_eq!(names("claude", "/b"), ["compact"]);
+        assert!(names("codex", "/a").is_empty());
     }
 }

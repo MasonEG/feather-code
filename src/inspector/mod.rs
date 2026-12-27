@@ -41,7 +41,7 @@ pub use types::{
 };
 
 use self::drafts::{Drafts, SubagentDraftKey};
-use crate::{git_ops::ContextEntry, Theme};
+use crate::{empty_state::EmptyState, git_ops::ContextEntry, Theme};
 use fltk::prelude::*;
 use fltk::{
     app,
@@ -56,6 +56,7 @@ use fltk::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     path::PathBuf,
     rc::Rc,
     time::Instant,
@@ -100,7 +101,8 @@ struct SharedState {
     selected_checkpoint_turn: Option<usize>,
     context_entries: Vec<ContextEntry>,
     selected_context_path: Option<PathBuf>,
-    folded_sections: std::collections::HashSet<String>,
+    /// The cards of the Status tab that are open in this chat.
+    open_sections: BTreeSet<String>,
     section_badges: std::collections::HashMap<String, String>,
     raw_plugins_text: String,
     raw_mcp_text: String,
@@ -118,6 +120,7 @@ struct SharedState {
 
     // Changes tab state
     changes: ChangesSnapshot,
+    changes_cover: changes_tab::Cover,
     wt_state: ChoiceState,
     selected_wt_id: Option<String>,
     selected_change_key: Option<(PathBuf, String)>,
@@ -168,7 +171,7 @@ impl Default for SharedState {
             selected_checkpoint_turn: None,
             context_entries: Vec::new(),
             selected_context_path: None,
-            folded_sections: std::collections::HashSet::new(),
+            open_sections: BTreeSet::new(),
             section_badges: std::collections::HashMap::new(),
             raw_plugins_text: String::new(),
             raw_mcp_text: String::new(),
@@ -182,6 +185,7 @@ impl Default for SharedState {
             subagent_drafts: Drafts::new(),
             chat: Default::default(),
             changes: ChangesSnapshot::default(),
+            changes_cover: Default::default(),
             wt_state: ChoiceState {
                 values: Vec::new(),
                 labels: Vec::new(),
@@ -277,6 +281,7 @@ pub struct Inspector {
 
     // Tasks tab widgets
     subagents_group: Group,
+    sub_empty: EmptyState,
     card_sub_usage: Frame,
     lbl_sub_usage: Frame,
     lbl_sub_slots: Frame,
@@ -294,6 +299,7 @@ pub struct Inspector {
 
     // Changes tab widgets
     changes_group: Group,
+    chg_empty: EmptyState,
     lbl_chg_summary: Frame,
     btn_chg_refresh: Button,
     choice_wt: Choice,
@@ -469,9 +475,12 @@ impl Inspector {
         self.tab_changes.redraw();
     }
 
-    pub fn set_folded_sections(&mut self, folds: std::collections::HashSet<String>) {
-        self.state.borrow_mut().folded_sections = folds;
-        self.relayout();
+    /// Opens these cards of the Status tab and closes the others.
+    pub fn set_open_sections(&mut self, open: &BTreeSet<String>) {
+        if self.state.borrow().open_sections != *open {
+            self.state.borrow_mut().open_sections = open.clone();
+            self.relayout();
+        }
     }
 
     pub fn relayout(&mut self) {

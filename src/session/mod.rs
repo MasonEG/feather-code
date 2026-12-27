@@ -8,7 +8,7 @@ use crate::orchestrator_schema::{MultiAgentSchema, DEFAULT_SCHEMA_SLUG};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -77,6 +77,8 @@ pub struct Session {
     pub mode: String,
     pub agent: String,
     pub schema: String,
+    /// The cards of the inspector's Status tab that are open in this chat.
+    pub open_sections: BTreeSet<String>,
     /// Per-session custom system prompt override (`None` inherits endpoint default on API backends;
     /// `Some("")` explicitly clears the prompt for this session).
     pub system_prompt: Option<String>,
@@ -153,6 +155,11 @@ pub struct Session {
     pub rewind_undo: Option<CheckpointStorage>,
 }
 
+/// Saved cards, or the only one that a new chat opens with.
+fn open_sections(saved: &Value) -> BTreeSet<String> {
+    serde_json::from_value(saved.clone()).unwrap_or_else(|_| BTreeSet::from(["controls".into()]))
+}
+
 impl Session {
     pub fn new(cfg: &Value) -> Self {
         Self::restore(&Value::Null, cfg)
@@ -212,6 +219,7 @@ impl Session {
                 .into(),
             agent: s["agent"].as_str().unwrap_or_default().into(),
             schema,
+            open_sections: open_sections(&s["open_sections"]),
             system_prompt: s
                 .get("system_prompt")
                 .and_then(Value::as_str)
@@ -376,6 +384,18 @@ impl Session {
             .into();
         self.fork = saved["fork"] == true;
         self.show_replay = None;
+    }
+
+    /// Opens a card of the inspector's Status tab, or closes it if it is open.
+    pub fn toggle_section(&mut self, key: &str) {
+        if !self.open_sections.remove(key) {
+            self.open_sections.insert(key.into());
+        }
+    }
+
+    /// Opens the cards that were open when `closed`, a saved form of this chat, was put away.
+    pub fn take_sections(&mut self, closed: &Value) {
+        self.open_sections = open_sections(&closed["open_sections"]);
     }
 
     pub fn switch_backend(&mut self, backend: &str, cfg: &Value) {

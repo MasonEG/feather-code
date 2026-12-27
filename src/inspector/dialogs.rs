@@ -277,7 +277,7 @@ pub fn show_context_manager_dialog(entries: &[ContextEntry], theme: &Theme) -> b
     let list_y = PAD + row + 8;
     let list_h = ((h - list_y) * 2 / 5).max(row * 2);
     let mut list = HoldBrowser::new(PAD, list_y, inner, list_h, None);
-    paint::list(&mut list, theme);
+    paint::list_or(&mut list, theme, "No matching files");
     {
         let tx = tx.clone();
         list.set_callback(move |_| {

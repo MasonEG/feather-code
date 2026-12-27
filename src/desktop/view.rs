@@ -1,5 +1,6 @@
 //! Switching tabs, loading saved history, finding and redrawing.
 use super::*;
+use crate::welcome::{Facts, Folder};
 
 impl Desktop {
     /// Asks before stopping agents that are still working in the tabs `which` picks.
@@ -193,8 +194,42 @@ impl Desktop {
         self.ui.attention_unread = unread;
     }
 
+    /// Tells the welcome screen what is set up. It is looked up only while the active chat is empty.
+    pub(crate) fn update_welcome(&mut self) {
+        let tab = &self.tabs[self.active];
+        if !tab.is_blank() {
+            return;
+        }
+        let s = &tab.session;
+        let agent_ready = s.live.is_some() || connections::is_ready(&s.backend, &self.cfg);
+        let dir = Path::new(&s.cwd);
+        self.ui.welcome.set(Facts {
+            first: self.cfg["welcomed"] != true,
+            agent: ui::backend_label(&s.backend, &self.cfg),
+            agent_ready,
+            any_ready: agent_ready || connections::any_ready(&self.cfg),
+            path: crate::util::shorten_home(dir),
+            folder: if !dir.is_dir() {
+                Folder::Missing
+            } else if dir == crate::backends::home() {
+                Folder::Home
+            } else {
+                Folder::Chosen
+            },
+            ctrl_enter: theme::ctrl_enter_sends_from_config(&self.cfg),
+        });
+    }
+
+    /// Shows or hides the welcome screen when the active chat got its first message or lost its last.
+    pub(crate) fn sync_welcome(&mut self) {
+        if self.tabs[self.active].is_blank() != self.ui.welcome.shown() {
+            self.refresh();
+        }
+    }
+
     pub(crate) fn refresh(&mut self) {
         self.update_attention_counts();
+        self.update_welcome();
         self.ui.layout(
             &mut self.tabs,
             self.active,

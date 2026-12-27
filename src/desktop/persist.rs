@@ -17,7 +17,16 @@ impl Desktop {
         let tab = &mut self.tabs[self.active];
         let s = &mut tab.session;
         if s.live.is_none() {
-            s.cwd = self.ui.cwd.value();
+            let typed = self.ui.cwd.value();
+            let cwd = crate::util::expand(typed.trim());
+            if cwd != typed {
+                self.ui.cwd.set_value(&cwd);
+            }
+            if s.cwd != cwd {
+                s.cwd = cwd;
+                tab.changes_snapshot = None;
+                tab.changes_due = Some(Instant::now());
+            }
             s.agent = self.ui.agent_value();
         }
         let model = self.ui.model_value().to_owned();

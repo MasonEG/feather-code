@@ -21,21 +21,10 @@ impl Inspector {
             (&mut self.hdr_checkpoints, "checkpoints"),
             (&mut self.hdr_context, "context"),
         ] {
-            let st = self.state.clone();
             let cmd_cb = self.on_cmd.clone();
-            let sec = key.to_string();
             hdr.set_callback(move |_| {
-                let now_folded = {
-                    let mut s = st.borrow_mut();
-                    if !s.folded_sections.remove(&sec) {
-                        s.folded_sections.insert(sec.clone());
-                        true
-                    } else {
-                        false
-                    }
-                };
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
-                    (cb)(InspectorCommand::ToggleSectionFold(sec.clone(), now_folded));
+                    (cb)(InspectorCommand::ToggleSection(key.to_string()));
                 }
             });
         }
@@ -395,12 +384,12 @@ impl Inspector {
                 !s.pending_permissions.is_empty(),
                 !s.checkpoints.is_empty(),
                 s.context_entries.len(),
-                s.folded_sections.contains("controls"),
-                s.folded_sections.contains("session"),
-                s.folded_sections.contains("usage"),
-                s.folded_sections.contains("extensions"),
-                s.folded_sections.contains("checkpoints"),
-                s.folded_sections.contains("context"),
+                !s.open_sections.contains("controls"),
+                !s.open_sections.contains("session"),
+                !s.open_sections.contains("usage"),
+                !s.open_sections.contains("extensions"),
+                !s.open_sections.contains("checkpoints"),
+                !s.open_sections.contains("context"),
                 s.raw_plugins_text.clone(),
                 s.raw_mcp_text.clone(),
                 s.raw_budget_text.clone(),

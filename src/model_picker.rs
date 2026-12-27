@@ -112,7 +112,7 @@ pub fn pick_model(
 
     let list_y = pad + search_h + 6;
     let mut list = HoldBrowser::new(pad, list_y, inner_w, list_h, None);
-    paint::list(&mut list, theme);
+    paint::list_or(&mut list, theme, "No matching models");
     win.resizable(&list);
 
     let mut hint = Frame::new(

@@ -206,6 +206,7 @@ impl Desktop {
             self.ui.inspector.set_changes(&ChangesSnapshot {
                 cwd: self.tabs[self.active].session.cwd.clone(),
                 refreshed_label: "Pending…".to_string(),
+                loading: true,
                 ..Default::default()
             });
         }

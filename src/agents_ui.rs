@@ -466,7 +466,7 @@ pub fn dialog(
     filter.emit_to(&tx, Msg::Filter);
     let list_y = 18 + row_h + 8;
     let mut list = HoldBrowser::new(18, list_y, left_w, body_h - 2 * (row_h + 8), None);
-    paint::list(&mut list, &theme);
+    paint::list_or(&mut list, &theme, "No agents yet");
     list.emit_to(&tx, Msg::Select);
     let mut x = 18;
     let mut left_button = |label: &str, msg: Msg| {

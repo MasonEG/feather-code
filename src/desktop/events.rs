@@ -49,31 +49,35 @@ impl Desktop {
         let s = &mut tab.session;
         s.event(&ev, &self.cfg, emitter(self.tx, id));
         if kind == "commands" {
-            tab.models = ev["models"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|m| m.as_str().or(m["value"].as_str()).map(String::from))
-                .collect();
-            tab.commands = ev["commands"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| {
-                    let name = c["name"].as_str().or_else(|| c.as_str())?;
-                    let desc = c["description"].as_str().unwrap_or("");
-                    Some((name.to_owned(), desc.to_owned()))
-                })
-                .collect();
-            let should_persist = if !tab.models.is_empty() {
+            // An agent can tell of one without the other.
+            if let Some(models) = ev["models"].as_array() {
+                tab.models = models
+                    .iter()
+                    .filter_map(|m| m.as_str().or(m["value"].as_str()).map(String::from))
+                    .collect();
+            }
+            let mut should_persist = false;
+            if let Some(commands) = ev["commands"].as_array() {
+                tab.commands = commands
+                    .iter()
+                    .filter_map(|c| {
+                        let name = c["name"].as_str().or_else(|| c.as_str())?;
+                        let desc = c["description"].as_str().unwrap_or("");
+                        Some((name.to_owned(), desc.to_owned()))
+                    })
+                    .collect();
+                let (backend, cwd) = (&tab.session.backend, &tab.session.cwd);
+                should_persist =
+                    connections::store_commands(&mut self.cfg, backend, cwd, &tab.commands);
+            }
+            if ev["models"].is_array() && !tab.models.is_empty() {
                 connections::store_models(&mut self.cfg, &tab.session.backend, &tab.models);
-                true
-            } else {
-                false
-            };
+                should_persist = true;
+            }
             if i == self.active {
                 self.ui.update_efforts(&tab.session);
                 self.sync_inspector_status();
+                self.commands_changed();
             }
             if should_persist {
                 let _ = self.persist();

@@ -38,6 +38,8 @@ pub struct SessionSnap {
     #[serde(default = "default_schema_slug")]
     pub schema: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_sections: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_workspace_rules: Option<bool>,
@@ -91,6 +93,7 @@ impl Session {
             fork_context: self.fork_context.clone(),
             attachments,
             schema,
+            open_sections: Some(self.open_sections.clone()),
             system_prompt: self.system_prompt.clone(),
             include_workspace_rules: self.include_workspace_rules,
             compare_group: self.compare_group.clone(),
@@ -173,6 +176,25 @@ mod tests {
         let restored_legacy = Session::restore(&legacy, &cfg);
         assert_eq!(restored_legacy.schema, DEFAULT_SCHEMA_SLUG);
         assert_eq!(restored_legacy.resume, "abc-123");
+    }
+
+    #[test]
+    fn each_chat_keeps_its_own_open_cards() {
+        let cfg = json!({"inspector_folds": {"usage": false}});
+        let names = |s: &Session| s.open_sections.iter().cloned().collect::<Vec<_>>();
+        let mut a = Session::new(&cfg);
+        assert_eq!(names(&a), ["controls"]);
+        a.toggle_section("usage");
+        a.toggle_section("controls");
+        assert_eq!(names(&Session::new(&cfg)), ["controls"]);
+        assert_eq!(names(&Session::restore(&a.snapshot(), &cfg)), ["usage"]);
+        // All closed is a choice too, not a missing one.
+        a.toggle_section("usage");
+        let saved = a.snapshot();
+        assert!(Session::restore(&saved, &cfg).open_sections.is_empty());
+        let mut again = Session::new(&cfg);
+        again.take_sections(&saved);
+        assert!(again.open_sections.is_empty());
     }
 
     #[test]

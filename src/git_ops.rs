@@ -649,6 +649,15 @@ pub struct CommitSummary {
     pub relative_time: String,
 }
 
+/// Makes `root` a repository, with the person's own default branch name. Nothing is staged or committed.
+pub fn init_repository(root: &Path) -> Result<(), String> {
+    if !root.is_dir() {
+        return Err(format!("Directory does not exist: {}", root.display()));
+    }
+    run_git_string(root, &["init", "--quiet"])?;
+    Ok(())
+}
+
 /// Stage a single file path inside `root`.
 pub fn stage_file(root: &Path, rel_path: &str) -> Result<(), String> {
     let canon_root = ensure_git_repo(root)?;

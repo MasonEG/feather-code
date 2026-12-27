@@ -7,10 +7,12 @@ use super::revert::{
     conflict_message, is_unmerged, revert_allowed, revert_prompt, stage_action,
     validate_path_inside_root, StageAction,
 };
-use super::types::{ChangeEntry, ChangesSnapshot, InspectorCommand};
+use super::types::{Blocked, ChangeEntry, ChangesSnapshot, InspectorCommand};
 use super::widgets::sync_choice_items;
 use super::Inspector;
+use crate::empty_state::Content;
 use crate::git_push::PushState;
+use crate::icons;
 use fltk::prelude::*;
 use fltk::{
     app,
@@ -42,6 +44,88 @@ fn lay_row(buttons: &mut [&mut Button], (x, y, w, h): (i32, i32, i32, i32), t_si
         at += bw + GAP;
         used += bw;
     }
+}
+
+/// How much of the tab gives way to a message that there is nothing to show.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Cover {
+    #[default]
+    Nothing,
+    /// The list and the diff. What is for the whole repository stays.
+    Files,
+    All,
+}
+
+/// What the tab says when it has no files to show.
+fn empty_view(snap: &ChangesSnapshot) -> (Cover, Content) {
+    let said = |icon, title, body: &str| Content {
+        icon,
+        title,
+        body: body.to_string(),
+        ..Default::default()
+    };
+    if !snap.entries.is_empty() {
+        return Default::default();
+    }
+    if snap.loading {
+        let view = said(icons::BRANCH, "Looking for changes…", "");
+        return (Cover::All, view);
+    }
+    let error = snap.error.as_deref().unwrap_or_default();
+    if let (Some(why), true) = (snap.blocked, snap.worktrees.is_empty()) {
+        let folder = std::path::Path::new(snap.cwd.trim());
+        let name = folder.file_name().map_or_else(
+            || folder.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let view = match why {
+            Blocked::NoRepository => Content {
+                primary: "Initialize Git",
+                secondary: "Refresh",
+                ..said(
+                    icons::BRANCH,
+                    "No Git repository",
+                    &format!("“{name}” is not tracked by Git yet. Initialize it to review, commit and undo changes here. Your files stay as they are."),
+                )
+            },
+            Blocked::NoFolder => Content {
+                primary: "Choose folder…",
+                secondary: "Refresh",
+                ..said(
+                    icons::FOLDER,
+                    "No working folder",
+                    if snap.cwd.is_empty() {
+                        "Choose the folder that the agent works in."
+                    } else {
+                        error
+                    },
+                )
+            },
+            Blocked::NoGit => Content {
+                primary: "Try again",
+                ..said(
+                    icons::BRANCH,
+                    "Git is not installed",
+                    "Install Git to review and commit changes here. Chats work without it.",
+                )
+            },
+            Blocked::Refused => Content {
+                primary: "Try again",
+                ..said(icons::BRANCH, "Git cannot read this folder", error)
+            },
+        };
+        return (Cover::All, view);
+    }
+    let view = if error.is_empty() {
+        said(
+            icons::CHECK,
+            "No changes",
+            "Files that you or the agent change appear here.",
+        )
+    } else {
+        said(icons::BRANCH, "Git reported a problem", error)
+    };
+    (Cover::Files, view)
 }
 
 fn can_push(p: &PushState) -> bool {
@@ -85,6 +169,33 @@ impl Inspector {
         {
             let cmd_cb = self.on_cmd.clone();
             self.btn_chg_refresh.set_callback(move |_| {
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(InspectorCommand::RefreshChanges);
+                }
+            });
+        }
+        {
+            let st = self.state.clone();
+            let cmd_cb = self.on_cmd.clone();
+            self.chg_empty.primary.set_callback(move |_| {
+                let cmd = {
+                    let s = st.borrow();
+                    match s.changes.blocked {
+                        Some(Blocked::NoRepository) => {
+                            InspectorCommand::InitRepository(s.changes.cwd.trim().into())
+                        }
+                        Some(Blocked::NoFolder) => InspectorCommand::ChooseFolder,
+                        _ => InspectorCommand::RefreshChanges,
+                    }
+                };
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(cmd);
+                }
+            });
+        }
+        {
+            let cmd_cb = self.on_cmd.clone();
+            self.chg_empty.secondary.set_callback(move |_| {
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                     (cb)(InspectorCommand::RefreshChanges);
                 }
@@ -469,6 +580,7 @@ impl Inspector {
         let used_top = sy - body_y;
         let above_diff = line_h + GAP + row_h + GAP;
         let list_h = ((body_h - used_top - above_diff - bottom - 54) * 35 / 100).clamp(54, 150);
+        let files_y = sy;
         self.list_changes.resize(cx, sy, cw, list_h);
         sy += list_h + GAP;
 
@@ -490,6 +602,7 @@ impl Inspector {
         let disp_h = (body_y + body_h - sy - bottom - GAP).max(50);
         self.chg_display.resize(cx, sy, cw, disp_h);
         sy += disp_h + GAP;
+        let files_h = sy - GAP - files_y;
 
         // Whole repository, in the order of the work.
         lay_row(
@@ -510,6 +623,49 @@ impl Inspector {
             .resize(cx + half + GAP, sy, cw - half - GAP, row_h);
         sy += row_h + GAP;
         self.lbl_chg_branch.resize(cx, sy, cw, line_h);
+
+        let cover = self.state.borrow().changes_cover;
+        self.show_changes_controls(cover);
+        match cover {
+            Cover::Nothing => self.chg_empty.hide(),
+            Cover::Files => self.chg_empty.place(cx, files_y, cw, files_h),
+            Cover::All => self.chg_empty.place(cx, body_y, cw, body_h),
+        }
+    }
+
+    /// Hides what `cover` lies on and shows the rest. The row for worktrees shows itself.
+    fn show_changes_controls(&mut self, cover: Cover) {
+        for (mut w, shown) in [
+            (self.list_changes.as_base_widget(), cover == Cover::Nothing),
+            (self.lbl_chg_meta.as_base_widget(), cover == Cover::Nothing),
+            (self.btn_chg_stage.as_base_widget(), cover == Cover::Nothing),
+            (self.btn_chg_open.as_base_widget(), cover == Cover::Nothing),
+            (self.btn_chg_copy.as_base_widget(), cover == Cover::Nothing),
+            (
+                self.btn_chg_revert.as_base_widget(),
+                cover == Cover::Nothing,
+            ),
+            (self.chg_display.as_base_widget(), cover == Cover::Nothing),
+            (self.lbl_chg_summary.as_base_widget(), cover != Cover::All),
+            (self.btn_chg_commits.as_base_widget(), cover != Cover::All),
+            (self.btn_chg_refresh.as_base_widget(), cover != Cover::All),
+            (self.btn_chg_stage_all.as_base_widget(), cover != Cover::All),
+            (
+                self.btn_chg_unstage_all.as_base_widget(),
+                cover != Cover::All,
+            ),
+            (self.input_commit_msg.as_base_widget(), cover != Cover::All),
+            (self.btn_chg_draft.as_base_widget(), cover != Cover::All),
+            (self.btn_chg_commit.as_base_widget(), cover != Cover::All),
+            (self.btn_chg_push.as_base_widget(), cover != Cover::All),
+            (self.lbl_chg_branch.as_base_widget(), cover != Cover::All),
+        ] {
+            if shown {
+                w.show();
+            } else {
+                w.hide();
+            }
+        }
     }
 
     pub fn set_commit_message(&mut self, msg: &str) {
@@ -776,7 +932,9 @@ impl Inspector {
             );
         }
 
-        if had_wt != has_wt {
+        let (cover, content) = empty_view(snap);
+        let old_cover = std::mem::replace(&mut self.state.borrow_mut().changes_cover, cover);
+        if self.chg_empty.set(content) || cover != old_cover || had_wt != has_wt {
             let (bx, by, bw, bh) = self.state.borrow().last_bounds;
             if bw > 0 && bh > 0 {
                 self.layout(bx, by, bw, bh);
@@ -895,6 +1053,31 @@ fn update_changes_widgets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_tab_says_why_and_offers_the_way_out() {
+        let mut snap = ChangesSnapshot {
+            cwd: "/work/gallery".into(),
+            ..Default::default()
+        };
+        assert_eq!(empty_view(&snap).0, Cover::Files);
+        assert_eq!(empty_view(&snap).1.title, "No changes");
+
+        snap.blocked = Some(Blocked::NoRepository);
+        let (cover, view) = empty_view(&snap);
+        assert_eq!((cover, view.primary), (Cover::All, "Initialize Git"));
+        assert!(view.body.contains("“gallery”"));
+
+        snap.blocked = Some(Blocked::Refused);
+        snap.error = Some("dubious ownership".into());
+        assert!(empty_view(&snap).1.body.contains("dubious ownership"));
+
+        // The worktrees of subagents can still be applied or discarded.
+        snap.worktrees = vec![Default::default()];
+        assert_eq!(empty_view(&snap).0, Cover::Files);
+        snap.entries = vec![Default::default()];
+        assert_eq!(empty_view(&snap).0, Cover::Nothing);
+    }
 
     #[test]
     fn the_push_line_says_where_and_how_much() {

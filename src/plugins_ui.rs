@@ -547,7 +547,11 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
     let body_h = line_y(0) - 14 - top;
     let list_w = inner * 34 / 100;
     let mut list = HoldBrowser::new(18, top, list_w, body_h, None);
-    paint::list(&mut list, &theme);
+    paint::list_or(
+        &mut list,
+        &theme,
+        "No plugins yet. Add a folder, install one from Git, or import those of an agent.",
+    );
 
     let mut buf = TextBuffer::default();
     let mut detail = TextDisplay::new(18 + list_w + 8, top, inner - list_w - 8, body_h, None);

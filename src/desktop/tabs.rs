@@ -239,9 +239,13 @@ impl Desktop {
                     }
                 }
                 let title = self.saved_title(&item);
-                let session = prepare_saved_session(&item, title, fork, &self.cfg, &|b, p| {
+                let mut session = prepare_saved_session(&item, title, fork, &self.cfg, &|b, p| {
                     history::summarize_for_fork(b, p, handoff::MAX_CHARS)
                 });
+                let same = |v: &&Value| v["backend"] == item_backend && v["resume"] == native_id;
+                if let Some(closed) = self.closed.iter().rev().find(same) {
+                    session.take_sections(closed);
+                }
                 self.open(session);
                 Some(self.tabs.len() - 1)
             }

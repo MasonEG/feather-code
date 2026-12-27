@@ -64,44 +64,13 @@ impl Desktop {
 
     pub(super) fn open_palette(&mut self) -> Result<(), String> {
         let mut entries = Vec::new();
-        let tab = &self.tabs[self.active];
-        let mut seen_slash = std::collections::HashSet::new();
-        for (name, desc) in &tab.commands {
-            let cmd = if name.starts_with('/') {
-                name.clone()
-            } else {
-                format!("/{name}")
-            };
-            seen_slash.insert(cmd.clone());
+        for (cmd, desc, group) in self.slash_commands(self.active) {
             entries.push(palette::Entry {
                 title: cmd.clone(),
-                group: "slash".into(),
+                group: group.into(),
                 shortcut: desc.chars().take(50).collect(),
                 tag: format!("slash:{cmd}"),
             });
-        }
-        let reg = plugins::PluginRegistry::discover(&tab.session.cwd, &self.cfg);
-        for cmd in reg.commands() {
-            let slash = format!("/{}", cmd.qualified_name);
-            if seen_slash.insert(slash.clone()) {
-                entries.push(palette::Entry {
-                    title: slash.clone(),
-                    group: "plugin".into(),
-                    shortcut: cmd.description.chars().take(50).collect(),
-                    tag: format!("slash:{slash}"),
-                });
-            }
-        }
-        for skill in reg.user_invocable_skills() {
-            let slash = format!("/{}", skill.qualified_name);
-            if seen_slash.insert(slash.clone()) {
-                entries.push(palette::Entry {
-                    title: slash.clone(),
-                    group: "skill".into(),
-                    shortcut: skill.description.chars().take(50).collect(),
-                    tag: format!("slash:{slash}"),
-                });
-            }
         }
         for (title, group, shortcut, tag) in [
             ("New tab", "session", "Ctrl+T", "cmd:new"),
@@ -202,6 +171,7 @@ impl Desktop {
                 tag: format!("cmd:new-{}", ep.id),
             });
         }
+        let tab = &self.tabs[self.active];
         for cp in &tab.session.checkpoints {
             entries.push(palette::Entry {
                 title: format!("Rewind: {}", cp.label),

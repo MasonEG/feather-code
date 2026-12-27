@@ -54,6 +54,16 @@ Press `Ctrl+\` or drag a chat to the right edge to show two tabs side by side. I
 
 </details>
 
+## First steps
+
+A new chat lists what is left to do:
+
+1. **Connect an agent.** Install Claude Code, Codex or Antigravity and sign in with it, or add an API endpoint in **Menu → Connections…**.
+2. **Choose a project folder.** The agent works in this folder. If it is not a Git repository, **Initialize Git** in the inspector’s **Changes** tab makes it one.
+3. **Write a message.** Type `/` for commands and `@` to mention a file.
+
+In the inspector’s **Status** tab, click a heading to open or close it. Each chat remembers its own.
+
 ## Supported agents
 
 Open **Menu → Connections…** to find installed CLIs, configure executable paths, add API endpoints or test a connection. CLI sessions use the agent’s own sign-in and configuration. Support for tools, hooks, project instructions and MCP servers depends on the agent.
@@ -187,7 +197,7 @@ Run `update-desktop-database ~/.local/share/applications` if your desktop does n
 
 ## Keyboard shortcuts
 
-Press `Ctrl+K` or type `/` in an empty message box to search the command palette. It lists every command; the main menu (☰ at the top left, or `F10`) has the most used ones. **Menu → …** in this guide means that button.
+Press `Ctrl+K` to search the command palette. It lists every command; the main menu (☰ at the top left, or `F10`) has the most used ones. **Menu → …** in this guide means that button.
 
 | Key | Action |
 |---|---|
@@ -195,9 +205,10 @@ Press `Ctrl+K` or type `/` in an empty message box to search the command palette
 | `Ctrl+Enter` | Send, or queue while an agent is running |
 | `Ctrl+Shift+Enter` | Send to every tab in the compare group, or to both split panes |
 | `Esc` | Interrupt running agent |
-| `Ctrl+K` or `Ctrl+Shift+P` | Command palette (`/` in an empty composer also opens it) |
+| `Ctrl+K` or `Ctrl+Shift+P` | Command palette |
+| `/` at the start of a message, `@` anywhere | List of slash commands, or of files and folders, that follows what you type. `↑`/`↓` choose, `Enter` or `Tab` inserts, `Esc` closes. `Enter` on a command typed in full sends it |
 | `↑` / `↓` (first / last line of composer) | Cycle through previously sent messages |
-| `Ctrl+Space` | Complete the `@file` reference at the cursor |
+| `Ctrl+Space` | Open that list again for the `/command` or `@file` at the cursor |
 | `Ctrl+Shift+E` | Insert emoji (also completes a `:shortcode` prefix at the cursor) |
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
 | `Ctrl+Shift+T` | Reopen last closed tab |
@@ -279,7 +290,7 @@ Claude Code normally starts a separate process for each local MCP server in each
 <details>
 <summary><b>Settings and file locations</b></summary>
 
-- **Settings:** `~/.config/feather-code/config.json` (including `composer_max_width_pct`, `api_endpoints`, and `inspector_folds`)
+- **Settings:** `~/.config/feather-code/config.json` (including `composer_max_width_pct` and `api_endpoints`)
 - **API keys:** `~/.config/feather-code/secrets.json` (written `0600` from the first byte; never stored in `config.json`)
 - **Session state:** `~/.config/feather-code/native-state.json` (unsent queued messages reopen as drafts)
 - **Connections:** **Menu → Connections…** to configure CLI paths, manage OpenAI-compatible endpoints and their default system prompts, test connections live, and auto-load models

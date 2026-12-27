@@ -187,7 +187,7 @@ pub fn pick(
     paint::restyle_input(&mut search, t);
     paint::placeholder(&mut search, t, "Search models");
     search.set_trigger(CallbackTrigger::Changed);
-    paint::list(&mut list, t);
+    paint::list_or(&mut list, t, "No matching models");
 
     let fill_list = |s: &State, list: &mut HoldBrowser| {
         list.clear();

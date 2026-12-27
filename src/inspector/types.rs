@@ -74,7 +74,11 @@ pub enum InspectorCommand {
     EditContextFile(PathBuf),
     RevealContextFile(PathBuf),
     OpenContextManager,
-    ToggleSectionFold(String, bool),
+    /// Opens or closes a card of the Status tab.
+    ToggleSection(String),
+    /// Makes this folder a git repository.
+    InitRepository(PathBuf),
+    ChooseFolder,
     WidthPreview(i32),
     WidthCommitted(i32),
     TabChanged(InspectorTab),
@@ -234,6 +238,23 @@ pub struct ChangesSnapshot {
     pub worktrees: Vec<WorktreeInfo>,
     /// None where there is no branch to push.
     pub push: Option<crate::git_push::PushState>,
+    /// Why there is nothing that git could show.
+    pub blocked: Option<Blocked>,
+    /// Git has not answered yet.
+    pub loading: bool,
+}
+
+/// What keeps the Changes tab from showing a repository.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// The working folder is not set or does not exist.
+    NoFolder,
+    /// There is no git program.
+    NoGit,
+    /// The folder is in no repository.
+    NoRepository,
+    /// Git refuses, for the reason in the snapshot's `error`.
+    Refused,
 }
 
 pub const PERM_BEHAVIOR_ALLOW: &str = "allow";

@@ -122,6 +122,7 @@ impl Rect {
 #[derive(Default)]
 struct State {
     rows: Vec<Row>,
+    note: &'static str,
     tabs: Vec<Row>,
     side: Rect,
     strip: Rect,
@@ -133,7 +134,8 @@ struct State {
     active: usize,
     peer: Option<usize>,
     hovered: Option<(bool, Target)>,
-    pressed: Option<(Target, i32, i32)>,
+    /// What the button went down on, where, and the place it has on screen.
+    pressed: Option<(Target, i32, i32, Rect)>,
     dragging: bool,
     marker: Option<(Target, bool, Rect)>,
     resizing: bool,
@@ -243,8 +245,33 @@ impl State {
         )
     }
 
+    /// Whether the pointer has moved an entry away. A hand that shakes during a click stays on it, or close by.
+    fn drags(&self, x: i32, y: i32) -> bool {
+        self.pressed.as_ref().is_some_and(|(source, px, py, on)| {
+            matches!(source, Folder(_) | Saved(_) | Tab(_))
+                && !on.contains(x, y)
+                && (x - px).abs() + (y - py).abs() > 10
+        })
+    }
+
+    /// What a click that ends here is for, if it began on the same entry.
+    fn clicked(&self, x: i32, y: i32) -> Option<Target> {
+        let source = &self.pressed.as_ref()?.0;
+        let same = match source {
+            Folder(_) | Saved(_) | Tab(_) => !self.drags(x, y),
+            _ => self.hit(x, y).0 == *source,
+        };
+        same.then(|| source.clone())
+    }
+
+    /// Scrolls the strip as little as it takes to show this tab, so that tabs do not move under the pointer.
+    fn reveal(&mut self, tab: usize) {
+        let last = (tab + 1).saturating_sub(self.capacity());
+        self.first = self.first.clamp(last, tab.max(last));
+    }
+
     fn drop_at(&self, x: i32, y: i32) -> Option<(Target, bool, Rect)> {
-        let (source, _, _) = self.pressed.as_ref()?;
+        let source = &self.pressed.as_ref()?.0;
         let (target, rect) = self.hit(x, y);
         if self.side.contains(x, y) {
             let mut after = y > rect.y + rect.h / 2;
@@ -381,6 +408,21 @@ impl State {
             w
         };
         if side {
+            if !self.note.is_empty() {
+                let top = y + (self.rows.len() - self.offset) as i32 * self.row + 8;
+                set_font(Font::Helvetica, t.size - 2);
+                let (at, room) = (left + 18, w - 24);
+                let align = Align::Left | Align::Top | Align::Wrap;
+                label(
+                    self.note,
+                    at,
+                    top,
+                    room,
+                    4 * self.row,
+                    t.color("faint"),
+                    align,
+                );
+            }
             for (index, r) in self
                 .rows
                 .iter()
@@ -626,7 +668,7 @@ impl Navigation {
                     let Ok(mut s) = data.try_borrow_mut() else {
                         return false;
                     };
-                    let (target, _) = s.hit(x, y);
+                    let (target, on) = s.hit(x, y);
                     match e {
                         Event::Enter | Event::Move => {
                             if is_side {
@@ -704,7 +746,7 @@ impl Navigation {
                                     cursor = Some(Cursor::WE);
                                 }
                                 _ if app::event_clicks() => send(Gesture::Double(target)),
-                                _ => s.pressed = Some((target, x, y)),
+                                _ => s.pressed = Some((target, x, y, on)),
                             }
                             redraw_self = true;
                         }
@@ -721,13 +763,7 @@ impl Navigation {
                             redraw_self = true;
                         }
                         Event::Drag => {
-                            if let Some((ref source, px, py)) = s.pressed {
-                                if matches!(source, Folder(_) | Saved(_) | Tab(_))
-                                    && (x - px).abs() + (y - py).abs() > 5
-                                {
-                                    s.dragging = true;
-                                }
-                            }
+                            s.dragging |= s.drags(x, y);
                             if s.dragging {
                                 if s.side.contains(x, y) {
                                     if y < s.side.y + 14 {
@@ -750,14 +786,14 @@ impl Navigation {
                             redraw_self = true;
                         }
                         Event::Released => {
-                            let drop = s.drop_at(x, y);
-                            if let Some((from, _, _)) = s.pressed.take() {
-                                if s.dragging {
-                                    if let Some((to, after, _)) = drop {
-                                        send(Gesture::Drop(from, to, after));
+                            let (drop, click) = (s.drop_at(x, y), s.clicked(x, y));
+                            if let Some((from, ..)) = s.pressed.take() {
+                                if !s.dragging {
+                                    if let Some(target) = click {
+                                        send(Gesture::Click(target));
                                     }
-                                } else if from == target {
-                                    send(Gesture::Click(target));
+                                } else if let Some((to, after, _)) = drop {
+                                    send(Gesture::Drop(from, to, after));
                                 }
                             }
                             s.dragging = false;
@@ -859,9 +895,11 @@ impl Navigation {
             });
         }
     }
-    pub fn rows(&mut self, rows: Vec<Row>, reset: bool) {
+    /// `note` is shown below the last row.
+    pub fn rows(&mut self, rows: Vec<Row>, reset: bool, note: &'static str) {
         let mut s = self.state.borrow_mut();
         s.rows = rows;
+        s.note = note;
         if reset {
             s.cursor = None;
             s.offset = 0
@@ -955,9 +993,7 @@ impl Navigation {
             .collect();
         s.tab_width = ((w - x - MARGIN - 38) / tabs.len() as i32).clamp(t.size * 7, t.size * 14);
         s.peer = peer;
-        if s.active != tabs[active].id || active < s.first || active >= s.first + s.capacity() {
-            s.first = active.saturating_sub(s.capacity() / 2);
-        }
+        s.reveal(active);
         s.active = tabs[active].id;
         s.scroll(false, 0);
         s.scroll(true, 0);
@@ -990,7 +1026,17 @@ mod tests {
             },
             row: 25,
             tab_width: 150,
-            pressed: Some((Tab(8), 210, 10)),
+            pressed: Some((
+                Tab(8),
+                210,
+                10,
+                Rect {
+                    x: 200,
+                    y: 0,
+                    w: 150,
+                    h: 30,
+                },
+            )),
             tabs: vec![Row::new(Tab(8), "a".into()), Row::new(Tab(9), "b".into())],
             ..Default::default()
         }
@@ -1005,6 +1051,43 @@ mod tests {
         assert_eq!(s.hit(560, 100).0, Right);
         assert_eq!(s.drop_at(560, 100).unwrap().0, Right);
         assert!(s.drop_at(804, 100).is_none());
+    }
+
+    #[test]
+    fn a_shaky_click_is_no_drag() {
+        let s = state();
+        // Far along the same tab, also onto its close icon, and just off it.
+        for (x, y) in [(215, 14), (300, 10), (340, 10), (210, 10)] {
+            assert!(!s.drags(x, y), "{x}");
+            assert_eq!(s.clicked(x, y), Some(Tab(8)), "{x}");
+        }
+        assert!(!State {
+            pressed: s.pressed.clone().map(|p| (p.0, 348, 10, p.3)),
+            ..state()
+        }
+        .drags(352, 12));
+        assert!(s.drags(360, 10));
+        assert_eq!(s.clicked(360, 10), None);
+        // The button has to go up on the icon it went down on.
+        let close = State {
+            pressed: s.pressed.clone().map(|p| (Close(8), 340, 10, p.3)),
+            ..state()
+        };
+        assert_eq!(close.clicked(341, 10), Some(Close(8)));
+        assert_eq!(close.clicked(300, 10), None);
+    }
+
+    #[test]
+    fn showing_a_tab_moves_the_strip_only_when_it_is_out_of_view() {
+        let mut s = state();
+        s.tab_width = 100;
+        assert_eq!(s.capacity(), 5);
+        let mut first = |tab| {
+            s.reveal(tab);
+            s.first
+        };
+        assert_eq!([0, 4, 5, 2, 1, 0].map(&mut first), [0, 0, 1, 1, 1, 0]);
+        assert_eq!([9, 6, 4].map(&mut first), [5, 5, 4]);
     }
 
     #[test]

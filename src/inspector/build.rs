@@ -6,6 +6,7 @@ use super::widgets::{
     make_card, make_card_header, make_info_line, make_row_label, make_section_header,
 };
 use super::{Inspector, SharedState};
+use crate::empty_state::EmptyState;
 use fltk::prelude::*;
 use fltk::{
     app,
@@ -188,6 +189,7 @@ impl Inspector {
         choice_sub_chat.set_tooltip("Which group chat to show");
         choice_sub_chat.hide();
 
+        let sub_empty = EmptyState::new();
         subagents_group.end();
         subagents_group.hide();
 
@@ -248,6 +250,7 @@ impl Inspector {
         btn_chg_push.deactivate();
         let lbl_chg_branch = make_info_line(false);
 
+        let chg_empty = EmptyState::new();
         changes_group.end();
         changes_group.hide();
 
@@ -320,6 +323,7 @@ impl Inspector {
             btn_ctx_reveal,
             status_bottom_spacer,
             subagents_group,
+            sub_empty,
             card_sub_usage,
             lbl_sub_usage,
             lbl_sub_slots,
@@ -335,6 +339,7 @@ impl Inspector {
             btn_sub_chat,
             choice_sub_chat,
             changes_group,
+            chg_empty,
             lbl_chg_summary,
             btn_chg_refresh,
             choice_wt,

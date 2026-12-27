@@ -15,6 +15,15 @@ impl Desktop {
         }
     }
 
+    /// The first message is out: empty chats no longer explain how to send one.
+    fn welcomed(&mut self) -> Result<(), String> {
+        if self.cfg["welcomed"] == true {
+            return Ok(());
+        }
+        self.cfg["welcomed"] = json!(true);
+        self.persist()
+    }
+
     pub(super) fn dispatch_prompt_to_targets(
         &mut self,
         target_indices: &[usize],
@@ -26,6 +35,14 @@ impl Desktop {
         let draft = self.tabs[active_idx].session.draft.clone();
         let attachments = self.tabs[active_idx].session.attachments.clone();
         if draft.trim().is_empty() && attachments.is_empty() {
+            return Ok(());
+        }
+        let live = |i: &usize| self.tabs.get(*i).is_some_and(|t| t.session.live.is_some());
+        if !target_indices.iter().any(live) && !connections::any_ready(&self.cfg) {
+            let text = "No agent is connected yet.\nInstall Claude Code, Codex or Antigravity, or add an API endpoint. Your message stays in the message box.";
+            if crate::prompt::confirm(text, "Cancel", "Connections…") {
+                return self.handle(Action::Connections);
+            }
             return Ok(());
         }
 
@@ -40,7 +57,8 @@ impl Desktop {
             let tab = &mut self.tabs[active_idx];
             let s = &mut tab.session;
             let result = s.send(&self.cfg, emitter(self.tx, tab.id));
-            if result.is_ok() {
+            let sent = result.is_ok();
+            if sent {
                 s.draft = tab.sent.sent(&draft);
             }
             self.ui.set_edit_mode(false);
@@ -50,7 +68,7 @@ impl Desktop {
             if let Err(e) = result {
                 self.push_tab_error(active_idx, &e);
             }
-            return Ok(());
+            return if sent { self.welcomed() } else { Ok(()) };
         }
 
         // Clear stale summaries on all targets (and any compare_group members) before broadcasting.
@@ -101,6 +119,7 @@ impl Desktop {
             tab.session.draft = tab.sent.sent(&draft);
             tab.session.attachments.clear();
             self.ui.set_edit_mode(false);
+            self.welcomed()?;
         }
         self.ui
             .message

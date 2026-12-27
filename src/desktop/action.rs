@@ -55,6 +55,7 @@ pub(crate) enum Action {
     Stop,
     Attach,
     ChatMenu,
+    MainMenu,
     /// Opens the menu for the model and its effort.
     PickModel,
     ToggleEditMode,

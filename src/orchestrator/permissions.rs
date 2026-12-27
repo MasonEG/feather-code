@@ -10,9 +10,9 @@ fn permission_rank(backend: &str, mode: &str) -> Option<u8> {
         "plan" | "read-only" => 1,
         "dontAsk" => 2,
         "default" => 3,
-        "acceptEdits" | "accept-edits" | "auto_edit" | "workspace-write" => 4,
+        "acceptEdits" | "accept-edits" | "workspace-write" => 4,
         "auto" if backend == "claude" => 5,
-        "auto" | "bypassPermissions" | "yolo" | "danger-full-access" => 6,
+        "auto" | "bypassPermissions" | "danger-full-access" => 6,
         _ => return None,
     })
 }
@@ -30,7 +30,6 @@ pub(super) fn cap_permission_mode(
     }
     let broadest_first: &[&str] = match backend {
         "codex" => &["danger-full-access", "workspace-write", "read-only"],
-        "gemini" => &["yolo", "auto_edit", "default", "plan"],
         "claude" => &[
             "bypassPermissions",
             "auto",

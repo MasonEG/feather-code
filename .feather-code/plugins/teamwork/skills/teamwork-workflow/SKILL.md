@@ -13,7 +13,7 @@ Use this workflow when coordinating multi-step engineering tasks with the `teamw
 - Read relevant repository files and conventions before asking the user anything.
 - When user decisions are needed (requirements, UX preferences, tradeoffs, scope), gather them via a structured multi-question interview:
   - **MCP-capable backends (Claude, Codex, Antigravity, OpenClaw/ACP):** call `ask_user_interview` (`mcp__feather-orchestrator__ask_user_interview`).
-  - **CLI fallback / Gemini CLI:** invoke `"$FEATHER_ORCH_BIN" --orch-ctl interview --payload '<json>'` (or `--question`, `--options`, `--multi`).
+  - **CLI fallback:** invoke `"$FEATHER_ORCH_BIN" --orch-ctl interview --payload '<json>'` (or `--question`, `--options`, `--multi`).
   - Or delegate discovery to the `interviewer` slot (`teamwork:interviewer`).
 
 ## Phase 2 — Plan & Disjoint File Ownership

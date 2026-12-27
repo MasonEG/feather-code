@@ -9,8 +9,8 @@ make sure they are on your PATH:
 
   - git
   - curl
-  - at least one agent CLI (Claude Code, Codex, Gemini CLI, ...), or configure
-    an OpenAI-compatible endpoint under Agent > Connections
+  - at least one agent CLI (Claude Code, Codex, Antigravity, ...), or configure
+    an OpenAI-compatible endpoint under Menu > Connections
 
 mcp-share (sharing one MCP server between sessions) is not available on Windows.
 

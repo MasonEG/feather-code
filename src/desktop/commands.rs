@@ -498,10 +498,8 @@ impl Desktop {
             Action::Compare => {
                 self.open_compare_dialog();
             }
-            Action::ToggleBroadcast => {
-                if s.compare_group.is_some() {
-                    s.broadcast = !s.broadcast;
-                }
+            Action::ToggleBroadcast if s.compare_group.is_some() => {
+                s.broadcast = !s.broadcast;
             }
             Action::RewindToTurn(turn_index) => {
                 self.rewind_tab_to_turn(i, turn_index)?;
@@ -664,6 +662,10 @@ impl Desktop {
                 self.chat_menu()?;
                 return Ok(());
             }
+            Action::MainMenu => {
+                self.main_menu();
+                return Ok(());
+            }
             Action::Restart => {
                 s.stop();
                 if let Some(orch) = &s.orchestrator {
@@ -710,10 +712,8 @@ impl Desktop {
                 }
             }
             Action::Clear => s.attachments.clear(),
-            Action::RemoveAttachment(idx) => {
-                if idx < s.attachments.len() {
-                    s.attachments.remove(idx);
-                }
+            Action::RemoveAttachment(idx) if idx < s.attachments.len() => {
+                s.attachments.remove(idx);
             }
             Action::RemoveLastAttachment => {
                 s.attachments.pop();

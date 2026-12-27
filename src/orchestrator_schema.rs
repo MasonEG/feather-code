@@ -42,15 +42,6 @@ fn known_mode(backend: &str, raw: &str) -> Option<(&'static str, u8)> {
             "workspace-write",
             "danger-full-access",
         ],
-        "gemini" => [
-            "plan",
-            "plan",
-            "default",
-            "default",
-            "auto_edit",
-            "auto_edit",
-            "yolo",
-        ],
         "acp" | "antigravity" => [
             "plan",
             "plan",
@@ -93,7 +84,6 @@ fn inherited_mode(backend: &str, parent: &str) -> &'static str {
     if parent.trim().is_empty() {
         return match backend.as_str() {
             "codex" => "workspace-write",
-            "gemini" => "auto_edit",
             _ => "default",
         };
     }
@@ -182,10 +172,8 @@ pub fn check_loaded(mut s: MultiAgentSchema, slug: &str) -> Result<MultiAgentSch
             return Err(format!("worker id '{}' is empty or has spaces", w.id));
         }
         let wb = w.backend.trim();
-        if !matches!(
-            wb,
-            "" | "claude" | "codex" | "gemini" | "antigravity" | "acp"
-        ) && !crate::backends::api::is_valid_api_backend_id(wb)
+        if !matches!(wb, "" | "claude" | "codex" | "antigravity" | "acp")
+            && !crate::backends::api::is_valid_api_backend_id(wb)
         {
             return Err(format!("worker '{id}' has unknown backend '{}'", w.backend));
         }
@@ -1357,8 +1345,6 @@ mod tests {
             ("codex", "danger-full-access", "plan", "read-only"),
             ("codex", "nonsense", "bypassPermissions", "read-only"),
             ("codex", "workspace-write", "nonsense", "read-only"),
-            ("gemini", "yolo", "default", "default"),
-            ("gemini", "nonsense", "yolo", "plan"),
             ("acp", "yolo", "accept-edits", "accept-edits"),
             ("acp", "yolo", "agent-specific", "default"),
         ] {

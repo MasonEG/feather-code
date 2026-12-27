@@ -180,7 +180,7 @@ mod tests {
         let tmp = temp_session_dir("archive");
         let cfg = json!({});
 
-        for backend in ["claude", "codex", "gemini", "antigravity", "acp"] {
+        for backend in ["claude", "codex", "antigravity", "acp"] {
             let mut tab = Session::new(&cfg);
             tab.backend = backend.into();
             tab.cwd = tmp.to_string_lossy().into_owned();

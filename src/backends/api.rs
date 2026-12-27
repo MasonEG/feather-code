@@ -523,7 +523,7 @@ pub fn resolve_base_url(backend: &str, cfg: &Value) -> String {
 pub fn validate_url(url: &str) -> Result<String, String> {
     let u = url.trim().trim_end_matches('/');
     if u.is_empty() {
-        return Err("API base URL is empty — configure it in Agent → Connections…".into());
+        return Err("API base URL is empty — configure it in Menu → Connections…".into());
     }
     if !(u.starts_with("https://") || u.starts_with("http://")) {
         return Err("API base URL must start with https:// or http://".into());
@@ -930,7 +930,7 @@ impl ApiBackend {
                 env_hint(&o.backend)
             };
             return Err(format!(
-                "No API key configured for {} — set it in Agent → Connections… or export {hint}",
+                "No API key configured for {} — set it in Menu → Connections… or export {hint}",
                 o.backend
             ));
         }

@@ -263,7 +263,6 @@ impl Session {
             "codex" => "codex_path",
             "claude" => "claude_path",
             "antigravity" => "agy_path",
-            "gemini" => "gemini_path",
             "acp" => "acp_command",
             b if backends::api::is_api_backend(b) => "",
             other => return Err(format!("Unknown backend: {other}")),
@@ -397,7 +396,6 @@ impl Session {
         let live: Arc<dyn Backend> = match self.backend.as_str() {
             "claude" => Arc::new(backends::claude::Claude::start(&opts, post)?),
             "codex" => Arc::new(backends::codex::Codex::start(&opts, post)?),
-            "gemini" => Arc::new(backends::gemini::Gemini::start(&opts, post)?),
             b if backends::api::is_api_backend(b) => {
                 Arc::new(backends::api::ApiBackend::start(&opts, post)?)
             }

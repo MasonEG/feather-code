@@ -11,7 +11,7 @@
   <description>
     <p>
       feather-code is a native desktop front end for coding-agent command line tools such as Claude Code, OpenAI Codex,
-      Gemini CLI and ACP agents, and for OpenAI-compatible HTTP API endpoints.
+      Antigravity and ACP agents, and for OpenAI-compatible HTTP API endpoints.
     </p>
     <p>
       It runs the tools installed on your computer, which must be installed separately, and needs curl.

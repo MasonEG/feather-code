@@ -156,8 +156,8 @@ fn permission_modes_are_capped_across_backends() {
         "read-only"
     );
     assert_eq!(
-        cap("gemini", "yolo", "codex", "workspace-write"),
-        "auto_edit"
+        cap("antigravity", "auto", "codex", "workspace-write"),
+        "accept-edits"
     );
     assert_eq!(cap("acp", "auto", "claude", "auto"), "accept-edits");
     assert_eq!(
@@ -540,14 +540,6 @@ fn agent_def_attachment_and_cross_backend_permission_normalization() {
     assert_eq!(
         resolve_permission_mode("claude", "yolo", ""),
         "bypassPermissions"
-    );
-    assert_eq!(
-        resolve_permission_mode("gemini", "acceptEdits", ""),
-        "auto_edit"
-    );
-    assert_eq!(
-        resolve_permission_mode("gemini", "danger-full-access", ""),
-        "yolo"
     );
     assert_eq!(
         resolve_permission_mode("acp", "acceptEdits", ""),

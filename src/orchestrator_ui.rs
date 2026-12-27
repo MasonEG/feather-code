@@ -34,7 +34,6 @@ pub const BACKENDS: &[(&str, &str)] = &[
     ("claude", "Claude"),
     ("codex", "Codex"),
     ("antigravity", "Antigravity"),
-    ("gemini", "Gemini"),
     ("acp", "ACP"),
 ];
 
@@ -61,8 +60,6 @@ pub const PERMISSION_MODES: &[&str] = &[
     "workspace-write",
     "read-only",
     "danger-full-access",
-    "auto_edit",
-    "yolo",
 ];
 
 pub const STANDARD_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -578,7 +575,6 @@ pub fn available_models_for_backend(cfg: &Value, backend: &str) -> Vec<String> {
     };
     let defaults: Vec<String> = match backend {
         "codex" => crate::backends::codex::models(),
-        "gemini" => crate::backends::gemini::models(),
         "claude" => ["opus", "sonnet", "haiku", "fable"]
             .into_iter()
             .map(String::from)

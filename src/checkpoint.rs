@@ -644,11 +644,11 @@ fn capture_git(root: &Path, dir: &Path) -> Result<GitCapture, String> {
                 .map(|(k, v)| (k.into(), v.to_ascii_lowercase()))
         })
         .collect();
-    let modes_count = !config
+    let modes_count = config
         .iter()
         .rev()
         .find(|(k, _)| k == "core.filemode")
-        .is_some_and(|(_, v)| v == "false");
+        .is_none_or(|(_, v)| v != "false");
 
     let (mut unsaved, mut kept, mut private) = (Vec::new(), Vec::new(), Vec::new());
     // Files to save, as (path, mode in the tree, size); links; files that git takes for unchanged, with their blob.

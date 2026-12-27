@@ -237,8 +237,8 @@ fn empty_plugins_message(cwd: &str) -> String {
          Project plugins directory:\n  {proj_dir}\n\n\
          Click \"Add folder…\" to register a local plugin containing \
          .feather-code/plugin.json, \"Install Git…\" to clone a plugin repository, \
-         or \"Import…\" to copy plugins and skills from Claude Code, Gemini CLI, \
-         Antigravity, or Codex."
+         or \"Import…\" to copy plugins and skills from Claude Code, Antigravity, \
+         or Codex."
     )
 }
 
@@ -362,7 +362,7 @@ pub fn ask_project_trust(
         return false;
     };
     let theme = Theme::from_config(cfg);
-    let later = "You can decide later in Agent → Plugins…";
+    let later = "You can decide later in Menu → Plugins…";
     let agreed = match &pending.hash {
         Ok(_) => review_dialog(
             &theme,
@@ -1163,7 +1163,6 @@ fn backend_display_name(backend: &str) -> &str {
         "claude" => "Claude Code",
         "codex" => "Codex",
         "antigravity" => "Antigravity",
-        "gemini" => "Gemini CLI",
         other => other,
     }
 }
@@ -1171,15 +1170,14 @@ fn backend_display_name(backend: &str) -> &str {
 fn checked_dirs_message(backend_filter: Option<&str>) -> String {
     let dirs = match backend_filter {
         Some("claude") => "  • ~/.claude/plugins/synced\n  • ~/.claude/plugins/cache\n  • ~/.claude/{skills,commands,agents}",
-        Some("gemini") => "  • ~/.gemini/extensions",
         Some("antigravity") => "  • ~/.gemini/antigravity/plugins\n  • ~/.gemini/antigravity/skills",
         Some("codex") => "  • ~/.codex/plugins\n  • ~/.codex/skills",
-        _ => "  • ~/.claude/plugins (and ~/.claude/{skills,commands,agents})\n  • ~/.gemini/extensions\n  • ~/.gemini/antigravity/plugins (and skills)\n  • ~/.codex/plugins (and ~/.codex/skills)",
+        _ => "  • ~/.claude/plugins (and ~/.claude/{skills,commands,agents})\n  • ~/.gemini/antigravity/plugins (and skills)\n  • ~/.codex/plugins (and ~/.codex/skills)",
     };
     format!(
         "No importable plugins, skills, or extensions were found.\n\n\
          Checked directories:\n{dirs}\n\n\
-         You can also add any local plugin folder via \"Add folder…\" in Agent → Plugins…"
+         You can also add any local plugin folder via \"Add folder…\" in Menu → Plugins…"
     )
 }
 

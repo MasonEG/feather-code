@@ -117,7 +117,7 @@ pub fn send_copy(
 }
 
 /// Ctrl shortcuts to catch before a text field does: FLTK's fields insert Ctrl+J, L and M as control
-/// characters, so the menu bar never sees them.
+/// characters, so the window's shortcuts never see them.
 pub fn field_shortcut(key: char, shift: bool) -> Option<Action> {
     match (key.to_ascii_lowercase(), shift) {
         ('e', true) => Some(Action::InsertEmoji),

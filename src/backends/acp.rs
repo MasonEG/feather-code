@@ -174,7 +174,7 @@ impl Acp {
             let trimmed = o.program.trim();
             if trimmed.is_empty() || trimmed == "agy" {
                 let p = locate_agy("").ok_or(
-                    "Antigravity CLI (agy) not found: install it or set its path in Agent → Connections…",
+                    "Antigravity CLI (agy) not found: install it or set its path in Menu → Connections…",
                 )?;
                 vec![p, "acp".into()]
             } else {
@@ -185,7 +185,9 @@ impl Acp {
                 parts
             }
         } else if o.program.trim().is_empty() {
-            let p = locate_openclaw("").ok_or("OpenClaw not found: install it or set an ACP agent command in Agent → Connections…")?;
+            let p = locate_openclaw("").ok_or(
+                "OpenClaw not found: install it or set an ACP agent command in Menu → Connections…",
+            )?;
             vec![p, "acp".into()]
         } else {
             o.program.split_whitespace().map(String::from).collect()

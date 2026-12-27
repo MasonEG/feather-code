@@ -115,6 +115,15 @@ impl Attachment {
     }
 }
 
+/// The setting for agents in auto mode that would still ask before each subagent: "allow" (default) or "ask".
+pub fn subagents_in_auto(cfg: &Value) -> &'static str {
+    if cfg["auto_subagents"] == "ask" {
+        "ask"
+    } else {
+        "allow"
+    }
+}
+
 /// Options the UI passes when it opens a session.
 #[derive(serde::Deserialize, Clone, Default, Debug)]
 pub struct StartOpts {
@@ -166,6 +175,9 @@ pub struct StartOpts {
     /// ACP only: no local transcript exists, so show the one the agent replays while it loads the conversation.
     #[serde(default)]
     pub show_replay: bool,
+    /// ACP only: in auto mode, let the agent start and manage subagents without asking. See `subagents_in_auto`.
+    #[serde(default)]
+    pub auto_subagents: bool,
     /// Extra system prompt appended when starting a session (e.g. Claude `--append-system-prompt`).
     #[serde(default)]
     pub system_prompt: String,

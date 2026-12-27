@@ -3,7 +3,7 @@
 
 use super::{b64, extract_images, flatten_text, home, Attachment, Backend, Emit, Proc, StartOpts};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 pub fn locate_openclaw(explicit: &str) -> Option<String> {
@@ -73,10 +73,21 @@ struct St {
     /// Text segment counter, so text after a tool call starts a new block.
     seg: u64,
     turn: u64,
-    /// Permission requests in flight: our request_id -> (json-rpc id, options).
-    perms: HashMap<String, (Value, Vec<Value>)>,
+    /// Permission requests in flight: our request_id -> request.
+    perms: HashMap<String, Ask>,
+    /// What the user always allows, for agents that only offer to allow it once. See `grant_key`.
+    always: HashSet<String>,
+    /// Answer requests for our own orchestrator tools ourselves while the agent is in its auto mode.
+    auto_subagents: bool,
     /// MCP servers forwarded to `session/new` and `session/load`.
     mcp_servers: Vec<Value>,
+}
+
+struct Ask {
+    /// The agent's JSON-RPC id.
+    id: Value,
+    options: Vec<Value>,
+    grant: Option<String>,
 }
 
 pub struct Acp {
@@ -113,6 +124,49 @@ fn fail(p: &Proc, st: &mut St, emit: &dyn Fn(Value), mut text: String, resume_lo
     emit(json!({"kind": "state", "state": "exited", "unsent": unsent, "resume_lost": resume_lost}));
 }
 
+/// The MCP server and tool of a call. Antigravity gives them as arguments of its own `call_mcp_tool`; the title is
+/// only text.
+fn mcp_target(call: &Value) -> Option<(&str, &str)> {
+    if call["name"] != "call_mcp_tool" {
+        return None;
+    }
+    let input = &call["rawInput"];
+    Some((input["ServerName"].as_str()?, input["ToolName"].as_str()?))
+}
+
+/// What "always" covers: an MCP tool with any arguments, or else exactly the same call again.
+fn grant_key(call: &Value) -> Option<String> {
+    if let Some((server, tool)) = mcp_target(call) {
+        return Some(json!(["mcp", server, tool]).to_string());
+    }
+    let name = call["name"].as_str().or(call["kind"].as_str())?;
+    let input = &call["rawInput"];
+    (!input.is_null()).then(|| json!(["call", name, input]).to_string())
+}
+
+/// Whether a call goes to the tools that start and manage subagents.
+fn is_orchestration(call: &Value) -> bool {
+    mcp_target(call).is_some_and(|(server, tool)| {
+        server == "feather-orchestrator"
+            && crate::orch_mcp::mcp_tools_schema()
+                .iter()
+                .any(|t| t["name"] == tool)
+    })
+}
+
+/// The id of the first option of one of these kinds, in order of preference.
+fn option_id<'a>(options: &'a [Value], kinds: &[&str]) -> Option<&'a str> {
+    kinds
+        .iter()
+        .find_map(|k| options.iter().find(|o| o["kind"] == *k))
+        .and_then(|o| o["optionId"].as_str())
+}
+
+fn select_option(p: &Proc, id: &Value, option: &str) -> Result<(), String> {
+    p.write_line(&json!({"jsonrpc": "2.0", "id": id,
+        "result": {"outcome": {"outcome": "selected", "optionId": option}}}))
+}
+
 fn cancel_permission(p: &Proc, id: &Value) {
     let _ = p.write_line(
         &json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}),
@@ -121,8 +175,8 @@ fn cancel_permission(p: &Proc, id: &Value) {
 
 /// Answers every open permission request with "cancelled", as ACP requires when a turn is cancelled.
 fn cancel_permissions(p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
-    for (rid, (id, _)) in std::mem::take(&mut st.perms) {
-        cancel_permission(p, &id);
+    for (rid, ask) in std::mem::take(&mut st.perms) {
+        cancel_permission(p, &ask.id);
         emit(json!({"kind": "permission_cancelled", "request_id": rid}));
     }
 }
@@ -206,6 +260,7 @@ impl Acp {
             want_effort: o.effort.clone(),
             want_mode: o.permission_mode.clone(),
             show_replay: o.show_replay,
+            auto_subagents: o.auto_subagents,
             ..Default::default()
         }));
         let slot: Arc<Mutex<Option<Arc<Proc>>>> = Arc::new(Mutex::new(None));
@@ -598,7 +653,24 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                st.perms.insert(rid.clone(), (id, opts.clone()));
+                let grant = grant_key(tc);
+                let mode = st.mode_opt["currentValue"].as_str().unwrap_or(&st.mode);
+                let granted = grant.as_ref().is_some_and(|g| st.always.contains(g))
+                    || (st.auto_subagents && mode == "auto" && is_orchestration(tc));
+                if granted {
+                    if let Some(option) = option_id(&opts, &["allow_once", "allow_always"]) {
+                        let _ = select_option(p, &id, option);
+                        return;
+                    }
+                }
+                st.perms.insert(
+                    rid.clone(),
+                    Ask {
+                        id,
+                        options: opts,
+                        grant,
+                    },
+                );
                 emit(json!({"kind": "permission", "request_id": rid,
                             "tool": tc["title"].as_str().or(tc["kind"].as_str()).unwrap_or("tool"),
                             "input": tc["rawInput"], "options": ["allow", "always", "deny"]}));
@@ -670,6 +742,9 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                 "current_mode_update" => {
                     if let Some(mid) = u["currentModeId"].as_str() {
                         st.mode = mid.to_string();
+                        if st.mode_opt["currentValue"].is_string() {
+                            st.mode_opt["currentValue"] = json!(mid);
+                        }
                         emit(json!({"kind": "mode_changed", "mode": mid}));
                     }
                 }
@@ -719,28 +794,23 @@ impl Backend for Acp {
     }
 
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String> {
-        let (id, opts) = self
-            .st
-            .lock()
-            .unwrap()
-            .perms
-            .remove(request_id)
-            .ok_or(super::NOT_WAITING)?;
+        let mut st = self.st.lock().unwrap();
+        let ask = st.perms.remove(request_id).ok_or(super::NOT_WAITING)?;
         let want: &[&str] = match decision {
             "always" => &["allow_always", "allow_once"],
             "allow" => &["allow_once", "allow_always"],
             _ => &["reject_once", "reject_always"],
         };
-        let pick = want
-            .iter()
-            .find_map(|k| opts.iter().find(|o| o["kind"] == *k))
-            .and_then(|o| o["optionId"].as_str());
-        let outcome = match pick {
-            Some(oid) => json!({"outcome": "selected", "optionId": oid}),
-            None => json!({"outcome": "cancelled"}),
-        };
-        self.proc
-            .write_line(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}))
+        // Antigravity offers no "always" for some tools. Then we remember it, for as long as the agent runs.
+        if decision == "always" && option_id(&ask.options, &["allow_always"]).is_none() {
+            st.always.extend(ask.grant);
+        }
+        drop(st);
+        match option_id(&ask.options, want) {
+            Some(option) => select_option(&self.proc, &ask.id, option),
+            None => self.proc.write_line(&json!({"jsonrpc": "2.0", "id": ask.id,
+                "result": {"outcome": {"outcome": "cancelled"}}})),
+        }
     }
 
     fn interrupt(&self) -> Result<(), String> {
@@ -766,6 +836,10 @@ impl Backend for Acp {
 
     fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
         let mut st = self.st.lock().unwrap();
+        if key == "auto_subagents" {
+            st.auto_subagents = value == "allow";
+            return Ok(());
+        }
         if !st.ready {
             // Applied when the conversation opens.
             match key {
@@ -857,7 +931,7 @@ def update(kind, **v): out(method="session/update", params={"sessionId": "s1", "
 def text(t): return {"type": "text", "text": t}
 def ask(i): out(id=i, method="session/request_permission", params={"toolCall": {"title": "Run"}, "options": [
     {"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]})
-modes = {"currentModeId": "default", "availableModes": [{"id": "default"}, {"id": "plan"}]}
+modes = {"currentModeId": "default", "availableModes": [{"id": "default"}, {"id": "plan"}, {"id": "auto"}]}
 prompt_id = None
 if how == "exit": sys.exit(4)
 for line in sys.stdin:
@@ -884,12 +958,20 @@ for line in sys.stdin:
         else: out(id=i, result={})
     elif method == "session/prompt":
         if how == "perm": prompt_id = i; ask(77); continue
+        if how == "mcp":
+            prompt_id = i
+            server, tool, title = m["params"]["prompt"][0]["text"].split()
+            out(id=90, method="session/request_permission", params={"toolCall": {"name": "call_mcp_tool", "title": title,
+                "rawInput": {"ServerName": server, "ToolName": tool, "Arguments": {"n": i}}}, "options": [
+                {"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]}); continue
         update("agent_message_chunk", content=text("one"))
         update("tool_call", toolCallId="t1", title="tool", status="completed")
         update("agent_message_chunk", content=text("two"))
         out(id=i, result={"stopReason": "end_turn"})
     elif method == "session/cancel":
         ask(78)
+    elif i == 90:
+        out(id=prompt_id, result={"stopReason": "end_turn"})
     elif i == 78:
         out(id=prompt_id, result={"stopReason": "cancelled"})
 "#;
@@ -1028,6 +1110,71 @@ for line in sys.stdin:
             .acp
             .respond(ask["request_id"].as_str().unwrap(), "allow")
             .is_err());
+    }
+
+    /// Runs a turn that asks once and returns how often the user was asked in total.
+    fn ask_turn(f: &Fake, call: &str, answer: &str) -> usize {
+        let results = |f: &Fake| f.ev.count(|v| v["kind"] == "result");
+        let asked = |f: &Fake| f.ev.count(|v| v["kind"] == "permission");
+        let (done, before) = (results(f), asked(f));
+        f.acp.send(call, &[]).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while results(f) == done {
+            assert!(std::time::Instant::now() < end, "{call}: no end");
+            if asked(f) > before {
+                f.acp.respond("acp-90", answer).ok();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        asked(f)
+    }
+
+    #[test]
+    fn always_holds_for_an_agent_that_only_offers_once() {
+        let f = Fake::start("mcp", StartOpts::default());
+        assert_eq!(ask_turn(&f, "srv go a", "allow"), 1);
+        assert_eq!(ask_turn(&f, "srv go a", "always"), 2);
+        // Other arguments and another title are the same tool; another tool or server is not.
+        assert_eq!(ask_turn(&f, "srv go b", "deny"), 2);
+        assert_eq!(ask_turn(&f, "srv stop a", "deny"), 3);
+        assert_eq!(ask_turn(&f, "other go a", "deny"), 4);
+        let command = |c: &str| json!({"name": "run_command", "rawInput": {"CommandLine": c}});
+        assert_eq!(grant_key(&command("ls")), grant_key(&command("ls")));
+        assert_ne!(grant_key(&command("ls")), grant_key(&command("rm x")));
+        assert_eq!(grant_key(&json!({"title": "Run"})), None);
+    }
+
+    #[test]
+    fn auto_mode_starts_subagents_without_asking_if_the_setting_says_so() {
+        let spawn = "feather-orchestrator spawn_subagent t";
+        let start = |mode: &str, auto_subagents| {
+            let f = Fake::start(
+                "mcp",
+                StartOpts {
+                    permission_mode: mode.into(),
+                    auto_subagents,
+                    ..Default::default()
+                },
+            );
+            if mode == "auto" {
+                f.ev.wait("auto mode", |v| {
+                    v["kind"] == "mode_changed" && v["mode"] == "auto"
+                });
+            }
+            f
+        };
+        let f = start("auto", true);
+        assert_eq!(ask_turn(&f, spawn, "deny"), 0);
+        assert_eq!(ask_turn(&f, "feather-orchestrator made_up t", "deny"), 1);
+        assert_eq!(ask_turn(&f, "srv spawn_subagent t", "deny"), 2);
+        f.acp.set_option("auto_subagents", "ask").unwrap();
+        assert_eq!(ask_turn(&f, spawn, "deny"), 3);
+        assert_eq!(ask_turn(&start("auto", false), spawn, "deny"), 1);
+        assert_eq!(ask_turn(&start("default", true), spawn, "deny"), 1);
+        // A command that only looks like it.
+        let fake = json!({"name": "run_command", "title": "MCP Tool spawn_subagent",
+            "rawInput": {"ServerName": "feather-orchestrator", "ToolName": "spawn_subagent"}});
+        assert!(!is_orchestration(&fake));
     }
 
     #[test]

@@ -762,7 +762,7 @@ const SOURCES: [(AgentSource, &str, &str); 5] = [
     (
         AgentSource::SameConnection,
         "Same connection as its spawner",
-        "The spawner chooses any model of its own connection. Model and Effort below are the defaults; blank means the spawner's own.",
+        "The spawner chooses any model of its own connection. Model and Effort below apply if it does not choose; Default means the spawner's own.",
     ),
     (
         AgentSource::Catalog,
@@ -2234,7 +2234,7 @@ pub fn dialog(
 
     let mut model_choice = crate::model_picker::ModelField::new(0, 0, 200, row_h, None);
     model_choice.apply_dialog_theme(&theme);
-    model_choice.set_tooltip("Model ID (blank or Default for backend default; ↓ to search)");
+    model_choice.set_tooltip("Default leaves the model open: see the note under Runs on.\nA model in the agent definition comes before the spawner's own.\nType a model ID, or press ↓ to search.");
     {
         let tx_m = tx.clone();
         model_choice.set_on_change(move |_| tx_m.send(Msg::ModelChanged));

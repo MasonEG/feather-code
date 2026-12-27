@@ -939,6 +939,13 @@ impl Desktop {
                     theme::composer_max_width_pct_from_config(&self.cfg);
                 self.ui
                     .set_ctrl_enter(theme::ctrl_enter_sends_from_config(&self.cfg));
+                for tab in &self.tabs {
+                    if let Some(live) = &tab.session.live {
+                        // Only agents that ask this way know it.
+                        let value = crate::backends::subagents_in_auto(&self.cfg);
+                        let _ = live.set_option("auto_subagents", value);
+                    }
+                }
                 self.persist()?;
                 self.ensure_orchestrator(self.active);
                 self.restyle(Theme::from_config(&self.cfg));

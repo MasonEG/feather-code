@@ -671,6 +671,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
     vec![
         json!({
             "name": "list_subagent_profiles",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": LIST_PROFILES_HELP,
             "inputSchema": {
                 "type": "object",
@@ -689,6 +690,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "wait_subagents",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": WAIT_HELP,
             "inputSchema": {
                 "type": "object",
@@ -730,6 +732,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "list_subagents",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": "List active and optionally completed subagents in the current session. Called by a subagent, it also returns 'you' and 'peers' (its siblings), and 'contacts' if it may message every agent.",
             "inputSchema": {
                 "type": "object",
@@ -743,6 +746,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "read_subagent_log",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": LOG_HELP,
             "inputSchema": {
                 "type": "object",
@@ -1758,6 +1762,24 @@ mod tests {
             .expect("expected content[0].text");
         let parsed: Value = serde_json::from_str(text).expect("tool text must be valid JSON");
         (parsed, is_err)
+    }
+
+    #[test]
+    fn only_tools_that_look_are_marked_read_only() {
+        let marked: Vec<_> = mcp_tools_schema()
+            .into_iter()
+            .filter(|t| t["annotations"]["readOnlyHint"] == true)
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                "list_subagent_profiles",
+                "wait_subagents",
+                "list_subagents",
+                "read_subagent_log"
+            ]
+        );
     }
 
     #[test]

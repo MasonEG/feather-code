@@ -322,7 +322,7 @@ impl OrchestratorInner {
                     "concurrent_limit": w.concurrent_limit,
                     "active_count": slot_active,
                     "permission_mode": eff_perm,
-                    "worktree_isolation": w.worktree_isolation,
+                    "worktree_isolation": wants_worktree(w, def.as_ref(), &parent.cwd),
                     "agent_def": w.agent_def,
                     "tools": w.tools,
                     "disallowed_tools": w.disallowed_tools,

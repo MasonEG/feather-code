@@ -5,6 +5,18 @@ use std::{
     collections::{hash_map::Entry, HashMap},
 };
 
+macro_rules! pending {
+    () => {
+        r#"<path d="M8 2.500A5.500 5.500 0 1 1 2.500 8"/>"#
+    };
+}
+
+macro_rules! spinner_frames {
+    ($($angle:literal)*) => {
+        [$(concat!(r#"<g transform="rotate("#, $angle, r#" 8 8)">"#, pending!(), "</g>")),*]
+    };
+}
+
 pub const PLUS: &str = r#"<path d="M8 2.500V13.500M2.500 8H13.500"/>"#;
 pub const MENU: &str = r#"<path d="M2.800 4.500H13.200M2.800 8H13.200M2.800 11.500H13.200"/>"#;
 pub const SEND: &str = r#"<path stroke-width="1.700" d="M8 13V3M3.800 7.200L8 3L12.200 7.200"/>"#;
@@ -21,7 +33,10 @@ pub const DONE: &str = r#"<circle cx="8" cy="8" r="6.500" fill="COLOR" fill-opac
 <circle cx="8" cy="8" r="3" fill="COLOR" stroke="none"/>"#;
 pub const FAILED: &str = r#"<circle cx="8" cy="8" r="6.300" fill="COLOR" fill-opacity="0.180"/>
 <path stroke-width="1.600" d="M8 4.800V8.600M8 11.100V11.150"/>"#;
-pub const PENDING: &str = r#"<path d="M8 2.500A5.500 5.500 0 1 1 2.500 8"/>"#;
+pub const PENDING: &str = pending!();
+
+/// `PENDING` at every twelfth of a turn, for a step that is running.
+pub const SPINNER: [&str; 12] = spinner_frames!(0 30 60 90 120 150 180 210 240 270 300 330);
 
 /// The SVG file for a body, where `COLOR` stands for the color.
 pub fn svg(body: &str, (r, g, b): (u8, u8, u8)) -> String {
@@ -70,7 +85,10 @@ mod tests {
     fn every_icon_loads() {
         for body in [
             PLUS, MENU, SEND, STOP, EMOJI, EXPAND, COLLAPSE, FOLDER, CLOSE, DONE, FAILED, PENDING,
-        ] {
+        ]
+        .into_iter()
+        .chain(SPINNER)
+        {
             let svg = svg(body, (200, 120, 40));
             assert!(!svg.contains("COLOR"), "{body}");
             assert!(SvgImage::from_data(&svg).is_ok(), "{body}");

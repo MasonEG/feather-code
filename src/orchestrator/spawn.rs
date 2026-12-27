@@ -406,11 +406,8 @@ impl OrchestratorInner {
                 .unwrap_or_else(|| "SubagentStart blocked by plugin hook".to_string()));
         }
 
-        // Worktree isolation (if enabled by slot, override, or AgentDef)
-        let use_worktree = worktree_override.unwrap_or(slot.worktree_isolation)
-            || agent_def
-                .as_ref()
-                .is_some_and(|a| a.isolation.eq_ignore_ascii_case("worktree"));
+        let use_worktree = worktree_override
+            .unwrap_or_else(|| wants_worktree(&slot, agent_def.as_ref(), &parent_ctx.cwd));
         let mut wt_guard = WorktreeGuard {
             base: self.worktree_base.clone(),
             record: None,

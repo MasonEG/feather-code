@@ -73,7 +73,7 @@ pub use types::{
     ParentContext, PendingPermission, SlotUsageSnapshot, SubagentSnapshot, WorktreeRecord,
     GLOBAL_CHAT, SIBLINGS_CHAT,
 };
-use worktree::{create_git_worktree, WorktreeGuard};
+use worktree::{create_git_worktree, wants_worktree, WorktreeGuard};
 
 const MAX_LIVE_LINES: usize = 500;
 

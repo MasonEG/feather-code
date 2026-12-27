@@ -91,6 +91,7 @@ fn entries(s: State) -> Vec<Entry> {
         entry("View/Zoom out", Action::ZoomOut),
         entry("View/Reset zoom", Action::ZoomReset),
         entry("Connections…", Action::Connections),
+        entry("Agents…", Action::Agents),
         entry("Multi-agent schemas…", Action::OpenSchemas),
         entry("Plugins…", Action::Plugins),
         entry("MCP servers…", Action::McpSettings),

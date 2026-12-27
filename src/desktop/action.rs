@@ -27,6 +27,8 @@ pub(crate) enum Action {
     Sidebar,
     ToggleInspector,
     OpenSchemas,
+    /// The agent manager.
+    Agents,
     SelectSchema(String),
     InspectorCmd(InspectorCommand),
     ChangesLoaded(usize, u64, ChangesSnapshot),

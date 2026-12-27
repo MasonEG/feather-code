@@ -435,7 +435,7 @@ impl ModelField {
                     Event::Unfocus | Event::Enter | Event::Leave => {
                         group_ref.redraw();
                     }
-                    Event::KeyDown if app::event_key() == Key::Down => {
+                    Event::KeyDown if app::event_key() == Key::Down && !inp.readonly() => {
                         open();
                         return true;
                     }
@@ -471,6 +471,16 @@ impl ModelField {
     /// Normalized model ID (`""` when blank or `"Default"`).
     pub fn normalized_value(&self) -> String {
         normalize_model_value(&self.input.value())
+    }
+
+    /// Whether the user can change the model. The text stays readable.
+    pub fn set_editable(&mut self, on: bool) {
+        self.input.set_readonly(!on);
+        if on {
+            self.trigger.activate();
+        } else {
+            self.trigger.deactivate();
+        }
     }
 
     pub fn set_tooltip(&mut self, tip: &str) {

@@ -76,7 +76,7 @@ fn field_styles(theme: &Theme) -> Vec<StyleTableEntryExt> {
 
 /// Colours the text of `view` by the language of the file at `path`, through later changes too.
 /// Call it after `set_buffer` and before the text goes in.
-fn highlight_view<D: DisplayExt + Clone + 'static>(
+pub(crate) fn highlight_view<D: DisplayExt + Clone + 'static>(
     view: &mut D,
     path: Rc<RefCell<String>>,
     theme: &Theme,

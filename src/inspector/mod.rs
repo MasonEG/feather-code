@@ -27,6 +27,7 @@ mod types;
 mod widgets;
 
 pub use attribution::{extract_tool_file_paths, AgentAttribution};
+pub(crate) use dialogs::highlight_view;
 pub use dialogs::{
     edit_context_file_dialog, prompt_budget_dialog, show_context_manager_dialog,
     show_recent_commits_dialog, system_prompt_dialog,

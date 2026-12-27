@@ -1951,7 +1951,8 @@ pub fn dialog_with_cfg(
 /// to disk first so the session loads the edited configuration), or `None` on Cancel/Close.
 pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> Option<String> {
     let theme = Theme::from_config(cfg);
-    let discovered_agents = PluginRegistry::discover(cwd, cfg).all_agents(cwd);
+    let agents_trusted = crate::agents_ui::project_counts(cfg, cwd);
+    let mut discovered_agents = PluginRegistry::discover(cwd, cfg).all_agents(cwd);
 
     let lbl_sz = paint::control_size(&theme);
     let row_h = paint::row_height(&theme);
@@ -2018,6 +2019,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         ToggleSlotLimits,
         SlotPromptPolicyChanged,
         EditSlotPrompt,
+        ManageAgents,
         SaveUser,
         SaveProject,
         Cancel,
@@ -2276,9 +2278,14 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         fill(100),
     )]);
     let agent_choice = choice();
+    let mut agents_btn = button("Manage…", Msg::ManageAgents);
+    agents_btn.set_tooltip("View, create and edit agent definitions");
     form.field(
         &caption("Agent definition"),
-        vec![Cell::new(&agent_choice, fill(200))],
+        vec![
+            Cell::new(&agent_choice, fill(150)),
+            button_cell(&agents_btn, "Manage…"),
+        ],
     );
     let mut slot_sp_policy_choice = choice();
     for opt in [
@@ -2800,6 +2807,28 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                         widgets.slot_sp_edit_btn.redraw();
                         win.redraw();
                     }
+                }
+                Msg::ManageAgents => {
+                    flush_ui_to_state(&widgets, &mut state);
+                    let current = state
+                        .current_slot_mut()
+                        .and_then(|s| s.agent_def.clone())
+                        .unwrap_or_default();
+                    let label = Some("Use for this role");
+                    let out = crate::agents_ui::dialog(
+                        cfg,
+                        cwd,
+                        config_dir,
+                        agents_trusted,
+                        &current,
+                        label,
+                    );
+                    discovered_agents = out.agents;
+                    if let (Some(name), Some(slot)) = (out.chosen, state.current_slot_mut()) {
+                        slot.agent_def = Some(name);
+                    }
+                    load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                    win.redraw();
                 }
                 Msg::SaveUser => {
                     let bad_id = state.role_id_problem(&widgets.slot_id_inp.value());

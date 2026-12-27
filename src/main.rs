@@ -2,7 +2,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod agent_catalog;
+mod agent_files;
 mod agents;
+mod agents_ui;
 mod backends;
 mod chat_layout;
 mod chat_view;

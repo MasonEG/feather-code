@@ -324,6 +324,27 @@ The inspector's Status tab and the status bar show how full the agent's context 
 
 </details>
 
+<a id="agent-definitions"></a>
+<details>
+<summary><b>Agent definitions: create and edit your own agents</b></summary>
+
+An agent definition is a Markdown file with instructions for a specialist, such as a code reviewer, and settings for it above them. **Menu → Agents…** lists all of them. You can create, edit, duplicate and delete your own there, in a form or with **Edit as text**.
+
+| Kept in | Folder | Used by |
+| :--- | :--- | :--- |
+| **User** | `~/.config/feather-code/agents` | feather-code, in every project |
+| **User, shared with Claude Code** | `~/.claude/agents` | Claude Code too |
+| **Project** | `.feather-code/agents` | feather-code, in this project |
+| **Project, shared with Claude Code** | `.claude/agents` | Claude Code too |
+
+- If two have the same name, the project's counts more than the user's. The other one is marked **overridden**.
+- Those in a project that you have not trusted are marked **untrusted** and are not used.
+- Those of plugins can be read, and copied with **Duplicate**.
+- Fields that the form does not show, comments and the order of the file are kept when you save. **Delete** moves the file to the Trash.
+- **Use in this chat** has a chat that is not running start as that agent. In the schema editor, **Manage…** next to **Agent definition** opens the same window for a role.
+
+</details>
+
 <a id="teams-of-agents"></a>
 <details>
 <summary><b>Teams of agents: roles, connections and who starts whom</b></summary>

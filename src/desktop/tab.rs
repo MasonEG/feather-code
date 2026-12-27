@@ -22,6 +22,7 @@ impl Tab {
             notified_subagents: HashSet::new(),
             last_notified_turn_seq: 0,
             compare_reported_seq: None,
+            approval_reminders: 0,
         }
     }
 

@@ -28,6 +28,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod activity;
 mod chat;
 mod control;
 mod events;
@@ -47,6 +48,8 @@ mod types;
 mod waiting;
 mod worktree;
 
+pub use activity::describe_tool;
+use activity::{LiveLog, RunningTool};
 use chat::ChatLog;
 use events::run_stop_hook;
 use identity::new_token;
@@ -57,8 +60,8 @@ pub use interview::{
     InterviewRequest, InterviewResponse, QuestionKind, DEFAULT_INTERVIEW_TIMEOUT_MS,
 };
 use permissions::cap_permission_mode;
-pub use profiles::reports_cost;
 use profiles::{format_slot_summary, resolve_slot};
+pub use profiles::{reports_cost, reports_cost_for};
 use record::subtree;
 use run_log::RunLog;
 use server::handle_connection;
@@ -80,7 +83,7 @@ const MAX_IDLE_LIVE: usize = 3;
 /// How long closing a tab waits for stopped agents to exit before their worktrees are judged.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 
-const UNLOADED: &str = "was unloaded to free memory and cannot be resumed. Spawn a new subagent and include the context it needs";
+const UNLOADED: &str = "is no longer loaded and cannot be resumed. Spawn a new subagent and include the context it needs";
 
 const SHUTTING_DOWN: &str = "Orchestrator session is shutting down";
 
@@ -118,12 +121,28 @@ struct SubagentRecord {
     streaming_delta: bool,
     error: Option<String>,
     tool_count: usize,
-    live_lines: Vec<String>,
+    live_lines: LiveLog,
+    running_tools: Vec<RunningTool>,
+    last_event: Instant,
+    /// It has done something this turn, so an idle report is about this turn and not a late one about the last.
+    turn_active: bool,
+    /// How long it has waited for approvals in all.
+    approval_wait_ms: u64,
+    /// The usage the backend reported for the last turn.
+    usage: Value,
     files_touched: Vec<String>,
     parent_cwd: String,
     trusted_project: bool,
     cfg: Value,
     live: Option<Arc<dyn Backend>>,
+    /// The stopped backend, if the conversation exists only in its memory.
+    parked: Option<Arc<dyn Backend>>,
+    /// The ACP agent said that it can reopen a conversation.
+    can_reopen: bool,
+    /// Who stopped it: "user", "main", "budget" or a subagent id.
+    stopped_by: Option<String>,
+    /// The user stopped it and has not written since, so no agent may start it again.
+    held: bool,
     /// Secret that identifies this child on the socket. Never log it or put it in a snapshot.
     token: String,
     /// Counts the processes this child has had; events from an earlier one are stale.
@@ -176,6 +195,7 @@ struct PrevTurn {
     chat_seen: u64,
     check: Option<CheckResult>,
     delivered_to: HashSet<String>,
+    stopped_by: Option<String>,
 }
 
 struct OrchState {
@@ -448,7 +468,7 @@ impl Orchestrator {
             max_depth: st.schema.max_depth.max(1),
             parent_id: None,
             instructions: st.schema.orchestrator_instructions.clone(),
-            slot_summary: format_slot_summary(&st.schema),
+            slot_summary: format_slot_summary(&st.schema, None),
             peer_messaging: st.schema.peer_messaging,
             contacts_everyone: false,
             siblings_chat: false,

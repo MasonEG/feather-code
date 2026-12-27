@@ -494,7 +494,7 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
                         .to_string();
                     emit(
                         json!({"kind": "init", "native_id": st.session, "model": model, "cwd": st.cwd,
-                                "modes": r["modes"]}),
+                                "can_reopen": st.load_session, "modes": r["modes"]}),
                     );
                     update_effort(st, &r["configOptions"], emit);
                     update_models(st, r, emit);

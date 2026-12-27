@@ -114,9 +114,67 @@ pub fn max_compare_group_seq<'a>(groups: impl Iterator<Item = &'a str>) -> u64 {
         .unwrap_or(0)
 }
 
+/// Minutes after which an unanswered request of a subagent is announced again.
+const REMIND_AFTER: [u64; 3] = [2, 15, 60];
+
+fn reminder_due(waited: Duration, sent: usize) -> bool {
+    REMIND_AFTER
+        .get(sent)
+        .is_some_and(|m| waited >= Duration::from_secs(m * 60))
+}
+
+impl Desktop {
+    /// Announces approvals that have waited long, also in the window in front: there they are easy to miss.
+    pub(crate) fn remind_of_approvals(&mut self) {
+        if !notifications_enabled(&self.cfg) {
+            return;
+        }
+        for tab in &mut self.tabs {
+            let open = tab
+                .session
+                .orchestrator
+                .as_ref()
+                .map(|o| o.pending_permissions())
+                .unwrap_or_default();
+            let Some(oldest) = open.iter().min_by_key(|p| p.since_ms) else {
+                tab.approval_reminders = 0;
+                continue;
+            };
+            let waited = oldest.waited();
+            if !reminder_due(waited, tab.approval_reminders) {
+                continue;
+            }
+            tab.approval_reminders += 1;
+            let others = match open.len() - 1 {
+                0 => String::new(),
+                n => format!(", and {n} more"),
+            };
+            let _ = sys::desktop_notify(
+                &format!("Still waiting for your approval: {}", tab.title()),
+                &format!(
+                    "{} asked {} min ago{others}",
+                    oldest.subagent_label,
+                    waited.as_secs() / 60
+                ),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reminders_come_at_growing_intervals_and_end() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert!(!reminder_due(min(1), 0));
+        assert!(reminder_due(min(2), 0));
+        assert!(!reminder_due(min(3), 1));
+        assert!(reminder_due(min(15), 1));
+        assert!(reminder_due(min(60), 2));
+        assert!(!reminder_due(min(600), 3));
+    }
 
     #[test]
     fn next_attention_target_prioritizes_perms_over_unread_round_robin() {

@@ -71,6 +71,11 @@ pub struct PendingPermission {
     pub reason: String,
     pub input: Value,
     pub options: Vec<String>,
+    /// Unix time in milliseconds.
+    pub since_ms: u64,
+    /// Callers whose wait has already reported it.
+    #[serde(skip)]
+    pub told: HashSet<String>,
 }
 
 /// Read-only snapshot of a subagent for UI / inspector consumption.
@@ -90,6 +95,10 @@ pub struct SubagentSnapshot {
     pub repo_root: Option<String>,
     pub base_oid: Option<String>,
     pub status: String,
+    /// What it is doing, see `OrchState::activity`.
+    pub activity: String,
+    /// Whether a message can continue it, also after it was stopped.
+    pub resumable: bool,
     pub tool_count: usize,
     pub duration_ms: u64,
     pub output: String,

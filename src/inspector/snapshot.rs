@@ -193,6 +193,7 @@ pub fn collect_changes_snapshot_with_base(
             error: Some("No working folder set.".to_string()),
             refreshed_label: "—".to_string(),
             worktrees: Vec::new(),
+            push: None,
         };
     }
 
@@ -242,6 +243,7 @@ pub fn collect_changes_snapshot_with_base(
             error: main_error.or_else(|| Some("Not a git repository.".to_string())),
             refreshed_label: "Error".to_string(),
             worktrees: Vec::new(),
+            push: None,
         };
     }
 
@@ -328,6 +330,9 @@ pub fn collect_changes_snapshot_with_base(
         error: if no_entries { main_error } else { None },
         refreshed_label,
         worktrees: worktree_infos,
+        push: main_repo_root
+            .as_deref()
+            .and_then(crate::git_push::push_state),
     }
 }
 

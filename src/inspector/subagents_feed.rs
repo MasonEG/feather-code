@@ -1,4 +1,4 @@
-//! What the Subagents tab shows in its detail area: a subagent's log or a group chat, rendered like the main chat.
+//! What the Tasks tab shows in its detail area: a subagent's log or a group chat, rendered like the main chat.
 
 use super::format::format_chat_time;
 use super::types::SubagentListItem;
@@ -234,7 +234,7 @@ fn closes(line: &str, open: &str) -> bool {
 fn tagged(line: &str) -> Option<(&str, &str, char)> {
     let end = line.strip_prefix('[')?.find(']')? + 1;
     let style = match &line[1..end] {
-        "tool" | "check" => TOOL,
+        "tool" | "check" | "approval" => TOOL,
         "tool ok" | "check passed" => GOOD,
         "tool error" | "error" | "check failed" => ERROR,
         "prompt" => USER,
@@ -298,6 +298,7 @@ fn log(out: &mut Rich, text: &str) {
             "[check]" => out.highlight_code("bash", rest),
             "[tool]" | "[error]" | "[tool error]" => out.push(rest, style),
             "[tool ok]" if rest.starts_with(['{', '[']) => out.highlight_code("json", rest),
+            "[approval]" => out.push(rest, BODY),
             _ if style == USER => out.push(rest, BODY),
             _ => out.push(rest, DIM),
         }

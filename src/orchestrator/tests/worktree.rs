@@ -29,7 +29,7 @@ fn git_worktree_isolation_creates_isolates_and_cleans_up() {
     git(&["add", "hello.txt"]);
     git(&["commit", "-m", "initial"]);
 
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.workers[0].worktree_isolation = true;
 
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
@@ -112,7 +112,7 @@ fn worktree_cleaned_up_when_spawner_fails() {
     git(&["add", "a.txt"]);
     git(&["commit", "-m", "init"]);
 
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.workers[0].worktree_isolation = true;
 
     let failing_spawner: BackendSpawner =
@@ -185,7 +185,7 @@ fn worktree_base_oid_records_and_discard_worktree() {
     git(&["commit", "-m", "init"]);
     let head_oid = git(&["rev-parse", "HEAD"]);
 
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.workers[0].worktree_isolation = true;
 
     let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);

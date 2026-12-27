@@ -445,7 +445,7 @@ mod tests {
         tab.plugin_registry = Some(Default::default());
         let mock = MockBackend::new(false);
         tab.live = Some(mock.clone());
-        let mut schema = crate::orchestrator_schema::default_same_model();
+        let mut schema = crate::orchestrator_schema::default_schema();
         let orch = Arc::new(Orchestrator::in_process(
             crate::orchestrator::OrchestratorOptions {
                 schema: schema.clone(),

@@ -424,6 +424,8 @@ impl Desktop {
                     cost: snap.cost_usd.map(|c| format!("${c:.4}")),
                     check: snap.check,
                     unread: snap.unread,
+                    needs_approval: snap.activity == "waiting_for_approval",
+                    resumable: snap.resumable,
                 });
             }
             (usage, slots)

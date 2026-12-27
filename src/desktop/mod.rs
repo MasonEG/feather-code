@@ -97,6 +97,8 @@ pub(crate) struct Tab {
     notified_subagents: HashSet<String>,
     last_notified_turn_seq: u64,
     compare_reported_seq: Option<u64>,
+    /// How often the oldest open approval of a subagent has been announced again.
+    approval_reminders: usize,
 }
 
 pub(crate) struct Desktop {

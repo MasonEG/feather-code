@@ -3,6 +3,10 @@
 use super::messaging::MAIN;
 use super::*;
 
+const APPROVAL_NOTE: &str = "These subagents can do nothing until the user answers, in the Inspector's Status tab. \
+    You cannot answer for them. Tell the user now which one asks for what, then wait again: an approval ends a wait \
+    only once.";
+
 impl OrchState {
     /// The agents a worker may message besides its siblings and its own subagents (`below`).
     fn contacts(&self, id: &str, below: &[String]) -> Value {
@@ -42,6 +46,19 @@ impl OrchestratorInner {
                 .find(|r| done["id"] == r.id.as_str())
             {
                 r.delivered_to.remove(caller.key());
+            }
+        }
+        for told in result["waiting_for_approval"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            for p in &mut st.pending_permissions {
+                if told["id"] == p.subagent_id.as_str()
+                    && told["request_id"] == p.request_id.as_str()
+                {
+                    p.told.remove(caller.key());
+                }
             }
         }
         if let Some(first) = result["posts"][0]["seq"].as_u64() {
@@ -118,11 +135,16 @@ impl OrchestratorInner {
             {
                 break false;
             }
+            let due = st.approval_due(caller.key(), &target_ids);
+            if due.is_some_and(|d| d.is_zero()) {
+                break false;
+            }
             let now = Instant::now();
             if now >= deadline || self.shutdown.load(Ordering::Acquire) {
                 break true;
             }
-            st = cvar.wait_timeout(st, deadline - now).unwrap().0;
+            let nap = due.map_or(deadline - now, |d| d.min(deadline - now));
+            st = cvar.wait_timeout(st, nap).unwrap().0;
         };
 
         let still_running = running(&st);
@@ -141,6 +163,18 @@ impl OrchestratorInner {
             "completed": completed,
             "still_running": still_running,
         });
+        let progress: Vec<Value> = still_running
+            .iter()
+            .filter_map(|id| st.record(id).map(|r| st.progress(r)))
+            .collect();
+        if !progress.is_empty() {
+            res["progress"] = json!(progress);
+        }
+        let approvals = st.tell_approvals(caller.key(), &target_ids);
+        if !approvals.is_empty() {
+            res["waiting_for_approval"] = json!(approvals);
+            res["note"] = json!(APPROVAL_NOTE);
+        }
         let messages = std::mem::take(st.inbox(caller.key()));
         if !messages.is_empty() {
             res["messages"] = json!(messages);
@@ -166,7 +200,15 @@ impl OrchestratorInner {
             .iter()
             .filter(|r| permitted.contains(&r.id))
             .filter(|r| include_completed || r.status == "running")
-            .map(SubagentRecord::summary_json)
+            .map(|r| {
+                let mut v = r.summary_json();
+                if let Value::Object(progress) = st.progress(r) {
+                    for (key, value) in progress {
+                        v[key] = value;
+                    }
+                }
+                v
+            })
             .collect();
         let mut res = json!({
             "active_count": active_count,

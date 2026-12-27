@@ -192,7 +192,8 @@ impl OrchState {
         let status = to.and_then(|id| self.record(id)).map(|r| r.status.as_str());
         if let Some(status @ ("stopped" | "exited")) = status {
             return Err(format!(
-                "{} cannot receive messages (status: {status})",
+                "{} cannot receive messages (status: {status}). The agent that started it can continue it with \
+                 message_subagent",
                 self.label_of(to)
             ));
         }
@@ -359,10 +360,7 @@ impl OrchestratorInner {
         let snap = {
             let (lock, _) = &*self.state;
             let st = lock.lock().unwrap();
-            st.subagents
-                .iter()
-                .find(|r| r.id == id)
-                .map(SubagentRecord::snapshot)
+            st.record(id).map(|r| r.snapshot(&st))
         };
         if let Some(snap) = snap {
             (self.parent_emit)(json!({"kind": "orch_subagent", "subagent": snap}));

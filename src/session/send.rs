@@ -175,6 +175,9 @@ impl Session {
                 &orch_ctx,
             );
         }
+        if let Some(orch) = &self.orchestrator {
+            orch.user_wrote();
+        }
         let mut agent_messages = Vec::new();
         if compacting {
             send_text = text.trim().to_string();

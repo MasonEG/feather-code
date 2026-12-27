@@ -122,31 +122,33 @@ pub fn format_orchestrator_instructions(backend: &str, ctx: &OrchestratorContext
     if crate::backends::api::is_api_backend(backend) {
         parts.push(
             "Use the built-in orchestration function tools directly:\n\
-             - `list_subagent_profiles` — inspect available worker slots, limits, models, and backends\n\
-             - `spawn_subagent` — launch a subagent (`slot_id`, `prompt`, optional `label`, `worktree`)\n\
+             - `list_subagent_profiles` — see the worker slots you may start, their limits, and the connections and models to choose from\n\
+             - `spawn_subagent` — launch a subagent (`slot_id`, `prompt`, optional `connection`, `model`, `effort`, `label`, `worktree`)\n\
              - `wait_subagents` — wait for completion (`ids`, `timeout_ms`, `wait_all`) and read outputs/files\n\
-             - `message_subagent` — send a follow-up message to an idle/completed subagent (`id`, `message`)\n\
+             - `message_subagent` — give a subagent that is not running another turn, also one that failed or was stopped (`id`, `message`)\n\
              - `list_subagents` — list active and completed subagents\n\
+             - `read_subagent_log` — see what a subagent is doing and its latest log lines (`id`, `limit`, `after`)\n\
              - `stop_subagent` — stop a running subagent (`id`)\n\
              - `send_message` — message your parent, a sibling or a subagent you started (`to`, `message`)\n\
              - `read_messages` — read messages sent to you (`timeout_ms` to wait for one)\n\
              - `ask_user_interview` — open a native UI interview modal with 1..=16 `questions` (`single_choice`, `multi_choice`, or `text`), optional `title`/`description`/`timeout_ms`, and receive structured answers\n\
-             CLI fallback (if needed inside `run_command`): `\"$FEATHER_ORCH_BIN\" --orch-ctl <list-profiles|spawn|wait|message|list|stop|interview|send|inbox> ...` (uses `$FEATHER_ORCH_SOCK`)."
+             CLI fallback (if needed inside `run_command`): `\"$FEATHER_ORCH_BIN\" --orch-ctl <list-profiles|spawn|wait|message|list|log|stop|interview|send|inbox> ...` (uses `$FEATHER_ORCH_SOCK`)."
                 .to_string(),
         );
     } else {
         parts.push(
             "Use the `feather-orchestrator` MCP tools when available:\n\
-             - `list_subagent_profiles` — inspect available worker slots, limits, models, and backends\n\
-             - `spawn_subagent` — launch a subagent (`slot_id`, `prompt`, optional `label`, `worktree`)\n\
+             - `list_subagent_profiles` — see the worker slots you may start, their limits, and the connections and models to choose from\n\
+             - `spawn_subagent` — launch a subagent (`slot_id`, `prompt`, optional `connection`, `model`, `effort`, `label`, `worktree`)\n\
              - `wait_subagents` — wait for completion (`ids`, `timeout_ms`, `wait_all`) and read outputs/files\n\
-             - `message_subagent` — send a follow-up message to an idle/completed subagent (`id`, `message`)\n\
+             - `message_subagent` — give a subagent that is not running another turn, also one that failed or was stopped (`id`, `message`)\n\
              - `list_subagents` — list active and completed subagents\n\
+             - `read_subagent_log` — see what a subagent is doing and its latest log lines (`id`, `limit`, `after`)\n\
              - `stop_subagent` — stop a running subagent (`id`)\n\
              - `send_message` — message your parent, a sibling or a subagent you started (`to`, `message`)\n\
              - `read_messages` — read messages sent to you (`timeout_ms` to wait for one)\n\
              - `ask_user_interview` — open a native UI interview modal with 1..=16 `questions` (`single_choice`, `multi_choice`, or `text`), optional `title`/`description`/`timeout_ms`, and receive structured answers\n\
-             CLI fallback (if MCP tools are unavailable): `\"$FEATHER_ORCH_BIN\" --orch-ctl <list-profiles|spawn|wait|message|list|stop|interview|send|inbox> ...` (uses `$FEATHER_ORCH_SOCK`)."
+             CLI fallback (if MCP tools are unavailable): `\"$FEATHER_ORCH_BIN\" --orch-ctl <list-profiles|spawn|wait|message|list|log|stop|interview|send|inbox> ...` (uses `$FEATHER_ORCH_SOCK`)."
                 .to_string(),
         );
         if backend == "claude" {

@@ -1,6 +1,7 @@
 //! `spawn_subagent`: slot and limit checks, mode resolution and starting the child backend.
 
 use super::*;
+use crate::agent_catalog::{self, Request};
 use crate::tool_policy::narrow;
 
 /// RAII guard rolling back a reserved `global_active` slot on any pre-commit failure.
@@ -123,7 +124,7 @@ fn worker_tools(
         (&def_allow, &def_deny),
     )?;
     let limits = narrow((&caller.0, &caller.1), (&own.0, &own.1))?;
-    if (!limits.0.is_empty() || !limits.1.is_empty()) && backend != "claude" && !is_api {
+    if (!limits.0.is_empty() || !limits.1.is_empty()) && !profiles::enforces_tool_limits(backend) {
         return Err(format!(
             "Worker '{}' has tool limits, which {backend} cannot enforce. Use Claude or an API connection for it, or remove the limits.",
             slot.id
@@ -176,6 +177,7 @@ impl OrchestratorInner {
             .or_else(|| params.get("profile_id"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let requested_agent = Request::from_params(params)?;
         let child_depth = caller.depth.saturating_add(1);
         let parent_id = caller.id.clone();
         let worktree_override = params.get("worktree").and_then(Value::as_bool);
@@ -202,7 +204,7 @@ impl OrchestratorInner {
             let mut st = lock.lock().unwrap();
 
             // 1. Resolve worker slot
-            let slot = resolve_slot(&st.schema, requested_slot)?.clone();
+            let slot = resolve_slot(&st.schema, st.caller_slot(caller), requested_slot)?.clone();
 
             // 2. Depth check (saturating to prevent overflow/wraparound bypass)
             let max_depth = st.schema.max_depth.max(1);
@@ -215,15 +217,7 @@ impl OrchestratorInner {
             let session_ctx = st.parent_ctx.clone();
             let parent_ctx = st.caller_context(caller)?.into_owned();
 
-            let caller_limits = st
-                .subagents
-                .iter()
-                .find(|r| Some(&r.id) == caller.id.as_ref())
-                .map(|r| {
-                    let o = &r.start_opts;
-                    (o.tools.clone(), o.disallowed_tools.clone())
-                })
-                .unwrap_or_default();
+            let caller_limits = st.caller_limits(caller);
 
             // 3. Fast concurrent cap check (matches §4.3 order without transient global_active spikes)
             if st.schema.concurrent_cap_enabled {
@@ -329,31 +323,16 @@ impl OrchestratorInner {
         };
 
         // Resolve backend, model, effort, permission_mode
-        let backend = if slot.inherit_parent || slot.backend.trim().is_empty() {
-            if parent_ctx.backend.trim().is_empty() {
-                "claude".to_string()
-            } else {
-                parent_ctx.backend.trim().to_string()
-            }
-        } else {
-            slot.backend.trim().to_string()
-        };
-
-        let model = profiles::worker_model(&slot, &backend, &parent_ctx, agent_def.as_ref());
-
-        let effort = if slot.inherit_parent {
-            parent_ctx.effort.clone()
-        } else if !slot.effort.trim().is_empty() {
-            slot.effort.trim().to_string()
-        } else if let Some(e) = agent_def
-            .as_ref()
-            .map(|a| a.effort.trim())
-            .filter(|s| !s.is_empty())
-        {
-            e.to_string()
-        } else {
-            parent_ctx.effort.clone()
-        };
+        let limited = profiles::needs_tool_limits(&slot, agent_def.as_ref(), &caller_limits);
+        let pick = agent_catalog::pick(
+            &slot,
+            profiles::spawner(&parent_ctx),
+            &requested_agent,
+            &parent_ctx.cfg,
+            &|b| profiles::unready(b, limited, &parent_ctx),
+        )?;
+        let (model, effort) = profiles::worker_agent(&slot, &pick, &parent_ctx, agent_def.as_ref());
+        let backend = pick.backend;
 
         let raw_mode = slot
             .permission_mode
@@ -560,14 +539,15 @@ impl OrchestratorInner {
             start_opts.system_prompt.push_str(&worker_prompt);
         }
 
-        // Inject orchestrator MCP + env vars (+ orchestrator instructions if inherited & depth < max_depth)
-        let can_orchestrate = slot.inherit_orchestrator_instructions && child_depth < max_depth;
+        // Inject orchestrator MCP + env vars (+ orchestrator instructions if there is something it may start)
+        let can_orchestrate =
+            child_depth < max_depth && !schema_snapshot.spawnable(Some(&slot.id)).is_empty();
         let token = new_token()?;
         let orch_ctx = OrchestratorContext {
             token: token.clone(),
             sock_path: self.sock_path.to_string_lossy().into_owned(),
             depth: child_depth,
-            max_depth: if slot.inherit_orchestrator_instructions {
+            max_depth: if can_orchestrate {
                 max_depth
             } else {
                 child_depth
@@ -578,7 +558,7 @@ impl OrchestratorInner {
             } else {
                 String::new()
             },
-            slot_summary: format_slot_summary(&schema_snapshot),
+            slot_summary: format_slot_summary(&schema_snapshot, Some(&slot.id)),
             peer_messaging: schema_snapshot.peer_messaging,
             contacts_everyone: schema_snapshot.peer_messaging
                 && slot.contacts == ContactScope::Everyone,
@@ -689,12 +669,21 @@ impl OrchestratorInner {
                 streaming_delta: false,
                 error: None,
                 tool_count: 0,
-                live_lines: Vec::new(),
+                live_lines: LiveLog::default(),
+                running_tools: Vec::new(),
+                last_event: Instant::now(),
+                turn_active: false,
+                approval_wait_ms: 0,
+                usage: Value::Null,
                 files_touched: Vec::new(),
                 parent_cwd: session_ctx.cwd.clone(),
                 trusted_project: parent_ctx.trusted_project,
                 cfg: parent_ctx.cfg.clone(),
                 live: Some(Arc::clone(&backend_handle)),
+                parked: None,
+                can_reopen: false,
+                stopped_by: None,
+                held: false,
                 token,
                 gen: 0,
                 native_id: String::new(),
@@ -718,10 +707,10 @@ impl OrchestratorInner {
                 check_retries: slot.check_retries,
                 check_pid: None,
             };
-            let snap = rec.snapshot();
             st.pending_spawns.remove(&pending_seq);
             pending_guard.disarm();
             st.subagents.push(rec);
+            let snap = st.subagents[st.subagents.len() - 1].snapshot(&st);
             st.join_chats(&subagent_id);
             slot_guard.disarm();
             wt_guard.disarm();

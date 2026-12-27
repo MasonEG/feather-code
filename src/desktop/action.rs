@@ -37,6 +37,12 @@ pub(crate) enum Action {
         message: String,
         result: Result<String, String>,
     },
+    /// A push started in the inspector ended: what was pushed, or git's error.
+    Pushed {
+        tab_id: usize,
+        cwd: String,
+        result: Result<String, String>,
+    },
     Refresh,
     Filter,
     FilterKey(Key),

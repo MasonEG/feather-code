@@ -1,4 +1,4 @@
-//! Subagents tab: callbacks, layout and the selected subagent's details.
+//! Tasks tab: callbacks, layout and the selected subagent's details.
 
 use super::drafts::apply_input_draft;
 use super::format::{esc, format_duration_ms, format_subagent_badges};
@@ -18,7 +18,7 @@ use fltk::{
 impl Inspector {
     pub(super) fn wire_subagent_callbacks(&mut self) {
         self.wire_chat_callbacks();
-        // 5. Subagents Tab callbacks
+        // 5. Tasks tab callbacks
         {
             let st = self.state.clone();
             self.btn_sub_run_log.set_callback(move |_| {
@@ -381,9 +381,9 @@ impl Inspector {
 
         let running_count = data.items.iter().filter(|i| i.status == "running").count();
         self.tab_subagents.set_label(&if running_count == 0 {
-            "Subagents".to_string()
+            "Tasks".to_string()
         } else {
-            format!("Subagents ({running_count})")
+            format!("Tasks ({running_count})")
         });
 
         let (old_shape, was_chat) = {
@@ -405,6 +405,7 @@ impl Inspector {
         self.list_subagents.clear();
         for item in &data.items {
             let glyph = match item.status.as_str() {
+                _ if item.needs_approval => "⚑",
                 "running" => "●",
                 "failed" => "✕",
                 "stopped" => "■",
@@ -423,7 +424,11 @@ impl Inspector {
             self.list_subagents.add(&esc(&format!(
                 "{glyph} [{scope}] {} · {} · {}t{wt}{}",
                 item.label,
-                item.status,
+                if item.needs_approval {
+                    "needs your approval"
+                } else {
+                    &item.status
+                },
                 item.tool_count,
                 format_subagent_badges(item)
             )));
@@ -531,7 +536,10 @@ pub(super) fn update_subagent_widgets(
         } else {
             parts.join(" · ")
         };
-        let meta = meta + &format_subagent_badges(it);
+        let mut meta = meta + &format_subagent_badges(it);
+        if it.needs_approval {
+            meta.push_str(" · needs your approval (Status tab)");
+        }
         lbl_meta.set_label(&esc(&meta));
         lbl_meta.set_tooltip(&format!("cwd: {}", it.cwd));
 
@@ -543,7 +551,7 @@ pub(super) fn update_subagent_widgets(
         } else {
             btn_stop.deactivate();
         }
-        if !it.is_native && it.status != "stopped" {
+        if !it.is_native && (it.status == "running" || it.resumable) {
             inp_msg.activate();
             btn_msg.activate();
         } else {

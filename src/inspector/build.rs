@@ -38,7 +38,7 @@ impl Inspector {
         resize_handle.set_tooltip("Drag to resize inspector");
 
         let mut tab_status = Button::default().with_label("Status");
-        let mut tab_subagents = Button::default().with_label("Subagents");
+        let mut tab_subagents = Button::default().with_label("Tasks");
         let mut tab_changes = Button::default().with_label("Changes");
         for b in [&mut tab_status, &mut tab_subagents, &mut tab_changes] {
             b.clear_visible_focus();
@@ -154,7 +154,7 @@ impl Inspector {
 
         status_scroll.end();
 
-        // --- Subagents Tab ---
+        // --- Tasks tab ---
         let mut subagents_group = Group::default();
         subagents_group.begin();
 
@@ -220,19 +220,20 @@ impl Inspector {
         chg_display.wrap_mode(WrapMode::AtBounds, 0);
         chg_display.show_cursor(false);
 
-        let mut btn_chg_copy = Button::default().with_label("Copy diff");
+        // The selected file.
+        let mut btn_chg_copy = Button::default().with_label("Copy");
         btn_chg_copy.set_tooltip("Copy diff preview to clipboard");
-        let mut btn_chg_open = Button::default().with_label("Open file");
+        let mut btn_chg_open = Button::default().with_label("Open");
         btn_chg_open.set_tooltip("Open/reveal selected file");
-        let mut btn_chg_revert = Button::default().with_label("Revert file");
+        let mut btn_chg_revert = Button::default().with_label("Revert");
         btn_chg_revert.set_tooltip("Discard changes to selected file");
 
         let mut btn_chg_stage = Button::default().with_label("Stage");
         btn_chg_stage.set_tooltip("Stage or unstage selected file");
         btn_chg_stage.deactivate();
-        let mut btn_chg_stage_all = Button::default().with_label("Stage All");
+        let mut btn_chg_stage_all = Button::default().with_label("Stage all");
         btn_chg_stage_all.set_tooltip("Stage all repository changes");
-        let mut btn_chg_unstage_all = Button::default().with_label("Unstage All");
+        let mut btn_chg_unstage_all = Button::default().with_label("Unstage all");
         btn_chg_unstage_all.set_tooltip("Unstage all staged changes");
         let mut btn_chg_commits = Button::default().with_label("Commits…");
         btn_chg_commits.set_tooltip("Browse recent commits and diffs");
@@ -243,6 +244,9 @@ impl Inspector {
         btn_chg_draft.set_tooltip("Draft commit message from current diff");
         let mut btn_chg_commit = Button::default().with_label("Commit");
         btn_chg_commit.set_tooltip("Commit staged changes");
+        let mut btn_chg_push = Button::default().with_label("Push");
+        btn_chg_push.deactivate();
+        let lbl_chg_branch = make_info_line(false);
 
         changes_group.end();
         changes_group.hide();
@@ -352,6 +356,8 @@ impl Inspector {
             input_commit_msg,
             btn_chg_draft,
             btn_chg_commit,
+            btn_chg_push,
+            lbl_chg_branch,
             state,
             on_cmd,
         };

@@ -1,9 +1,11 @@
 //! Multi-agent orchestration schema models, built-in default schema, and JSON persistence.
 
+use crate::agent_catalog::{AgentChoice, AgentSource};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Saved chats and the user's own replacement of the built-in schema go by this name, so it outlives what it says.
 pub const DEFAULT_SCHEMA_SLUG: &str = "default-same-model";
 
 /// Prefix of a permission mode that is only a wish: the child gets it only as far as its parent session goes.
@@ -172,10 +174,17 @@ pub fn check_loaded(mut s: MultiAgentSchema, slug: &str) -> Result<MultiAgentSch
             return Err(format!("worker id '{}' is empty or has spaces", w.id));
         }
         let wb = w.backend.trim();
-        if !matches!(wb, "" | "claude" | "codex" | "antigravity" | "acp")
-            && !crate::backends::api::is_valid_api_backend_id(wb)
-        {
-            return Err(format!("worker '{id}' has unknown backend '{}'", w.backend));
+        if wb.is_empty() && w.source == AgentSource::Fixed {
+            return Err(format!("worker '{id}' has no backend"));
+        }
+        if w.catalog.is_empty() && w.source == AgentSource::Catalog {
+            return Err(format!("worker '{id}' has an empty catalog"));
+        }
+        let named = w.catalog.iter().map(|c| c.backend.trim());
+        for b in named.chain((!wb.is_empty()).then_some(wb)) {
+            if !crate::agent_catalog::is_known_backend(b) {
+                return Err(format!("worker '{id}' has unknown backend '{b}'"));
+            }
         }
         w.session_limit = w.session_limit.map(|v| v.clamp(1, MAX_LIMIT));
         w.concurrent_limit = w.concurrent_limit.map(|v| v.clamp(1, MAX_LIMIT));
@@ -187,6 +196,13 @@ pub fn check_loaded(mut s: MultiAgentSchema, slug: &str) -> Result<MultiAgentSch
         }
         if !ids.insert(id.clone()) {
             return Err(format!("worker id '{id}' is used twice"));
+        }
+        w.id = id;
+    }
+    for id in s.spawn_lists().flatten() {
+        *id = id.trim().to_string();
+        if !ids.contains(id) {
+            return Err(format!("a can_spawn list names the unknown worker '{id}'"));
         }
     }
     Ok(s)
@@ -292,19 +308,30 @@ impl ContactScope {
 }
 
 /// Configuration for a single worker role/slot in a multi-agent schema.
+///
+/// `remote = "Self"` lets the [`Deserialize`] below fill in what older files leave out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct WorkerSlot {
     pub id: String,
     #[serde(default)]
     pub label: String,
+    /// Which agents this role may run as.
     #[serde(default)]
-    pub inherit_parent: bool,
+    pub source: AgentSource,
+    /// Connection for [`AgentSource::Fixed`].
     #[serde(default)]
     pub backend: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub effort: String,
+    /// What the spawner may choose from with [`AgentSource::Catalog`]. The first one is the default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalog: Vec<AgentChoice>,
+    /// Ids of the roles this one may start. `None` means all of them, an empty list none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_spawn: Option<Vec<String>>,
     #[serde(default)]
     pub purpose: String,
     #[serde(default)]
@@ -344,10 +371,12 @@ impl Default for WorkerSlot {
         Self {
             id: "worker".to_string(),
             label: String::new(),
-            inherit_parent: false,
+            source: AgentSource::SameConnection,
             backend: String::new(),
             model: String::new(),
             effort: String::new(),
+            catalog: Vec::new(),
+            can_spawn: None,
             purpose: String::new(),
             session_limit: None,
             concurrent_limit: None,
@@ -363,6 +392,38 @@ impl Default for WorkerSlot {
             check_retries: default_check_retries(),
             contacts: ContactScope::Family,
         }
+    }
+}
+
+impl Serialize for WorkerSlot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerSlot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let v = serde_json::Value::deserialize(deserializer)?;
+        let mut slot = Self::deserialize(&v).map_err(D::Error::custom)?;
+        // Before there was a `source`, `inherit_parent` or a backend said it.
+        if v.get("source").is_none() {
+            slot.source = if v["inherit_parent"] == true {
+                AgentSource::SameAgent
+            } else if slot.backend.trim().is_empty() {
+                AgentSource::SameConnection
+            } else {
+                AgentSource::Fixed
+            };
+        }
+        // Withholding the instructions used to be the way to forbid spawning.
+        if v.get("can_spawn").is_none()
+            && v.get("source").is_none()
+            && !slot.inherit_orchestrator_instructions
+        {
+            slot.can_spawn = Some(Vec::new());
+        }
+        Ok(slot)
     }
 }
 
@@ -405,6 +466,9 @@ pub struct MultiAgentSchema {
     pub description: String,
     #[serde(default)]
     pub orchestrator_instructions: String,
+    /// Ids of the roles the main chat may start itself. `None` means all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_can_spawn: Option<Vec<String>>,
     #[serde(default = "default_max_depth")]
     pub max_depth: usize,
     #[serde(default = "default_true")]
@@ -443,6 +507,7 @@ impl Default for MultiAgentSchema {
             name: String::new(),
             description: String::new(),
             orchestrator_instructions: String::new(),
+            main_can_spawn: None,
             max_depth: default_max_depth(),
             concurrent_cap_enabled: default_true(),
             concurrent_cap: default_limit(),
@@ -478,31 +543,98 @@ pub struct LoadedSchema {
     pub schema: MultiAgentSchema,
 }
 
-/// Built-in default schema: single worker inheriting parent backend, model, effort, and permission mode.
-pub fn default_same_model() -> MultiAgentSchema {
+impl MultiAgentSchema {
+    /// The roles that the main chat (`None`) or an agent in the given role may start.
+    pub fn spawnable(&self, spawner: Option<&str>) -> Vec<&WorkerSlot> {
+        let allowed = match spawner {
+            None => &self.main_can_spawn,
+            Some(id) => match self.workers.iter().find(|w| w.id == id) {
+                Some(w) => &w.can_spawn,
+                // The schema was changed under a running agent; its role gives it no rights any more.
+                None => return Vec::new(),
+            },
+        };
+        self.workers
+            .iter()
+            .filter(|w| allowed.as_ref().is_none_or(|ids| ids.contains(&w.id)))
+            .collect()
+    }
+
+    /// How deep each role is first reached from the main chat, whatever `max_depth` says. Missing means never.
+    fn role_depths(&self) -> BTreeMap<&str, usize> {
+        let mut depths = BTreeMap::new();
+        let mut level = self.spawnable(None);
+        let mut depth = 1;
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for w in level {
+                if !depths.contains_key(w.id.as_str()) {
+                    depths.insert(w.id.as_str(), depth);
+                    next.extend(self.spawnable(Some(&w.id)));
+                }
+            }
+            level = next;
+            depth += 1;
+        }
+        depths
+    }
+
+    /// Roles that can never be started, in words, or `None` if all can.
+    pub fn unreachable_roles(&self) -> Option<String> {
+        let depths = self.role_depths();
+        let (mut never, mut deep) = (Vec::new(), Vec::new());
+        for w in &self.workers {
+            match depths.get(w.id.as_str()) {
+                None => never.push(w.id.as_str()),
+                Some(d) if *d > self.max_depth => deep.push((w.id.as_str(), *d)),
+                Some(_) => {}
+            }
+        }
+        if !never.is_empty() {
+            return Some(format!("Nothing may start: {}", never.join(", ")));
+        }
+        let need = deep.iter().map(|(_, d)| *d).max()?;
+        let ids: Vec<&str> = deep.into_iter().map(|(id, _)| id).collect();
+        Some(format!(
+            "Max depth {} is too low to reach: {} (needs {need})",
+            self.max_depth,
+            ids.join(", ")
+        ))
+    }
+
+    fn spawn_lists(&mut self) -> impl Iterator<Item = &mut Vec<String>> {
+        std::iter::once(&mut self.main_can_spawn)
+            .chain(self.workers.iter_mut().map(|w| &mut w.can_spawn))
+            .flatten()
+    }
+
+    /// Keeps the spawn lists right after a role got a new id.
+    pub fn rename_role(&mut self, old: &str, new: &str) {
+        for id in self.spawn_lists().flatten().filter(|id| *id == old) {
+            *id = new.to_string();
+        }
+    }
+
+    /// Removes a role and every mention of it.
+    pub fn remove_role(&mut self, idx: usize) {
+        let gone = self.workers.remove(idx).id;
+        for list in self.spawn_lists() {
+            list.retain(|id| *id != gone);
+        }
+    }
+}
+
+/// Built-in default schema: one role that can run any model of the connection which starts it.
+pub fn default_schema() -> MultiAgentSchema {
     MultiAgentSchema {
-        name: "Default — Same Model".to_string(),
-        description: "Single worker slot inheriting the active session backend, model, effort, and permission mode.".to_string(),
-        orchestrator_instructions: String::new(),
-        max_depth: 2,
-        concurrent_cap_enabled: true,
-        concurrent_cap: 10,
-        session_limit: 10,
-        permission_mode: PermissionModePolicy::Inherit,
-        peer_messaging: true,
-        siblings_chat: false,
-        global_chat: false,
-        warn_cost_usd: None,
-        max_cost_usd: None,
-        warn_tokens: None,
-        max_tokens: None,
+        name: "Default — Same Connection".to_string(),
+        description: "One general-purpose role on the connection of the agent that starts it. The agent may choose the model and effort.".to_string(),
         workers: vec![WorkerSlot {
-            id: "worker".to_string(),
-            label: "Same Model Worker".to_string(),
-            inherit_parent: true,
-            purpose: "General-purpose worker inheriting parent session settings.".to_string(),
+            label: "Worker".to_string(),
+            purpose: "General-purpose worker on your own connection. Uses your model and effort unless you choose others.".to_string(),
             ..WorkerSlot::default()
         }],
+        ..MultiAgentSchema::default()
     }
 }
 
@@ -685,7 +817,7 @@ pub fn discover_schemas_with_cfg(
             slug: DEFAULT_SCHEMA_SLUG.to_string(),
             scope: SchemaScope::Builtin,
             path: None,
-            schema: default_same_model(),
+            schema: default_schema(),
         },
     );
 
@@ -849,10 +981,9 @@ mod tests {
     }
 
     #[test]
-    fn default_same_model_invariants() {
-        let s = default_same_model();
-        assert_eq!(s.name, "Default — Same Model");
-        assert_eq!(slugify(&s.name), DEFAULT_SCHEMA_SLUG);
+    fn default_schema_invariants() {
+        let s = default_schema();
+        assert_eq!(s.name, "Default — Same Connection");
         assert_eq!(s.max_depth, 2);
         assert!(s.concurrent_cap_enabled);
         assert_eq!(s.concurrent_cap, 10);
@@ -863,7 +994,8 @@ mod tests {
 
         let w = &s.workers[0];
         assert_eq!(w.id, "worker");
-        assert!(w.inherit_parent);
+        assert_eq!(w.source, AgentSource::SameConnection);
+        assert_eq!(s.unreachable_roles(), None);
         assert_eq!(w.session_limit, None);
         assert_eq!(w.effective_session_limit(s.session_limit), 10);
         assert_eq!(w.concurrent_limit, None);
@@ -942,6 +1074,7 @@ mod tests {
             name: "Custom Team".into(),
             description: "Mixed models with worktrees".into(),
             orchestrator_instructions: "Delegate coding to coder and reviews to reviewer.".into(),
+            main_can_spawn: Some(vec!["coder".into()]),
             max_depth: 3,
             concurrent_cap_enabled: false,
             concurrent_cap: 12,
@@ -958,7 +1091,7 @@ mod tests {
                 WorkerSlot {
                     id: "coder".into(),
                     label: "Coder".into(),
-                    inherit_parent: false,
+                    source: AgentSource::Fixed,
                     backend: "codex".into(),
                     model: "gpt-5.4".into(),
                     effort: "high".into(),
@@ -973,7 +1106,7 @@ mod tests {
                 WorkerSlot {
                     id: "reviewer".into(),
                     label: "Reviewer".into(),
-                    inherit_parent: true,
+                    source: AgentSource::SameAgent,
                     purpose: "Reviews diffs".into(),
                     ..WorkerSlot::default()
                 },
@@ -1034,7 +1167,7 @@ mod tests {
         assert_eq!(initial[0].path, None);
 
         // Save user schema
-        let mut user_schema = default_same_model();
+        let mut user_schema = default_schema();
         user_schema.name = "Team Alpha".into();
         user_schema.session_limit = 14;
         user_schema.concurrent_cap_enabled = false;
@@ -1123,7 +1256,7 @@ mod tests {
         std::fs::create_dir_all(project_schemas_dir(project_dir.to_str().unwrap())).unwrap();
         let cwd = project_dir.to_str().unwrap();
 
-        let mut user_schema = default_same_model();
+        let mut user_schema = default_schema();
         user_schema.name = "Team Alpha".into();
         user_schema.session_limit = 9;
         save_schema(
@@ -1147,7 +1280,7 @@ mod tests {
 
         let loaded_default = load_schema(DEFAULT_SCHEMA_SLUG, cwd, &cfg_dir).unwrap();
         assert_eq!(loaded_default.scope, SchemaScope::Builtin);
-        assert_eq!(loaded_default.schema.name, "Default — Same Model");
+        assert_eq!(loaded_default.schema.name, "Default — Same Connection");
 
         let discovered = discover_schemas(cwd, &cfg_dir);
         assert_eq!(discovered.len(), 2);
@@ -1205,7 +1338,7 @@ mod tests {
         assert!(load_schema_with_cfg("squad", cwd, &cfg_dir, &disabled_cfg).is_none());
 
         // User overrides Plugin
-        let mut user_override = default_same_model();
+        let mut user_override = default_schema();
         user_override.name = "User Squad".into();
         save_schema(
             &user_override,
@@ -1220,7 +1353,7 @@ mod tests {
         assert_eq!(loaded_user.schema.name, "User Squad");
 
         // Project overrides User and Plugin
-        let mut proj_override = default_same_model();
+        let mut proj_override = default_schema();
         proj_override.name = "Project Squad".into();
         save_schema(
             &proj_override,
@@ -1269,7 +1402,7 @@ mod tests {
         let get = || load_schema_with_cfg(DEFAULT_SCHEMA_SLUG, cwd, &cfg_dir, &cfg).unwrap();
         assert_eq!(get().scope, SchemaScope::Builtin);
         assert!(save_schema(
-            &default_same_model(),
+            &default_schema(),
             Some(DEFAULT_SCHEMA_SLUG),
             SchemaScope::Project,
             cwd,
@@ -1277,7 +1410,7 @@ mod tests {
         )
         .is_err());
         save_schema(
-            &default_same_model(),
+            &default_schema(),
             Some(DEFAULT_SCHEMA_SLUG),
             SchemaScope::User,
             cwd,
@@ -1370,7 +1503,7 @@ mod tests {
             "read-only"
         );
 
-        let mut s = default_same_model();
+        let mut s = default_schema();
         s.permission_mode = PermissionModePolicy::Override("bypassPermissions".into());
         cap_modes(&mut s);
         assert_eq!(
@@ -1409,5 +1542,91 @@ mod tests {
         assert_eq!(slot.resolve_system_prompt("", "endpoint"), "worker only");
         slot.system_prompt.clear();
         assert_eq!(slot.resolve_system_prompt("parent", "endpoint"), "parent");
+    }
+
+    fn slot(v: serde_json::Value) -> WorkerSlot {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn files_from_before_sources_keep_their_meaning() {
+        let source = |v| slot(v).source;
+        assert_eq!(source(json!({"id": "w"})), AgentSource::SameConnection);
+        assert_eq!(
+            source(json!({"id": "w", "inherit_parent": true, "backend": "codex"})),
+            AgentSource::SameAgent
+        );
+        assert_eq!(
+            source(json!({"id": "w", "inherit_parent": false, "backend": "codex"})),
+            AgentSource::Fixed
+        );
+        let leaf = slot(json!({"id": "w", "inherit_orchestrator_instructions": false}));
+        assert_eq!(leaf.can_spawn, Some(Vec::new()));
+
+        // A new file says what it means, and reading it back changes nothing.
+        let quiet = WorkerSlot {
+            inherit_orchestrator_instructions: false,
+            ..Default::default()
+        };
+        assert_eq!(slot(serde_json::to_value(&quiet).unwrap()), quiet);
+        let listed = WorkerSlot {
+            source: AgentSource::Catalog,
+            catalog: vec![AgentChoice {
+                backend: "codex".into(),
+                ..Default::default()
+            }],
+            can_spawn: Some(vec!["w".into()]),
+            ..Default::default()
+        };
+        assert_eq!(slot(serde_json::to_value(&listed).unwrap()), listed);
+    }
+
+    #[test]
+    fn spawn_lists_decide_who_starts_whom() {
+        let role = |id: &str, can: Option<&[&str]>| WorkerSlot {
+            id: id.into(),
+            can_spawn: can.map(|l| l.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        };
+        let mut s = MultiAgentSchema {
+            name: "Team".into(),
+            main_can_spawn: Some(vec!["lead".into()]),
+            workers: vec![
+                role("lead", Some(&["coder", "lead"])),
+                role("coder", Some(&[])),
+            ],
+            ..Default::default()
+        };
+        let ids = |s: &MultiAgentSchema, who: Option<&str>| -> Vec<String> {
+            s.spawnable(who).iter().map(|w| w.id.clone()).collect()
+        };
+        assert_eq!(ids(&s, None), ["lead"]);
+        assert_eq!(ids(&s, Some("lead")), ["lead", "coder"]);
+        assert!(ids(&s, Some("coder")).is_empty());
+        assert!(ids(&s, Some("gone")).is_empty());
+        assert_eq!(s.unreachable_roles(), None);
+
+        s.max_depth = 1;
+        assert!(s.unreachable_roles().unwrap().contains("needs 2"));
+        s.workers.push(role("orphan", None));
+        assert!(s.unreachable_roles().unwrap().contains("orphan"));
+
+        s.workers[1].id = "dev".into();
+        s.rename_role("coder", "dev");
+        assert_eq!(ids(&s, Some("lead")), ["lead", "dev"]);
+        s.remove_role(0);
+        assert_eq!(s.main_can_spawn, Some(Vec::new()));
+
+        let refused = |s: &MultiAgentSchema| check_loaded(s.clone(), "s").unwrap_err();
+        s.main_can_spawn = Some(vec!["nobody".into()]);
+        assert!(refused(&s).contains("nobody"));
+        s.main_can_spawn = None;
+        s.workers[0].source = AgentSource::Catalog;
+        assert!(refused(&s).contains("empty catalog"));
+        s.workers[0].catalog = vec![AgentChoice {
+            backend: "bogus".into(),
+            ..Default::default()
+        }];
+        assert!(refused(&s).contains("bogus"));
     }
 }

@@ -937,7 +937,9 @@ impl ApiBackend {
         let mut opts = o.clone();
         opts.api_base_url = base_url;
 
-        let resumed_msgs = if !o.resume.is_empty() {
+        let resumed_msgs = if let Some(history) = opts.history.take() {
+            history
+        } else if !o.resume.is_empty() {
             load_resumed_messages(&o.backend, &o.resume)
         } else {
             Vec::new()
@@ -1010,6 +1012,7 @@ fn is_orch_tool(name: &str) -> bool {
             | "message_subagent"
             | "list_subagents"
             | "stop_subagent"
+            | "read_subagent_log"
             | "ask_user_interview"
             | "send_message"
             | "read_messages"
@@ -1032,10 +1035,10 @@ fn orchestrator_tool_definitions(can_spawn: bool) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "list_subagent_profiles",
-                    "description": "List available worker slots/profiles, limits, models, backends, and active subagent counts for the active multi-agent schema.",
+                    "description": crate::orch_mcp::LIST_PROFILES_HELP,
                     "parameters": {
                         "type": "object",
-                        "properties": {}
+                        "properties": crate::orch_mcp::list_profiles_properties()
                     }
                 }
             }),
@@ -1043,16 +1046,10 @@ fn orchestrator_tool_definitions(can_spawn: bool) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "spawn_subagent",
-                    "description": "Spawn a new subagent in a configured worker slot with the given task prompt.",
+                    "description": crate::orch_mcp::SPAWN_HELP,
                     "parameters": {
                         "type": "object",
-                        "properties": {
-                            "slot_id": {"type": "string", "description": "Worker slot id from list_subagent_profiles (optional when schema has one slot or a 'worker' slot)."},
-                            "profile_id": {"type": "string", "description": "Alias for slot_id."},
-                            "prompt": {"type": "string", "description": "Initial prompt/task instructions for the subagent."},
-                            "label": {"type": "string", "description": "Optional display label for the subagent."},
-                            "worktree": {"type": "boolean", "description": "Optional override to enable or disable git worktree isolation."}
-                        },
+                        "properties": crate::orch_mcp::spawn_properties(),
                         "required": ["prompt"]
                     }
                 }
@@ -1061,7 +1058,7 @@ fn orchestrator_tool_definitions(can_spawn: bool) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "wait_subagents",
-                    "description": "Wait for one or all subagents to finish their current turn and retrieve their outputs and touched files. Returns early with a 'messages' array when a message for you arrives.",
+                    "description": crate::orch_mcp::WAIT_HELP,
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -1080,7 +1077,7 @@ fn orchestrator_tool_definitions(can_spawn: bool) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "message_subagent",
-                    "description": "Send a follow-up message/turn to an idle or completed subagent.",
+                    "description": crate::orch_mcp::MESSAGE_HELP,
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -1094,8 +1091,20 @@ fn orchestrator_tool_definitions(can_spawn: bool) -> Vec<Value> {
             json!({
                 "type": "function",
                 "function": {
+                    "name": "read_subagent_log",
+                    "description": crate::orch_mcp::LOG_HELP,
+                    "parameters": {
+                        "type": "object",
+                        "properties": crate::orch_mcp::log_properties(),
+                        "required": ["id"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
                     "name": "stop_subagent",
-                    "description": "Stop a running subagent, and any subagents it started, immediately.",
+                    "description": "Stop a running subagent, and any subagents it started, immediately. You can continue it later with message_subagent.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -2200,8 +2209,11 @@ impl Backend for ApiBackend {
                     Ok(o) => o,
                     Err(msg) => {
                         // Keep the last accepted history. A rejected tool exchange
-                        // must not poison every future request in this chat.
-                        messages.lock().unwrap().truncate(accepted_len);
+                        // must not poison every future request in this chat. After an
+                        // interruption nothing was rejected, and the tools did run.
+                        if !cancelled.load(Ordering::Acquire) {
+                            messages.lock().unwrap().truncate(accepted_len);
+                        }
                         if !cancelled.load(Ordering::Acquire) {
                             is_error = true;
                             unsent = !responded;
@@ -2376,6 +2388,14 @@ impl Backend for ApiBackend {
                 }
             }
 
+            if cancelled.load(Ordering::Acquire) {
+                // Some models refuse two user messages in a row.
+                let mut messages = messages.lock().unwrap();
+                if messages.last().is_some_and(|m| m["role"] == "user") {
+                    messages.push(json!({"role": "assistant", "content": "[Interrupted]"}));
+                }
+            }
+
             if last_prompt_tokens > 0 {
                 emit(json!({
                     "kind": "context",
@@ -2456,6 +2476,17 @@ impl Backend for ApiBackend {
 
     fn stop(&self) {
         let _ = self.interrupt();
+    }
+
+    fn history(&self) -> Option<Vec<Value>> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.running.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Some(self.messages.lock().unwrap().clone())
     }
 
     fn pids(&self) -> Vec<u32> {
@@ -2935,6 +2966,90 @@ mod tests {
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         assert_eq!(offered, ["read_file"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_turn_keeps_the_tools_it_ran_and_can_be_continued() {
+        use super::super::testing::Events;
+        let dir = crate::util::temp_dir("api-interrupt");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (asked, waiting) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let call = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"made.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let done = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let mut open = Vec::new();
+            // The second request gets no answer, so that the turn is interrupted there.
+            [Some(call), None, Some(done)].map(|body| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut req = vec![0; len];
+                reader.read_exact(&mut req).unwrap();
+                match body {
+                    Some(body) => write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap(),
+                    None => {
+                        asked.send(()).unwrap();
+                        open.push(stream);
+                    }
+                }
+                serde_json::from_slice::<Value>(&req).unwrap()
+            })
+        });
+
+        let ev = Events::default();
+        let mut opts = StartOpts {
+            backend: "openrouter".into(),
+            cwd: dir.display().to_string(),
+            model: "m".into(),
+            permission_mode: "auto".into(),
+            api_base_url: base_url,
+            api_key: "sk-test".into(),
+            ..Default::default()
+        };
+        let backend = ApiBackend::start(&opts, ev.emit()).unwrap();
+        backend.send("Write it", &[]).unwrap();
+        waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        backend.stop();
+        opts.history = backend.history();
+        let roles = |messages: &Value| -> Vec<String> {
+            let messages = messages.as_array().unwrap().iter();
+            messages
+                .map(|m| m["role"].as_str().unwrap().into())
+                .collect()
+        };
+        assert_eq!(roles(&json!(opts.history)), ["user", "assistant", "tool"]);
+
+        let ev = Events::default();
+        let next = ApiBackend::start(&opts, ev.emit()).unwrap();
+        next.send("Go on", &[]).unwrap();
+        ev.wait("result", |v| v["kind"] == "result");
+        let reqs = server.join().unwrap();
+        assert_eq!(
+            roles(&reqs[2]["messages"]),
+            ["system", "user", "assistant", "tool", "user"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

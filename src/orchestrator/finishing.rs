@@ -75,6 +75,7 @@ impl OrchestratorInner {
             std::mem::take(&mut r.inbox)
         });
         let Some(messages) = messages else { return };
+        let mut undeliverable = false;
         if !messages.is_empty() {
             if self
                 .follow_up(id, &mut gen, &format_messages(&messages))
@@ -83,6 +84,7 @@ impl OrchestratorInner {
                 return;
             }
             self.put_back(id, messages);
+            undeliverable = true;
         }
 
         let Some((command, cwd, retries, attempts)) = self.finishing(id, gen, |r| {
@@ -98,7 +100,7 @@ impl OrchestratorInner {
             return;
         };
         if command.is_empty() {
-            return self.complete(id, gen, None);
+            return self.complete(id, gen, None, undeliverable);
         }
         self.emit_snapshot(id);
         let run = hooks::run_shell(
@@ -156,7 +158,7 @@ impl OrchestratorInner {
                 "exit_code": check.exit_code, "output": check.output}),
         );
         if check.passed {
-            return self.complete(id, gen, None);
+            return self.complete(id, gen, None, undeliverable);
         }
         let code = check
             .exit_code
@@ -173,7 +175,7 @@ impl OrchestratorInner {
                 Err(e) => error.push_str(&format!(" (could not send it back: {e})")),
             }
         }
-        self.complete(id, gen, Some(error));
+        self.complete(id, gen, Some(error), true);
     }
 
     /// Starts another turn of a finishing subagent. On failure it is still finishing, maybe with a new `gen`.
@@ -194,6 +196,8 @@ impl OrchestratorInner {
                 let (loaded, resume) = r.loaded_or_resumable()?;
                 r.finishing = false;
                 r.settled = false;
+                r.turn_active = false;
+                r.last_event = Instant::now();
                 r.turns_sent += 1;
                 r.error = None;
                 r.continue_output();
@@ -230,9 +234,15 @@ impl OrchestratorInner {
         }
     }
 
-    /// Ends the work of a finishing subagent, as failed when there is an `error`.
-    fn complete(&self, id: &str, gen: u64, error: Option<String>) {
+    /// Ends the work of a finishing subagent, as failed when there is an `error`. Messages that came in since it was
+    /// last asked for them get a turn first, unless they are `undeliverable`: later nothing would deliver them.
+    fn complete(self: &Arc<Self>, id: &str, gen: u64, error: Option<String>, undeliverable: bool) {
+        let mut late = false;
         let hook = self.finishing(id, gen, |r| {
+            late = !undeliverable && r.has_deliverable_messages();
+            if late {
+                return None;
+            }
             r.finishing = false;
             r.status = if error.is_some() {
                 "failed"
@@ -245,6 +255,9 @@ impl OrchestratorInner {
             self.retire(r)
         });
         let Some(hook) = hook else { return };
+        if late {
+            return self.finish_turn(id, gen);
+        }
         self.after_turn(id, hook);
         self.emit_snapshot(id);
     }
@@ -255,6 +268,7 @@ impl OrchestratorInner {
             rec.active_counted = false;
             self.global_active.fetch_sub(1, Ordering::AcqRel);
         }
+        rec.running_tools.clear();
         if rec.finished_at.is_none() {
             rec.finished_at = Some(Instant::now());
         }

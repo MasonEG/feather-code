@@ -1,6 +1,7 @@
 //! Follow-up messages, stopping, unloading and the budget cap.
 
 use super::chat::USER;
+use super::messaging::MAIN;
 use super::*;
 
 /// Who gives an idle subagent its next turn.
@@ -25,6 +26,18 @@ impl TurnFrom {
 }
 
 impl SubagentRecord {
+    /// Whether another turn can continue its conversation, with a new process if need be.
+    pub(super) fn resumable(&self) -> bool {
+        self.live.is_some()
+            || self.parked.is_some()
+            || (!self.native_id.is_empty()
+                && match self.backend.as_str() {
+                    "claude" | "codex" => true,
+                    "acp" | "antigravity" => self.can_reopen,
+                    _ => false,
+                })
+    }
+
     /// The running process, or the options to resume the session with. The latter starts a new generation.
     #[allow(clippy::type_complexity)]
     pub(super) fn loaded_or_resumable(
@@ -33,7 +46,7 @@ impl SubagentRecord {
         if let Some(live) = &self.live {
             return Ok((Some(Arc::clone(live)), None));
         }
-        if self.backend != "claude" || self.native_id.is_empty() {
+        if !self.resumable() {
             return Err(format!("Subagent '{}' {UNLOADED}", self.id));
         }
         self.gen += 1;
@@ -51,12 +64,16 @@ impl Orchestrator {
     pub fn set_budget_exceeded(&self, exceeded: bool) {
         let was = self.inner.budget_exceeded.swap(exceeded, Ordering::AcqRel);
         if exceeded && !was {
-            self.stop_running("Stopped: the session budget cap was reached");
+            self.stop_all_running("Stopped: the session budget cap was reached", "budget");
         }
     }
 
-    /// Stops every running subagent, and undoes spawns that are still starting.
+    /// The user stops every running subagent, and with them spawns that are still starting.
     pub fn stop_running(&self, reason: &str) {
+        self.stop_all_running(reason, USER);
+    }
+
+    fn stop_all_running(&self, reason: &str, by: &str) {
         let ids: Vec<String> = {
             let (lock, _) = &*self.inner.state;
             let mut st = lock.lock().unwrap();
@@ -67,7 +84,7 @@ impl Orchestrator {
                 .map(|r| r.id.clone())
                 .collect()
         };
-        self.inner.stop_ids(&ids, ids.len(), Some(reason));
+        self.inner.stop_ids(&ids, ids.len(), Some(reason), by);
     }
 
     #[cfg(test)]
@@ -76,14 +93,30 @@ impl Orchestrator {
         self.inner.budget_exceeded.load(Ordering::Acquire)
     }
 
+    /// The user has written to the main chat: it may continue what they stopped before.
+    pub fn user_wrote(&self) {
+        let (lock, _) = &*self.inner.state;
+        for r in &mut lock.lock().unwrap().subagents {
+            r.held = false;
+        }
+    }
+
+    /// A message from the user.
     pub fn message_subagent(&self, id: &str, message: &str) -> Result<Value, String> {
+        {
+            let (lock, _) = &*self.inner.state;
+            let mut st = lock.lock().unwrap();
+            if let Some(r) = st.subagents.iter_mut().find(|r| r.id == id) {
+                r.held = false;
+            }
+        }
         self.inner
             .message_subagent(&Caller::default(), &json!({"id": id, "message": message}))
     }
 
     pub fn stop_subagent(&self, id: &str) -> Result<Value, String> {
         self.inner
-            .stop_subagent(&Caller::default(), &json!({"id": id}))
+            .stop_as(&Caller::default(), &json!({"id": id}), USER)
     }
 
     /// Process groups of the subagents that are up, with servers they left running.
@@ -110,7 +143,7 @@ impl Orchestrator {
                 .map(|r| r.id.clone())
                 .collect()
         };
-        self.inner.stop_ids(&ids, ids.len(), None);
+        self.inner.stop_ids(&ids, ids.len(), None, USER);
     }
 }
 
@@ -240,17 +273,20 @@ impl OrchestratorInner {
             let idx = st.target(caller, id)?;
 
             if st.subagents[idx].status == "running" {
-                return Err("Subagent is already running".to_string());
+                return Err(match st.activity(&st.subagents[idx]) {
+                    "waiting_for_approval" => {
+                        "Subagent is already running and waits for the user to approve a tool call"
+                    }
+                    _ => "Subagent is already running",
+                }
+                .to_string());
             }
-            if matches!(st.subagents[idx].status.as_str(), "stopped" | "exited") {
+            if st.subagents[idx].held {
                 return Err(format!(
-                    "Subagent '{id}' cannot receive messages (status: {})",
-                    st.subagents[idx].status
+                    "The user stopped subagent '{id}'. It can go on once the user has written again"
                 ));
             }
-            if st.subagents[idx].live.is_none()
-                && (st.subagents[idx].backend != "claude" || st.subagents[idx].native_id.is_empty())
-            {
+            if !st.subagents[idx].resumable() {
                 return Err(format!("Subagent '{id}' {UNLOADED}"));
             }
 
@@ -327,6 +363,7 @@ impl OrchestratorInner {
                 chat_seen: rec.chat_seen,
                 check: rec.check.take(),
                 delivered_to: std::mem::take(&mut rec.delivered_to),
+                stopped_by: rec.stopped_by.clone(),
             };
             let (loaded, resume_opts) = rec.loaded_or_resumable()?;
 
@@ -349,7 +386,11 @@ impl OrchestratorInner {
                 0
             };
             rec.error = None;
-            let (gen, snap) = (rec.gen, rec.snapshot());
+            rec.turn_active = false;
+            rec.last_event = Instant::now();
+            rec.stopped_by = None;
+            let gen = rec.gen;
+            let snap = st.subagents[idx].snapshot(&st);
             let prompt = st.with_posts(id, message);
             (loaded, resume_opts, gen, prev, snap, prompt)
         };
@@ -380,11 +421,12 @@ impl OrchestratorInner {
                 let (lock, cvar) = &*self.state;
                 let mut st = lock.lock().unwrap();
                 // Stopped meanwhile: that is final, so there is nothing to roll back.
-                if let Some(rec) = st
+                if let Some(idx) = st
                     .subagents
-                    .iter_mut()
-                    .find(|r| r.id == id && r.status != "stopped")
+                    .iter()
+                    .position(|r| r.id == id && r.status != "stopped")
                 {
+                    let rec = &mut st.subagents[idx];
                     if rec.active_counted {
                         rec.active_counted = false;
                         self.global_active.fetch_sub(1, Ordering::AcqRel);
@@ -401,8 +443,9 @@ impl OrchestratorInner {
                     rec.chat_seen = prev.chat_seen;
                     rec.check = prev.check;
                     rec.delivered_to = prev.delivered_to;
+                    rec.stopped_by = prev.stopped_by;
                     rec.error = Some(err.clone());
-                    rolled_snap = Some(rec.snapshot());
+                    rolled_snap = Some(st.subagents[idx].snapshot(&st));
                 }
                 cvar.notify_all();
             }
@@ -425,13 +468,26 @@ impl OrchestratorInner {
     ) -> Result<Arc<dyn Backend>, String> {
         // Two processes must not write one session at once.
         worktrees::wait_for_exit(&self.exiting_pids(id), Instant::now() + EXIT_WAIT);
-        let live = (self.spawner)(opts, self.child_emit(id, gen))?;
+        let parked = {
+            let (lock, _) = &*self.state;
+            let st = lock.lock().unwrap();
+            st.record(id).and_then(|r| r.parked.clone())
+        };
+        let mut opts = opts.clone();
+        if !Path::new(&opts.cwd).is_dir() {
+            return Err(format!("Its folder {} no longer exists", opts.cwd));
+        }
+        if let Some(parked) = parked {
+            opts.history = Some(parked.history().ok_or("Its last turn is still stopping")?);
+        }
+        let live = (self.spawner)(&opts, self.child_emit(id, gen))?;
         {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap();
             if !self.shutdown.load(Ordering::Acquire) {
                 if let Some(r) = st.subagents.iter_mut().find(|r| r.id == id && r.gen == gen) {
                     r.live = Some(Arc::clone(&live));
+                    r.parked = None;
                     return Ok(live);
                 }
             }
@@ -441,6 +497,10 @@ impl OrchestratorInner {
     }
 
     pub(super) fn stop_subagent(&self, caller: &Caller, params: &Value) -> Result<Value, String> {
+        self.stop_as(caller, params, caller.id.as_deref().unwrap_or(MAIN))
+    }
+
+    fn stop_as(&self, caller: &Caller, params: &Value, by: &str) -> Result<Value, String> {
         let id = params
             .get("id")
             .and_then(Value::as_str)
@@ -454,7 +514,7 @@ impl OrchestratorInner {
             st.target(caller, &id)?;
             subtree(&st.subagents, &id)
         };
-        self.stop_ids(&ids, 1, None);
+        self.stop_ids(&ids, 1, None, by);
         Ok(json!({
             "id": id,
             "status": "stopped",
@@ -464,10 +524,11 @@ impl OrchestratorInner {
 
     /// Stops `ids`. The first `named` become "stopped" whatever they were doing; the rest, stopped along with
     /// a parent, keep their result if they had finished.
-    fn stop_ids(&self, ids: &[String], named: usize, reason: Option<&str>) {
+    fn stop_ids(&self, ids: &[String], named: usize, reason: Option<&str>, by: &str) {
         let mut lives = Vec::new();
         let mut hook_payloads = Vec::new();
         let mut snaps = Vec::new();
+        let dropped;
         {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap();
@@ -478,6 +539,10 @@ impl OrchestratorInner {
                 rec.gen += 1;
                 rec.finishing = false;
                 rec.bg_tasks = 0;
+                rec.running_tools.clear();
+                if crate::backends::api::is_api_backend(&rec.backend) && rec.live.is_some() {
+                    rec.parked = rec.live.clone();
+                }
                 lives.extend(rec.live.take().map(|l| (id.clone(), l)));
                 if rec.active_counted {
                     rec.active_counted = false;
@@ -490,6 +555,8 @@ impl OrchestratorInner {
                 }
                 if n < named || rec.status == "running" {
                     rec.status = "stopped".to_string();
+                    rec.stopped_by = Some(by.to_string());
+                    rec.held = by == USER;
                 }
                 if rec.finished_at.is_none() {
                     rec.finished_at = Some(Instant::now());
@@ -501,13 +568,17 @@ impl OrchestratorInner {
                     rec.stop_hook_fired = true;
                     hook_payloads.push(rec.stop_hook_payload());
                 }
-                snaps.push(rec.snapshot());
             }
-            st.pending_permissions
-                .retain(|p| !ids.contains(&p.subagent_id));
+            dropped = st.drop_approvals(|p| ids.contains(&p.subagent_id));
+            snaps.extend(
+                ids.iter()
+                    .filter_map(|id| st.record(id))
+                    .map(|r| r.snapshot(&st)),
+            );
         }
 
         self.stop_backends(lives);
+        self.report_dropped(dropped);
         for snap in &snaps {
             self.log_end(&snap.id);
         }

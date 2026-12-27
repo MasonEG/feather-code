@@ -1,6 +1,7 @@
 //! Native desktop frontend.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent_catalog;
 mod agents;
 mod backends;
 mod chat_layout;
@@ -14,6 +15,7 @@ mod emoji;
 mod file_icons;
 mod files;
 mod git_ops;
+mod git_push;
 mod handoff;
 mod highlight;
 mod history;
@@ -352,6 +354,7 @@ fn main() {
                 .ui
                 .status(&desktop.tabs[desktop.active], &desktop.memory, &desktop.cfg);
             desktop.sync_inspector_status();
+            desktop.remind_of_approvals();
             last = Instant::now();
         }
     }

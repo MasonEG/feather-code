@@ -152,16 +152,13 @@ impl Orchestrator {
         let snap = {
             let (lock, _) = &*self.inner.state;
             let mut st = lock.lock().unwrap();
-            let rec = st
-                .subagents
-                .iter_mut()
-                .find(|r| r.id == subagent_id)
-                .ok_or_else(|| format!("Unknown subagent id: {subagent_id}"))?;
+            let idx = st.target(&Caller::default(), subagent_id)?;
+            let rec = &mut st.subagents[idx];
             rec.repo_root = None;
             rec.worktree_path = None;
             rec.base_oid = None;
             rec.worktree = None;
-            rec.snapshot()
+            st.subagents[idx].snapshot(&st)
         };
 
         (self.inner.parent_emit)(json!({

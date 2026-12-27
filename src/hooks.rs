@@ -562,7 +562,7 @@ pub fn run_hooks_async(
     let has_eligible = entries.iter().any(|entry| {
         entry.event == event
             && matcher_matches(&entry.matcher, &target)
-            && (trusted_project || entry.scope != PluginScope::Project)
+            && (entry.scope != PluginScope::Project || trusted_project)
             && entry
                 .hooks
                 .iter()

@@ -661,8 +661,8 @@ mod tests {
         old.as_object_mut().unwrap().remove("usage");
         assert_eq!(Session::restore(&old, &cfg).total_cost_usd(), 0.0);
 
-        // Gemini: one process, and so one separate cost, per turn.
-        let mut tab = Session::new(&json!({"backend": "gemini"}));
+        // API backends report a separate cost for each turn.
+        let mut tab = Session::new(&json!({"backend": "openrouter"}));
         cost(&mut tab, 0.3);
         cost(&mut tab, 0.2);
         assert!((tab.total_cost_usd() - 0.5).abs() < 1e-9);

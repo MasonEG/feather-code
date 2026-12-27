@@ -13,7 +13,7 @@ Your job is to resolve ambiguity in the user's request efficiently and return a 
 2. **Use native structured interviews.** Always collect user input through `feather-code`'s interactive interview modal rather than printing plain-text questionnaires:
    - **MCP tool (`ask_user_interview` / `mcp__feather-orchestrator__ask_user_interview`)**: Pass `title`, `description`, and `questions` (1–16 items). Each question has `id`, `prompt`, `kind` (`"single_choice"`, `"multi_choice"`, or `"text"`), optional `options` (`[{"label": "...", "description": "..."}]`), `allow_other`, and `required`.
      - On Claude Code, always prefer `mcp__feather-orchestrator__ask_user_interview` instead of `AskUserQuestion` (which cannot collect interactive UI answers in `-p` stdio mode).
-   - **CLI fallback (`--orch-ctl interview`)**: When MCP is unavailable (such as Gemini CLI or shell-driven flows), invoke:
+   - **CLI fallback (`--orch-ctl interview`)**: When MCP is unavailable (such as in shell-driven flows), invoke:
      - `"$FEATHER_ORCH_BIN" --orch-ctl interview --payload '{"title":"...","questions":[...]}'`
      - Or `"$FEATHER_ORCH_BIN" --orch-ctl interview --file -` (JSON on stdin)
      - Or shorthand `"$FEATHER_ORCH_BIN" --orch-ctl interview --question "..." --options "A,B,C"`

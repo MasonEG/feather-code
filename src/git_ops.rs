@@ -1050,7 +1050,7 @@ pub fn discover_active_context_with_home(
     let is_claude = b == "claude";
     let is_agents_md =
         matches!(b.as_str(), "codex" | "acp") || crate::backends::api::is_api_backend(&b);
-    let is_gemini = matches!(b.as_str(), "gemini" | "antigravity");
+    let is_antigravity = b == "antigravity";
 
     let canon_home = home_dir
         .real_path()
@@ -1082,9 +1082,11 @@ pub fn discover_active_context_with_home(
                 ("CLAUDE.md", is_claude),
                 (".claude/CLAUDE.md", is_claude),
                 ("CLAUDE.local.md", is_claude),
-                ("AGENTS.md", is_agents_md),
+                ("AGENTS.md", is_agents_md || is_antigravity),
                 ("AGENTS.override.md", is_agents_md),
-                ("GEMINI.md", is_gemini),
+                ("GEMINI.md", is_antigravity),
+                (".agents/AGENTS.md", is_antigravity),
+                (".agents/GEMINI.md", is_antigravity),
             ];
             for (rel, active) in candidates {
                 let p = dir.join(rel);
@@ -1140,9 +1142,24 @@ pub fn discover_active_context_with_home(
             is_agents_md,
         ),
         (
+            "~/.gemini/AGENTS.md",
+            home_dir.join(".gemini/AGENTS.md"),
+            is_antigravity,
+        ),
+        (
             "~/.gemini/GEMINI.md",
             home_dir.join(".gemini/GEMINI.md"),
-            is_gemini,
+            is_antigravity,
+        ),
+        (
+            "~/.gemini/config/AGENTS.md",
+            home_dir.join(".gemini/config/AGENTS.md"),
+            is_antigravity,
+        ),
+        (
+            "~/.gemini/config/GEMINI.md",
+            home_dir.join(".gemini/config/GEMINI.md"),
+            is_antigravity,
         ),
     ];
     for (label, path, active) in home_candidates {
@@ -1654,6 +1671,49 @@ mod tests {
         assert!(codex_entries
             .iter()
             .any(|e| e.label == "CLAUDE.md" && !e.active_for_backend));
+
+        // Antigravity reads both names, in the folder, in `.agents` and in its own home folder.
+        for (dir, file) in [
+            (&proj_dir, "GEMINI.md"),
+            (&proj_dir, ".agents/AGENTS.md"),
+            (&home_dir, ".gemini/AGENTS.md"),
+            (&home_dir, ".gemini/config/GEMINI.md"),
+        ] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "rules").unwrap();
+        }
+        let active = |backend: &str| -> Vec<String> {
+            discover_active_context_with_home(
+                &proj_dir.to_string_lossy(),
+                backend,
+                &PluginRegistry::default(),
+                &home_dir,
+            )
+            .into_iter()
+            .filter(|e| e.active_for_backend)
+            .map(|e| e.label)
+            .collect()
+        };
+        assert_eq!(
+            active("antigravity"),
+            [
+                "GEMINI.md",
+                ".agents/AGENTS.md",
+                ".feather-code/rules/rust.md",
+                "work/AGENTS.md",
+                "~/.gemini/AGENTS.md",
+                "~/.gemini/config/GEMINI.md",
+            ]
+        );
+        assert_eq!(
+            active("codex"),
+            [
+                ".feather-code/rules/rust.md",
+                "work/AGENTS.md",
+                "~/.codex/AGENTS.md"
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&home_dir);
     }

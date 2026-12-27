@@ -430,9 +430,9 @@ mod tests {
 
         // Success injects fork_context once on turn 1, clears fork & fork_context, does not repeat on turn 2.
         let mut tab = Session::new(&cfg);
-        tab.backend = "gemini".into();
+        tab.backend = "antigravity".into();
         tab.fork = true;
-        tab.fork_context = "Forked conversation context (from gemini):\nUser: hi".into();
+        tab.fork_context = "Forked conversation context (from antigravity):\nUser: hi".into();
         let mock_ok = MockBackend::new(false);
         tab.live = Some(mock_ok.clone());
 
@@ -452,7 +452,7 @@ mod tests {
 
         let sent = mock_ok.sent_prompts();
         assert_eq!(sent.len(), 2);
-        assert!(sent[0].starts_with("Forked conversation context (from gemini):"));
+        assert!(sent[0].starts_with("Forked conversation context (from antigravity):"));
         assert!(sent[0].ends_with("First forked prompt"));
         assert_eq!(sent[1], "Second prompt");
     }

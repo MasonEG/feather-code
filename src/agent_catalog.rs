@@ -11,7 +11,6 @@ pub const BACKENDS: &[(&str, &str)] = &[
     ("claude", "Claude"),
     ("codex", "Codex"),
     ("antigravity", "Antigravity"),
-    ("gemini", "Gemini"),
     ("acp", "ACP"),
 ];
 
@@ -137,7 +136,6 @@ pub fn available_models_for_backend(cfg: &Value, backend: &str) -> Vec<String> {
     };
     let defaults: Vec<String> = match backend {
         "codex" => crate::backends::codex::models(),
-        "gemini" => crate::backends::gemini::models(),
         "claude" => ["opus", "sonnet", "haiku", "fable"]
             .into_iter()
             .map(String::from)
@@ -185,9 +183,6 @@ pub fn available_efforts_for_backend(
 }
 
 fn efforts(backend: &str, model: &str) -> Vec<String> {
-    if backend == "gemini" {
-        return Vec::new(); // It has no such setting.
-    }
     available_efforts_for_backend(backend, model, "")
         .into_iter()
         .map(|(v, _)| v)

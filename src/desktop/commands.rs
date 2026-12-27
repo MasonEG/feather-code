@@ -666,6 +666,10 @@ impl Desktop {
                 self.chat_menu()?;
                 return Ok(());
             }
+            Action::MainMenu => {
+                self.main_menu();
+                return Ok(());
+            }
             Action::Restart => {
                 s.stop();
                 if let Some(orch) = &s.orchestrator {

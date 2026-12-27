@@ -113,7 +113,6 @@ impl Desktop {
                 "",
                 "cmd:new-antigravity",
             ),
-            ("New Gemini CLI tab", "session", "", "cmd:new-gemini"),
             ("New OpenClaw (ACP) tab", "session", "", "cmd:new-acp"),
             ("Close tab", "session", "Ctrl+W", "cmd:close"),
             ("Reopen closed tab", "session", "Ctrl+Shift+T", "cmd:reopen"),

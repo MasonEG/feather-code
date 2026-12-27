@@ -237,7 +237,7 @@ fn subagent_start_and_stop_hooks_dispatch() {
 }
 
 #[test]
-fn codex_gemini_state_idle_and_exited_failure_mapping() {
+fn codex_state_idle_and_exited_failure_mapping() {
     let dir = temp_dir("failures");
     let pctx = ParentContext {
         backend: "codex".into(),

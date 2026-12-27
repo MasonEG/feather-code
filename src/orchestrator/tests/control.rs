@@ -427,13 +427,13 @@ fn stopping_does_not_wait_for_stop_hooks() {
 }
 
 #[test]
-fn a_gemini_childs_turns_add_up_once_also_after_a_resume() {
-    let dir = temp_dir("gemini-cost");
+fn an_api_childs_turns_add_up_once_also_after_a_resume() {
+    let dir = temp_dir("api-cost");
     let mut schema = default_schema();
     schema.workers.push(WorkerSlot {
         id: "other".into(),
         source: AgentSource::Fixed,
-        backend: "gemini".into(),
+        backend: "openrouter".into(),
         ..Default::default()
     });
     let (spawner, _, emits) = manual_spawner();

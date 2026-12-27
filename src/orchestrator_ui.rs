@@ -43,8 +43,6 @@ pub const PERMISSION_MODES: &[&str] = &[
     "workspace-write",
     "read-only",
     "danger-full-access",
-    "auto_edit",
-    "yolo",
 ];
 
 fn esc(s: &str) -> String {

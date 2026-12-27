@@ -133,7 +133,7 @@ fn extract_paths_from_patch_text(text: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Extract modified file paths from tool call inputs across Claude, Codex, Gemini, and ACP.
+/// Extract modified file paths from tool call inputs across Claude, Codex, and ACP.
 pub fn extract_tool_file_paths(tool_name: &str, input: &Value) -> Vec<String> {
     let lower = tool_name.trim().to_ascii_lowercase();
     let is_modifying = matches!(

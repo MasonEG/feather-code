@@ -66,12 +66,11 @@ impl Drop for PendingSpawnGuard {
     }
 }
 
-/// Default production backend spawner calling `Claude::start`, `Codex::start`, `Gemini::start`, `ApiBackend::start`, or `Acp::start`.
+/// Default production backend spawner calling `Claude::start`, `Codex::start`, `ApiBackend::start`, or `Acp::start`.
 pub fn spawn_real_backend(opts: &StartOpts, emit: Emit) -> Result<Arc<dyn Backend>, String> {
     match opts.backend.as_str() {
         "claude" => Ok(Arc::new(Claude::start(opts, emit)?)),
         "codex" => Ok(Arc::new(Codex::start(opts, emit)?)),
-        "gemini" => Ok(Arc::new(Gemini::start(opts, emit)?)),
         "acp" | "antigravity" => Ok(Arc::new(Acp::start(opts, emit)?)),
         b if crate::backends::api::is_api_backend(b) => Ok(Arc::new(
             crate::backends::api::ApiBackend::start(opts, emit)?,
@@ -443,7 +442,6 @@ impl OrchestratorInner {
             "codex" => "codex_path",
             "claude" => "claude_path",
             "antigravity" => "agy_path",
-            "gemini" => "gemini_path",
             "acp" => "acp_command",
             b if crate::backends::api::is_api_backend(b) => "",
             _ => "claude_path",

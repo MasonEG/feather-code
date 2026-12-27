@@ -23,12 +23,12 @@ pub fn encode_saved_key(backend: &str, native_id: &str) -> String {
 
 pub fn parse_saved_key(key: &str) -> (Option<&str>, &str) {
     if let Some((prefix, rest)) = key.split_once(':') {
-        if (matches!(
-            prefix,
-            "claude" | "codex" | "gemini" | "antigravity" | "acp"
-        ) || crate::backends::api::is_valid_api_backend_id(prefix))
-            && !rest.is_empty()
-        {
+        // Any name will do: the archive may hold chats of an agent this version no longer runs.
+        let is_name = !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if is_name && !rest.is_empty() {
             return (Some(prefix), rest);
         }
     }
@@ -85,7 +85,6 @@ mod tests {
     fn saved_key_encoding_parsing_and_filter_work_across_backends() {
         assert_eq!(backend_tag("claude"), "claude");
         assert_eq!(backend_tag("codex"), "codex");
-        assert_eq!(backend_tag("gemini"), "gemini");
         assert_eq!(backend_tag("antigravity"), "agy");
         assert_eq!(backend_tag("acp"), "acp");
 
@@ -97,6 +96,7 @@ mod tests {
             parse_saved_key("antigravity:agy-9"),
             (Some("antigravity"), "agy-9")
         );
+        assert_eq!(parse_saved_key("retired:r-1"), (Some("retired"), "r-1"));
 
         assert!(saved_matches_filter(
             "Fix bug",
@@ -116,14 +116,14 @@ mod tests {
             "Design UI",
             "Design UI",
             "/work/app",
-            "gemini",
+            "antigravity",
             "app"
         ));
         assert!(!saved_matches_filter(
             "Design UI",
             "Design UI",
             "/work/app",
-            "gemini",
+            "antigravity",
             "codex"
         ));
     }

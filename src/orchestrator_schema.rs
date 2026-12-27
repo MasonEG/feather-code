@@ -44,15 +44,6 @@ fn known_mode(backend: &str, raw: &str) -> Option<(&'static str, u8)> {
             "workspace-write",
             "danger-full-access",
         ],
-        "gemini" => [
-            "plan",
-            "plan",
-            "default",
-            "default",
-            "auto_edit",
-            "auto_edit",
-            "yolo",
-        ],
         "acp" | "antigravity" => [
             "plan",
             "plan",
@@ -95,7 +86,6 @@ fn inherited_mode(backend: &str, parent: &str) -> &'static str {
     if parent.trim().is_empty() {
         return match backend.as_str() {
             "codex" => "workspace-write",
-            "gemini" => "auto_edit",
             _ => "default",
         };
     }
@@ -1488,8 +1478,6 @@ mod tests {
             ("codex", "danger-full-access", "plan", "read-only"),
             ("codex", "nonsense", "bypassPermissions", "read-only"),
             ("codex", "workspace-write", "nonsense", "read-only"),
-            ("gemini", "yolo", "default", "default"),
-            ("gemini", "nonsense", "yolo", "plan"),
             ("acp", "yolo", "accept-edits", "accept-edits"),
             ("acp", "yolo", "agent-specific", "default"),
         ] {

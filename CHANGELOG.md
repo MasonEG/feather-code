@@ -9,7 +9,7 @@ All notable changes to feather-code are documented here. The format follows
 
 - Roles in a multi-agent schema can offer a choice of agents. **Runs on** can be the spawner's own connection, a list of connections and models, any connection that is set up, one fixed agent, or the spawner's own agent. The agent that starts a worker picks with the new `connection`, `model` and `effort` of `spawn_subagent` (`--connection`, `--model`, `--effort` for `--orch-ctl spawn`), and `list_subagent_profiles` lists the choices, with `search` for long model lists.
 - **May start** and **Main chat may start** decide which roles an agent can start, so that for example Claude starts orchestrators on Codex and only those start workers on Antigravity.
-- Workers can message their parent, their siblings (workers started by the same parent) and their own subagents, with the new `send_message` and `read_messages` tools (`--orch-ctl send` and `inbox` for scripts and Gemini). Messages to the main chat end `wait_subagents` and go along with your next prompt. Switch: **Workers can message each other and their parent** (on by default).
+- Workers can message their parent, their siblings (workers started by the same parent) and their own subagents, with the new `send_message` and `read_messages` tools (`--orch-ctl send` and `inbox` for scripts). Messages to the main chat end `wait_subagents` and go along with your next prompt. Switch: **Workers can message each other and their parent** (on by default).
 - Worker slots have **Allowed tools** and **Blocked tools**, enforced for Claude and API workers. A worker never gets a tool its starter lacks, and an allowlist also limits MCP servers.
 - Worker slots have a **Check command** with retries (default 2, max 5). It runs in the worker's folder, outside the sandbox, for up to 10 minutes, and its failure output goes back to the worker.
 - Run records: each session that starts workers writes a private JSON-lines file in `~/.config/feather-code/orchestrator-runs` (newest 200 kept). Turn off with `"orch_run_records": false`. **Show run record** is in the Tasks tab.
@@ -23,7 +23,7 @@ All notable changes to feather-code are documented here. The format follows
 - **Push** in the Changes tab pushes the current branch to the branch of the same name on its remote, creates it there if needed, and never forces. A line below shows the branch, where it goes, and how many commits wait to be pushed or pulled.
 - `wait_subagents` says what each running worker is doing, and returns once with `waiting_for_approval` when a worker's permission request has had no answer for 30 seconds. `list_subagents` shows the same.
 - `read_subagent_log` (`--orch-ctl log --id <id>`) shows an agent what a worker below it is doing and the latest lines of its log.
-- A worker that was stopped or failed can be continued with `message_subagent` and keeps its conversation: always on Claude Code, Codex, Gemini and API connections once its session has begun, and on Antigravity and other ACP agents that can reopen a conversation. A worker that you stopped goes on only after you write to it or to the main chat.
+- A worker that was stopped or failed can be continued with `message_subagent` and keeps its conversation: always on Claude Code, Codex and API connections once its session has begun, and on Antigravity and other ACP agents that can reopen a conversation. A worker that you stopped goes on only after you write to it or to the main chat.
 - A worker that waits for your approval is announced in the chat and marked **needs your approval** in the Tasks tab. If you do not answer, a notification reminds you after 2, 15 and 60 minutes.
 - Run records also have tool results with their duration, errors, how long each approval waited, withdrawn approvals, who stopped a worker, and token usage. Logs name the command or file of a tool call.
 
@@ -35,6 +35,7 @@ All notable changes to feather-code are documented here. The format follows
 - The schema editor puts the team first, shows who starts whom, refuses to save roles that nothing can start, and asks before it discards unsaved changes.
 - A worker on another connection than its spawner uses that connection's default effort if its role names none, instead of the spawner's.
 - The question whether to trust a project names the connections that its schemas use.
+- One menu button (☰, `F10`) at the top left replaces the Session, View and Agent menus. It is shorter: it has the settings and what concerns the whole chat or window. **All commands…** opens the command palette, which still lists everything.
 - The chat reads like a document. Your messages are in bubbles on the right, replies run down the page, and neither is labelled. Exports still say who wrote what.
 - Code blocks are rounded cards with a **Copy** button that fold when you click their header. Each tool call is one such card, with its headline in the header and an **Input** and an **Output** section below. `Code in backticks` has a rounded background, and tables wrap inside their cells.
 - The steps of a chat show their state as a small icon: a green dot when done, a red circle with an exclamation mark when failed, an open ring before that.
@@ -54,12 +55,18 @@ All notable changes to feather-code are documented here. The format follows
 - Questions and alerts use the app's theme and answer to Enter and Escape.
 - Tool calls show the command, file content or edit itself instead of raw JSON.
 
+### Removed
+
+- The Gemini CLI backend. Google replaced Gemini CLI with Antigravity CLI (`agy`), which feather-code already runs. Saved tabs that used it open on Claude Code, and worker slots that used it need another backend.
+
 ### Fixed
 
 - Interrupting a chat on an API connection no longer makes the model forget the tools that it had already run in that turn.
 - A message to a worker whose check command is running is delivered when the check passes, instead of staying unread.
 - A late idle report of a worker's last turn no longer ends its next one.
 - Stopping a worker also clears its open permission requests from the counts in the window.
+- The lines between groups of menu entries could not be seen.
+- The list of active rule files for Antigravity includes `AGENTS.md`, and the files in `.agents` and `~/.gemini/config`.
 - Text no longer sits too low, overlaps or shows widely spaced digits on systems whose color emoji font is made of bitmaps, such as Debian, Ubuntu and Pop!_OS.
 - Status tab content stopped short of the right edge of the tab buttons.
 - Text with `@` was drawn as `@@` in chat titles and other places.

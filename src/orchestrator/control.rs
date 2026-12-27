@@ -32,7 +32,7 @@ impl SubagentRecord {
             || self.parked.is_some()
             || (!self.native_id.is_empty()
                 && match self.backend.as_str() {
-                    "claude" | "codex" | "gemini" => true,
+                    "claude" | "codex" => true,
                     "acp" | "antigravity" => self.can_reopen,
                     _ => false,
                 })

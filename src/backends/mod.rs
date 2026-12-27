@@ -35,7 +35,6 @@ pub mod acp;
 pub mod api;
 pub mod claude;
 pub mod codex;
-pub mod gemini;
 #[cfg(target_os = "linux")]
 mod strays;
 #[cfg(not(target_os = "linux"))]
@@ -84,10 +83,15 @@ pub trait Backend: Send + Sync {
     }
 }
 
-/// Whether a `result` event's cost is that of its turn alone, because the agent runs a process per turn. Otherwise it
+/// Whether a `result` event's cost is that of its turn alone, because it is counted per turn. Otherwise it
 /// is the running total of the process.
 pub fn cost_is_per_turn(backend: &str) -> bool {
-    backend == "gemini" || api::is_api_backend(backend)
+    api::is_api_backend(backend)
+}
+
+/// Whether this version can run `backend`. Saved tabs and settings may name one that it no longer has.
+pub fn is_known(backend: &str) -> bool {
+    matches!(backend, "claude" | "codex" | "antigravity" | "acp") || api::is_api_backend(backend)
 }
 
 /// A file attached to a message. An empty or non-image `mime` means a plain file reference.

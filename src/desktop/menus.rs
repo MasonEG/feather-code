@@ -144,8 +144,7 @@ impl Desktop {
         popup.set_type(MenuButtonType::Popup3);
         crate::paint::menu(&mut popup, &self.theme);
         for name in options {
-            let i = popup.add_choice(name);
-            if matches!(
+            let last = matches!(
                 name,
                 "Attach files…"
                     | "Open latest session"
@@ -155,9 +154,8 @@ impl Desktop {
                     | "Reveal transcript"
                     | "Split view"
                     | "Unsplit"
-            ) {
-                popup.set_mode(i, fltk::menu::MenuFlag::MenuDivider);
-            }
+            );
+            crate::paint::menu_entry(&mut popup, name, last);
         }
         let picked = popup.popup().and_then(|v| v.label());
         app::delete_widget(popup);
@@ -268,7 +266,6 @@ impl Desktop {
                 let how = match backend.as_str() {
                     "claude" => "claude --resume",
                     "antigravity" => "agy --resume",
-                    "gemini" => "gemini --resume",
                     _ => "codex resume",
                 };
                 app::copy(&format!(
@@ -441,10 +438,7 @@ impl Desktop {
         popup.set_type(MenuButtonType::Popup3);
         crate::paint::menu(&mut popup, &self.theme);
         for (_, label, divider) in &options {
-            let i = popup.add_choice(label);
-            if *divider {
-                popup.set_mode(i, fltk::menu::MenuFlag::MenuDivider);
-            }
+            crate::paint::menu_entry(&mut popup, label, *divider);
         }
         let picked = popup.popup().and_then(|v| v.label());
         app::delete_widget(popup);

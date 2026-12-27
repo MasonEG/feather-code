@@ -28,7 +28,7 @@ enum MockBehavior {
     HoldRunning,
     /// Completes immediately on send() with a delta/block + result event.
     ImmediateResult { is_error: bool },
-    /// Simulates Codex/Gemini turn completion via `state: idle` with `failed`.
+    /// Simulates Codex turn completion via `state: idle` with `failed`.
     StateIdle { failed: bool },
     /// Simulates startup crash via `state: exited` with non-zero exit code.
     ExitedCrash { code: i32 },
@@ -144,7 +144,7 @@ fn make_mock_spawner(behavior: MockBehavior) -> MockSpawner {
     let p2 = Arc::clone(&prompts);
     let spawner: BackendSpawner = Arc::new(move |opts, emit| {
         s2.lock().unwrap().push(opts.clone());
-        // Mirror Codex::start / Gemini::start / Claude::start initial idle announcement
+        // Mirror Codex::start / Claude::start initial idle announcement
         emit(json!({"kind": "state", "state": "idle", "program": "mock"}));
         Ok(Arc::new(MockBackend {
             opts: opts.clone(),

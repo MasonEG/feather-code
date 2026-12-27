@@ -1,7 +1,6 @@
 //! Cross-backend session history indexing and replay:
 //! - Claude Code: `~/.claude/projects/*/*.jsonl`
 //! - Codex: `$CODEX_HOME/sessions/**/rollout-*.jsonl` and `archived_sessions/**/rollout-*.jsonl`
-//! - Gemini CLI: `~/.gemini/tmp/*/chats/session-*.{json,jsonl}`
 //! - OpenClaw / ACP: `~/.openclaw/agents/*/sessions/*.jsonl` and `~/.openclaw/sessions/*.jsonl`
 //! - Antigravity: local archive + `~/.gemini/antigravity/brain/<uuid>/{.metadata.json,task.md}`
 //! - Local feather-code archive: `<XDG_DATA_HOME|~/.local/share>/feather-code/history/<backend>/<id>.jsonl`
@@ -18,7 +17,6 @@ use std::path::{Path, PathBuf};
 pub struct HistoryDirs {
     pub claude_projects: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
-    pub gemini_home: Option<PathBuf>,
     pub openclaw_home: Option<PathBuf>,
     pub antigravity_brain: Option<PathBuf>,
     pub local_archive: Option<PathBuf>,
@@ -34,7 +32,6 @@ impl HistoryDirs {
         Self {
             claude_projects: Some(h.join(".claude/projects")),
             codex_home: Some(codex_home),
-            gemini_home: Some(h.join(".gemini")),
             openclaw_home: Some(h.join(".openclaw")),
             antigravity_brain: Some(h.join(".gemini/antigravity/brain")),
             local_archive: Some(local_archive_dir()),
@@ -54,9 +51,6 @@ impl HistoryDirs {
         if self.codex_home.as_ref() != Some(&default_codex) {
             roots.push(default_codex.join("sessions"));
             roots.push(default_codex.join("archived_sessions"));
-        }
-        if let Some(p) = &self.gemini_home {
-            roots.push(p.join("tmp"));
         }
         if let Some(p) = &self.openclaw_home {
             roots.push(p.clone());
@@ -221,7 +215,6 @@ pub fn list_with_dirs(limit: usize, dirs: &HistoryDirs) -> Vec<Value> {
     let mut raw_entries: Vec<DiscoveredEntry> = Vec::new();
     collect_claude(dirs, &mut raw_entries);
     collect_codex(dirs, &mut raw_entries);
-    collect_gemini(dirs, &mut raw_entries);
     collect_openclaw(dirs, &mut raw_entries);
     collect_local_archive(dirs, &mut raw_entries);
     collect_antigravity_brain(dirs, &mut raw_entries);
@@ -770,380 +763,6 @@ fn replay_codex(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Gemini CLI
-// ---------------------------------------------------------------------------
-
-fn load_gemini_projects_map(gemini_home: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(bytes) = fs::read(gemini_home.join("projects.json")) else {
-        return map;
-    };
-    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return map;
-    };
-    let obj = v
-        .get("projects")
-        .and_then(Value::as_object)
-        .or_else(|| v.as_object());
-    let Some(obj) = obj else {
-        return map;
-    };
-    for (k, val) in obj {
-        if let Some(s) = val.as_str() {
-            if k.starts_with('/') {
-                map.insert(s.to_string(), k.clone());
-            } else if s.starts_with('/') {
-                map.insert(k.clone(), s.to_string());
-            }
-        }
-    }
-    map
-}
-
-fn is_gemini_session_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    name.starts_with("session-")
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e == "json" || e == "jsonl")
-}
-
-fn collect_gemini(dirs: &HistoryDirs, out: &mut Vec<DiscoveredEntry>) {
-    let Some(gemini_home) = &dirs.gemini_home else {
-        return;
-    };
-    let tmp_dir = gemini_home.join("tmp");
-    let Ok(proj_dirs) = fs::read_dir(&tmp_dir) else {
-        return;
-    };
-    let projects_map = load_gemini_projects_map(gemini_home);
-    for proj in proj_dirs.flatten() {
-        let proj_path = proj.path();
-        if !proj_path.is_dir() {
-            continue;
-        }
-        let proj_key = proj.file_name().to_string_lossy().into_owned();
-        let dot_project_root = fs::read_to_string(proj_path.join(".project_root"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let chats_dir = proj_path.join("chats");
-        let Ok(chats) = fs::read_dir(&chats_dir) else {
-            continue;
-        };
-        for f in chats.flatten() {
-            let path = f.path();
-            if !is_gemini_session_file(&path) {
-                continue;
-            }
-            let Some((mtime, size)) = file_mtime_size(&path) else {
-                continue;
-            };
-            if size == 0 {
-                continue;
-            }
-            let (native_id, mut cwd, project_hash, title) = peek_gemini(&path);
-            if cwd.is_empty() {
-                cwd = projects_map
-                    .get(&project_hash)
-                    .or_else(|| projects_map.get(&proj_key))
-                    .cloned()
-                    .or_else(|| dot_project_root.clone())
-                    .unwrap_or_default();
-            }
-            if !cwd_valid_if_present(&cwd) {
-                continue;
-            }
-            out.push(DiscoveredEntry {
-                backend: "gemini".into(),
-                path,
-                native_id,
-                cwd,
-                title,
-                mtime,
-                size,
-                source: "native",
-            });
-        }
-    }
-}
-
-fn gemini_message_text(content: &Value) -> String {
-    if let Some(s) = content.as_str() {
-        return s.to_string();
-    }
-    if let Some(arr) = content.as_array() {
-        let mut out = Vec::new();
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                if !s.is_empty() {
-                    out.push(s.to_string());
-                }
-            } else if let Some(t) = item["text"].as_str() {
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-            }
-        }
-        return out.join("\n");
-    }
-    flatten_text(content)
-}
-
-fn peek_gemini(path: &Path) -> (String, String, String, String) {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let Ok(bytes) = fs::read(path) else {
-        return (stem, String::new(), String::new(), String::new());
-    };
-    if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-        let native_id = v["sessionId"]
-            .as_str()
-            .or(v["session_id"].as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| stem.clone());
-        let cwd = v["cwd"]
-            .as_str()
-            .or(v["projectPath"].as_str())
-            .or(v["workspacePath"].as_str())
-            .unwrap_or("")
-            .to_string();
-        let project_hash = v["projectHash"].as_str().unwrap_or("").to_string();
-        let mut title = String::new();
-        if let Some(msgs) = v["messages"].as_array() {
-            for m in msgs {
-                let ty = m["type"].as_str().or(m["role"].as_str()).unwrap_or("");
-                if ty == "user" {
-                    let t = gemini_message_text(&m["content"]);
-                    if !t.trim().is_empty() {
-                        title = clip_title(&t);
-                        break;
-                    }
-                }
-            }
-        }
-        return (native_id, cwd, project_hash, title);
-    }
-
-    // JSONL fallback
-    let text = String::from_utf8_lossy(&bytes);
-    let mut native_id = String::new();
-    let mut cwd = String::new();
-    let mut project_hash = String::new();
-    let mut title = String::new();
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if native_id.is_empty() {
-            if let Some(id) = v["sessionId"]
-                .as_str()
-                .or(v["session_id"].as_str())
-                .filter(|s| !s.is_empty())
-            {
-                native_id = id.to_string();
-            }
-        }
-        if cwd.is_empty() {
-            if let Some(c) = v["cwd"].as_str().filter(|s| !s.is_empty()) {
-                cwd = c.to_string();
-            }
-        }
-        if project_hash.is_empty() {
-            if let Some(h) = v["projectHash"].as_str().filter(|s| !s.is_empty()) {
-                project_hash = h.to_string();
-            }
-        }
-        if title.is_empty() {
-            let ty = v["type"].as_str().or(v["role"].as_str()).unwrap_or("");
-            if ty == "user" || (ty == "message" && v["role"].as_str() == Some("user")) {
-                let t = gemini_message_text(&v["content"]);
-                if !t.trim().is_empty() {
-                    title = clip_title(&t);
-                }
-            }
-        }
-    }
-    if native_id.is_empty() {
-        native_id = stem;
-    }
-    (native_id, cwd, project_hash, title)
-}
-
-fn emit_gemini_message(m: &Value, idx: usize, emit: &dyn Fn(Value)) {
-    let ty = m["type"].as_str().or(m["role"].as_str()).unwrap_or("");
-    match ty {
-        "user" => {
-            let text = gemini_message_text(&m["content"]);
-            if !text.is_empty() {
-                emit(json!({"kind": "user", "text": text}));
-            }
-        }
-        "gemini" | "model" | "assistant" => {
-            if let Some(thoughts) = m["thoughts"].as_array() {
-                let mut t_parts = Vec::new();
-                for th in thoughts {
-                    let s = th["description"]
-                        .as_str()
-                        .or(th["subject"].as_str())
-                        .or(th["text"].as_str())
-                        .or_else(|| th.as_str())
-                        .unwrap_or("");
-                    if !s.trim().is_empty() {
-                        t_parts.push(s);
-                    }
-                }
-                if !t_parts.is_empty() {
-                    emit(json!({
-                        "kind": "block",
-                        "key": format!("gemini:{idx}:think"),
-                        "block": "thinking",
-                        "text": t_parts.join("\n"),
-                    }));
-                }
-            }
-            let text = gemini_message_text(&m["content"]);
-            if !text.is_empty() {
-                emit(json!({
-                    "kind": "block",
-                    "key": format!("gemini:{idx}:text"),
-                    "block": "text",
-                    "text": text,
-                }));
-            }
-            if let Some(tcs) = m["toolCalls"].as_array() {
-                for (tc_idx, tc) in tcs.iter().enumerate() {
-                    let id = tc["id"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .unwrap_or_else(|| format!("gemini-{idx}-{tc_idx}"));
-                    let name = tc["name"]
-                        .as_str()
-                        .or(tc["displayName"].as_str())
-                        .unwrap_or("tool");
-                    let input = tc
-                        .get("args")
-                        .or_else(|| tc.get("input"))
-                        .or_else(|| tc.get("parameters"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    emit(json!({"kind": "tool", "id": id, "name": name, "input": input}));
-                    if !tc["result"].is_null()
-                        || !tc["resultDisplay"].is_null()
-                        || !tc["status"].is_null()
-                    {
-                        let is_error = tc["status"].as_str() == Some("error")
-                            || tc["isError"] == true
-                            || tc["result"]["error"].is_object();
-                        let content = if !tc["result"].is_null() {
-                            flatten_text(&tc["result"])
-                        } else {
-                            flatten_text(&tc["resultDisplay"])
-                        };
-                        emit(json!({
-                            "kind": "tool_result",
-                            "id": id,
-                            "content": content,
-                            "is_error": is_error,
-                        }));
-                    }
-                }
-            }
-        }
-        "info" | "note" => {
-            let text = gemini_message_text(&m["content"]);
-            if !text.is_empty() {
-                emit(json!({"kind": "note", "text": text}));
-            }
-        }
-        "error" => {
-            let text = gemini_message_text(&m["content"]);
-            if !text.is_empty() {
-                emit(json!({"kind": "error", "text": text}));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn replay_gemini(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-        if let Some(msgs) = v["messages"].as_array() {
-            for (idx, m) in msgs.iter().enumerate() {
-                emit_gemini_message(m, idx, emit);
-            }
-            return Ok(msgs.len());
-        }
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut n = 0usize;
-    for (idx, line) in text.lines().enumerate() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        n += 1;
-        if let Some(msgs) = v["messages"].as_array() {
-            for (mi, m) in msgs.iter().enumerate() {
-                emit_gemini_message(m, idx * 1000 + mi, emit);
-            }
-        } else {
-            match v["type"].as_str() {
-                Some("message") => {
-                    let role = v["role"].as_str().unwrap_or("");
-                    if role == "user" {
-                        let t = gemini_message_text(&v["content"]);
-                        if !t.is_empty() {
-                            emit(json!({"kind": "user", "text": t}));
-                        }
-                    } else if matches!(role, "assistant" | "model") {
-                        let t = gemini_message_text(&v["content"]);
-                        if !t.is_empty() {
-                            emit(
-                                json!({"kind": "block", "key": format!("gemini:{idx}"), "block": "text", "text": t}),
-                            );
-                        }
-                    }
-                }
-                Some("tool_use") => {
-                    let id = v["tool_id"].as_str().unwrap_or("");
-                    let name = v["tool_name"]
-                        .as_str()
-                        .or(v["name"].as_str())
-                        .unwrap_or("tool");
-                    let input = v
-                        .get("parameters")
-                        .or_else(|| v.get("input"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    emit(json!({"kind": "tool", "id": id, "name": name, "input": input}));
-                }
-                Some("tool_result") => {
-                    let id = v["tool_id"].as_str().unwrap_or("");
-                    let is_error = v["status"].as_str() == Some("error") || v["is_error"] == true;
-                    let raw = v
-                        .get("output")
-                        .or_else(|| v.get("content"))
-                        .unwrap_or(&Value::Null);
-                    emit(
-                        json!({"kind": "tool_result", "id": id, "content": flatten_text(raw), "is_error": is_error}),
-                    );
-                }
-                _ => emit_gemini_message(&v, idx, emit),
-            }
-        }
-    }
-    Ok(n)
-}
-
-// ---------------------------------------------------------------------------
 // OpenClaw / ACP
 // ---------------------------------------------------------------------------
 
@@ -1672,7 +1291,7 @@ fn replay_claude(path: &str, emit: &dyn Fn(Value)) -> Result<usize, String> {
     Ok(n)
 }
 
-/// Backend-aware replay routing for Claude, Codex, Gemini, OpenClaw/ACP, Antigravity, and local archive files.
+/// Backend-aware replay routing for Claude, Codex, OpenClaw/ACP, Antigravity, and local archive files.
 pub fn replay_for_backend(
     backend: &str,
     path: &str,
@@ -1687,7 +1306,6 @@ pub fn replay_for_backend(
     match backend {
         "claude" => replay_claude(path, emit),
         "codex" => replay_codex(path, emit),
-        "gemini" => replay_gemini(path, emit),
         "acp" => replay_acp(path, emit),
         "antigravity" => replay_antigravity(path, emit),
         _ => replay_local(path, emit),
@@ -1781,13 +1399,6 @@ pub fn find_for_backend_in(backend: &str, id: &str, dirs: &HistoryDirs) -> Optio
         "codex" => {
             let mut entries = Vec::new();
             collect_codex(dirs, &mut entries);
-            if let Some(e) = entries.into_iter().find(|e| e.native_id == id) {
-                return Some(e.path);
-            }
-        }
-        "gemini" => {
-            let mut entries = Vec::new();
-            collect_gemini(dirs, &mut entries);
             if let Some(e) = entries.into_iter().find(|e| e.native_id == id) {
                 return Some(e.path);
             }
@@ -1888,7 +1499,6 @@ pub fn session_copies_in(
         match backend {
             "claude" => collect_claude(dirs, &mut entries),
             "codex" => collect_codex(dirs, &mut entries),
-            "gemini" => collect_gemini(dirs, &mut entries),
             "acp" => collect_openclaw(dirs, &mut entries),
             _ => {}
         }
@@ -2071,43 +1681,7 @@ mod tests {
         )
         .unwrap();
 
-        // 3. Gemini session-*.json with empty cwd resolved via projects.json AND one with empty cwd kept
-        let gemini_home = root.join("gemini");
-        let gem_chats = gemini_home.join("tmp/projhash1/chats");
-        let gem_chats_nocwd = gemini_home.join("tmp/nocwd/chats");
-        fs::create_dir_all(&gem_chats).unwrap();
-        fs::create_dir_all(&gem_chats_nocwd).unwrap();
-        fs::write(
-            gemini_home.join("projects.json"),
-            json!({"projects": { &work_str: "projhash1" }}).to_string(),
-        )
-        .unwrap();
-        fs::write(
-            gem_chats.join("session-gem1.json"),
-            json!({
-                "sessionId": "gem-1",
-                "projectHash": "projhash1",
-                "messages": [
-                    {"type": "user", "content": "Gemini question"},
-                    {"type": "gemini", "content": "Gemini answer", "toolCalls": [
-                        {"id": "gt1", "name": "read_file", "args": {"path": "a.rs"}, "status": "success", "result": "fn main() {}"}
-                    ]}
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            gem_chats_nocwd.join("session-gem2.json"),
-            json!({
-                "sessionId": "gem-2",
-                "messages": [{"type": "user", "content": "No cwd still listed"}]
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        // 4. OpenClaw / ACP
+        // 3. OpenClaw / ACP
         let oc_dir = root.join("openclaw/agents/default/sessions");
         fs::create_dir_all(&oc_dir).unwrap();
         fs::write(
@@ -2121,7 +1695,7 @@ mod tests {
         )
         .unwrap();
 
-        // 5. Local archive (both duplicate of cx-1 to verify dedup and a unique antigravity record)
+        // 4. Local archive (both duplicate of cx-1 to verify dedup and a unique antigravity record)
         let archive = root.join("local_archive");
         append_local_record(
             &archive,
@@ -2144,7 +1718,7 @@ mod tests {
         )
         .unwrap();
 
-        // 6. Antigravity brain fallback (for agy-2 without local archive, plus agy-1 which should be deduped by local archive)
+        // 5. Antigravity brain fallback (for agy-2 without local archive, plus agy-1 which should be deduped by local archive)
         let brain = root.join("brain");
         fs::create_dir_all(brain.join("agy-1")).unwrap();
         fs::write(
@@ -2162,29 +1736,20 @@ mod tests {
         let dirs = HistoryDirs {
             claude_projects: Some(root.join("claude_projects")),
             codex_home: Some(root.join("codex")),
-            gemini_home: Some(gemini_home),
             openclaw_home: Some(root.join("openclaw")),
             antigravity_brain: Some(brain),
             local_archive: Some(archive.clone()),
         };
 
         let items = list_with_dirs(50, &dirs);
-        // Should have: cl-1, cx-1 (deduped), gem-1, gem-2, oc-1, agy-1, agy-2 => 7 items
-        assert_eq!(items.len(), 7, "items = {items:?}");
+        // Should have: cl-1, cx-1 (deduped), oc-1, agy-1, agy-2 => 5 items
+        assert_eq!(items.len(), 5, "items = {items:?}");
 
         let cx = items.iter().find(|v| v["native_id"] == "cx-1").unwrap();
         assert_eq!(cx["backend"], "codex");
         assert_eq!(cx["source"], "native");
         assert!(cx.get("local_path").is_some());
         assert_eq!(cx["title"], "Codex task");
-
-        let gem1 = items.iter().find(|v| v["native_id"] == "gem-1").unwrap();
-        assert_eq!(gem1["cwd"], work_str);
-        assert_eq!(gem1["title"], "Gemini question");
-
-        let gem2 = items.iter().find(|v| v["native_id"] == "gem-2").unwrap();
-        assert_eq!(gem2["cwd"], "");
-        assert_eq!(gem2["title"], "No cwd still listed");
 
         let agy2 = items.iter().find(|v| v["native_id"] == "agy-2").unwrap();
         assert_eq!(agy2["title"], "Brain task title");
@@ -2206,22 +1771,6 @@ mod tests {
         assert!(codex_evs
             .iter()
             .any(|e| e["kind"] == "tool_result" && e["content"] == "Cargo.toml"));
-
-        let gem_evs = std::cell::RefCell::new(Vec::new());
-        replay_for_backend("gemini", gem1["path"].as_str().unwrap(), &|ev| {
-            gem_evs.borrow_mut().push(ev)
-        })
-        .unwrap();
-        let gem_evs = gem_evs.into_inner();
-        assert!(gem_evs
-            .iter()
-            .any(|e| e["kind"] == "user" && e["text"] == "Gemini question"));
-        assert!(gem_evs
-            .iter()
-            .any(|e| e["kind"] == "tool" && e["name"] == "read_file"));
-        assert!(gem_evs
-            .iter()
-            .any(|e| e["kind"] == "tool_result" && e["content"] == "fn main() {}"));
 
         let oc_evs = std::cell::RefCell::new(Vec::new());
         let oc = items.iter().find(|v| v["native_id"] == "oc-1").unwrap();
@@ -2258,7 +1807,6 @@ mod tests {
 
         // find_for_backend_in
         assert!(find_for_backend_in("codex", "cx-1", &dirs).is_some());
-        assert!(find_for_backend_in("gemini", "gem-1", &dirs).is_some());
         assert!(find_for_backend_in("antigravity", "agy-1", &dirs).is_some());
         assert!(find_for_backend_in("claude", "../etc/passwd", &dirs).is_none());
 

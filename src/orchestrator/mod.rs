@@ -7,7 +7,6 @@ use crate::agents::{claude_agents_arg, AgentDef};
 use crate::backends::acp::Acp;
 use crate::backends::claude::Claude;
 use crate::backends::codex::Codex;
-use crate::backends::gemini::Gemini;
 use crate::backends::{Backend, Emit, StartOpts};
 use crate::hooks;
 use crate::mcp;

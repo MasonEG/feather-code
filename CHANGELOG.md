@@ -42,7 +42,7 @@ All notable changes to feather-code are documented here. The format follows
 - One menu button (☰, `F10`) at the top left replaces the Session, View and Agent menus. It is shorter: it has the settings and what concerns the whole chat or window. **All commands…** opens the command palette, which still lists everything.
 - The chat reads like a document. Your messages are in bubbles on the right, replies run down the page, and neither is labelled. Exports still say who wrote what.
 - Code blocks are rounded cards with a **Copy** button that fold when you click their header. Each tool call is one such card, with its headline in the header and an **Input** and an **Output** section below. `Code in backticks` has a rounded background, and tables wrap inside their cells.
-- The steps of a chat show their state as a small icon: a green dot when done, a red circle with an exclamation mark when failed, an open ring before that.
+- The steps of a chat show their state as a small icon: a green dot when done, a red circle with an exclamation mark when failed, an open ring before that, which turns while the step runs.
 - The message box is one rounded card with attachments at its top and the buttons to attach, stop and send at its bottom. Pictures are shown as tiles, other files as an icon and a name. The emoji picker and text edit mode are in the row below, next to the menus.
 - The button that chooses the working folder is part of the path field.
 - One button sets the model and the effort. Changing the model keeps the effort if the new one has it.
@@ -65,6 +65,8 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Fixed
 
+- Workers whose agent definition has `isolation: worktree` could not start outside a git repository, even with isolation off in the schema and `worktree: false` in the call. The call now decides, and the definition's wish applies only inside a repository. `list_subagent_profiles` shows what applies.
+- The schema editor listed the models of the default connection for roles on the "same connection", not those of the chat it was opened from.
 - Dialogs open at their intended size on desktops that list every mode of a monitor, such as COSMIC.
 - Interrupting a chat on an API connection no longer makes the model forget the tools that it had already run in that turn.
 - A message to a worker whose check command is running is delivered when the check passes, instead of staying unread.

@@ -240,3 +240,61 @@ fn worktree_base_oid_records_and_discard_worktree() {
     orch.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_agent_definition_isolates_only_where_it_can_and_the_spawn_can_say_no() {
+    let dir = temp_dir("def-isolation");
+    let (plain, repo) = (dir.join("plain"), dir.join("repo"));
+    std::fs::create_dir_all(&plain).unwrap();
+    init_repo(&repo);
+    for cwd in [&plain, &repo] {
+        let agents = cwd.join(".feather-code/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("loner.md"),
+            "---\nname: loner\ndescription: Alone\nisolation: worktree\n---\nWork.",
+        )
+        .unwrap();
+    }
+    let start = |cwd: &Path, slot_isolates: bool| {
+        let mut schema = default_schema();
+        schema.workers[0].agent_def = Some("loner".into());
+        schema.workers[0].worktree_isolation = slot_isolates;
+        let mut ctx = test_ctx(&dir, cwd);
+        ctx.cfg = crate::trust::trusting(cwd);
+        let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
+        start_test_orch(&dir, schema, ctx, None, spawner).0
+    };
+    let listed = |orch: &Orchestrator| {
+        orch.dispatch_rpc("list_subagent_profiles", &json!({}))
+            .unwrap()["profiles"][0]["worktree_isolation"]
+            .clone()
+    };
+    let task = json!({"prompt": "x"});
+
+    // No repository: the definition's wish is dropped, but not the slot's or the spawner's.
+    let orch = start(&plain, false);
+    assert_eq!(listed(&orch), false);
+    let got = orch.dispatch_rpc("spawn_subagent", &task).unwrap();
+    assert!(got["worktree_path"].is_null());
+    assert_eq!(got["cwd"], plain.to_string_lossy().as_ref());
+    let asked = json!({"prompt": "x", "worktree": true});
+    assert!(orch.dispatch_rpc("spawn_subagent", &asked).is_err());
+    orch.shutdown();
+    let orch = start(&plain, true);
+    let e = orch.dispatch_rpc("spawn_subagent", &task).unwrap_err();
+    assert!(e.contains("requires a git repository"), "{e}");
+    orch.shutdown();
+
+    // A repository: it is isolated, the list says so, and an explicit no wins.
+    let orch = start(&repo, false);
+    assert_eq!(listed(&orch), true);
+    let got = orch.dispatch_rpc("spawn_subagent", &task).unwrap();
+    assert!(got["worktree_path"].is_string());
+    let refused = json!({"prompt": "x", "worktree": false});
+    let got = orch.dispatch_rpc("spawn_subagent", &refused).unwrap();
+    assert!(got["worktree_path"].is_null());
+    orch.shutdown();
+    orch.cleanup_worktrees();
+    let _ = std::fs::remove_dir_all(&dir);
+}

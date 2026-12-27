@@ -311,6 +311,7 @@ fn main() {
         desktop.drain_changes_due();
         for tab in &mut desktop.tabs {
             if let Some(log) = &mut tab.log {
+                log.view.set_live(tab.session.running);
                 log.flush();
             }
         }

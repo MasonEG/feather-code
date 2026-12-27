@@ -11,7 +11,7 @@ use crate::{icons, paint, preview, transcript};
 use fltk::{
     app,
     draw::*,
-    enums::{Align, Color, Cursor, Event, Font, FrameType, Key},
+    enums::{Align, Color, Cursor, Damage, Event, Font, FrameType, Key},
     frame::Frame,
     group::Group,
     prelude::*,
@@ -28,6 +28,8 @@ use std::{
 };
 
 const MARGIN: i32 = 14;
+/// Seconds per frame of the icon of a running step.
+const SPIN: f64 = 1. / icons::SPINNER.len() as f64;
 /// Pictures kept decoded. Each takes up to 0.7 MB.
 const PICTURES: usize = 16;
 
@@ -99,6 +101,13 @@ struct State {
     beyond: i32,
     copied: Option<(usize, usize)>,
     cost: Duration,
+    /// The chat's agent is in a turn, so the pending steps of that turn are running.
+    live: bool,
+    /// Where the canvas shows running steps.
+    spinning: Vec<Rect>,
+    /// The timer that turns their icons is set.
+    ticking: bool,
+    frame: usize,
 }
 
 pub struct ChatView {
@@ -165,6 +174,10 @@ impl State {
             beyond: 0,
             copied: None,
             cost: Duration::ZERO,
+            live: false,
+            spinning: vec![],
+            ticking: false,
+            frame: 0,
         };
         s.set_theme(theme);
         s
@@ -508,6 +521,8 @@ impl State {
         draw_rect_fill(fx, fy, fw, fh, c.bg);
         let (cx, _) = self.column();
         let from = self.items.partition_point(|i| i.y + i.h < self.top);
+        let turn = self.turn_start();
+        self.spinning.clear();
         let mut missing = false;
         for i in from..self.items.len() {
             if self.items[i].y > self.top + fh {
@@ -518,12 +533,24 @@ impl State {
                 continue;
             };
             let origin = (fx + cx, fy + self.items[i].y - self.top);
-            missing |= self.draw_item(i, &laid, origin, (fy, fy + fh));
+            if i >= turn {
+                let rects = running_steps(&laid, origin);
+                self.spinning
+                    .extend(rects.filter(|r| r.y + r.h > fy && r.y < fy + fh));
+            }
+            if not_clipped(fx, origin.1, fw, self.items[i].h.max(1)) {
+                missing |= self.draw_item(i, &laid, origin, (fx, fw));
+            }
             self.items[i].laid = Some(laid);
         }
         self.draw_target(fx, fy + fh, fw);
         pop_clip();
         missing
+    }
+
+    /// The first message whose pending steps are running.
+    fn turn_start(&self) -> usize {
+        running_from(self.live, self.items.iter().map(|i| i.bubble))
     }
 
     /// Where the link under the pointer leads.
@@ -553,9 +580,11 @@ impl State {
     fn draw_item(&mut self, i: usize, laid: &Laid, (ox, oy): (i32, i32), view: (i32, i32)) -> bool {
         let c = self.colors;
         let bubble = self.items[i].bubble;
-        let shown = |y: i32, h: i32| oy + y + h >= view.0 && oy + y <= view.1;
+        // A turn of an icon asks for a few pixels only: what is outside them is not drawn.
+        let shown = |y: i32, h: i32| not_clipped(view.0, oy + y, view.1, h.max(1));
         let hover = self.hover.filter(|h| h.0 == i).map(|h| h.1);
         let hovered = hover.and_then(|n| laid.areas.get(n));
+        let turn = self.turn_start();
         let mut missing = false;
         if let Some((r, Spot::Fold(_))) = hovered {
             set_draw_color(c.hover);
@@ -621,6 +650,7 @@ impl State {
                     let (icon, color) = match progress {
                         Progress::Done => (icons::DONE, self.ink(GOOD)),
                         Progress::Failed => (icons::FAILED, self.ink(ERROR)),
+                        Progress::Pending if i >= turn => (icons::SPINNER[self.frame], c.dim),
                         Progress::Pending => (icons::PENDING, c.dim),
                     };
                     icons::draw(icon, ox + x, oy + y, *size, color);
@@ -877,6 +907,10 @@ impl ChatView {
             let mut s = state.borrow_mut();
             let missing = s.draw(f);
             sync_bar(&mut bar, &s);
+            if !s.ticking && !s.spinning.is_empty() {
+                s.ticking = true;
+                spin(state.clone(), f.clone());
+            }
             if missing && !s.loading {
                 s.loading = true;
                 let (state, mut canvas) = (state.clone(), f.clone());
@@ -1053,6 +1087,15 @@ impl ChatView {
         });
     }
 
+    /// Whether the chat's agent is in a turn.
+    pub fn set_live(&mut self, live: bool) {
+        let mut s = self.state.borrow_mut();
+        if s.live != live {
+            s.live = live;
+            self.canvas.redraw();
+        }
+    }
+
     /// How long the last layout took.
     pub fn cost(&self) -> Duration {
         self.state.borrow().cost
@@ -1068,6 +1111,51 @@ impl ChatView {
         drop(s);
         app::delete_widget(self.group);
     }
+}
+
+/// Where the running turn starts, given which messages are the user's. Pending steps of earlier turns were cut off.
+fn running_from(
+    live: bool,
+    mut users: impl ExactSizeIterator<Item = bool> + DoubleEndedIterator,
+) -> usize {
+    if live {
+        users.rposition(|user| user).unwrap_or(0)
+    } else {
+        users.len()
+    }
+}
+
+/// The icons of the pending steps of a message drawn at `(ox, oy)`.
+fn running_steps(laid: &Laid, (ox, oy): (i32, i32)) -> impl Iterator<Item = Rect> + '_ {
+    laid.decos.iter().filter_map(move |deco| match deco {
+        Deco::Progress(Progress::Pending, x, y, size) => Some(Rect {
+            x: ox + x,
+            y: oy + y,
+            w: *size,
+            h: *size,
+        }),
+        _ => None,
+    })
+}
+
+/// Turns the icons of running steps, and redraws nothing else. The timer ends with the last icon in sight; the next
+/// draw that has one sets it again.
+fn spin(state: Rc<RefCell<State>>, mut canvas: Frame) {
+    app::add_timeout3(SPIN, move |handle| {
+        if canvas.was_deleted() {
+            return;
+        }
+        let mut s = state.borrow_mut();
+        if s.spinning.is_empty() || !canvas.visible_r() {
+            s.ticking = false;
+            return;
+        }
+        s.frame = (s.frame + 1) % icons::SPINNER.len();
+        for r in &s.spinning {
+            canvas.set_damage_area(Damage::User1, r.x, r.y, r.w, r.h);
+        }
+        app::repeat_timeout3(SPIN, handle);
+    });
 }
 
 fn sync_bar(bar: &mut Scrollbar, s: &State) {
@@ -1261,5 +1349,36 @@ fn handle(f: &mut Frame, e: Event, state: &Rc<RefCell<State>>) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_steps_of_the_running_turn_turn() {
+        let users = [true, false, true, false, false];
+        assert_eq!(running_from(true, users.into_iter()), 2);
+        assert_eq!(running_from(false, users.into_iter()), 5);
+        assert_eq!(running_from(true, [false, false].into_iter()), 0);
+
+        let laid = Laid {
+            decos: vec![
+                Deco::Progress(Progress::Done, 1, 1, 9),
+                Deco::Progress(Progress::Pending, 2, 30, 9),
+            ],
+            ..Default::default()
+        };
+        let at: Vec<_> = running_steps(&laid, (100, 200)).collect();
+        assert_eq!(
+            at,
+            [Rect {
+                x: 102,
+                y: 230,
+                w: 9,
+                h: 9
+            }]
+        );
     }
 }

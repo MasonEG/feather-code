@@ -194,8 +194,15 @@ impl Desktop {
         let tab = &self.tabs[self.active];
         let cwd = tab.session.cwd.clone();
         let active_slug = tab.session.schema.clone();
+        let backend = tab.session.backend.clone();
         let empty_hash = trust::empty_hash(&cwd);
-        let chosen = orchestrator_ui::dialog_with_cfg(&self.cfg, &cwd, &active_slug, &config_dir());
+        let chosen = orchestrator_ui::dialog_with_cfg(
+            &self.cfg,
+            &cwd,
+            &active_slug,
+            &backend,
+            &config_dir(),
+        );
         // Schemas the user just saved to the project need no question.
         if trust::absorb_own_edits(&mut self.cfg, &cwd, empty_hash) {
             if let Err(e) = self.persist() {

@@ -107,10 +107,16 @@ pub struct EditorState {
     pub selected_slot: usize,
     /// The line of the selected role's catalog that the form shows.
     pub selected_choice: usize,
+    /// The connection of the chat that the editor was opened from: what "same connection" means for its models.
+    pub chat_backend: String,
 }
 
 impl EditorState {
-    pub fn from_discovered(loaded: Vec<LoadedSchema>, active_slug: &str) -> Self {
+    pub fn from_discovered(
+        loaded: Vec<LoadedSchema>,
+        active_slug: &str,
+        chat_backend: &str,
+    ) -> Self {
         let mut entries: Vec<SchemaEntry> =
             loaded.into_iter().map(SchemaEntry::from_loaded).collect();
         if entries.is_empty() {
@@ -130,7 +136,19 @@ impl EditorState {
             selected_schema,
             selected_slot: 0,
             selected_choice: 0,
+            chat_backend: chat_backend.to_string(),
         }
+    }
+
+    /// What the form shows for the selected role.
+    fn slot_snapshot(&self) -> Option<SlotFormSnapshot> {
+        let schema = &self.current_entry()?.schema;
+        Some(slot_to_form_snapshot(
+            schema.workers.get(self.selected_slot)?,
+            self.selected_choice,
+            schema.session_limit.clamp(1, 100),
+            &self.chat_backend,
+        ))
     }
 
     /// Why the selected role cannot get this id. Checked before it is stored, since the spawn lists refer to ids.
@@ -1580,11 +1598,8 @@ fn load_slot_to_ui(
     let Some(entry) = state.current_entry() else {
         return;
     };
-    let schema_limit = entry.schema.session_limit.clamp(1, 100);
-    let default_backend = cfg["backend"].as_str().unwrap_or("claude");
-    if let Some(slot) = entry.schema.workers.get(state.selected_slot) {
-        let snap =
-            slot_to_form_snapshot(slot, state.selected_choice, schema_limit, default_backend);
+    let slot = entry.schema.workers.get(state.selected_slot);
+    if let Some((slot, snap)) = slot.zip(state.slot_snapshot()) {
         w.slot_id_inp.set_value(&snap.id);
         w.slot_label_inp.set_value(&snap.label);
         w.slot_purpose_inp.set_value(&snap.purpose);
@@ -1941,15 +1956,22 @@ pub fn dialog_with_cfg(
     cfg: &Value,
     cwd: &str,
     active_slug: &str,
+    chat_backend: &str,
     config_dir: &Path,
 ) -> Option<String> {
-    dialog(cfg, cwd, active_slug, config_dir)
+    dialog(cfg, cwd, active_slug, chat_backend, config_dir)
 }
 
 /// Modal FLTK Schema Manager & Editor dialog.
 /// Returns `Some(selected_slug)` when the user clicks **Use Schema** (saving dirty/unsaved edits
 /// to disk first so the session loads the edited configuration), or `None` on Cancel/Close.
-pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> Option<String> {
+pub fn dialog(
+    cfg: &Value,
+    cwd: &str,
+    active_slug: &str,
+    chat_backend: &str,
+    config_dir: &Path,
+) -> Option<String> {
     let theme = Theme::from_config(cfg);
     let agents_trusted = crate::agents_ui::project_counts(cfg, cwd);
     let mut discovered_agents = PluginRegistry::discover(cwd, cfg).all_agents(cwd);
@@ -2238,7 +2260,10 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         &caption("Permission mode"),
         vec![Cell::new(&slot_perm_choice, fill(160))],
     );
-    let worktree_cb = check("Isolate in git worktree");
+    let mut worktree_cb = check("Isolate in git worktree");
+    worktree_cb.set_tooltip(
+        "Always works in a worktree, and cannot start outside a git repository.\nAn agent definition can ask for one as well. That applies only inside a repository.",
+    );
     form.line(0, vec![Cell::new(&worktree_cb, fill(200))]);
     let text = "Override session limit";
     let mut slot_limit_cb = check(text);
@@ -2487,7 +2512,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         });
     }
 
-    let mut state = EditorState::from_discovered(discovered, active_slug);
+    let mut state = EditorState::from_discovered(discovered, active_slug, chat_backend);
     let mut widgets = DialogWidgets {
         form,
         role_heading,
@@ -2551,7 +2576,6 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
 
     let mut chosen_slug: Option<String> = None;
-    let default_backend = cfg["backend"].as_str().unwrap_or("claude");
     win.show();
     while win.shown() {
         app::wait();
@@ -2673,7 +2697,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                 Msg::SourceChanged => {
                     let source = source_from_index(widgets.source_choice.value());
                     flush_ui_to_state(&widgets, &mut state);
-                    state.set_source(source, default_backend);
+                    state.set_source(source, chat_backend);
                     load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
                     win.redraw();
                 }
@@ -2689,7 +2713,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                 Msg::AddChoice | Msg::RemoveChoice | Msg::FirstChoice => {
                     flush_ui_to_state(&widgets, &mut state);
                     match msg {
-                        Msg::AddChoice => state.add_choice(default_backend),
+                        Msg::AddChoice => state.add_choice(chat_backend),
                         Msg::RemoveChoice => state.remove_choice(),
                         _ => state.make_choice_default(),
                     }
@@ -3109,7 +3133,7 @@ mod tests {
         let cwd = proj_dir.to_str().unwrap();
 
         let loaded = discover_schemas(cwd, &cfg_dir);
-        let mut state = EditorState::from_discovered(loaded, "nonexistent");
+        let mut state = EditorState::from_discovered(loaded, "nonexistent", "claude");
         assert_eq!(state.selected_schema, 0);
         assert!(!state.can_delete_current());
         assert!(!state.current_entry().unwrap().is_dirty());
@@ -3155,8 +3179,11 @@ mod tests {
         let cwd = proj_dir.to_str().unwrap();
 
         // 1. Editing Built-in directly and clicking Use Schema saves to User scope
-        let mut state =
-            EditorState::from_discovered(discover_schemas(cwd, &cfg_dir), DEFAULT_SCHEMA_SLUG);
+        let mut state = EditorState::from_discovered(
+            discover_schemas(cwd, &cfg_dir),
+            DEFAULT_SCHEMA_SLUG,
+            "claude",
+        );
         state
             .current_entry_mut()
             .unwrap()
@@ -3227,7 +3254,7 @@ mod tests {
     fn reload_keeps_unsaved_edits_to_saved_schemas() {
         let root = temp_test_dir("reload-dirty");
         let cfg_dir = root.join("cfg");
-        let mut state = EditorState::from_discovered(discover_schemas("", &cfg_dir), "");
+        let mut state = EditorState::from_discovered(discover_schemas("", &cfg_dir), "", "claude");
         for name in ["Alpha", "Beta"] {
             state.add_new_schema();
             state.current_entry_mut().unwrap().schema.name = name.into();
@@ -3257,7 +3284,7 @@ mod tests {
     fn saving_a_new_schema_never_overwrites_another() {
         let root = temp_test_dir("slug-clash");
         let cfg_dir = root.join("cfg");
-        let mut state = EditorState::from_discovered(discover_schemas("", &cfg_dir), "");
+        let mut state = EditorState::from_discovered(discover_schemas("", &cfg_dir), "", "claude");
         state.add_new_schema();
         state.current_entry_mut().unwrap().schema.name = "Team".into();
         persist_current_entry(&mut state, None, "", &cfg_dir).unwrap();
@@ -3354,12 +3381,15 @@ mod tests {
         std::fs::create_dir_all(&proj_dir).unwrap();
         let cwd = proj_dir.to_str().unwrap();
 
-        let mut state =
-            EditorState::from_discovered(discover_schemas(cwd, &cfg_dir), DEFAULT_SCHEMA_SLUG);
+        let mut state = EditorState::from_discovered(
+            discover_schemas(cwd, &cfg_dir),
+            DEFAULT_SCHEMA_SLUG,
+            "claude",
+        );
         assert!(!state.current_entry().unwrap().is_dirty());
         assert_eq!(state.current_entry().unwrap().schema.workers[0].backend, "");
 
-        // Simulate load_slot_to_ui filling disabled backend_choice with cfg["backend"] ("claude")
+        // Simulate load_slot_to_ui filling disabled backend_choice with the chat's connection
         let schema_limit = state.current_entry().unwrap().schema.session_limit;
         let snap = slot_to_form_snapshot(
             &state.current_entry().unwrap().schema.workers[0],
@@ -3431,7 +3461,7 @@ mod tests {
         let cwd = proj_dir.to_str().unwrap();
         let cfg = crate::trust::trusting(&proj_dir);
         let loaded = discover_schemas_for_editor(cwd, &cfg_dir, &cfg);
-        let mut state = EditorState::from_discovered(loaded, "squad");
+        let mut state = EditorState::from_discovered(loaded, "squad", "claude");
         let cur = state.current_entry().unwrap();
         assert_eq!(cur.scope, SchemaScope::Plugin);
         assert!(!cur.is_dirty());
@@ -3513,7 +3543,7 @@ mod tests {
 
     #[test]
     fn switching_the_source_and_editing_the_list_keep_the_role_consistent() {
-        let mut state = EditorState::from_discovered(Vec::new(), "");
+        let mut state = EditorState::from_discovered(Vec::new(), "", "claude");
         state.add_new_schema();
         state.set_source(AgentSource::Fixed, "claude");
         assert_eq!(state.current_slot_mut().unwrap().backend, "claude");
@@ -3550,6 +3580,18 @@ mod tests {
         state.add_slot();
         assert!(state.role_id_problem("worker").is_some());
         assert!(state.role_id_problem("two words").is_some());
+    }
+
+    #[test]
+    fn same_connection_means_the_one_of_the_chat() {
+        let cfg = json!({"backend": "codex", "cached_models": {"antigravity": ["ag-pro"]}});
+        let state = EditorState::from_discovered(Vec::new(), "", "antigravity");
+        let snap = state.slot_snapshot().unwrap();
+        assert_eq!(snap.source, AgentSource::SameConnection);
+        assert_eq!(
+            available_models_for_backend(&cfg, &snap.backend),
+            ["ag-pro"]
+        );
     }
 
     #[test]

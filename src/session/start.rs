@@ -279,6 +279,7 @@ impl Session {
             self.ensure_archive_key();
         }
         let mut opts = StartOpts {
+            auto_subagents: backends::subagents_in_auto(cfg) == "allow",
             backend: self.backend.clone(),
             cwd: self.cwd.clone(),
             resume: if is_api && self.resume.is_empty() {

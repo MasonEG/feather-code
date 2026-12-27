@@ -30,6 +30,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Changed
 
+- In Antigravity's Auto mode, agents start and manage subagents without asking. **Settings → Subagents in Auto mode** turns that off.
 - The schema editor uses its whole window at every size: fields grow with it, and there are two columns when there is room. Settings that do not apply to a role are left out.
 - On Linux, files and folders are chosen in the desktop's own dialog (through the XDG portal), not in zenity's.
 - **Reveal** shows a file in the default file manager, even when another one answers for it on D-Bus.
@@ -65,6 +66,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Fixed
 
+- **Always** on a permission request of Antigravity counted only once for tools where it offers no lasting permission, such as MCP tools. feather-code now remembers it until the agent restarts: for an MCP tool with any arguments, for anything else the identical call.
 - Workers whose agent definition has `isolation: worktree` could not start outside a git repository, even with isolation off in the schema and `worktree: false` in the call. The call now decides, and the definition's wish applies only inside a repository. `list_subagent_profiles` shows what applies.
 - The schema editor listed the models of the default connection for roles on the "same connection", not those of the chat it was opened from.
 - Dialogs open at their intended size on desktops that list every mode of a monitor, such as COSMIC.

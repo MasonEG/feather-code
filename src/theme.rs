@@ -727,6 +727,7 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
         "Code font",
         "Composer max width (%)",
         "Send messages with",
+        "Subagents in Auto mode",
         "Default folder",
         "On start",
     ];
@@ -760,6 +761,8 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     let y_comp_w = y;
     y += step_y;
     let y_send = y;
+    y += step_y;
+    let y_auto_sub = y;
     y += step_y;
     let y_cwd = y;
     y += step_y;
@@ -930,6 +933,17 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
             ("ctrl_enter", "Ctrl+Enter (Enter adds a line)"),
         ],
         "enter",
+    );
+    select(
+        col,
+        y_auto_sub,
+        "auto_subagents",
+        "Subagents in Auto mode",
+        &[
+            ("allow", "Start without asking (Antigravity)"),
+            ("ask", "Ask each time (Antigravity)"),
+        ],
+        "allow",
     );
     make_input(col, y_cwd, field_w, "cwd", "Default folder", None);
     select(

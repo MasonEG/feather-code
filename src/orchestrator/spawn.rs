@@ -453,6 +453,7 @@ impl OrchestratorInner {
         let extra_args = shell_words::split(extra_args_str).unwrap_or_default();
 
         let mut start_opts = StartOpts {
+            auto_subagents: crate::backends::subagents_in_auto(&parent_ctx.cfg) == "allow",
             backend: backend.clone(),
             cwd: effective_cwd.clone(),
             model: model.clone(),

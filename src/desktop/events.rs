@@ -164,16 +164,23 @@ impl Desktop {
         }
         if matches!(kind, "orch_permission" | "orch_permission_resolved") {
             if kind == "orch_permission" {
+                let request = crate::orchestrator::describe_tool(
+                    ev["permission"]["tool"].as_str().unwrap_or("a tool"),
+                    &ev["permission"]["input"],
+                );
+                let who = ev["permission"]["subagent_label"]
+                    .as_str()
+                    .unwrap_or("A subagent");
+                self.tabs[i].show(&json!({
+                    "kind": "note",
+                    "text": format!("{who} waits for your approval: {request}. Answer in the Inspector's Status tab (Ctrl+J)."),
+                }));
                 let fg_active = self.ui.window_focused && i == self.active;
                 if should_notify_attention_event(&self.cfg, fg_active) {
                     let title = self.tabs[i].title();
-                    let tool = ev["permission"]["tool"].as_str().unwrap_or("tool");
-                    let who = ev["permission"]["subagent_label"]
-                        .as_str()
-                        .unwrap_or("Subagent");
                     let _ = sys::desktop_notify(
                         &format!("Subagent permission: {title}"),
-                        &format!("{who} wants to run {tool}"),
+                        &format!("{who} waits for your approval: {request}"),
                     );
                 }
             }

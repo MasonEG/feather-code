@@ -10,6 +10,7 @@ use super::revert::{
 use super::types::{ChangeEntry, ChangesSnapshot, InspectorCommand};
 use super::widgets::sync_choice_items;
 use super::Inspector;
+use crate::git_push::PushState;
 use fltk::prelude::*;
 use fltk::{
     app,
@@ -18,6 +19,65 @@ use fltk::{
     frame::Frame,
     text::{TextBuffer, TextDisplay},
 };
+
+const GAP: i32 = 4;
+
+/// Puts `buttons` side by side over the whole width, each as wide as its label needs in proportion.
+fn lay_row(buttons: &mut [&mut Button], (x, y, w, h): (i32, i32, i32, i32), t_size: i32) {
+    let font = (t_size - 1).max(11);
+    let needs: Vec<i32> = buttons
+        .iter()
+        .map(|b| crate::paint::measure_text(&b.label(), fltk::enums::Font::Helvetica, font) + 12)
+        .collect();
+    let free = w - GAP * (buttons.len() as i32 - 1);
+    let total = needs.iter().sum::<i32>().max(1);
+    let (mut at, mut used) = (x, 0);
+    for (i, b) in buttons.iter_mut().enumerate() {
+        let bw = if i + 1 == needs.len() {
+            free - used
+        } else {
+            free * needs[i] / total
+        };
+        b.resize(at, y, bw.max(1), h);
+        at += bw + GAP;
+        used += bw;
+    }
+}
+
+fn can_push(p: &PushState) -> bool {
+    !p.remote.is_empty() && (p.is_new || p.ahead > 0)
+}
+
+/// The branch line and the Push button's tooltip.
+fn describe_push(push: Option<&PushState>) -> (String, String) {
+    let Some(p) = push else {
+        return (String::new(), "There is no branch to push".into());
+    };
+    if p.remote.is_empty() {
+        let line = format!("{} · no remote", p.branch);
+        return (line, "This repository has no remote to push to".into());
+    }
+    let there = format!("{}/{}", p.remote, p.branch);
+    if p.is_new {
+        return (
+            format!("{} · not on {} yet", p.branch, p.remote),
+            format!("Create {there} and push to it"),
+        );
+    }
+    let mut line = format!("{} → {there}", p.branch);
+    if p.ahead > 0 {
+        line.push_str(&format!(" · {} to push", p.ahead));
+    }
+    if p.behind > 0 {
+        line.push_str(&format!(" · {} to pull", p.behind));
+    }
+    let tip = match (p.ahead, p.behind) {
+        (0, _) => "Nothing to push".to_string(),
+        (_, 0) => format!("Push commits to {there}"),
+        _ => format!("{there} has commits that you do not have yet: pull them first"),
+    };
+    (line, tip)
+}
 
 impl Inspector {
     pub(super) fn wire_changes_callbacks(&mut self) {
@@ -280,6 +340,14 @@ impl Inspector {
         }
         {
             let cmd_cb = self.on_cmd.clone();
+            self.btn_chg_push.set_callback(move |_| {
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(InspectorCommand::Push);
+                }
+            });
+        }
+        {
+            let cmd_cb = self.on_cmd.clone();
             self.btn_chg_draft.set_callback(move |_| {
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                     (cb)(InspectorCommand::DraftCommitMessage);
@@ -331,11 +399,20 @@ impl Inspector {
         let line_h = (t_size + 5).max(17);
         let mut sy = body_y;
 
-        let ref_w = (t_size * 5 + 10).min(cw / 3).max(64);
+        // Whole repository: look.
+        let font = (t_size - 1).max(11);
+        let natural = |b: &Button| {
+            crate::paint::measure_text(&b.label(), fltk::enums::Font::Helvetica, font) + 18
+        };
+        let look_w = natural(&self.btn_chg_commits) + natural(&self.btn_chg_refresh) + GAP;
+        let look_w = look_w.min(cw * 2 / 3);
         self.lbl_chg_summary
-            .resize(cx, sy, (cw - ref_w - 4).max(40), row_h);
-        self.btn_chg_refresh
-            .resize(cx + cw - ref_w, sy, ref_w, row_h);
+            .resize(cx, sy, (cw - look_w - GAP).max(40), row_h);
+        lay_row(
+            &mut [&mut self.btn_chg_commits, &mut self.btn_chg_refresh],
+            (cx + cw - look_w, sy, look_w, row_h),
+            t_size,
+        );
         sy += row_h + 4;
 
         let has_wt = !self.state.borrow().changes.worktrees.is_empty();
@@ -387,75 +464,52 @@ impl Inspector {
             self.btn_wt_discard.hide();
         }
 
-        let fixed_bottom = line_h + 4 + (row_h + 4) * 3 + 4;
+        // Below the diff: stage, message, commit and push, branch.
+        let bottom = (row_h + GAP) * 3 + line_h;
         let used_top = sy - body_y;
-        let list_h = ((body_h - used_top - fixed_bottom - 54) * 35 / 100).clamp(54, 150);
+        let above_diff = line_h + GAP + row_h + GAP;
+        let list_h = ((body_h - used_top - above_diff - bottom - 54) * 35 / 100).clamp(54, 150);
         self.list_changes.resize(cx, sy, cw, list_h);
-        sy += list_h + 4;
+        sy += list_h + GAP;
 
+        // The selected file.
         self.lbl_chg_meta.resize(cx, sy, cw, line_h);
-        sy += line_h + 4;
-
-        let disp_h = (body_y + body_h - sy - (row_h + 4) * 3).max(50);
-        self.chg_display.resize(cx, sy, cw, disp_h);
-        sy += disp_h + 4;
-
-        // Row A: File actions
-        let bw = ((cw - 8) / 3).max(48);
-        self.btn_chg_copy.resize(cx, sy, bw, row_h);
-        self.btn_chg_open.resize(cx + bw + 4, sy, bw, row_h);
-        self.btn_chg_revert
-            .resize(cx + (bw + 4) * 2, sy, (cw - (bw + 4) * 2).max(48), row_h);
-        sy += row_h + 4;
-
-        // Row B: Git actions (proportional to measured button labels)
-        let wg0 = crate::paint::measure_text(
-            &self.btn_chg_stage.label(),
-            fltk::enums::Font::Helvetica,
-            btn_font,
-        ) + 12;
-        let wg1 = crate::paint::measure_text(
-            &self.btn_chg_stage_all.label(),
-            fltk::enums::Font::Helvetica,
-            btn_font,
-        ) + 12;
-        let wg2 = crate::paint::measure_text(
-            &self.btn_chg_unstage_all.label(),
-            fltk::enums::Font::Helvetica,
-            btn_font,
-        ) + 12;
-        let wg3 = crate::paint::measure_text(
-            &self.btn_chg_commits.label(),
-            fltk::enums::Font::Helvetica,
-            btn_font,
-        ) + 12;
-        let gtotal = (wg0 + wg1 + wg2 + wg3).max(1);
-        let gavail = (cw - 12).max(120);
-        let g0 = (gavail * wg0 / gtotal).max(36);
-        let g1 = (gavail * wg1 / gtotal).max(36);
-        let g2 = (gavail * wg2 / gtotal).max(36);
-        let g3 = (gavail - g0 - g1 - g2).max(36);
-        self.btn_chg_stage.resize(cx, sy, g0, row_h);
-        self.btn_chg_stage_all.resize(cx + g0 + 4, sy, g1, row_h);
-        self.btn_chg_unstage_all
-            .resize(cx + g0 + g1 + 8, sy, g2, row_h);
-        self.btn_chg_commits
-            .resize(cx + g0 + g1 + g2 + 12, sy, g3, row_h);
-        sy += row_h + 4;
-
-        // Row C: Commit message + Draft + Commit
-        let draft_w = (t_size * 4 + 10).min(cw / 5).max(46);
-        let commit_w = (t_size * 5 + 8).min(cw / 4).max(54);
-        let inp_w = (cw - draft_w - commit_w - 8).max(48);
-        self.input_commit_msg.resize(cx, sy, inp_w, row_h);
-        self.btn_chg_draft
-            .resize(cx + inp_w + 4, sy, draft_w, row_h);
-        self.btn_chg_commit.resize(
-            cx + inp_w + 4 + draft_w + 4,
-            sy,
-            (cw - inp_w - draft_w - 8).max(48),
-            row_h,
+        sy += line_h + GAP;
+        lay_row(
+            &mut [
+                &mut self.btn_chg_stage,
+                &mut self.btn_chg_open,
+                &mut self.btn_chg_copy,
+                &mut self.btn_chg_revert,
+            ],
+            (cx, sy, cw, row_h),
+            t_size,
         );
+        sy += row_h + GAP;
+
+        let disp_h = (body_y + body_h - sy - bottom - GAP).max(50);
+        self.chg_display.resize(cx, sy, cw, disp_h);
+        sy += disp_h + GAP;
+
+        // Whole repository, in the order of the work.
+        lay_row(
+            &mut [&mut self.btn_chg_stage_all, &mut self.btn_chg_unstage_all],
+            (cx, sy, cw, row_h),
+            t_size,
+        );
+        sy += row_h + GAP;
+        let draft_w = natural(&self.btn_chg_draft).min(cw / 3);
+        self.input_commit_msg
+            .resize(cx, sy, cw - draft_w - GAP, row_h);
+        self.btn_chg_draft
+            .resize(cx + cw - draft_w, sy, draft_w, row_h);
+        sy += row_h + GAP;
+        let half = (cw - GAP) / 2;
+        self.btn_chg_commit.resize(cx, sy, half, row_h);
+        self.btn_chg_push
+            .resize(cx + half + GAP, sy, cw - half - GAP, row_h);
+        sy += row_h + GAP;
+        self.lbl_chg_branch.resize(cx, sy, cw, line_h);
     }
 
     pub fn set_commit_message(&mut self, msg: &str) {
@@ -503,6 +557,51 @@ impl Inspector {
             self.btn_chg_commit.activate();
             self.btn_chg_commit.set_tooltip("Commit staged changes");
         }
+    }
+
+    /// The push of the repository in `cwd` starts: what to push, or None if one runs there or there is nothing to push.
+    pub fn begin_push(&mut self, cwd: &str) -> Option<PushState> {
+        let key = cwd.trim();
+        let to = {
+            let mut st = self.state.borrow_mut();
+            if st.changes.cwd.trim() != key {
+                return None;
+            }
+            let to = st.changes.push.clone().filter(can_push)?;
+            st.pushing.insert(key.to_string()).then_some(to)
+        };
+        self.sync_push_button();
+        to
+    }
+
+    pub fn end_push(&mut self, cwd: &str) {
+        self.state.borrow_mut().pushing.remove(cwd.trim());
+        self.sync_push_button();
+    }
+
+    fn sync_push_button(&mut self) {
+        let (push, busy) = {
+            let st = self.state.borrow();
+            let busy = st.pushing.contains(st.changes.cwd.trim());
+            (st.changes.push.clone(), busy)
+        };
+        let ahead = push.as_ref().map_or(0, |p| p.ahead);
+        self.btn_chg_push.set_label(&match ahead {
+            _ if busy => "Pushing…".to_string(),
+            0 => "Push".to_string(),
+            n => format!("Push ({n})"),
+        });
+        let (line, tip) = describe_push(push.as_ref());
+        self.lbl_chg_branch.set_label(&esc(&line));
+        self.lbl_chg_branch.set_tooltip(&line);
+        self.btn_chg_push
+            .set_tooltip(if busy { "A push is running" } else { &tip });
+        if !busy && push.as_ref().is_some_and(can_push) {
+            self.btn_chg_push.activate();
+        } else {
+            self.btn_chg_push.deactivate();
+        }
+        self.btn_chg_push.redraw();
     }
 
     pub fn set_changes(&mut self, snap: &ChangesSnapshot) {
@@ -623,6 +722,7 @@ impl Inspector {
                 )
             });
         }
+        self.sync_push_button();
 
         if let Some(idx) = selected_entry_idx {
             let row = if count > 1 { idx + 2 } else { idx + 1 };
@@ -790,4 +890,31 @@ fn update_changes_widgets(
     lbl_meta.redraw();
     btn_stage.redraw();
     disp.redraw();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_push_line_says_where_and_how_much() {
+        let mut p = PushState {
+            branch: "topic".into(),
+            ..Default::default()
+        };
+        assert!(!can_push(&p));
+        assert_eq!(describe_push(Some(&p)).0, "topic · no remote");
+        p.remote = "origin".into();
+        p.is_new = true;
+        assert!(can_push(&p));
+        assert_eq!(describe_push(Some(&p)).0, "topic · not on origin yet");
+        p.is_new = false;
+        assert!(!can_push(&p));
+        (p.ahead, p.behind) = (2, 1);
+        assert!(can_push(&p));
+        let (line, tip) = describe_push(Some(&p));
+        assert_eq!(line, "topic → origin/topic · 2 to push · 1 to pull");
+        assert!(tip.contains("pull them first"));
+        assert!(!describe_push(None).1.is_empty());
+    }
 }

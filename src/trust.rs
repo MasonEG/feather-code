@@ -563,15 +563,40 @@ fn schema_line(slug: &str, s: &crate::orchestrator_schema::MultiAgentSchema) -> 
         )
         .filter_map(mode_text)
         .collect();
-    if modes.is_empty() {
+    let mut facts = Vec::new();
+    if !modes.is_empty() {
+        let modes: Vec<_> = modes.into_iter().collect();
+        facts.push(format!(
+            "runs agents with permission mode {}",
+            modes.join(", ")
+        ));
+    }
+    // The project's code goes to these services, whichever one the chat itself uses.
+    use crate::agent_catalog::AgentSource;
+    if s.workers
+        .iter()
+        .any(|w| w.source == AgentSource::AnyConnection)
+    {
+        facts.push("may use any of your connections".to_string());
+    } else {
+        let used: BTreeSet<&str> = s
+            .workers
+            .iter()
+            .flat_map(|w| match w.source {
+                AgentSource::Fixed => vec![w.backend.trim()],
+                AgentSource::Catalog => w.catalog.iter().map(|c| c.backend.trim()).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        if !used.is_empty() {
+            let used: Vec<String> = used.into_iter().map(line).collect();
+            facts.push(format!("uses the connections {}", used.join(", ")));
+        }
+    }
+    if facts.is_empty() {
         return format!("  {}\n", line(slug));
     }
-    let modes: Vec<_> = modes.into_iter().collect();
-    format!(
-        "  {}: runs agents with permission mode {}\n",
-        line(slug),
-        modes.join(", ")
-    )
+    format!("  {}: {}\n", line(slug), facts.join("; "))
 }
 
 /// A server's whole configuration: the usual parts in a readable form, everything else as it is written.

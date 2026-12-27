@@ -87,13 +87,14 @@ impl OrchestratorInner {
             return Err(SHUTTING_DOWN.to_string());
         }
         match method {
-            "list_subagent_profiles" => self.list_subagent_profiles(caller),
+            "list_subagent_profiles" => self.list_subagent_profiles(caller, params),
             "spawn_subagent" => self.spawn_subagent(caller, params),
             "wait_subagents" => self.wait_subagents(caller, params),
             "message_subagent" => self.message_subagent(caller, params),
             "send_message" => self.send_message(caller, params),
             "read_messages" => self.read_messages(caller, params),
             "list_subagents" => self.list_subagents(caller, params),
+            "read_subagent_log" => self.read_subagent_log(caller, params),
             "stop_subagent" => self.stop_subagent(caller, params),
             "ask_user_interview" => self.ask_user_interview(caller, params),
             other => Err(format!("Unknown orchestrator method: {other}")),

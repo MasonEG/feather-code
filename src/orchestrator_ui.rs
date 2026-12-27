@@ -1,10 +1,13 @@
 //! Modal FLTK Schema Manager & Editor dialog for multi-agent orchestration schemas.
 
+use crate::agent_catalog::{
+    self, available_backends_for_cfg, available_efforts_for_backend, available_models_for_backend,
+    AgentChoice, AgentSource,
+};
 use crate::agents::AgentDef;
-use crate::connections;
 use crate::modal::{self, EmitTo};
 use crate::orchestrator_schema::{
-    self, default_same_model, delete_schema, discover_schemas_for_editor, save_schema, slugify,
+    self, default_schema, delete_schema, discover_schemas_for_editor, save_schema, slugify,
     validate_slug, ContactScope, LoadedSchema, MultiAgentSchema, PermissionModePolicy, SchemaScope,
     SystemPromptPolicy, WorkerSlot, DEFAULT_SCHEMA_SLUG,
 };
@@ -30,27 +33,6 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-pub const BACKENDS: &[(&str, &str)] = &[
-    ("claude", "Claude"),
-    ("codex", "Codex"),
-    ("antigravity", "Antigravity"),
-    ("gemini", "Gemini"),
-    ("acp", "ACP"),
-];
-
-pub fn available_backends_for_cfg(cfg: &Value) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = BACKENDS
-        .iter()
-        .map(|(id, label)| ((*id).to_string(), (*label).to_string()))
-        .collect();
-    for ep in crate::backends::api::endpoints_from_cfg(cfg) {
-        if !out.iter().any(|(id, _)| id == &ep.id) {
-            out.push((ep.id, format!("{} (API)", ep.name)));
-        }
-    }
-    out
-}
-
 pub const PERMISSION_MODES: &[&str] = &[
     "inherit",
     "default",
@@ -64,8 +46,6 @@ pub const PERMISSION_MODES: &[&str] = &[
     "auto_edit",
     "yolo",
 ];
-
-pub const STANDARD_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 fn esc(s: &str) -> String {
     s.replace('@', "@@")
@@ -126,6 +106,8 @@ pub struct EditorState {
     pub entries: Vec<SchemaEntry>,
     pub selected_schema: usize,
     pub selected_slot: usize,
+    /// The line of the selected role's catalog that the form shows.
+    pub selected_choice: usize,
 }
 
 impl EditorState {
@@ -137,7 +119,7 @@ impl EditorState {
                 slug: DEFAULT_SCHEMA_SLUG.to_string(),
                 scope: SchemaScope::Builtin,
                 path: None,
-                schema: default_same_model(),
+                schema: default_schema(),
             }));
         }
         let selected_schema = entries
@@ -148,6 +130,93 @@ impl EditorState {
             entries,
             selected_schema,
             selected_slot: 0,
+            selected_choice: 0,
+        }
+    }
+
+    /// Why the selected role cannot get this id. Checked before it is stored, since the spawn lists refer to ids.
+    pub fn role_id_problem(&self, id: &str) -> Option<String> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Some("The role ID cannot be empty.".into());
+        }
+        if id.contains(char::is_whitespace) {
+            return Some(format!("Role ID '{id}' cannot contain spaces."));
+        }
+        self.current_entry()?
+            .schema
+            .workers
+            .iter()
+            .enumerate()
+            .any(|(i, w)| i != self.selected_slot && w.id == id)
+            .then(|| format!("Another role already has the ID '{id}'."))
+    }
+
+    /// Switches where the selected role's agent comes from. A new catalog starts with what the role ran on before.
+    pub fn set_source(&mut self, source: AgentSource, default_backend: &str) {
+        self.selected_choice = 0;
+        let Some(slot) = self.current_slot_mut() else {
+            return;
+        };
+        let was = std::mem::replace(&mut slot.source, source);
+        if source == AgentSource::Catalog && slot.catalog.is_empty() {
+            slot.catalog.push(if was == AgentSource::Fixed {
+                AgentChoice {
+                    backend: slot.backend.clone(),
+                    model: slot.model.clone(),
+                    effort: slot.effort.clone(),
+                }
+            } else {
+                AgentChoice {
+                    backend: default_backend.to_string(),
+                    ..Default::default()
+                }
+            });
+        }
+        if source == AgentSource::Fixed && slot.backend.trim().is_empty() {
+            slot.backend = default_backend.to_string();
+        }
+    }
+
+    pub fn add_choice(&mut self, default_backend: &str) {
+        let Some(slot) = self.current_slot_mut() else {
+            return;
+        };
+        // Most often the next line is about a connection that is not there yet.
+        let backend = agent_catalog::BACKENDS
+            .iter()
+            .map(|(id, _)| *id)
+            .find(|id| !slot.catalog.iter().any(|c| c.backend == *id))
+            .unwrap_or(default_backend)
+            .to_string();
+        slot.catalog.push(AgentChoice {
+            backend,
+            ..Default::default()
+        });
+        self.selected_choice = slot.catalog.len() - 1;
+    }
+
+    /// Removes the selected line. The last one stays: a catalog has to offer something.
+    pub fn remove_choice(&mut self) {
+        let idx = self.selected_choice;
+        let Some(slot) = self.current_slot_mut() else {
+            return;
+        };
+        if slot.catalog.len() > 1 && idx < slot.catalog.len() {
+            slot.catalog.remove(idx);
+            self.selected_choice = idx.min(slot.catalog.len() - 1);
+        }
+    }
+
+    /// Moves the selected line to the top, which makes it the default.
+    pub fn make_choice_default(&mut self) {
+        let idx = self.selected_choice;
+        let Some(slot) = self.current_slot_mut() else {
+            return;
+        };
+        if idx < slot.catalog.len() {
+            slot.catalog[..=idx].rotate_right(1);
+            self.selected_choice = 0;
         }
     }
 
@@ -196,27 +265,12 @@ impl EditorState {
         let (name, slug) = self.unique_name_and_slug("Custom Schema");
         let schema = MultiAgentSchema {
             name,
-            description: String::new(),
-            orchestrator_instructions: String::new(),
-            max_depth: 2,
-            concurrent_cap_enabled: true,
-            concurrent_cap: 10,
-            session_limit: 10,
-            permission_mode: PermissionModePolicy::Inherit,
-            peer_messaging: true,
-            siblings_chat: false,
-            global_chat: false,
-            warn_cost_usd: None,
-            max_cost_usd: None,
-            warn_tokens: None,
-            max_tokens: None,
             workers: vec![WorkerSlot {
-                id: "worker".to_string(),
                 label: "Worker".to_string(),
-                inherit_parent: true,
-                purpose: "General-purpose worker slot.".to_string(),
+                purpose: "General-purpose worker.".to_string(),
                 ..WorkerSlot::default()
             }],
+            ..MultiAgentSchema::default()
         };
         self.entries.push(SchemaEntry {
             slug,
@@ -228,6 +282,7 @@ impl EditorState {
         });
         self.selected_schema = self.entries.len() - 1;
         self.selected_slot = 0;
+        self.selected_choice = 0;
         self.selected_schema
     }
 
@@ -241,7 +296,6 @@ impl EditorState {
             schema.workers.push(WorkerSlot {
                 id: "worker".to_string(),
                 label: "Worker".to_string(),
-                inherit_parent: true,
                 ..WorkerSlot::default()
             });
         }
@@ -259,6 +313,7 @@ impl EditorState {
         });
         self.selected_schema = self.entries.len() - 1;
         self.selected_slot = 0;
+        self.selected_choice = 0;
         Some(self.selected_schema)
     }
 
@@ -286,10 +341,10 @@ impl EditorState {
         entry.schema.workers.push(WorkerSlot {
             id,
             label,
-            inherit_parent: true,
             ..WorkerSlot::default()
         });
         self.selected_slot = entry.schema.workers.len() - 1;
+        self.selected_choice = 0;
         Some(self.selected_slot)
     }
 
@@ -299,15 +354,16 @@ impl EditorState {
             return Err("No schema selected.".to_string());
         };
         if entry.schema.workers.len() <= 1 {
-            return Err("A schema must keep at least one worker slot.".to_string());
+            return Err("A schema must keep at least one role.".to_string());
         }
         if slot_idx < entry.schema.workers.len() {
-            entry.schema.workers.remove(slot_idx);
+            entry.schema.remove_role(slot_idx);
         }
         let new_len = entry.schema.workers.len();
         if self.selected_slot >= new_len {
             self.selected_slot = new_len.saturating_sub(1);
         }
+        self.selected_choice = 0;
         Ok(self.selected_slot)
     }
 
@@ -348,12 +404,13 @@ impl EditorState {
                 slug: DEFAULT_SCHEMA_SLUG.to_string(),
                 scope: SchemaScope::Builtin,
                 path: None,
-                schema: default_same_model(),
+                schema: default_schema(),
             }));
         }
         let pos = next.iter().position(|e| e.slug == select_slug).unwrap_or(0);
         self.entries = next;
         self.selected_schema = pos;
+        self.selected_choice = 0;
         let slot_len = self
             .current_entry()
             .map(|e| e.schema.workers.len())
@@ -386,6 +443,22 @@ pub fn normalize_schema_for_save(schema: &MultiAgentSchema) -> MultiAgentSchema 
             trimmed_model.to_string()
         };
         w.effort = w.effort.trim().to_string();
+        // Leftovers of another choice under "Runs on" would only confuse whoever reads the file.
+        match w.source {
+            AgentSource::Fixed => w.catalog.clear(),
+            AgentSource::SameConnection => {
+                w.backend.clear();
+                w.catalog.clear();
+            }
+            AgentSource::SameAgent | AgentSource::AnyConnection | AgentSource::Catalog => {
+                w.backend.clear();
+                w.model.clear();
+                w.effort.clear();
+                if w.source != AgentSource::Catalog {
+                    w.catalog.clear();
+                }
+            }
+        }
         w.purpose = w.purpose.trim().to_string();
         for list in [&mut w.tools, &mut w.disallowed_tools] {
             for t in list.iter_mut() {
@@ -457,53 +530,57 @@ pub fn validate_schema(schema: &MultiAgentSchema) -> Result<(), String> {
         }
     }
     if schema.workers.is_empty() {
-        return Err("Schema must define at least one worker slot.".to_string());
+        return Err("Schema must define at least one role.".to_string());
     }
 
     let mut seen_ids = HashSet::new();
     for (idx, w) in schema.workers.iter().enumerate() {
         let id = w.id.trim();
         if id.is_empty() {
-            return Err(format!("Worker slot #{} ID cannot be empty.", idx + 1));
+            return Err(format!("Role #{} ID cannot be empty.", idx + 1));
         }
         if id.contains(char::is_whitespace) {
-            return Err(format!("Worker slot ID '{id}' cannot contain whitespace."));
+            return Err(format!("Role ID '{id}' cannot contain whitespace."));
         }
         if !seen_ids.insert(id.to_string()) {
-            return Err(format!("Duplicate worker slot ID '{id}'."));
+            return Err(format!("Duplicate role ID '{id}'."));
         }
         if let Some(lim) = w.session_limit {
             if lim == 0 || lim > 100 {
                 return Err(format!(
-                    "Worker slot '{id}' session limit must be between 1 and 100."
+                    "Role '{id}' session limit must be between 1 and 100."
                 ));
             }
         }
         if let Some(cap) = w.concurrent_limit {
             if cap == 0 || cap > 100 {
                 return Err(format!(
-                    "Worker slot '{id}' concurrent cap must be between 1 and 100."
+                    "Role '{id}' concurrent cap must be between 1 and 100."
                 ));
             }
         }
         if w.system_prompt.len() > orchestrator_schema::MAX_INSTRUCTIONS {
-            return Err(format!(
-                "Worker slot '{id}' system prompt cannot exceed 64 KB."
-            ));
+            return Err(format!("Role '{id}' system prompt cannot exceed 64 KB."));
         }
         crate::tool_policy::check_names(&w.tools, &w.disallowed_tools)
-            .map_err(|e| format!("Worker slot '{id}': {e}."))?;
+            .map_err(|e| format!("Role '{id}': {e}."))?;
         if w.check_retries > orchestrator_schema::MAX_CHECK_RETRIES {
             return Err(format!(
-                "Worker slot '{id}' check retries cannot exceed {}.",
+                "Role '{id}' check retries cannot exceed {}.",
                 orchestrator_schema::MAX_CHECK_RETRIES
             ));
         }
-        if !w.inherit_parent && w.backend.trim().is_empty() {
+        if w.source == AgentSource::Fixed && w.backend.trim().is_empty() {
+            return Err(format!("Role '{id}' needs a connection."));
+        }
+        if w.source == AgentSource::Catalog && w.catalog.is_empty() {
             return Err(format!(
-                "Worker slot '{id}' must select a backend or enable 'Inherit parent'."
+                "Role '{id}' needs at least one agent to choose from."
             ));
         }
+    }
+    if let Some(problem) = schema.unreachable_roles() {
+        return Err(format!("{problem}."));
     }
 
     Ok(())
@@ -564,40 +641,6 @@ pub fn resolve_save_plan(
     })
 }
 
-pub fn available_models_for_backend(cfg: &Value, backend: &str) -> Vec<String> {
-    let cached = connections::cached_models(cfg, backend);
-    let configured_default: Option<String> = if crate::backends::api::is_api_backend(backend) {
-        let m = crate::backends::api::default_model_for_api(backend, cfg);
-        (!m.trim().is_empty()).then_some(m)
-    } else {
-        cfg[format!("{backend}_model")]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-    };
-    let defaults: Vec<String> = match backend {
-        "codex" => crate::backends::codex::models(),
-        "gemini" => crate::backends::gemini::models(),
-        "claude" => ["opus", "sonnet", "haiku", "fable"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        b if crate::backends::api::is_api_backend(b) => {
-            crate::backends::api::default_models_for_cfg(b, cfg)
-        }
-        _ => Vec::new(),
-    };
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for m in configured_default.into_iter().chain(cached).chain(defaults) {
-        if !m.trim().is_empty() && seen.insert(m.clone()) {
-            out.push(m);
-        }
-    }
-    out
-}
-
 /// `model` if the newly chosen backend offers it (or if the backend has no known model list yet),
 /// else empty for its default.
 pub fn model_for_backend(cfg: &Value, backend: &str, model: &str) -> String {
@@ -619,35 +662,6 @@ pub fn effort_for_backend(backend: &str, model: &str, effort: &str) -> String {
         .map(|(value, _)| value)
         .find(|v| v == effort.trim())
         .unwrap_or_default()
-}
-
-pub fn available_efforts_for_backend(
-    backend: &str,
-    model: &str,
-    current: &str,
-) -> Vec<(String, String)> {
-    let mut out = vec![(String::new(), "Default".to_string())];
-    let mut seen = HashSet::new();
-    seen.insert(String::new());
-
-    let levels: Vec<String> = if backend == "codex" && !model.trim().is_empty() {
-        crate::backends::codex::model_efforts()
-            .remove(model.trim())
-            .unwrap_or_else(|| STANDARD_EFFORTS.iter().map(|s| (*s).to_string()).collect())
-    } else {
-        STANDARD_EFFORTS.iter().map(|s| (*s).to_string()).collect()
-    };
-
-    for lvl in levels {
-        if seen.insert(lvl.clone()) {
-            out.push((lvl.clone(), lvl));
-        }
-    }
-    let cur = current.trim();
-    if !cur.is_empty() && seen.insert(cur.to_string()) {
-        out.push((cur.to_string(), cur.to_string()));
-    }
-    out
 }
 
 pub fn permission_mode_choices(policy: &PermissionModePolicy) -> Vec<(String, String)> {
@@ -697,7 +711,15 @@ pub fn format_schema_row(entry: &SchemaEntry) -> String {
     esc(&format!("{name}{dirty}  [{}]", scope_tag(entry.scope)))
 }
 
-pub fn format_slot_row(slot: &WorkerSlot, idx: usize) -> String {
+pub fn spawn_list_text(list: Option<&[String]>) -> String {
+    match list {
+        None => "any role".into(),
+        Some([]) => "no one".into(),
+        Some(ids) => ids.join(", "),
+    }
+}
+
+pub fn format_slot_row(slot: &WorkerSlot, idx: usize, cfg: &Value) -> String {
     let id = if slot.id.trim().is_empty() {
         format!("slot-{}", idx + 1)
     } else {
@@ -708,21 +730,54 @@ pub fn format_slot_row(slot: &WorkerSlot, idx: usize) -> String {
     } else {
         slot.label.trim().to_string()
     };
-    let target = if slot.inherit_parent {
-        "inherit parent".to_string()
-    } else {
-        let b = if slot.backend.trim().is_empty() {
-            "?"
-        } else {
-            slot.backend.trim()
-        };
-        if slot.model.trim().is_empty() {
-            b.to_string()
-        } else {
-            format!("{b} · {}", slot.model.trim())
-        }
-    };
-    esc(&format!("{id} — {label} ({target})"))
+    let mut row = format!("{id} — {label} ({})", agent_catalog::summary(slot, cfg));
+    if slot.can_spawn.as_ref().is_none_or(|l| !l.is_empty()) {
+        row.push_str(&format!(
+            "  → {}",
+            spawn_list_text(slot.can_spawn.as_deref())
+        ));
+    }
+    esc(&row)
+}
+
+/// The "Runs on" choice, in menu order, with what it means for the agent that starts the role.
+const SOURCES: [(AgentSource, &str, &str); 5] = [
+    (
+        AgentSource::SameConnection,
+        "Same connection as its spawner",
+        "The spawner chooses any model of its own connection. Model and Effort below are the defaults; blank means the spawner's own.",
+    ),
+    (
+        AgentSource::Catalog,
+        "Choice from a list",
+        "The spawner chooses one of these; the first is the default. Leave Model on Default to allow every model of that connection.",
+    ),
+    (
+        AgentSource::AnyConnection,
+        "Any connection",
+        "The spawner chooses any connection that is set up on this computer, and any model of it. The default is its own.",
+    ),
+    (
+        AgentSource::Fixed,
+        "One fixed agent",
+        "Always this connection, model and effort. The spawner has no choice.",
+    ),
+    (
+        AgentSource::SameAgent,
+        "Same agent as its spawner",
+        "Always the spawner's own connection, model and effort.",
+    ),
+];
+
+fn source_to_index(source: AgentSource) -> i32 {
+    SOURCES.iter().position(|(s, ..)| *s == source).unwrap_or(0) as i32
+}
+
+fn source_from_index(idx: i32) -> AgentSource {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| SOURCES.get(i))
+        .map_or(AgentSource::SameConnection, |(s, ..)| *s)
 }
 
 // ---------------------------------------------------------------------------
@@ -802,7 +857,15 @@ struct DialogWidgets {
     slot_id_inp: Input,
     slot_label_inp: Input,
     slot_purpose_inp: Input,
-    inherit_cb: CheckButton,
+    main_spawn_btn: Button,
+    team_hint: Frame,
+    source_choice: Choice,
+    source_hint: Frame,
+    catalog_list: HoldBrowser,
+    add_choice_btn: Button,
+    rem_choice_btn: Button,
+    first_choice_btn: Button,
+    can_spawn_btn: Button,
     backend_choice: Choice,
     backend_values: Vec<String>,
     effort_choice: Choice,
@@ -902,15 +965,68 @@ fn repopulate_schema_list(list: &mut HoldBrowser, state: &EditorState) {
     }
 }
 
-fn repopulate_slot_list(list: &mut HoldBrowser, entry: &SchemaEntry, selected_slot: usize) {
+fn repopulate_slot_list(list: &mut HoldBrowser, state: &EditorState, cfg: &Value) {
     list.clear();
+    let Some(entry) = state.current_entry() else {
+        return;
+    };
     for (idx, slot) in entry.schema.workers.iter().enumerate() {
-        list.add(&format_slot_row(slot, idx));
+        list.add(&format_slot_row(slot, idx, cfg));
     }
     if !entry.schema.workers.is_empty() {
-        let pos = selected_slot.min(entry.schema.workers.len() - 1);
+        let pos = state.selected_slot.min(entry.schema.workers.len() - 1);
         list.select((pos + 1) as i32);
     }
+}
+
+fn repopulate_catalog(list: &mut HoldBrowser, slot: &WorkerSlot, selected: usize, cfg: &Value) {
+    list.clear();
+    if slot.source != AgentSource::Catalog {
+        return;
+    }
+    for c in &slot.catalog {
+        // The summary of a catalog with one line is that line.
+        let one = WorkerSlot {
+            source: AgentSource::Catalog,
+            catalog: vec![c.clone()],
+            ..Default::default()
+        };
+        list.add(&esc(&agent_catalog::summary(&one, cfg)));
+    }
+    if !slot.catalog.is_empty() {
+        list.select((selected.min(slot.catalog.len() - 1) + 1) as i32);
+    }
+}
+
+/// Everything that sums up the team: the list of roles, who starts whom, and what cannot work.
+fn sync_team(w: &mut DialogWidgets, state: &EditorState, cfg: &Value) {
+    repopulate_slot_list(&mut w.slot_list, state, cfg);
+    let Some(entry) = state.current_entry() else {
+        return;
+    };
+    if let Some(slot) = entry.schema.workers.get(state.selected_slot) {
+        repopulate_catalog(&mut w.catalog_list, slot, state.selected_choice, cfg);
+    }
+    let show = |b: &mut Button, list: &Option<Vec<String>>| {
+        let text = match list {
+            None => "Any role".to_string(),
+            Some(l) if l.is_empty() => "No one".to_string(),
+            Some(l) => l.join(", "),
+        };
+        b.set_tooltip(&esc(&text));
+        b.set_label(&esc(&text));
+        b.redraw();
+    };
+    show(&mut w.main_spawn_btn, &entry.schema.main_can_spawn);
+    if let Some(slot) = entry.schema.workers.get(state.selected_slot) {
+        show(&mut w.can_spawn_btn, &slot.can_spawn);
+    }
+    let hint = entry.schema.unreachable_roles().map_or_else(
+        || "→ shows which roles a role may start.".to_string(),
+        |p| format!("{p}. This cannot be saved yet."),
+    );
+    w.team_hint.set_label(&esc(&hint));
+    w.team_hint.redraw();
 }
 
 fn sync_enablement(w: &mut DialogWidgets, state: &EditorState) {
@@ -952,13 +1068,41 @@ fn sync_enablement(w: &mut DialogWidgets, state: &EditorState) {
     w.global_chat_cb.redraw();
     w.contacts_choice.redraw();
 
-    let inherit = w.inherit_cb.value();
-    if inherit {
+    let set = |on: bool, b: &mut Button| {
+        if on {
+            b.activate();
+        } else {
+            b.deactivate();
+        }
+        b.redraw();
+    };
+    let source = source_from_index(w.source_choice.value());
+    let lines = state
+        .current_entry()
+        .and_then(|e| e.schema.workers.get(state.selected_slot))
+        .map_or(0, |s| s.catalog.len());
+    let catalog = source == AgentSource::Catalog;
+    set(catalog, &mut w.add_choice_btn);
+    set(catalog && lines > 1, &mut w.rem_choice_btn);
+    set(
+        catalog && state.selected_choice > 0,
+        &mut w.first_choice_btn,
+    );
+    if catalog {
+        w.catalog_list.activate();
+    } else {
+        w.catalog_list.deactivate();
+    }
+    w.catalog_list.redraw();
+    if matches!(source, AgentSource::Catalog | AgentSource::Fixed) {
+        w.backend_choice.activate();
+    } else {
         w.backend_choice.deactivate();
+    }
+    if matches!(source, AgentSource::SameAgent | AgentSource::AnyConnection) {
         w.model_choice.deactivate();
         w.effort_choice.deactivate();
     } else {
-        w.backend_choice.activate();
         w.model_choice.activate();
         w.effort_choice.activate();
     }
@@ -994,7 +1138,9 @@ pub struct SlotFormSnapshot {
     pub id: String,
     pub label: String,
     pub purpose: String,
-    pub inherit_parent: bool,
+    pub source: AgentSource,
+    /// The line of the catalog that `backend`, `model` and `effort` are about, if the source is one.
+    pub choice: usize,
     pub backend: String,
     pub model: String,
     pub effort: String,
@@ -1025,19 +1171,34 @@ fn split_tools(list: &str) -> Vec<String> {
 
 pub fn slot_to_form_snapshot(
     slot: &WorkerSlot,
+    choice: usize,
     schema_session_limit: usize,
     default_backend: &str,
 ) -> SlotFormSnapshot {
-    let backend = if slot.backend.trim().is_empty() {
-        default_backend.trim().to_string()
-    } else {
-        slot.backend.trim().to_string()
+    let or_default = |b: &str| {
+        let b = b.trim();
+        if b.is_empty() { default_backend } else { b }
+            .trim()
+            .to_string()
     };
-    let model = if slot.model.trim().is_empty() {
-        "Default".to_string()
-    } else {
-        slot.model.trim().to_string()
+    let choice = choice.min(slot.catalog.len().saturating_sub(1));
+    let (backend, model, effort) = match slot.source {
+        AgentSource::Catalog => slot.catalog.get(choice).map_or_else(
+            || (or_default(""), "", ""),
+            |c| (or_default(&c.backend), c.model.trim(), c.effort.trim()),
+        ),
+        AgentSource::Fixed => (
+            or_default(&slot.backend),
+            slot.model.trim(),
+            slot.effort.trim(),
+        ),
+        AgentSource::SameConnection => (or_default(""), slot.model.trim(), slot.effort.trim()),
+        AgentSource::SameAgent | AgentSource::AnyConnection => (or_default(""), "", ""),
     };
+    let (model, effort) = (
+        if model.is_empty() { "Default" } else { model }.to_string(),
+        effort.to_string(),
+    );
     let (override_session_limit, session_limit) = match slot.session_limit {
         Some(lim) => (true, lim.clamp(1, 100)),
         None => (false, schema_session_limit.clamp(1, 100)),
@@ -1050,10 +1211,11 @@ pub fn slot_to_form_snapshot(
         id: slot.id.clone(),
         label: slot.label.clone(),
         purpose: slot.purpose.clone(),
-        inherit_parent: slot.inherit_parent,
+        source: slot.source,
+        choice,
         backend,
         model,
-        effort: slot.effort.trim().to_string(),
+        effort,
         override_session_limit,
         session_limit,
         override_concurrent_limit,
@@ -1081,19 +1243,34 @@ pub fn apply_slot_form_snapshot(slot: &mut WorkerSlot, snap: &SlotFormSnapshot) 
     slot.id = snap.id.trim().to_string();
     slot.label = snap.label.trim().to_string();
     slot.purpose = snap.purpose.trim().to_string();
-    slot.inherit_parent = snap.inherit_parent;
+    slot.source = snap.source;
 
-    // Only apply backend/model/effort when inherit_parent is unchecked; otherwise keep
-    // existing slot values intact so disabled fallback widgets never cause false-dirty edits.
-    if !snap.inherit_parent {
-        slot.backend = snap.backend.trim().to_string();
-        let trimmed_model = snap.model.trim();
-        slot.model = if trimmed_model.eq_ignore_ascii_case("default") {
-            String::new()
-        } else {
-            trimmed_model.to_string()
-        };
-        slot.effort = snap.effort.trim().to_string();
+    // Fields that the source does not use are disabled and show something else; they must not count as edits.
+    let model = snap.model.trim();
+    let model = if model.eq_ignore_ascii_case("default") {
+        ""
+    } else {
+        model
+    };
+    let effort = snap.effort.trim();
+    match snap.source {
+        AgentSource::Fixed => {
+            slot.backend = snap.backend.trim().to_string();
+            slot.model = model.to_string();
+            slot.effort = effort.to_string();
+        }
+        AgentSource::SameConnection => {
+            slot.model = model.to_string();
+            slot.effort = effort.to_string();
+        }
+        AgentSource::Catalog => {
+            if let Some(c) = slot.catalog.get_mut(snap.choice) {
+                c.backend = snap.backend.trim().to_string();
+                c.model = model.to_string();
+                c.effort = effort.to_string();
+            }
+        }
+        AgentSource::SameAgent | AgentSource::AnyConnection => {}
     }
 
     slot.session_limit = if snap.override_session_limit {
@@ -1264,6 +1441,123 @@ fn edit_worker_prompt_dialog(slot_label: &str, initial: &str, theme: &Theme) -> 
     out
 }
 
+/// Which roles an agent may start: `Some(None)` for all of them, the outer `None` if the dialog was cancelled.
+fn choose_roles_dialog(
+    who: &str,
+    roles: &[(String, String)],
+    current: Option<&[String]>,
+    theme: &Theme,
+) -> Option<Option<Vec<String>>> {
+    let row = paint::row_height(theme);
+    let size = paint::control_size(theme);
+    let line_h = theme.size + 8;
+    let names: Vec<String> = roles
+        .iter()
+        .map(|(id, label)| {
+            if label.trim().is_empty() || label == id {
+                id.clone()
+            } else {
+                format!("{id} — {}", label.trim())
+            }
+        })
+        .collect();
+    let all_label = "Any role, also ones added later";
+    let widest = names
+        .iter()
+        .map(|n| paint::check_width(n, size) + 20)
+        .chain([paint::check_width(all_label, size)])
+        .max()
+        .unwrap_or(0);
+    let w = (widest + 36 + paint::scrollbar_size(theme)).clamp(340, 640);
+    let shown = (roles.len() as i32).min(10);
+    let h = 14 + line_h + 8 + row + 4 + shown * row + 16 + row + 18;
+    let mut win = paint::dialog(w, h, "May start", theme);
+
+    let mut y = 14;
+    let _title = make_heading(18, y, w - 36, line_h, &format!("{who} may start"), theme);
+    y += line_h + 8;
+    let mut all_cb = make_check(18, y, w - 36, row, all_label, theme);
+    all_cb.set_value(current.is_none());
+    y += row + 4;
+    let mut scroll = Scroll::new(18, y, w - 36, shown * row, None);
+    scroll.set_type(ScrollType::Vertical);
+    paint::scroll(&mut scroll, theme, false);
+    let mut checks = Vec::with_capacity(roles.len());
+    for (i, name) in names.iter().enumerate() {
+        let cw = w - 56 - paint::scrollbar_size(theme);
+        let mut cb = make_check(38, y + i as i32 * row, cw, row, name, theme);
+        cb.set_value(current.is_none_or(|ids| ids.contains(&roles[i].0)));
+        if current.is_none() {
+            cb.deactivate();
+        }
+        checks.push(cb);
+    }
+    scroll.end();
+    {
+        let mut checks = checks.clone();
+        all_cb.set_callback(move |b| {
+            for cb in &mut checks {
+                if b.value() {
+                    cb.set_value(true);
+                    cb.deactivate();
+                } else {
+                    cb.activate();
+                }
+                cb.redraw();
+            }
+        });
+    }
+
+    let ok_w = paint::button_width("OK", theme, true, 88);
+    let cancel_w = paint::button_width("Cancel", theme, false, 88);
+    let btn_y = h - 18 - row;
+    let mut cancel = Button::new(w - 18 - ok_w - 8 - cancel_w, btn_y, cancel_w, row, "Cancel");
+    let mut ok = Button::new(w - 18 - ok_w, btn_y, ok_w, row, "OK");
+    paint::button(&mut cancel, theme, false);
+    paint::button(&mut ok, theme, true);
+    win.end();
+
+    let accepted = std::rc::Rc::new(std::cell::Cell::new(false));
+    cancel.set_callback(|b| {
+        if let Some(mut w) = b.window() {
+            w.hide();
+        }
+    });
+    {
+        let accepted = accepted.clone();
+        ok.set_callback(move |b| {
+            accepted.set(true);
+            if let Some(mut w) = b.window() {
+                w.hide();
+            }
+        });
+    }
+    win.set_callback(|w| w.hide());
+    win.handle(|w, ev| {
+        if ev == Event::KeyDown && app::event_key() == Key::Escape {
+            w.hide();
+            return true;
+        }
+        false
+    });
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    let chosen = accepted.get().then(|| {
+        (!all_cb.value()).then(|| {
+            roles
+                .iter()
+                .zip(&checks)
+                .filter(|(_, cb)| cb.value())
+                .map(|((id, _), _)| id.clone())
+                .collect()
+        })
+    });
+    app::delete_widget(win);
+    chosen
+}
+
 fn load_slot_to_ui(
     w: &mut DialogWidgets,
     state: &EditorState,
@@ -1276,11 +1570,15 @@ fn load_slot_to_ui(
     let schema_limit = entry.schema.session_limit.clamp(1, 100);
     let default_backend = cfg["backend"].as_str().unwrap_or("claude");
     if let Some(slot) = entry.schema.workers.get(state.selected_slot) {
-        let snap = slot_to_form_snapshot(slot, schema_limit, default_backend);
+        let snap =
+            slot_to_form_snapshot(slot, state.selected_choice, schema_limit, default_backend);
         w.slot_id_inp.set_value(&snap.id);
         w.slot_label_inp.set_value(&snap.label);
         w.slot_purpose_inp.set_value(&snap.purpose);
-        w.inherit_cb.set_value(snap.inherit_parent);
+        let source = source_to_index(snap.source);
+        w.source_choice.set_value(source);
+        w.source_hint.set_label(&esc(SOURCES[source as usize].2));
+        w.source_hint.redraw();
 
         if !snap.backend.is_empty() && !w.backend_values.iter().any(|id| id == &snap.backend) {
             let lbl = crate::backends::api::endpoint_name(cfg, &snap.backend);
@@ -1294,13 +1592,10 @@ fn load_slot_to_ui(
             .unwrap_or(0);
         w.backend_choice.set_value(b_idx as i32);
 
-        populate_models_widget(&mut w.model_choice, cfg, &snap.backend, &slot.model);
-        w.effort_values = populate_efforts_widget(
-            &mut w.effort_choice,
-            &snap.backend,
-            &slot.model,
-            &snap.effort,
-        );
+        let model = crate::model_picker::normalize_model_value(&snap.model);
+        populate_models_widget(&mut w.model_choice, cfg, &snap.backend, &model);
+        w.effort_values =
+            populate_efforts_widget(&mut w.effort_choice, &snap.backend, &model, &snap.effort);
 
         w.slot_limit_cb.set_value(snap.override_session_limit);
         w.slot_limit_spin.set_value(snap.session_limit as f64);
@@ -1334,6 +1629,7 @@ fn load_slot_to_ui(
         w.contacts_choice
             .set_value(contacts_to_index(snap.contacts));
     }
+    sync_team(w, state, cfg);
     sync_enablement(w, state);
 }
 
@@ -1427,7 +1723,6 @@ fn load_state_to_ui(
         w.max_tokens_inp.set_value(&format_opt_tokens(s.max_tokens));
 
         w.instr_buf.set_text(&s.orchestrator_instructions);
-        repopulate_slot_list(&mut w.slot_list, entry, state.selected_slot);
         load_slot_to_ui(w, state, cfg, discovered_agents);
 
         let status = match entry.scope {
@@ -1444,6 +1739,24 @@ fn load_state_to_ui(
 }
 
 fn flush_slot_from_ui(w: &DialogWidgets, state: &mut EditorState) {
+    // The menu already shows the new source when it was just changed, but the fields are still about the old one.
+    let source = match state.current_slot_mut() {
+        Some(s) => s.source,
+        None => return,
+    };
+    let choice = state.selected_choice;
+    let new_id = w.slot_id_inp.value().trim().to_string();
+    let id_ok = state.role_id_problem(&new_id).is_none();
+    if id_ok {
+        let slot_idx = state.selected_slot;
+        if let Some(entry) = state.current_entry_mut() {
+            let old = std::mem::replace(&mut entry.schema.workers[slot_idx].id, new_id);
+            let new = entry.schema.workers[slot_idx].id.clone();
+            if old != new {
+                entry.schema.rename_role(&old, &new);
+            }
+        }
+    }
     let Some(slot) = state.current_slot_mut() else {
         return;
     };
@@ -1468,10 +1781,11 @@ fn flush_slot_from_ui(w: &DialogWidgets, state: &mut EditorState) {
         .cloned()
         .flatten();
     let snap = SlotFormSnapshot {
-        id: w.slot_id_inp.value(),
+        id: slot.id.clone(),
         label: w.slot_label_inp.value(),
         purpose: w.slot_purpose_inp.value(),
-        inherit_parent: w.inherit_cb.value(),
+        source,
+        choice,
         backend,
         model: w.model_choice.value(),
         effort,
@@ -1673,7 +1987,15 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         SelectSlot,
         AddSlot,
         RemoveSlot,
-        ToggleInherit,
+        SourceChanged,
+        SelectChoice,
+        AddChoice,
+        RemoveChoice,
+        FirstChoice,
+        MainMayStart,
+        RoleMayStart,
+        DepthChanged,
+        EffortChanged,
         BackendChanged,
         ModelChanged,
         ToggleSlotLimits,
@@ -1720,11 +2042,12 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         "Permission mode",
         "Warn cost ($)",
         "Warn tokens",
-        "Slot ID",
+        "Role ID",
+        "Runs on",
+        "Main chat may start",
         "Purpose",
-        "Backend",
+        "Connection",
         "Model",
-        "Slot permission mode",
         "Agent definition",
         "System prompt",
         "Allowed tools",
@@ -1742,7 +2065,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let field_w = (r_end - field_x).max(200);
 
     let mut y = body_y + 14;
-    let _hdr_schema = make_heading(rx, y, rw, line_h, "Schema Settings", &theme);
+    let _hdr_schema = make_heading(rx, y, rw, line_h, "Schema", &theme);
     y += line_h + 8;
 
     let _lbl_name = make_label(rx, y, col_w, row_h, "Name", &theme);
@@ -1753,116 +2076,24 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let desc_inp = make_input(field_x, y, field_w, row_h, &theme);
     y += step_y;
 
-    let sess_lbl_w = paint::label_width("Per-session limit", lbl_sz);
-    let _lbl_depth = make_label(rx, y, col_w, row_h, "Max depth", &theme);
-    let max_depth_spin = make_spinner(field_x, y, spin_w, row_h, 1.0, 8.0, &theme);
-    let sess_lbl_x = field_x + spin_w + 18;
-    let _lbl_sess = make_label(
-        sess_lbl_x,
-        y,
-        sess_lbl_w,
-        row_h,
-        "Per-session limit",
-        &theme,
-    );
-    let session_limit_spin = make_spinner(
-        sess_lbl_x + sess_lbl_w + 6,
-        y,
-        spin_w,
-        row_h,
-        1.0,
-        100.0,
-        &theme,
-    );
-    y += step_y;
-
-    let conc_cb_w = paint::check_width("Enable concurrent max cap", lbl_sz);
-    let mut conc_cap_cb = make_check(rx, y, conc_cb_w, row_h, "Enable concurrent max cap", &theme);
-    conc_cap_cb.emit_to(&tx, Msg::ToggleConcurrentCap);
-    let conc_cap_spin = make_spinner(rx + conc_cb_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
-    y += step_y;
-
-    let peer_label = "Workers can message each other and their parent";
-    let peer_w = paint::check_width(peer_label, lbl_sz).min(rw);
-    let mut peer_cb = make_check(rx, y, peer_w, row_h, peer_label, &theme);
-    peer_cb.emit_to(&tx, Msg::TogglePeer);
-    y += step_y;
-
-    // Indented under the box they depend on.
-    let chat_tip =
-        esc("Posts wake nobody; an @mention does. Each agent reads the posts, which costs tokens.");
-    let siblings_label = "Group chat for workers of the same parent";
-    let siblings_w = paint::check_width(siblings_label, lbl_sz).min(rw - 20);
-    let mut siblings_chat_cb = make_check(rx + 20, y, siblings_w, row_h, siblings_label, &theme);
-    siblings_chat_cb.set_tooltip(&chat_tip);
-    y += step_y;
-
-    let global_label = "Group chat for all agents";
-    let global_w = paint::check_width(global_label, lbl_sz).min(rw - 20);
-    let mut global_chat_cb = make_check(rx + 20, y, global_w, row_h, global_label, &theme);
-    global_chat_cb.set_tooltip(&chat_tip);
-    y += step_y;
-
-    let _lbl_sperm = make_label(rx, y, col_w, row_h, "Permission mode", &theme);
-    let schema_perm_choice = make_choice(field_x, y, 250.min(field_w), row_h, &theme);
-    y += step_y;
-
-    let mcost_lbl_w =
-        paint::label_width("Max cost ($)", lbl_sz).max(paint::label_width("Max tokens", lbl_sz));
-    let half_pair_w = ((field_w - mcost_lbl_w - 26) / 2).max(96);
-    let _lbl_wcost = make_label(rx, y, col_w, row_h, "Warn cost ($)", &theme);
-    let warn_cost_inp = make_input(field_x, y, half_pair_w, row_h, &theme);
-    let mcost_x = field_x + half_pair_w + 14;
-    let _lbl_mcost = make_label(mcost_x, y, mcost_lbl_w, row_h, "Max cost ($)", &theme);
-    let max_cost_inp = make_input(
-        mcost_x + mcost_lbl_w + 6,
-        y,
-        (r_end - (mcost_x + mcost_lbl_w + 6)).max(96),
-        row_h,
-        &theme,
-    );
-    y += step_y;
-
-    let _lbl_wtok = make_label(rx, y, col_w, row_h, "Warn tokens", &theme);
-    let warn_tokens_inp = make_input(field_x, y, half_pair_w, row_h, &theme);
-    let _lbl_mtok = make_label(mcost_x, y, mcost_lbl_w, row_h, "Max tokens", &theme);
-    let max_tokens_inp = make_input(
-        mcost_x + mcost_lbl_w + 6,
-        y,
-        (r_end - (mcost_x + mcost_lbl_w + 6)).max(96),
-        row_h,
-        &theme,
-    );
-    y += step_y;
-
-    y += 8;
-    let _lbl_instr = make_label(rx, y, rw, line_h, "Orchestrator instructions", &theme);
-    y += line_h + 4;
-
-    let instr_buf = TextBuffer::default();
-    let mut instr_editor = TextEditor::new(rx, y, rw, row_h * 3, None);
-    instr_editor.set_buffer(instr_buf.clone());
-    instr_editor.wrap_mode(WrapMode::AtBounds, 0);
-    paint::text_view(&mut instr_editor, &theme, false);
-    y += row_h * 3 + 16;
-
-    let rem_slot_w = paint::button_width("- Slot", &theme, false, 78);
-    let add_slot_w = paint::button_width("+ Slot", &theme, false, 78);
+    y += 10;
+    let rem_slot_w = paint::button_width("Remove", &theme, false, 78);
+    let add_slot_w = paint::button_width("Add role", &theme, false, 78);
     let _hdr_slots = make_heading(
         rx,
         y,
         (rw - rem_slot_w - add_slot_w - 16).max(120),
         row_h,
-        "Worker Slots",
+        "Team",
         &theme,
     );
-    let mut rem_slot_btn = Button::new(r_end - rem_slot_w, y, rem_slot_w, row_h, "- Slot");
+    let mut rem_slot_btn = Button::new(r_end - rem_slot_w, y, rem_slot_w, row_h, "Remove");
     let mut add_slot_btn = Button::new(
         r_end - rem_slot_w - 8 - add_slot_w,
         y,
         add_slot_w,
         row_h,
-        "+ Slot",
+        "Add role",
     );
     paint::button(&mut add_slot_btn, &theme, false);
     paint::button(&mut rem_slot_btn, &theme, false);
@@ -1870,14 +2101,33 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     rem_slot_btn.emit_to(&tx, Msg::RemoveSlot);
     y += step_y;
 
-    let mut slot_list = HoldBrowser::new(rx, y, rw, row_h * 3, None);
+    let _lbl_main = make_label(rx, y, col_w, row_h, "Main chat may start", &theme);
+    let depth_lbl_w = paint::label_width("Max depth", lbl_sz);
+    let main_w = (field_w - depth_lbl_w - spin_w - 18).max(120);
+    let mut main_spawn_btn = Button::new(field_x, y, main_w, row_h, None);
+    paint::button(&mut main_spawn_btn, &theme, false);
+    main_spawn_btn.emit_to(&tx, Msg::MainMayStart);
+    let depth_x = field_x + main_w + 12;
+    let _lbl_depth = make_label(depth_x, y, depth_lbl_w, row_h, "Max depth", &theme);
+    let depth_x = depth_x + depth_lbl_w + 6;
+    let mut max_depth_spin = make_spinner(depth_x, y, spin_w, row_h, 1.0, 8.0, &theme);
+    max_depth_spin.set_tooltip(
+        "1: the main chat starts agents, which start none.\n2: those may start agents too, and so on.",
+    );
+    max_depth_spin.emit_to(&tx, Msg::DepthChanged);
+    y += step_y;
+
+    let mut slot_list = HoldBrowser::new(rx, y, rw, row_h * 4, None);
     paint::list(&mut slot_list, &theme);
     slot_list.emit_to(&tx, Msg::SelectSlot);
-    y += row_h * 3 + 8;
+    y += row_h * 4 + 4;
+    let mut team_hint = make_line(rx, y, rw, line_h, "");
+    paint::hint(&mut team_hint, &theme);
+    y += line_h + 8;
 
     let slbl_w = paint::label_width("Label", lbl_sz);
     let sid_w = ((field_w - slbl_w - 22) / 2).max(110);
-    let _lbl_sid = make_label(rx, y, col_w, row_h, "Slot ID", &theme);
+    let _lbl_sid = make_label(rx, y, col_w, row_h, "Role ID", &theme);
     let slot_id_inp = make_input(field_x, y, sid_w, row_h, &theme);
     let slbl_x = field_x + sid_w + 12;
     let _lbl_slbl = make_label(slbl_x, y, slbl_w, row_h, "Label", &theme);
@@ -1894,23 +2144,56 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let slot_purpose_inp = make_input(field_x, y, field_w, row_h, &theme);
     y += step_y;
 
-    let inh_w =
-        paint::check_width("Inherit parent session backend, model & effort", lbl_sz).min(rw);
-    let mut inherit_cb = make_check(
-        rx,
-        y,
-        inh_w,
-        row_h,
-        "Inherit parent session backend, model & effort",
-        &theme,
-    );
-    inherit_cb.emit_to(&tx, Msg::ToggleInherit);
+    let _lbl_may = make_label(rx, y, col_w, row_h, "May start", &theme);
+    let mut can_spawn_btn = Button::new(field_x, y, field_w, row_h, None);
+    paint::button(&mut can_spawn_btn, &theme, false);
+    can_spawn_btn.emit_to(&tx, Msg::RoleMayStart);
     y += step_y;
+
+    let _lbl_source = make_label(rx, y, col_w, row_h, "Runs on", &theme);
+    let mut source_choice = make_choice(field_x, y, field_w, row_h, &theme);
+    for (_, label, _) in SOURCES {
+        source_choice.add_choice(&escape_menu_label(label));
+    }
+    source_choice.emit_to(&tx, Msg::SourceChanged);
+    y += row_h + 4;
+    let mut source_hint = make_line(field_x, y, field_w, line_h * 2, "");
+    paint::hint(&mut source_hint, &theme);
+    y += line_h * 2 + 6;
+
+    let choice_btn_w = ["Add", "Remove", "Make default"]
+        .map(|l| paint::button_width(l, &theme, false, 78))
+        .into_iter()
+        .max()
+        .unwrap_or(110);
+    let catalog_h = row_h * 3 + 8;
+    let _lbl_catalog = make_label(rx, y, col_w, row_h, "List", &theme);
+    let mut catalog_list =
+        HoldBrowser::new(field_x, y, field_w - choice_btn_w - 8, catalog_h, None);
+    paint::list(&mut catalog_list, &theme);
+    catalog_list.emit_to(&tx, Msg::SelectChoice);
+    let choice_btn = |row: i32, label: &str, msg: Msg| {
+        let mut b = Button::new(
+            r_end - choice_btn_w,
+            y + row * (row_h + 4),
+            choice_btn_w,
+            row_h,
+            None,
+        );
+        b.set_label(label);
+        paint::button(&mut b, &theme, false);
+        b.emit_to(&tx, msg);
+        b
+    };
+    let add_choice_btn = choice_btn(0, "Add", Msg::AddChoice);
+    let rem_choice_btn = choice_btn(1, "Remove", Msg::RemoveChoice);
+    let first_choice_btn = choice_btn(2, "Make default", Msg::FirstChoice);
+    y += catalog_h + 8;
 
     let eff_lbl_w = paint::label_width("Effort", lbl_sz);
     let eff_w = (theme.size * 9).max(140);
     let back_w = (field_w - eff_lbl_w - eff_w - 18).max(150);
-    let _lbl_backend = make_label(rx, y, col_w, row_h, "Backend", &theme);
+    let _lbl_backend = make_label(rx, y, col_w, row_h, "Connection", &theme);
     let mut backend_choice = make_choice(field_x, y, back_w, row_h, &theme);
     let backend_opts = available_backends_for_cfg(cfg);
     let mut backend_values = Vec::with_capacity(backend_opts.len());
@@ -1922,13 +2205,14 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
 
     let eff_x = field_x + back_w + 12;
     let _lbl_effort = make_label(eff_x, y, eff_lbl_w, row_h, "Effort", &theme);
-    let effort_choice = make_choice(
+    let mut effort_choice = make_choice(
         eff_x + eff_lbl_w + 6,
         y,
         (r_end - (eff_x + eff_lbl_w + 6)).max(110),
         row_h,
         &theme,
     );
+    effort_choice.emit_to(&tx, Msg::EffortChanged);
     y += step_y;
 
     let _lbl_model = make_label(rx, y, col_w, row_h, "Model", &theme);
@@ -1948,14 +2232,21 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     let slot_limit_spin = make_spinner(rx + slot_lim_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
     y += step_y;
 
-    let slot_cap_w = paint::check_width("Per-slot concurrent cap", lbl_sz);
-    let mut slot_cap_cb = make_check(rx, y, slot_cap_w, row_h, "Per-slot concurrent cap", &theme);
+    let slot_cap_w = paint::check_width("Limit how many run at once", lbl_sz);
+    let mut slot_cap_cb = make_check(
+        rx,
+        y,
+        slot_cap_w,
+        row_h,
+        "Limit how many run at once",
+        &theme,
+    );
     slot_cap_cb.emit_to(&tx, Msg::ToggleSlotLimits);
     let slot_cap_spin = make_spinner(rx + slot_cap_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
     y += step_y;
 
     let wt_w = paint::check_width("Isolate in git worktree", lbl_sz);
-    let _lbl_slot_perm = make_label(rx, y, col_w, row_h, "Slot permission mode", &theme);
+    let _lbl_slot_perm = make_label(rx, y, col_w, row_h, "Permission mode", &theme);
     let perm_w = (field_w - wt_w - 12).max(160);
     let slot_perm_choice = make_choice(field_x, y, perm_w, row_h, &theme);
     let worktree_cb = make_check(
@@ -1996,17 +2287,18 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     slot_sp_edit_btn.emit_to(&tx, Msg::EditSlotPrompt);
     y += step_y;
 
-    let inh_orch_w = paint::check_width("Inherit orchestrator instructions", lbl_sz).min(rw);
+    let inh_orch_w =
+        paint::check_width("Gets the instructions for agents that start others", lbl_sz).min(rw);
     let mut inherit_orch_cb = make_check(
         rx,
         y,
         inh_orch_w,
         row_h,
-        "Inherit orchestrator instructions",
+        "Gets the instructions for agents that start others",
         &theme,
     );
     inherit_orch_cb.set_tooltip(
-        "When unchecked, this worker runs as a leaf worker without orchestrator instructions or nested spawning.",
+        "Passes on the schema's instructions below. Needs a role that may start others.",
     );
     y += step_y;
 
@@ -2053,7 +2345,96 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         &theme,
     );
     retries_spin.set_tooltip("How often a failed check sends the worker back to fix it.");
-    y += step_y + 6;
+    y += step_y + 10;
+
+    let _hdr_limits = make_heading(rx, y, rw, line_h, "Limits", &theme);
+    y += line_h + 8;
+    let _lbl_sess = make_label(rx, y, col_w, row_h, "Per-session limit", &theme);
+    let session_limit_spin = make_spinner(field_x, y, spin_w, row_h, 1.0, 100.0, &theme);
+    y += step_y;
+
+    let conc_cb_w = paint::check_width("Enable concurrent max cap", lbl_sz);
+    let mut conc_cap_cb = make_check(rx, y, conc_cb_w, row_h, "Enable concurrent max cap", &theme);
+    conc_cap_cb.emit_to(&tx, Msg::ToggleConcurrentCap);
+    let conc_cap_spin = make_spinner(rx + conc_cb_w + 10, y, spin_w, row_h, 1.0, 100.0, &theme);
+    y += step_y;
+
+    y += 10;
+    let _hdr_msgs = make_heading(rx, y, rw, line_h, "Messages", &theme);
+    y += line_h + 8;
+    let peer_label = "Workers can message each other and their parent";
+    let peer_w = paint::check_width(peer_label, lbl_sz).min(rw);
+    let mut peer_cb = make_check(rx, y, peer_w, row_h, peer_label, &theme);
+    peer_cb.emit_to(&tx, Msg::TogglePeer);
+    y += step_y;
+
+    // Indented under the box they depend on.
+    let chat_tip =
+        esc("Posts wake nobody; an @mention does. Each agent reads the posts, which costs tokens.");
+    let siblings_label = "Group chat for workers of the same parent";
+    let siblings_w = paint::check_width(siblings_label, lbl_sz).min(rw - 20);
+    let mut siblings_chat_cb = make_check(rx + 20, y, siblings_w, row_h, siblings_label, &theme);
+    siblings_chat_cb.set_tooltip(&chat_tip);
+    y += step_y;
+
+    let global_label = "Group chat for all agents";
+    let global_w = paint::check_width(global_label, lbl_sz).min(rw - 20);
+    let mut global_chat_cb = make_check(rx + 20, y, global_w, row_h, global_label, &theme);
+    global_chat_cb.set_tooltip(&chat_tip);
+    y += step_y;
+
+    y += 10;
+    let _hdr_defaults = make_heading(rx, y, rw, line_h, "Permissions and budget", &theme);
+    y += line_h + 8;
+    let _lbl_sperm = make_label(rx, y, col_w, row_h, "Permission mode", &theme);
+    let schema_perm_choice = make_choice(field_x, y, 250.min(field_w), row_h, &theme);
+    y += step_y;
+
+    let mcost_lbl_w =
+        paint::label_width("Max cost ($)", lbl_sz).max(paint::label_width("Max tokens", lbl_sz));
+    let half_pair_w = ((field_w - mcost_lbl_w - 26) / 2).max(96);
+    let _lbl_wcost = make_label(rx, y, col_w, row_h, "Warn cost ($)", &theme);
+    let warn_cost_inp = make_input(field_x, y, half_pair_w, row_h, &theme);
+    let mcost_x = field_x + half_pair_w + 14;
+    let _lbl_mcost = make_label(mcost_x, y, mcost_lbl_w, row_h, "Max cost ($)", &theme);
+    let max_cost_inp = make_input(
+        mcost_x + mcost_lbl_w + 6,
+        y,
+        (r_end - (mcost_x + mcost_lbl_w + 6)).max(96),
+        row_h,
+        &theme,
+    );
+    y += step_y;
+
+    let _lbl_wtok = make_label(rx, y, col_w, row_h, "Warn tokens", &theme);
+    let warn_tokens_inp = make_input(field_x, y, half_pair_w, row_h, &theme);
+    let _lbl_mtok = make_label(mcost_x, y, mcost_lbl_w, row_h, "Max tokens", &theme);
+    let max_tokens_inp = make_input(
+        mcost_x + mcost_lbl_w + 6,
+        y,
+        (r_end - (mcost_x + mcost_lbl_w + 6)).max(96),
+        row_h,
+        &theme,
+    );
+    y += step_y;
+
+    y += 8;
+    let _hdr_instr = make_heading(
+        rx,
+        y,
+        rw,
+        line_h,
+        "Instructions for agents that start others",
+        &theme,
+    );
+    y += line_h + 4;
+
+    let instr_buf = TextBuffer::default();
+    let mut instr_editor = TextEditor::new(rx, y, rw, row_h * 3, None);
+    instr_editor.set_buffer(instr_buf.clone());
+    instr_editor.wrap_mode(WrapMode::AtBounds, 0);
+    paint::text_view(&mut instr_editor, &theme, false);
+    y += row_h * 3 + 16;
 
     let _pad = Frame::new(rx, y, 10, 12, None);
 
@@ -2101,15 +2482,18 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     win.end();
     win.resizable(&body_group);
 
-    win.set_callback(|w| w.hide());
+    win.emit_to(&tx, Msg::Cancel);
     let rx = rx_msg;
-    win.handle(|w, ev| {
-        if ev == Event::KeyDown && app::event_key() == Key::Escape {
-            w.hide();
-            return true;
-        }
-        false
-    });
+    {
+        let tx = tx.clone();
+        win.handle(move |_, ev| {
+            if ev == Event::KeyDown && app::event_key() == Key::Escape {
+                tx.send(Msg::Cancel);
+                return true;
+            }
+            false
+        });
+    }
 
     let mut state = EditorState::from_discovered(
         discover_schemas_for_editor(cwd, config_dir, cfg),
@@ -2139,7 +2523,15 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
         slot_id_inp,
         slot_label_inp,
         slot_purpose_inp,
-        inherit_cb,
+        main_spawn_btn,
+        team_hint,
+        source_choice,
+        source_hint,
+        catalog_list,
+        add_choice_btn,
+        rem_choice_btn,
+        first_choice_btn,
+        can_spawn_btn,
         backend_choice,
         backend_values,
         effort_choice,
@@ -2168,6 +2560,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
     load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
 
     let mut chosen_slug: Option<String> = None;
+    let default_backend = cfg["backend"].as_str().unwrap_or("claude");
     win.show();
     while win.shown() {
         app::wait();
@@ -2181,6 +2574,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                             flush_ui_to_state(&widgets, &mut state);
                             state.selected_schema = next_idx;
                             state.selected_slot = 0;
+                            state.selected_choice = 0;
                             load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
                             win.redraw();
                         }
@@ -2214,6 +2608,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                             state.selected_schema = state.entries.len().saturating_sub(1);
                         }
                         state.selected_slot = 0;
+                        state.selected_choice = 0;
                         load_state_to_ui(&mut widgets, &state, cfg, &discovered_agents);
                         win.redraw();
                         continue;
@@ -2258,13 +2653,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                         if next_slot < len && next_slot != state.selected_slot {
                             flush_slot_from_ui(&widgets, &mut state);
                             state.selected_slot = next_slot;
-                            if let Some(entry) = state.current_entry() {
-                                repopulate_slot_list(
-                                    &mut widgets.slot_list,
-                                    entry,
-                                    state.selected_slot,
-                                );
-                            }
+                            state.selected_choice = 0;
                             load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
                             win.redraw();
                         }
@@ -2273,13 +2662,6 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                 Msg::AddSlot => {
                     flush_ui_to_state(&widgets, &mut state);
                     if state.add_slot().is_some() {
-                        if let Some(entry) = state.current_entry() {
-                            repopulate_slot_list(
-                                &mut widgets.slot_list,
-                                entry,
-                                state.selected_slot,
-                            );
-                        }
                         load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
                         let _ = widgets.slot_id_inp.take_focus();
                         win.redraw();
@@ -2289,13 +2671,6 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                     flush_ui_to_state(&widgets, &mut state);
                     match state.remove_current_slot() {
                         Ok(_) => {
-                            if let Some(entry) = state.current_entry() {
-                                repopulate_slot_list(
-                                    &mut widgets.slot_list,
-                                    entry,
-                                    state.selected_slot,
-                                );
-                            }
                             load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
                             win.redraw();
                         }
@@ -2304,13 +2679,64 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                         }
                     }
                 }
-                Msg::ToggleInherit => {
-                    sync_enablement(&mut widgets, &state);
+                Msg::SourceChanged => {
+                    let source = source_from_index(widgets.source_choice.value());
                     flush_ui_to_state(&widgets, &mut state);
-                    if let Some(entry) = state.current_entry() {
-                        repopulate_slot_list(&mut widgets.slot_list, entry, state.selected_slot);
-                    }
+                    state.set_source(source, default_backend);
+                    load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
                     win.redraw();
+                }
+                Msg::SelectChoice => {
+                    let line = widgets.catalog_list.value();
+                    if line > 0 && (line - 1) as usize != state.selected_choice {
+                        flush_ui_to_state(&widgets, &mut state);
+                        state.selected_choice = (line - 1) as usize;
+                        load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                        win.redraw();
+                    }
+                }
+                Msg::AddChoice | Msg::RemoveChoice | Msg::FirstChoice => {
+                    flush_ui_to_state(&widgets, &mut state);
+                    match msg {
+                        Msg::AddChoice => state.add_choice(default_backend),
+                        Msg::RemoveChoice => state.remove_choice(),
+                        _ => state.make_choice_default(),
+                    }
+                    load_slot_to_ui(&mut widgets, &state, cfg, &discovered_agents);
+                    win.redraw();
+                }
+                Msg::MainMayStart | Msg::RoleMayStart => {
+                    flush_ui_to_state(&widgets, &mut state);
+                    let slot_idx = state.selected_slot;
+                    let Some(entry) = state.current_entry_mut() else {
+                        continue;
+                    };
+                    let main = matches!(msg, Msg::MainMayStart);
+                    let roles: Vec<(String, String)> = entry
+                        .schema
+                        .workers
+                        .iter()
+                        .map(|w| (w.id.clone(), w.label.clone()))
+                        .collect();
+                    let (who, list) = if main {
+                        (
+                            "The main chat".to_string(),
+                            &mut entry.schema.main_can_spawn,
+                        )
+                    } else {
+                        let slot = &mut entry.schema.workers[slot_idx];
+                        (slot.id.clone(), &mut slot.can_spawn)
+                    };
+                    if let Some(chosen) = choose_roles_dialog(&who, &roles, list.as_deref(), &theme)
+                    {
+                        *list = chosen;
+                        sync_team(&mut widgets, &state, cfg);
+                        win.redraw();
+                    }
+                }
+                Msg::DepthChanged | Msg::EffortChanged => {
+                    flush_ui_to_state(&widgets, &mut state);
+                    sync_team(&mut widgets, &state, cfg);
                 }
                 Msg::BackendChanged => {
                     let backend = widgets
@@ -2334,9 +2760,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                         &cur_effort,
                     );
                     flush_ui_to_state(&widgets, &mut state);
-                    if let Some(entry) = state.current_entry() {
-                        repopulate_slot_list(&mut widgets.slot_list, entry, state.selected_slot);
-                    }
+                    sync_team(&mut widgets, &state, cfg);
                     win.redraw();
                 }
                 Msg::ModelChanged => {
@@ -2359,9 +2783,7 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                         &cur_effort,
                     );
                     flush_ui_to_state(&widgets, &mut state);
-                    if let Some(entry) = state.current_entry() {
-                        repopulate_slot_list(&mut widgets.slot_list, entry, state.selected_slot);
-                    }
+                    sync_team(&mut widgets, &state, cfg);
                     win.redraw();
                 }
                 Msg::ToggleSlotLimits => {
@@ -2396,7 +2818,9 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                     }
                 }
                 Msg::SaveUser => {
-                    if let Err(e) = validate_guardrail_inputs(&widgets) {
+                    let bad_id = state.role_id_problem(&widgets.slot_id_inp.value());
+                    if let Err(e) = bad_id.map_or_else(|| validate_guardrail_inputs(&widgets), Err)
+                    {
                         crate::prompt::alert(&e);
                         continue;
                     }
@@ -2421,7 +2845,9 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                     }
                 }
                 Msg::SaveProject => {
-                    if let Err(e) = validate_guardrail_inputs(&widgets) {
+                    let bad_id = state.role_id_problem(&widgets.slot_id_inp.value());
+                    if let Err(e) = bad_id.map_or_else(|| validate_guardrail_inputs(&widgets), Err)
+                    {
                         crate::prompt::alert(&e);
                         continue;
                     }
@@ -2446,11 +2872,26 @@ pub fn dialog(cfg: &Value, cwd: &str, active_slug: &str, config_dir: &Path) -> O
                     }
                 }
                 Msg::Cancel => {
+                    flush_ui_to_state(&widgets, &mut state);
+                    let unsaved: Vec<String> = state
+                        .entries
+                        .iter()
+                        .filter(|e| e.is_dirty())
+                        .map(|e| format!("'{}'", e.schema.name))
+                        .collect();
+                    if !unsaved.is_empty() {
+                        let ask = format!("Discard the changes to {}?", unsaved.join(", "));
+                        if !crate::prompt::confirm(&ask, "Keep editing", "Discard") {
+                            continue;
+                        }
+                    }
                     chosen_slug = None;
                     win.hide();
                 }
                 Msg::UseSchema => {
-                    if let Err(e) = validate_guardrail_inputs(&widgets) {
+                    let bad_id = state.role_id_problem(&widgets.slot_id_inp.value());
+                    if let Err(e) = bad_id.map_or_else(|| validate_guardrail_inputs(&widgets), Err)
+                    {
                         crate::prompt::alert(&e);
                         continue;
                     }
@@ -2505,7 +2946,7 @@ mod tests {
 
     #[test]
     fn schema_validation_rejects_invalid_and_accepts_valid() {
-        let mut s = default_same_model();
+        let mut s = default_schema();
         assert!(validate_schema(&s).is_ok());
 
         s.workers[0].system_prompt = "x".repeat(orchestrator_schema::MAX_INSTRUCTIONS);
@@ -2555,13 +2996,13 @@ mod tests {
         s.workers[0].id = "worker".into();
 
         // Non-inherit worker must specify backend
-        s.workers[0].inherit_parent = false;
+        s.workers[0].source = AgentSource::Fixed;
         s.workers[0].backend = String::new();
         assert!(validate_schema(&s).is_err());
         s.workers[0].backend = "codex".into();
         assert!(validate_schema(&s).is_ok());
 
-        // Duplicate worker slot IDs
+        // Duplicate role IDs
         let dup = s.workers[0].clone();
         s.workers.push(dup);
         assert!(validate_schema(&s).is_err());
@@ -2582,9 +3023,9 @@ mod tests {
             disallowed_tools: vec!["Bash".into()],
             check_command: "cargo check".into(),
             check_retries: 0,
-            ..default_same_model().workers[0].clone()
+            ..default_schema().workers[0].clone()
         };
-        let mut snap = slot_to_form_snapshot(&slot, 10, "claude");
+        let mut snap = slot_to_form_snapshot(&slot, 0, 10, "claude");
         assert_eq!(snap.tools, "Read, mcp__git");
         let mut out = slot.clone();
         apply_slot_form_snapshot(&mut out, &snap);
@@ -2599,10 +3040,10 @@ mod tests {
 
     #[test]
     fn chats_and_contacts_are_off_by_default_and_round_trip() {
-        let mut schema = default_same_model();
+        let mut schema = default_schema();
         assert!(!schema.siblings_chat && !schema.global_chat);
         let slot = schema.workers[0].clone();
-        let mut snap = slot_to_form_snapshot(&slot, 10, "claude");
+        let mut snap = slot_to_form_snapshot(&slot, 0, 10, "claude");
         assert_eq!(snap.contacts, ContactScope::Family);
         assert_eq!(contacts_to_index(snap.contacts), 0);
         assert_eq!(contacts_from_index(-1), ContactScope::Family);
@@ -2611,7 +3052,7 @@ mod tests {
         let mut out = slot.clone();
         apply_slot_form_snapshot(&mut out, &snap);
         assert_eq!(out.contacts, ContactScope::Everyone);
-        assert_eq!(slot_to_form_snapshot(&out, 10, "claude"), snap);
+        assert_eq!(slot_to_form_snapshot(&out, 0, 10, "claude"), snap);
 
         schema.siblings_chat = true;
         schema.global_chat = true;
@@ -2624,7 +3065,7 @@ mod tests {
 
     #[test]
     fn normalize_schema_cleans_sentinel_values_and_clamps() {
-        let mut s = default_same_model();
+        let mut s = default_schema();
         s.name = "  My Team  ".into();
         s.max_depth = 99;
         s.session_limit = 0;
@@ -2892,7 +3333,7 @@ mod tests {
     }
 
     #[test]
-    fn default_same_model_roundtrip_does_not_mutate_or_mark_dirty() {
+    fn default_schema_roundtrip_does_not_mutate_or_mark_dirty() {
         let root = temp_test_dir("no-false-dirty");
         let cfg_dir = root.join("cfg");
         let proj_dir = root.join("proj");
@@ -2909,12 +3350,13 @@ mod tests {
         let schema_limit = state.current_entry().unwrap().schema.session_limit;
         let snap = slot_to_form_snapshot(
             &state.current_entry().unwrap().schema.workers[0],
+            0,
             schema_limit,
             "claude",
         );
         assert_eq!(snap.backend, "claude");
         assert_eq!(snap.model, "Default");
-        assert!(snap.inherit_parent);
+        assert_eq!(snap.source, AgentSource::SameConnection);
 
         // Simulate flush_slot_from_ui when switching schemas or clicking Use Schema with zero edits
         apply_slot_form_snapshot(state.current_slot_mut().unwrap(), &snap);
@@ -2923,9 +3365,9 @@ mod tests {
         assert_eq!(state.current_entry().unwrap().schema.workers[0].effort, "");
         assert!(!state.current_entry().unwrap().is_dirty());
 
-        // Also ensure unchecking inherit_parent applies explicit backend/model/effort cleanly
+        // A fixed agent applies its connection, model and effort
         let mut custom_snap = snap;
-        custom_snap.inherit_parent = false;
+        custom_snap.source = AgentSource::Fixed;
         custom_snap.backend = "codex".into();
         custom_snap.model = "gpt-5.4".into();
         custom_snap.effort = "high".into();
@@ -3015,7 +3457,7 @@ mod tests {
 
     #[test]
     fn guardrail_validation_and_parsing_rules() {
-        let mut s = default_same_model();
+        let mut s = default_schema();
         s.warn_cost_usd = Some(1.25);
         s.max_cost_usd = Some(5.0);
         s.warn_tokens = Some(10_000);
@@ -3054,5 +3496,60 @@ mod tests {
             Some(25_000)
         );
         assert!(parse_opt_tokens_input("0", "Warn").is_err());
+    }
+
+    #[test]
+    fn switching_the_source_and_editing_the_list_keep_the_role_consistent() {
+        let mut state = EditorState::from_discovered(Vec::new(), "");
+        state.add_new_schema();
+        state.set_source(AgentSource::Fixed, "claude");
+        assert_eq!(state.current_slot_mut().unwrap().backend, "claude");
+        state.current_slot_mut().unwrap().backend = "codex".into();
+        state.current_slot_mut().unwrap().model = "gpt-x".into();
+
+        // The list starts with what was there.
+        state.set_source(AgentSource::Catalog, "claude");
+        state.remove_choice(); // The last line stays.
+        state.add_choice("claude");
+        assert_eq!(state.selected_choice, 1);
+        let slot = state.current_slot_mut().unwrap().clone();
+        assert_eq!(slot.catalog[0].model, "gpt-x");
+        let mut snap = slot_to_form_snapshot(&slot, 1, 10, "claude");
+        snap.backend = "antigravity".into();
+        let mut out = slot.clone();
+        apply_slot_form_snapshot(&mut out, &snap);
+        assert_eq!(out.catalog[0], slot.catalog[0]);
+        assert_eq!(out.catalog[1].backend, "antigravity");
+        *state.current_slot_mut().unwrap() = out;
+        state.make_choice_default();
+        let entry = state.current_entry().unwrap().clone();
+        assert_eq!(entry.schema.workers[0].catalog[0].backend, "antigravity");
+        state.selected_choice = 1;
+        state.duplicate_current_schema();
+        assert_eq!(state.selected_choice, 0);
+
+        let saved = normalize_schema_for_save(&entry.schema);
+        assert!(validate_schema(&saved).is_ok());
+        assert_eq!(saved.workers[0].backend, "");
+        assert_eq!(saved.workers[0].catalog.len(), 2);
+
+        assert!(state.role_id_problem("worker").is_none());
+        state.add_slot();
+        assert!(state.role_id_problem("worker").is_some());
+        assert!(state.role_id_problem("two words").is_some());
+    }
+
+    #[test]
+    fn every_source_is_in_the_menu() {
+        for source in [
+            AgentSource::SameConnection,
+            AgentSource::SameAgent,
+            AgentSource::Fixed,
+            AgentSource::Catalog,
+            AgentSource::AnyConnection,
+        ] {
+            assert_eq!(source_from_index(source_to_index(source)), source);
+        }
+        assert_eq!(source_from_index(-1), AgentSource::SameConnection);
     }
 }

@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 #[test]
 fn callers_are_identified_by_token_and_reach_only_their_own_descendants() {
     let dir = temp_dir("tokens");
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.max_depth = 3;
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
     let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
@@ -68,13 +68,7 @@ fn config_files_are_per_process_and_removed() {
     std::fs::write(cfg.join("mcp.generated.p999999999-t1-sub-1.json"), "{}").unwrap();
     std::fs::write(cfg.join("mcp.generated.json"), "{}").unwrap();
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
-    let (orch, _) = start_test_orch(
-        &dir,
-        default_same_model(),
-        test_ctx(&dir, &dir),
-        None,
-        spawner,
-    );
+    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
     assert!(!cfg.join("mcp.generated.p999999999-t1-sub-1.json").exists());
     spawn(&orch, "a");
     let path = starts.lock().unwrap()[0].mcp_config.clone();
@@ -124,7 +118,7 @@ fn socket_path_permissions_and_clean_shutdown() {
     let orch = Orchestrator::start_with_options(OrchestratorOptions {
         tab_id: 1,
         schema_slug: "default-same-model".into(),
-        schema: default_same_model(),
+        schema: default_schema(),
         parent_ctx: ParentContext {
             backend: "claude".into(),
             cwd: dir.to_string_lossy().into(),
@@ -161,7 +155,7 @@ fn all_six_rpc_commands_over_unix_socket() {
     let (spawner, _, _) = make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
     let (orch, _events) = start_test_orch(
         &dir,
-        default_same_model(),
+        default_schema(),
         ParentContext {
             backend: "claude".into(),
             model: "claude-sonnet-4-6".into(),

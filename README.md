@@ -17,7 +17,7 @@ feather-code is a native desktop app for coding agents, written in Rust with FLT
 
 ### Chat with both sidebars open
 
-The left sidebar groups saved chats by project folder. The inspector on the right shows session settings, token usage, subagents and Git changes. Press `Ctrl+B` to toggle the sidebar and `Ctrl+Shift+B` to toggle the inspector.
+The left sidebar groups saved chats by project folder. The inspector on the right has three tabs: **Status** (session settings, token usage), **Tasks** (subagents) and **Changes** (Git: diffs, staging, committing and pushing). Press `Ctrl+B` to toggle the sidebar and `Ctrl+Shift+B` to toggle the inspector.
 
 <img src="docs/screenshots/demo/open-dark.png" alt="A gallery project with saved chats on the left, a conversation in the centre and the Status inspector on the right." width="100%" />
 
@@ -74,7 +74,7 @@ Open **Agent → Connections…** to find installed CLIs, configure executable p
 | **OpenClaw / Custom ACP** | `openclaw acp` or any JSON-RPC 2.0 ACP agent command | Yes | Configure any ACP-compliant CLI in **Agent → Connections…** |
 | **OpenAI-compatible endpoints** | HTTPS/HTTP SSE (`/chat/completions` & `/models`) via `curl` | Yes | Add multiple named endpoints in **Agent → Connections…** (presets for OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, or custom `/v1` URLs); API keys stored `0600` in `secrets.json` or read from configurable env vars; supports streaming reasoning/text, image attachments, built-in coding tools (`Ask first`, `Accept edits`, `Auto`, `Plan`, `Chat only`), and native multi-agent orchestration tools |
 
-For a worker on a named API connection, leave the model blank to use the connection’s default. Enable **Inherit parent** to follow the parent’s current backend, model and effort. Set **System prompt** separately to use the agent default, inherit the immediate parent’s prompt, supply custom instructions, or append them to the parent’s prompt. Clear **Inherit orchestrator instructions** to prevent that worker from spawning more workers.
+What a worker runs on is set by its role’s **Runs on** (see [Teams of agents](#teams-of-agents)). For one fixed agent on a named API connection, leave the model blank to use the connection’s default. Set **System prompt** separately to use the agent default, inherit the immediate parent’s prompt, supply custom instructions, or append them to the parent’s prompt. Set **May start** to no roles to prevent that worker from spawning more workers.
 
 If a provider rejects tools, feather-code shows the error. Choose **Chat only** to continue without coding or orchestration tools.
 
@@ -324,6 +324,56 @@ The inspector's Status tab and the status bar show how full the agent's context 
 
 </details>
 
+<a id="teams-of-agents"></a>
+<details>
+<summary><b>Teams of agents: roles, connections and who starts whom</b></summary>
+
+A multi-agent schema is a team of roles. Edit schemas with **Multi-agent schemas…** in the command palette, or as JSON in `~/.config/feather-code/schemas`.
+
+**Runs on** decides which agents a role can be started as. The agent that starts it (the spawner) chooses within that:
+
+| Runs on | `source` in JSON | What the spawner may choose |
+|---|---|---|
+| **Same connection as its spawner** (default) | `same_connection` | Any model and effort of its own connection |
+| **Choice from a list** | `catalog` | One of the listed agents; the first is the default. An entry without a model allows every model of that connection |
+| **Any connection** | `any_connection` | Any connection that is set up on this computer, and any model of it |
+| **One fixed agent** | `fixed` | Nothing |
+| **Same agent as its spawner** | `same_agent` | Nothing: it gets the spawner's connection, model and effort |
+
+**May start** lists the roles that a role can start, and **Main chat may start** does the same for the chat itself. **Max depth** limits how many levels there can be. A schema with a role that nothing can start cannot be saved.
+
+For example, a Claude chat that starts orchestrators on Codex, which start workers on Antigravity:
+
+```json
+{
+  "name": "Mixed team",
+  "max_depth": 2,
+  "main_can_spawn": ["orchestrator"],
+  "workers": [
+    {
+      "id": "orchestrator",
+      "source": "catalog",
+      "catalog": [{ "backend": "codex" }],
+      "can_spawn": ["worker"],
+      "purpose": "Plans a part of the work and hands it out."
+    },
+    {
+      "id": "worker",
+      "source": "catalog",
+      "catalog": [{ "backend": "antigravity" }],
+      "can_spawn": [],
+      "purpose": "Implements one task."
+    }
+  ]
+}
+```
+
+Leaving out `main_can_spawn` or `can_spawn` allows every role. Agents see their choices with `list_subagent_profiles` and pass `connection`, `model` and `effort` to `spawn_subagent` (`--orch-ctl spawn --connection codex --model …`). Roles with tool limits can only run on Claude and API connections, so other connections are not offered for them. A worker on another connection sends your code to that service.
+
+Older schema files keep working: `"inherit_parent": true` means `same_agent`, a `backend` without a `source` means `fixed`, and a role with neither means `same_connection`, where its `model` is now a default that the spawner can change. `"inherit_orchestrator_instructions": false` without a `source` or `can_spawn` means that the role may start no one.
+
+</details>
+
 <details>
 <summary><b>Workers: messages, group chats, tools and checks</b></summary>
 
@@ -335,8 +385,10 @@ A chat can start subagents (workers) in separate Git worktrees. Each worker slot
 - **Group chats.** Two schema switches, both off by default, add shared chats. **Group chat for workers of the same parent** (`#siblings`) and **Group chat for all agents** (`#global`, which includes the main chat, only within one tab). Agents post with `send_message` to those names and read with `read_messages`. Posts wake nobody: agents see them when they read their messages or with their next turn. An @mention (`@sub-3`, `@main`) notifies that agent and starts a turn if it is idle, within the same limit of 10 turns. Reads give at most the newest 20 unseen posts. The main chat gets only mentions, along with your next prompt. Every agent reads every post, so chats cost more tokens as the number of agents grows. Needs **Workers can message each other and their parent**.
 - **Tools.** Each worker slot has **Allowed tools** and **Blocked tools**. They are enforced for Claude and API workers. Other agents refuse to start with limits set. A worker never gets a tool that the worker which started it lacks. An allowlist also limits MCP servers (`mcp__server`). The orchestrator's own tools always stay available. Allowing Bash allows everything a shell can do.
 - **Checks.** Each slot can have a **Check command** and **retries** (default 2, max 5). The check runs in the worker's folder with your own rights, outside the agent's sandbox, for up to 10 minutes. If it fails, its output goes back to the worker. When the retries run out, the worker fails.
-- **Run records.** Each session that starts workers keeps a record of prompts, tool calls, permission answers, messages, checks, results and cost. Open it with **Show run record** in the Subagents tab. It stays on this computer. It is not tamper-proof: an agent with shell access could change it.
-- **Subagents tab.** It shows each worker's cost (where the backend reports it), its check result and its unread messages. You can read the group chats there and post in them with **Group chat**. Posts are in the run record.
+- **Approvals.** A worker that needs your permission stops until you answer in the inspector's **Status** tab (`Ctrl+J`). The chat says so, and a notification reminds you after 2, 15 and 60 minutes. After 30 seconds without an answer, the agent waiting for the worker is told as well. It cannot answer for you.
+- **Following and continuing workers.** An agent can see what its workers are doing with `read_subagent_log` (`--orch-ctl log --id <id>`), and continue one that failed or was stopped with `message_subagent`. The worker keeps its conversation, except on ACP agents that cannot reopen one. If you stopped it, it goes on only after you write to it or to the main chat.
+- **Run records.** Each session that starts workers keeps a record of prompts, tool calls and their results, permission requests and answers, messages, checks, results and cost. Open it with **Show run record** in the Tasks tab. It stays on this computer. It is not tamper-proof: an agent with shell access could change it.
+- **Tasks tab.** It shows each worker's cost (where the backend reports it), its check result and its unread messages. You can read the group chats there and post in them with **Group chat**. Posts are in the run record.
 
 </details>
 

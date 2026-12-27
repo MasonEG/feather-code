@@ -6,13 +6,7 @@ use super::*;
 fn wait_without_ids_returns_each_result_once_per_caller() {
     let dir = temp_dir("wait-once");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(
-        &dir,
-        default_same_model(),
-        test_ctx(&dir, &dir),
-        None,
-        spawner,
-    );
+    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
     let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     let wait = || {
         orch.dispatch_rpc("wait_subagents", &json!({"timeout_ms": 30}))
@@ -56,9 +50,10 @@ fn wait_without_ids_returns_each_result_once_per_caller() {
 #[test]
 fn idle_children_are_unloaded_and_resumed_only_when_possible() {
     let dir = temp_dir("idle");
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.workers.push(WorkerSlot {
         id: "other".into(),
+        source: AgentSource::Fixed,
         backend: "acp".into(),
         ..Default::default()
     });
@@ -123,13 +118,7 @@ fn idle_children_are_unloaded_and_resumed_only_when_possible() {
 fn budget_cap_stops_running_children() {
     let dir = temp_dir("budget-stop");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(
-        &dir,
-        default_same_model(),
-        test_ctx(&dir, &dir),
-        None,
-        spawner,
-    );
+    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
     let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     finish(&emits, 0, "done");
     orch.set_budget_exceeded(true);
@@ -214,7 +203,7 @@ fn message_subagent_reincrements_global_active_respects_limits_and_refires_stop_
         }))
     });
 
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.concurrent_cap_enabled = true;
     schema.concurrent_cap = 2;
     schema.session_limit = 1;
@@ -316,7 +305,7 @@ fn wait_subagents_concurrent_completions_wait_all_vs_any_and_empty_ids() {
 
     let (orch, _) = start_test_orch(
         &dir,
-        default_same_model(),
+        default_schema(),
         ParentContext {
             backend: "claude".into(),
             cwd: dir.to_string_lossy().into(),
@@ -417,7 +406,7 @@ fn stopping_does_not_wait_for_stop_hooks() {
         ..test_ctx(&dir, &dir)
     };
     let (spawner, _, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(&dir, default_same_model(), ctx, None, spawner);
+    let (orch, _) = start_test_orch(&dir, default_schema(), ctx, None, spawner);
     let ids = [spawn(&orch, "a"), spawn(&orch, "b"), spawn(&orch, "c")];
 
     let started = Instant::now();
@@ -440,9 +429,10 @@ fn stopping_does_not_wait_for_stop_hooks() {
 #[test]
 fn a_gemini_childs_turns_add_up_once_also_after_a_resume() {
     let dir = temp_dir("gemini-cost");
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.workers.push(WorkerSlot {
         id: "other".into(),
+        source: AgentSource::Fixed,
         backend: "gemini".into(),
         ..Default::default()
     });
@@ -508,13 +498,7 @@ fn servers_from_earlier_turns_are_waited_for_and_a_lost_session_is_forgotten() {
         e2.lock().unwrap().push(emit);
         Ok(Arc::new(Idle))
     });
-    let (orch, _) = start_test_orch(
-        &dir,
-        default_same_model(),
-        test_ctx(&dir, &dir),
-        None,
-        spawner,
-    );
+    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
     let (a, _b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     assert_eq!(orch.live_pids().len(), 2);
     orch.stop_subagent(&a).unwrap();

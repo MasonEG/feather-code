@@ -266,8 +266,8 @@ pub fn list_with_dirs(limit: usize, dirs: &HistoryDirs) -> Vec<Value> {
                     if existing.primary.cwd.is_empty() && !entry.cwd.is_empty() {
                         existing.primary.cwd = entry.cwd.clone();
                     }
-                    let replace = (existing.primary.source == "brain" && entry.size > 0)
-                        || (existing.primary.size == 0 && entry.size > 0);
+                    let replace = entry.size > 0
+                        && (existing.primary.source == "brain" || existing.primary.size == 0);
                     if replace {
                         let fallback_title = existing.primary.title.clone();
                         let fallback_cwd = existing.primary.cwd.clone();

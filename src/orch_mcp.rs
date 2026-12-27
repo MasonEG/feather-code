@@ -17,11 +17,25 @@ const TOOL_NAMES: &[&str] = &[
     "wait_subagents",
     "message_subagent",
     "list_subagents",
+    "read_subagent_log",
     "stop_subagent",
     "ask_user_interview",
     "send_message",
     "read_messages",
 ];
+
+// Shared with the function tools of API backends.
+pub const WAIT_HELP: &str = "Wait for one or all subagents to finish their current turn and retrieve their outputs and touched files. Returns early with a 'messages' array when a message for you arrives. For those still running, 'progress' says what each is doing and for how long it has been quiet. If one has asked the user for permission and got no answer for 30 seconds, the wait returns once with 'waiting_for_approval'.";
+pub const MESSAGE_HELP: &str = "Send a follow-up message/turn to a subagent that is not running. It keeps its conversation, also if it failed or was stopped, unless its result says 'resumable': false. The next wait_subagents returns only the output of the new turn.";
+pub const LOG_HELP: &str = "See what a subagent is doing without disturbing it: its activity (working, running_tool, running_check, waiting_for_approval), the tool it is running, and the latest lines of its log (text, tool calls and results, approvals, checks).";
+
+pub fn log_properties() -> Value {
+    json!({
+        "id": { "type": "string", "description": "ID of the subagent." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Most lines to return (default 50)." },
+        "after": { "type": "integer", "minimum": 0, "description": "Only what is new since an earlier call: its 'next_after'. Omit for the newest lines." }
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Framing {
@@ -601,50 +615,81 @@ fn handle_tools_call(params: &Value, client: &mut OrchClient) -> Result<Value, (
     }
 }
 
+pub const LIST_PROFILES_HELP: &str = "List the worker slots (roles) you may start, with limits and active counts. A profile with 'choices' lets you choose what it runs as: pass one of them to spawn_subagent as connection, model and effort. usd_cap_enforced=false means that the connection reports no cost, so the session's USD budget cap does not stop it.";
+pub const SPAWN_HELP: &str =
+    "Spawn a new subagent in a configured worker slot with the given task prompt.";
+
+/// Parameters of `list_subagent_profiles`, shared with the built-in tools of API connections.
+pub fn list_profiles_properties() -> Value {
+    json!({
+        "search": {
+            "type": "string",
+            "description": "Only list models whose name contains this. Long model lists are cut; models_total has the full count."
+        }
+    })
+}
+
+/// Parameters of `spawn_subagent`, shared with the built-in tools of API connections.
+pub fn spawn_properties() -> Value {
+    json!({
+        "slot_id": {
+            "type": "string",
+            "description": "Worker slot id from list_subagent_profiles (optional when you may start only one slot, or one called 'worker')."
+        },
+        "profile_id": {
+            "type": "string",
+            "description": "Alias for slot_id."
+        },
+        "prompt": {
+            "type": "string",
+            "description": "Initial prompt/task instructions for the subagent."
+        },
+        "connection": {
+            "type": "string",
+            "description": "Connection to run on, if the slot has choices (e.g. claude, codex, antigravity). Omit for the slot's default."
+        },
+        "model": {
+            "type": "string",
+            "description": "Model to run, if the slot has choices. Omit for the default."
+        },
+        "effort": {
+            "type": "string",
+            "description": "Reasoning effort, if the slot has choices. Omit for the default."
+        },
+        "label": {
+            "type": "string",
+            "description": "Optional display label for the subagent."
+        },
+        "worktree": {
+            "type": "boolean",
+            "description": "Optional override to enable or disable git worktree isolation."
+        }
+    })
+}
+
 pub fn mcp_tools_schema() -> Vec<Value> {
     vec![
         json!({
             "name": "list_subagent_profiles",
-            "description": "List available worker slots/profiles, limits, and active subagent counts for the active multi-agent schema. A profile with usd_cap_enforced=false uses a backend that reports no cost, so the session's USD budget cap does not stop it.",
+            "description": LIST_PROFILES_HELP,
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": list_profiles_properties(),
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "spawn_subagent",
-            "description": "Spawn a new subagent in a configured worker slot with the given task prompt.",
+            "description": SPAWN_HELP,
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "slot_id": {
-                        "type": "string",
-                        "description": "Worker slot id from list_subagent_profiles (optional when schema has one slot or a 'worker' slot)."
-                    },
-                    "profile_id": {
-                        "type": "string",
-                        "description": "Alias for slot_id."
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "Initial prompt/task instructions for the subagent."
-                    },
-                    "label": {
-                        "type": "string",
-                        "description": "Optional display label for the subagent."
-                    },
-                    "worktree": {
-                        "type": "boolean",
-                        "description": "Optional override to enable or disable git worktree isolation."
-                    }
-                },
+                "properties": spawn_properties(),
                 "required": ["prompt"]
             }
         }),
         json!({
             "name": "wait_subagents",
-            "description": "Wait for one or all subagents to finish their current turn and retrieve their outputs and touched files. Returns early with a 'messages' array when a message for you arrives.",
+            "description": WAIT_HELP,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -667,7 +712,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "message_subagent",
-            "description": "Send a follow-up message/turn to an idle or completed subagent. The next wait_subagents returns only the output of the new turn.",
+            "description": MESSAGE_HELP,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -697,8 +742,17 @@ pub fn mcp_tools_schema() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "read_subagent_log",
+            "description": LOG_HELP,
+            "inputSchema": {
+                "type": "object",
+                "properties": log_properties(),
+                "required": ["id"]
+            }
+        }),
+        json!({
             "name": "stop_subagent",
-            "description": "Stop a running subagent, and any subagents it started, immediately.",
+            "description": "Stop a running subagent, and any subagents it started, immediately. You can continue it later with message_subagent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -817,9 +871,14 @@ pub struct CtlArgs {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CtlCommand {
-    ListProfiles,
+    ListProfiles {
+        search: Option<String>,
+    },
     Spawn {
         slot_id: Option<String>,
+        connection: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
         prompt: String,
         label: Option<String>,
         worktree: Option<bool>,
@@ -837,6 +896,11 @@ pub enum CtlCommand {
     },
     List {
         include_completed: Option<bool>,
+    },
+    Log {
+        id: String,
+        limit: Option<u64>,
+        after: Option<u64>,
     },
     Stop {
         id: String,
@@ -924,7 +988,7 @@ pub fn parse_ctl_args_with_reader<R: std::io::Read>(
         .get(i)
         .map(String::as_str)
         .ok_or_else(|| {
-            "Missing --orch-ctl subcommand (expected: list-profiles, spawn, wait, message, list, stop, interview, send, inbox)"
+            "Missing --orch-ctl subcommand (expected: list-profiles, spawn, wait, message, list, log, stop, interview, send, inbox)"
                 .to_string()
         })?;
     i += 1;
@@ -932,13 +996,26 @@ pub fn parse_ctl_args_with_reader<R: std::io::Read>(
 
     let command = match subcmd {
         "list-profiles" => {
-            if let Some(extra) = rest.first() {
-                return Err(format!("Unexpected argument '{extra}' for list-profiles"));
+            let mut search: Option<String> = None;
+            let mut j = 0usize;
+            while j < rest.len() {
+                let arg = rest[j].as_str();
+                if arg == "--search" {
+                    search = Some(next_flag_value(rest, &mut j, "--search")?.to_string());
+                } else if let Some(v) = arg.strip_prefix("--search=") {
+                    search = Some(v.to_string());
+                } else {
+                    return Err(format!("Unexpected argument '{arg}' for list-profiles"));
+                }
+                j += 1;
             }
-            CtlCommand::ListProfiles
+            CtlCommand::ListProfiles { search }
         }
         "spawn" => {
             let mut slot_id: Option<String> = None;
+            let mut connection: Option<String> = None;
+            let mut model: Option<String> = None;
+            let mut effort: Option<String> = None;
             let mut prompt: Option<String> = None;
             let mut label: Option<String> = None;
             let mut worktree: Option<bool> = None;
@@ -956,6 +1033,21 @@ pub fn parse_ctl_args_with_reader<R: std::io::Read>(
                     .or_else(|| arg.strip_prefix("--slot-id="))
                 {
                     slot_id = Some(v.to_string());
+                } else if arg == "--connection" || arg == "--backend" {
+                    connection = Some(next_flag_value(rest, &mut j, arg)?.to_string());
+                } else if let Some(v) = arg
+                    .strip_prefix("--connection=")
+                    .or_else(|| arg.strip_prefix("--backend="))
+                {
+                    connection = Some(v.to_string());
+                } else if arg == "--model" {
+                    model = Some(next_flag_value(rest, &mut j, "--model")?.to_string());
+                } else if let Some(v) = arg.strip_prefix("--model=") {
+                    model = Some(v.to_string());
+                } else if arg == "--effort" {
+                    effort = Some(next_flag_value(rest, &mut j, "--effort")?.to_string());
+                } else if let Some(v) = arg.strip_prefix("--effort=") {
+                    effort = Some(v.to_string());
                 } else if arg == "--prompt" {
                     prompt = Some(next_flag_value(rest, &mut j, "--prompt")?.to_string());
                 } else if let Some(v) = arg.strip_prefix("--prompt=") {
@@ -999,6 +1091,9 @@ pub fn parse_ctl_args_with_reader<R: std::io::Read>(
                 .ok_or_else(|| "spawn requires --prompt <text>".to_string())?;
             CtlCommand::Spawn {
                 slot_id,
+                connection,
+                model,
+                effort,
                 prompt,
                 label,
                 worktree,
@@ -1102,6 +1197,38 @@ pub fn parse_ctl_args_with_reader<R: std::io::Read>(
                 j += 1;
             }
             CtlCommand::List { include_completed }
+        }
+        "log" => {
+            let mut id: Option<String> = None;
+            let mut limit: Option<u64> = None;
+            let mut after: Option<u64> = None;
+            let mut j = 0usize;
+            while j < rest.len() {
+                let (flag, value) = match rest[j].split_once('=') {
+                    Some((flag, value)) => (flag, value),
+                    None => {
+                        let flag = rest[j].as_str();
+                        (flag, next_flag_value(rest, &mut j, flag)?)
+                    }
+                };
+                let number = || {
+                    value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|e| format!("Invalid {flag} '{value}': {e}"))
+                };
+                match flag {
+                    "--id" => id = Some(value.trim().to_string()),
+                    "--limit" => limit = Some(number()?),
+                    "--after" => after = Some(number()?),
+                    _ => return Err(format!("Unknown argument '{flag}' for log")),
+                }
+                j += 1;
+            }
+            let id = id
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "log requires --id <subagent_id>".to_string())?;
+            CtlCommand::Log { id, limit, after }
         }
         "stop" => {
             let mut id: Option<String> = None;
@@ -1342,7 +1469,7 @@ pub fn parse_ctl_args_with_reader<R: std::io::Read>(
         }
         other => {
             return Err(format!(
-                "Unknown --orch-ctl subcommand '{other}' (expected: list-profiles, spawn, wait, message, list, stop, interview, send, inbox)"
+                "Unknown --orch-ctl subcommand '{other}' (expected: list-profiles, spawn, wait, message, list, log, stop, interview, send, inbox)"
             ));
         }
     };
@@ -1360,9 +1487,14 @@ pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool
     let mut client = OrchClient::new(sock_path, &env_token());
 
     let (method, params) = match parsed.command {
-        CtlCommand::ListProfiles => ("list_subagent_profiles", json!({})),
+        CtlCommand::ListProfiles { search } => {
+            ("list_subagent_profiles", json!({ "search": search }))
+        }
         CtlCommand::Spawn {
             slot_id,
+            connection,
+            model,
+            effort,
             prompt,
             label,
             worktree,
@@ -1373,6 +1505,15 @@ pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool
             let mut p = json!({ "prompt": prompt });
             if let Some(s) = slot_id.filter(|s| !s.trim().is_empty()) {
                 p["slot_id"] = json!(s);
+            }
+            for (key, value) in [
+                ("connection", connection),
+                ("model", model),
+                ("effort", effort),
+            ] {
+                if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+                    p[key] = json!(v);
+                }
             }
             if let Some(l) = label.filter(|s| !s.trim().is_empty()) {
                 p["label"] = json!(l);
@@ -1406,6 +1547,10 @@ pub fn run_ctl_with_writer<W: Write>(args: &[String], mut out: W) -> Result<bool
             }
             ("list_subagents", p)
         }
+        CtlCommand::Log { id, limit, after } => (
+            "read_subagent_log",
+            json!({ "id": id, "limit": limit, "after": after }),
+        ),
         CtlCommand::Stop { id } => ("stop_subagent", json!({ "id": id })),
         CtlCommand::Interview { request } => ("ask_user_interview", request),
         CtlCommand::Send { to, message } => {
@@ -1456,12 +1601,13 @@ pub fn run_ctl(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_catalog::AgentSource;
     use crate::backends::{Attachment, Backend, Emit, StartOpts};
     use crate::orchestrator::{
         BackendSpawner, InterviewAnswer, InterviewHandler, InterviewResponse, Orchestrator,
         OrchestratorOptions, ParentContext,
     };
-    use crate::orchestrator_schema::{default_same_model, WorkerSlot};
+    use crate::orchestrator_schema::{default_schema, WorkerSlot};
     use std::collections::BTreeMap;
     use std::io::Cursor;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1549,11 +1695,11 @@ mod tests {
             }))
         });
 
-        let mut schema = default_same_model();
+        let mut schema = default_schema();
         schema.workers.push(WorkerSlot {
             id: "reviewer".to_string(),
             label: "Code Reviewer".to_string(),
-            inherit_parent: false,
+            source: AgentSource::Fixed,
             backend: "codex".to_string(),
             model: "gpt-5".to_string(),
             effort: "high".to_string(),
@@ -1729,7 +1875,7 @@ mod tests {
         // 3. tools/list
         assert_eq!(resps[2]["id"], 3);
         let tools = resps[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), TOOL_NAMES.len());
         let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             tool_names,
@@ -1739,6 +1885,7 @@ mod tests {
                 "wait_subagents",
                 "message_subagent",
                 "list_subagents",
+                "read_subagent_log",
                 "stop_subagent",
                 "ask_user_interview",
                 "send_message",
@@ -1850,7 +1997,10 @@ mod tests {
             "feather-orchestrator"
         );
         assert_eq!(resps[1]["id"], 2);
-        assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(
+            resps[1]["result"]["tools"].as_array().unwrap().len(),
+            TOOL_NAMES.len()
+        );
         assert_eq!(resps[2]["id"], 3);
         let (err_json, is_err) = extract_tool_json(&resps[2]);
         assert!(is_err);
@@ -1871,7 +2021,14 @@ mod tests {
 
         let p1 = parse_ctl_args(&args(&["--sock", "/tmp/s.sock", "list-profiles"])).unwrap();
         assert_eq!(p1.sock, Some(PathBuf::from("/tmp/s.sock")));
-        assert_eq!(p1.command, CtlCommand::ListProfiles);
+        assert_eq!(p1.command, CtlCommand::ListProfiles { search: None });
+        let p1 = parse_ctl_args(&args(&["list-profiles", "--search", "opus"])).unwrap();
+        assert_eq!(
+            p1.command,
+            CtlCommand::ListProfiles {
+                search: Some("opus".into())
+            }
+        );
 
         let p2 = parse_ctl_args(&args(&[
             "spawn",
@@ -1879,6 +2036,11 @@ mod tests {
             "reviewer",
             "--prompt",
             "check auth",
+            "--connection",
+            "codex",
+            "--model=gpt-5.4",
+            "--effort",
+            "high",
             "--label",
             "Auth Check",
             "--worktree",
@@ -1892,6 +2054,9 @@ mod tests {
             p2.command,
             CtlCommand::Spawn {
                 slot_id: Some("reviewer".into()),
+                connection: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                effort: Some("high".into()),
                 prompt: "check auth".into(),
                 label: Some("Auth Check".into()),
                 worktree: Some(true),
@@ -1911,6 +2076,9 @@ mod tests {
             p2b.command,
             CtlCommand::Spawn {
                 slot_id: Some("worker".into()),
+                connection: None,
+                model: None,
+                effort: None,
                 prompt: "go".into(),
                 label: None,
                 worktree: Some(false),
@@ -2234,7 +2402,7 @@ mod tests {
         let orch = Orchestrator::start_with_options(OrchestratorOptions {
             tab_id: 2,
             schema_slug: "interview-test".to_string(),
-            schema: default_same_model(),
+            schema: default_schema(),
             parent_ctx: ParentContext {
                 backend: "claude".to_string(),
                 model: "sonnet".to_string(),

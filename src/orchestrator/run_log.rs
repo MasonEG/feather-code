@@ -141,6 +141,7 @@ impl OrchestratorInner {
             st.subagents.iter().find(|r| r.id == id).map(|r| {
                 let mut v = r.summary_json();
                 v["output"] = json!(r.output);
+                v["usage"] = r.usage.clone();
                 v
             })
         };

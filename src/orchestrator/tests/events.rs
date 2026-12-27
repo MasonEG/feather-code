@@ -6,13 +6,8 @@ use super::*;
 fn late_results_and_killed_children_get_the_right_status() {
     let dir = temp_dir("late");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, events) = start_test_orch(
-        &dir,
-        default_same_model(),
-        test_ctx(&dir, &dir),
-        None,
-        spawner,
-    );
+    let (orch, events) =
+        start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
     let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     orch.stop_subagent(&a).unwrap();
     finish(&emits, 0, "too late");
@@ -34,13 +29,8 @@ fn late_results_and_killed_children_get_the_right_status() {
 fn a_cancelled_permission_request_is_dropped_and_reported() {
     let dir = temp_dir("perm-cancel");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, events) = start_test_orch(
-        &dir,
-        default_same_model(),
-        test_ctx(&dir, &dir),
-        None,
-        spawner,
-    );
+    let (orch, events) =
+        start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
     spawn(&orch, "a");
     let emit = emits.lock().unwrap()[0].clone();
     for id in ["r1", "r2"] {
@@ -96,13 +86,8 @@ fn a_permission_answer_that_did_not_get_through_can_be_given_again() {
             Err(gone),
         ]))))
     });
-    let (orch, events) = start_test_orch(
-        &dir,
-        default_same_model(),
-        test_ctx(&dir, &dir),
-        None,
-        spawner,
-    );
+    let (orch, events) =
+        start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
     let id = spawn(&orch, "a");
     let emit = emits.lock().unwrap()[0].clone();
     let resolved = || {
@@ -166,16 +151,16 @@ fn subagent_start_and_stop_hooks_dispatch() {
     )
     .unwrap();
 
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.workers = vec![
         WorkerSlot {
             id: "blocked-slot".into(),
-            inherit_parent: true,
+            source: AgentSource::SameAgent,
             ..Default::default()
         },
         WorkerSlot {
             id: "ctx-slot".into(),
-            inherit_parent: true,
+            source: AgentSource::SameAgent,
             ..Default::default()
         },
     ];
@@ -264,7 +249,7 @@ fn codex_gemini_state_idle_and_exited_failure_mapping() {
     // state: idle with failed: true -> failed
     {
         let (spawner, _, _) = make_mock_spawner(MockBehavior::StateIdle { failed: true });
-        let (orch, _) = start_test_orch(&dir, default_same_model(), pctx.clone(), None, spawner);
+        let (orch, _) = start_test_orch(&dir, default_schema(), pctx.clone(), None, spawner);
         let r = orch
             .dispatch_rpc("spawn_subagent", &json!({"prompt": "fail turn"}))
             .unwrap();
@@ -282,7 +267,7 @@ fn codex_gemini_state_idle_and_exited_failure_mapping() {
     // state: idle with failed: false -> completed
     {
         let (spawner, _, _) = make_mock_spawner(MockBehavior::StateIdle { failed: false });
-        let (orch, _) = start_test_orch(&dir, default_same_model(), pctx.clone(), None, spawner);
+        let (orch, _) = start_test_orch(&dir, default_schema(), pctx.clone(), None, spawner);
         let r = orch
             .dispatch_rpc("spawn_subagent", &json!({"prompt": "ok turn"}))
             .unwrap();
@@ -300,7 +285,7 @@ fn codex_gemini_state_idle_and_exited_failure_mapping() {
     // state: exited with code != 0 -> failed
     {
         let (spawner, _, _) = make_mock_spawner(MockBehavior::ExitedCrash { code: 127 });
-        let (orch, _) = start_test_orch(&dir, default_same_model(), pctx, None, spawner);
+        let (orch, _) = start_test_orch(&dir, default_schema(), pctx, None, spawner);
         let r = orch
             .dispatch_rpc("spawn_subagent", &json!({"prompt": "crash"}))
             .unwrap();
@@ -385,7 +370,7 @@ fn telemetry_permissions_wait_partial_and_snapshots() {
 
     let (orch, events) = start_test_orch(
         &dir,
-        default_same_model(),
+        default_schema(),
         ParentContext {
             backend: "claude".into(),
             model: "sonnet".into(),
@@ -517,10 +502,10 @@ fn subagent_stop_matches_agent_def_when_slot_id_differs() {
     )
     .unwrap();
 
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.workers = vec![WorkerSlot {
         id: "custom-slot".into(),
-        inherit_parent: true,
+        source: AgentSource::SameAgent,
         agent_def: Some("reviewer".into()),
         ..Default::default()
     }];
@@ -596,7 +581,7 @@ fn budget_exceeded_gate_and_child_cost_usage_forwarding() {
 
     let (orch, events) = start_test_orch(
         &dir,
-        default_same_model(),
+        default_schema(),
         ParentContext {
             backend: "claude".into(),
             cwd: dir.to_string_lossy().into(),

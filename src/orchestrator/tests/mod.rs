@@ -1,5 +1,6 @@
 //! Orchestrator tests, split by topic. This file holds the shared mock backend and helpers.
 
+mod activity;
 mod chat;
 mod control;
 mod events;
@@ -10,8 +11,9 @@ mod spawn;
 mod worktree;
 
 use super::*;
+use crate::agent_catalog::AgentSource;
 use crate::backends::Attachment;
-use crate::orchestrator_schema::{default_same_model, PermissionModePolicy};
+use crate::orchestrator_schema::{default_schema, PermissionModePolicy};
 use crate::util::temp_dir;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;

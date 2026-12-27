@@ -77,6 +77,11 @@ pub trait Backend: Send + Sync {
     fn stop_groups(&self) -> Vec<u32> {
         self.pids()
     }
+    /// The conversation of a stopped backend that keeps it only in memory, for `StartOpts::history`. None if there is no
+    /// such thing, or its last turn does not end.
+    fn history(&self) -> Option<Vec<Value>> {
+        None
+    }
 }
 
 /// Whether a `result` event's cost is that of its turn alone, because the agent runs a process per turn. Otherwise it
@@ -119,6 +124,9 @@ pub struct StartOpts {
     pub permission_mode: String,
     #[serde(default)]
     pub resume: String,
+    /// API backends: the messages to go on from, instead of what the archive has of `resume`.
+    #[serde(skip)]
+    pub history: Option<Vec<Value>>,
     /// Path to the program; empty means detect.
     #[serde(default)]
     pub program: String,

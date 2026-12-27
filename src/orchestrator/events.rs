@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// How long into a turn an idle report without any work before it is taken for the end of the turn before.
+const LATE_IDLE: Duration = Duration::from_secs(2);
+
 /// Starts the SubagentStop hooks in the background. Nothing uses their verdict, and callers include the UI thread.
 pub(super) fn run_stop_hook(p: StopHookPayload, emit: &Emit) {
     if p.trusted_project && crate::trust::lapsed(&p.cfg, &p.parent_cwd) {
@@ -97,7 +100,7 @@ impl OrchestratorInner {
         let mut stop_hook_payload: Option<StopHookPayload> = None;
         let mut sub_snapshot: Option<SubagentSnapshot> = None;
         let mut perm_event: Option<Value> = None;
-        let mut cancelled_perm: Option<String> = None;
+        let mut dropped: Vec<Value> = Vec::new();
         let mut should_notify = false;
         let mut first_end = false;
         let mut start_finishing = false;
@@ -140,10 +143,20 @@ impl OrchestratorInner {
 
             if !stale {
                 let rec = &mut st.subagents[idx];
+                rec.last_event = Instant::now();
+                if matches!(
+                    kind,
+                    "delta" | "block" | "tool" | "tool_result" | "permission" | "error" | "result"
+                ) {
+                    rec.turn_active = true;
+                }
                 match kind {
                     "init" => {
                         if let Some(id) = ev.get("native_id").and_then(Value::as_str) {
                             rec.native_id = id.to_string();
+                        }
+                        if let Some(can) = ev.get("can_reopen").and_then(Value::as_bool) {
+                            rec.can_reopen = can;
                         }
                     }
                     "tasks" => {
@@ -159,11 +172,7 @@ impl OrchestratorInner {
                         if block == "text" && is_root && !text.is_empty() {
                             rec.output.push_str(text);
                             if rec.streaming_delta {
-                                if let Some(last) = rec.live_lines.last_mut() {
-                                    last.push_str(text);
-                                } else {
-                                    rec.push_live_line(text.to_string());
-                                }
+                                rec.live_lines.append(text);
                             } else {
                                 rec.streaming_delta = true;
                                 rec.push_live_line(text.to_string());
@@ -191,15 +200,31 @@ impl OrchestratorInner {
                         for p in extract_modified_files(name, input) {
                             rec.add_touched_file(&p);
                         }
-                        rec.push_live_line(format!("[tool] {name}"));
+                        let text = describe_tool(name, input);
+                        rec.push_live_line(format!("[tool] {text}"));
+                        let call = ev.get("id").and_then(Value::as_str).unwrap_or("");
+                        rec.running_tools.push(RunningTool {
+                            id: call.to_string(),
+                            text,
+                            since: Instant::now(),
+                        });
                         record = Some((
                             "tool",
-                            json!({"id": rec.id, "tool": name, "input": super::run_log::clip(input)}),
+                            json!({"id": rec.id, "call": call, "tool": name, "input": super::run_log::clip(input)}),
                         ));
                     }
                     "tool_result" => {
                         let is_err = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         let content = ev.get("content").and_then(Value::as_str).unwrap_or("");
+                        let call = ev.get("id").and_then(Value::as_str).unwrap_or("");
+                        let at = rec.running_tools.iter().position(|t| t.id == call);
+                        let took = at.map(|at| rec.running_tools.remove(at).since.elapsed());
+                        record = Some((
+                            "tool_result",
+                            json!({"id": rec.id, "call": call, "is_error": is_err,
+                                "duration_ms": took.map(|t| t.as_millis() as u64),
+                                "content": super::run_log::clip(&json!(content))}),
+                        ));
                         let snippet: String = content
                             .lines()
                             .next()
@@ -219,6 +244,7 @@ impl OrchestratorInner {
                         if !text.is_empty() {
                             rec.error = Some(text.to_string());
                             rec.push_live_line(format!("[error] {text}"));
+                            record = Some(("error", json!({"id": rec.id, "text": text})));
                         }
                     }
                     "permission" => {
@@ -259,7 +285,14 @@ impl OrchestratorInner {
                             reason,
                             input,
                             options,
+                            since_ms: super::run_log::now_ms(),
+                            told: HashSet::new(),
                         };
+                        rec.streaming_delta = false;
+                        rec.push_live_line(format!(
+                            "[approval] waiting for you: {}",
+                            describe_tool(&perm.tool, &perm.input)
+                        ));
                         record = Some((
                             "permission_request",
                             json!({"id": rec.id, "request_id": perm.request_id, "tool": perm.tool,
@@ -272,18 +305,13 @@ impl OrchestratorInner {
                         }));
                         perm_to_push = Some(perm);
                     }
-                    "permission_cancelled" => {
-                        cancelled_perm = ev
-                            .get("request_id")
-                            .and_then(Value::as_str)
-                            .map(String::from);
-                    }
                     "result" if !rec.finishing => {
                         rec.streaming_delta = false;
                         let is_err = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         if let Some(ms) = ev.get("duration_ms").and_then(Value::as_u64) {
                             rec.duration_ms = ms;
                         }
+                        rec.usage = ev.get("usage").cloned().unwrap_or(Value::Null);
                         if is_err {
                             let err_text = ev
                                 .get("text")
@@ -311,6 +339,13 @@ impl OrchestratorInner {
                     "state" => {
                         let state_str = ev.get("state").and_then(Value::as_str).unwrap_or("");
                         match state_str {
+                            // A new message was sent before the agent said that it was done with the last one.
+                            "idle"
+                                if !rec.turn_active
+                                    && rec.status == "running"
+                                    && !rec.finishing
+                                    && ev.get("failed") != Some(&Value::Bool(true))
+                                    && rec.started_at.elapsed() < LATE_IDLE => {}
                             "idle" => {
                                 if ev.get("program").is_none() {
                                     rec.settled = true;
@@ -336,6 +371,7 @@ impl OrchestratorInner {
                             }
                             "exited" => {
                                 rec.live = None;
+                                rec.running_tools.clear();
                                 rec.bg_tasks = 0;
                                 rec.settled = true;
                                 if ev.get("resume_lost") == Some(&Value::Bool(true)) {
@@ -395,28 +431,28 @@ impl OrchestratorInner {
             if let Some(perm) = perm_to_push {
                 st.pending_permissions.push(perm);
             }
-            if let Some(req) = &cancelled_perm {
-                let before = st.pending_permissions.len();
-                st.pending_permissions
-                    .retain(|p| p.subagent_id != subagent_id || p.request_id != *req);
-                if st.pending_permissions.len() < before {
-                    perm_event = Some(json!({
-                        "kind": "orch_permission_resolved",
-                        "subagent_id": subagent_id,
-                        "request_id": req,
-                        "decision": "cancelled",
-                    }));
-                }
+            if kind == "permission_cancelled" {
+                let req = ev.get("request_id").and_then(Value::as_str).unwrap_or("");
+                dropped =
+                    st.drop_approvals(|p| p.subagent_id == subagent_id && p.request_id == req);
             }
             if kind == "state" && ev.get("state").and_then(Value::as_str) == Some("exited") {
-                st.pending_permissions
-                    .retain(|p| p.subagent_id != subagent_id);
+                dropped = st.drop_approvals(|p| p.subagent_id == subagent_id);
             }
             if !stale
                 && (became_inactive
-                    || matches!(kind, "tool" | "tool_result" | "error" | "state" | "result"))
+                    || matches!(
+                        kind,
+                        "tool"
+                            | "tool_result"
+                            | "error"
+                            | "state"
+                            | "result"
+                            | "permission"
+                            | "permission_cancelled"
+                    ))
             {
-                sub_snapshot = Some(st.subagents[idx].snapshot());
+                sub_snapshot = Some(st.subagents[idx].snapshot(&st));
             }
         }
 
@@ -429,7 +465,7 @@ impl OrchestratorInner {
         if let Some(payload) = stop_hook_payload {
             run_stop_hook(payload, &self.parent_emit);
         }
-        if should_notify || kind == "state" {
+        if should_notify || matches!(kind, "state" | "permission") {
             self.state.1.notify_all();
         }
         if should_notify {
@@ -441,6 +477,7 @@ impl OrchestratorInner {
         if let Some(pev) = perm_event {
             (self.parent_emit)(pev);
         }
+        self.report_dropped(dropped);
         if let Some(snap) = sub_snapshot {
             (self.parent_emit)(json!({
                 "kind": "orch_subagent",

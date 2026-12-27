@@ -20,7 +20,7 @@ impl SubagentRecord {
         }
     }
 
-    pub(super) fn snapshot(&self) -> SubagentSnapshot {
+    pub(super) fn snapshot(&self, st: &OrchState) -> SubagentSnapshot {
         SubagentSnapshot {
             id: self.id.clone(),
             slot_id: self.slot_id.clone(),
@@ -36,10 +36,12 @@ impl SubagentRecord {
             repo_root: self.repo_root.clone(),
             base_oid: self.base_oid.clone(),
             status: self.status.clone(),
+            activity: st.activity(self).to_string(),
+            resumable: self.resumable(),
             tool_count: self.tool_count,
             duration_ms: self.effective_duration_ms(),
             output: self.output.clone(),
-            live_lines: self.live_lines.clone(),
+            live_lines: self.live_lines.texts(),
             files_touched: self.files_touched.clone(),
             error: self.error.clone(),
             cost_usd: self.cost_usd(),
@@ -65,9 +67,6 @@ impl SubagentRecord {
     pub(super) fn push_live_line(&mut self, line: String) {
         if line.is_empty() {
             return;
-        }
-        if self.live_lines.len() >= MAX_LIVE_LINES {
-            self.live_lines.remove(0);
         }
         self.live_lines.push(line);
     }
@@ -100,7 +99,12 @@ impl SubagentRecord {
             "files_touched": self.files_touched,
             "error": self.error,
             "cost_usd": self.cost_usd(),
+            "approval_wait_ms": self.approval_wait_ms,
+            "resumable": self.resumable(),
         });
+        if let Some(by) = &self.stopped_by {
+            obj["stopped_by"] = json!(by);
+        }
         if let Some(check) = &self.check {
             obj["check"] = json!(check);
         }
@@ -121,6 +125,10 @@ impl SubagentRecord {
             "duration_ms": self.effective_duration_ms(),
             "files_touched": self.files_touched,
         });
+        if let Some(by) = &self.stopped_by {
+            obj["stopped_by"] = json!(by);
+            obj["resumable"] = json!(self.resumable());
+        }
         if let Some(wt) = &self.worktree_path {
             obj["worktree_path"] = json!(wt);
         }
@@ -147,6 +155,26 @@ pub(super) fn subtree(subagents: &[SubagentRecord], id: &str) -> Vec<String> {
 }
 
 impl OrchState {
+    /// The role of the caller, or `None` for the main chat.
+    pub(super) fn caller_slot(&self, caller: &Caller) -> Option<&str> {
+        let id = caller.id.as_ref()?;
+        // An unknown caller gets a role that no schema has, and with it no rights.
+        let rec = self.subagents.iter().find(|r| &r.id == id);
+        Some(rec.map_or("", |r| r.slot_id.as_str()))
+    }
+
+    /// The tools the caller is limited to and those it is denied, which bind its workers too.
+    pub(super) fn caller_limits(&self, caller: &Caller) -> (Vec<String>, Vec<String>) {
+        self.subagents
+            .iter()
+            .find(|r| Some(&r.id) == caller.id.as_ref())
+            .map(|r| {
+                let o = &r.start_opts;
+                (o.tools.clone(), o.disallowed_tools.clone())
+            })
+            .unwrap_or_default()
+    }
+
     /// Profiles and spawns must agree on whose settings a nested worker inherits.
     pub(super) fn caller_context(
         &self,
@@ -161,9 +189,7 @@ impl OrchState {
             .find(|r| &r.id == id)
             .ok_or_else(|| format!("Unknown subagent id: {id}"))?;
         if !rec.can_orchestrate {
-            return Err(
-                "This worker is configured as a leaf worker and cannot spawn subagents.".into(),
-            );
+            return Err(profiles::LEAF.into());
         }
         Ok(std::borrow::Cow::Owned(ParentContext {
             backend: rec.backend.clone(),
@@ -198,6 +224,6 @@ impl Orchestrator {
     pub fn subagent_snapshots(&self) -> Vec<SubagentSnapshot> {
         let (lock, _) = &*self.inner.state;
         let st = lock.lock().unwrap();
-        st.subagents.iter().map(SubagentRecord::snapshot).collect()
+        st.subagents.iter().map(|r| r.snapshot(&st)).collect()
     }
 }

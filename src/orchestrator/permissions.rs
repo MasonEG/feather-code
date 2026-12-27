@@ -83,17 +83,34 @@ impl Orchestrator {
             // The answer did not get through, so the request stays for another try.
             return res;
         }
+        let mut waited_ms = 0;
         {
             let (lock, _) = &*self.inner.state;
-            lock.lock()
-                .unwrap()
+            let mut st = lock.lock().unwrap();
+            let at = st
                 .pending_permissions
-                .retain(|p| !(p.subagent_id == subagent_id && p.request_id == request_id));
+                .iter()
+                .position(|p| p.subagent_id == subagent_id && p.request_id == request_id);
+            if let Some(at) = at {
+                waited_ms =
+                    run_log::now_ms().saturating_sub(st.pending_permissions.remove(at).since_ms);
+            }
+            if let Some(r) = st.subagents.iter_mut().find(|r| r.id == subagent_id) {
+                r.approval_wait_ms += waited_ms;
+                r.last_event = Instant::now();
+                r.streaming_delta = false;
+                r.push_live_line(format!(
+                    "[approval] {decision}, after {} s",
+                    waited_ms / 1000
+                ));
+            }
         }
         self.inner.log(
             "permission_answer",
-            json!({"id": subagent_id, "request_id": request_id, "decision": decision}),
+            json!({"id": subagent_id, "request_id": request_id, "decision": decision,
+                "waited_ms": waited_ms}),
         );
+        self.inner.emit_snapshot(subagent_id);
         (self.inner.parent_emit)(json!({
             "kind": "orch_permission_resolved",
             "subagent_id": subagent_id,

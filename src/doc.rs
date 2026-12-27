@@ -496,8 +496,7 @@ impl Doc {
                 Event::Start(Tag::Item) => {
                     finish!();
                     // The first item keeps the distance of a paragraph.
-                    let first =
-                        !tight && !self.segs.last().is_some_and(|s| s.indent >= lists.len());
+                    let first = !tight && self.segs.last().is_none_or(|s| s.indent < lists.len());
                     begin!();
                     let start = self.text.len();
                     if let Some(Some(n)) = lists.last_mut() {

@@ -60,6 +60,7 @@ pub enum InspectorCommand {
     OpenCommits,
     DraftCommitMessage,
     CommitChanges(String),
+    Push,
     RewindCheckpoint(usize),
     SetBudget {
         warn_cost_usd: Option<f64>,
@@ -77,7 +78,7 @@ pub enum InspectorCommand {
     WidthPreview(i32),
     WidthCommitted(i32),
     TabChanged(InspectorTab),
-    /// The Subagents tab switched between worker output and group chat, or between chats.
+    /// The Tasks tab switched between worker output and group chat, or between chats.
     RefreshSubagents,
     PostToChat {
         channel: String,
@@ -180,6 +181,10 @@ pub struct SubagentListItem {
     pub cost: Option<String>,
     pub check: Option<CheckResult>,
     pub unread: usize,
+    /// It can do nothing until the user answers a permission request.
+    pub needs_approval: bool,
+    /// Whether a message can continue it once it is not running.
+    pub resumable: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -227,6 +232,8 @@ pub struct ChangesSnapshot {
     pub error: Option<String>,
     pub refreshed_label: String,
     pub worktrees: Vec<WorktreeInfo>,
+    /// None where there is no branch to push.
+    pub push: Option<crate::git_push::PushState>,
 }
 
 pub const PERM_BEHAVIOR_ALLOW: &str = "allow";

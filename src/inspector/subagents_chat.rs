@@ -1,4 +1,4 @@
-//! The group chat view of the Subagents tab. It borrows the tab's detail display, message input and button.
+//! The group chat view of the Tasks tab. It borrows the tab's detail display, message input and button.
 
 use super::drafts::SubagentDraftKey;
 use super::format::esc;

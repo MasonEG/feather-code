@@ -43,7 +43,7 @@ impl Desktop {
             Some(loaded) => (loaded.slug, loaded.schema),
             None => (
                 orchestrator_schema::DEFAULT_SCHEMA_SLUG.to_string(),
-                orchestrator_schema::default_same_model(),
+                orchestrator_schema::default_schema(),
             ),
         };
         // Keep the choice of a schema that only waits for the user's trust; the default stands in until then.
@@ -169,7 +169,7 @@ impl Desktop {
                 Some(loaded) => (loaded.slug, loaded.schema),
                 None => (
                     orchestrator_schema::DEFAULT_SCHEMA_SLUG.to_string(),
-                    orchestrator_schema::default_same_model(),
+                    orchestrator_schema::default_schema(),
                 ),
             };
         let tab = &mut self.tabs[self.active];

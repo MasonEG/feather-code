@@ -1,4 +1,4 @@
-//! Collapsible, drag-resizable Right Inspector Sidebar (`Status`, `Subagents`, `Changes`),
+//! Collapsible, drag-resizable Right Inspector Sidebar (`Status`, `Tasks`, `Changes`),
 //! async/background git status + worktree diff collector, safe revert helpers, and
 //! agent file attribution tracking.
 //!
@@ -107,7 +107,7 @@ struct SharedState {
     raw_rate_limits_text: String,
     raw_context_summary_text: String,
 
-    // Subagents tab state
+    // Tasks tab state
     subagents: Vec<SubagentListItem>,
     run_log: Option<PathBuf>,
     selected_subagent_key: Option<(bool, String)>,
@@ -124,6 +124,8 @@ struct SharedState {
     commit_drafts: Drafts<String>,
     /// Folders where a commit is running.
     committing: std::collections::HashSet<String>,
+    /// Folders where a push runs.
+    pushing: std::collections::HashSet<String>,
 }
 
 impl Default for SharedState {
@@ -188,6 +190,7 @@ impl Default for SharedState {
             last_diff_text: String::new(),
             commit_drafts: Drafts::new(),
             committing: Default::default(),
+            pushing: Default::default(),
         }
     }
 }
@@ -271,7 +274,7 @@ pub struct Inspector {
     btn_ctx_reveal: Button,
     status_bottom_spacer: Frame,
 
-    // Subagents tab widgets
+    // Tasks tab widgets
     subagents_group: Group,
     card_sub_usage: Frame,
     lbl_sub_usage: Frame,
@@ -311,6 +314,8 @@ pub struct Inspector {
     input_commit_msg: Input,
     btn_chg_draft: Button,
     btn_chg_commit: Button,
+    btn_chg_push: Button,
+    lbl_chg_branch: Frame,
 
     state: Rc<RefCell<SharedState>>,
     on_cmd: CommandSink,

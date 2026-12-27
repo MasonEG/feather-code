@@ -324,6 +324,11 @@ impl Desktop {
                 message,
                 result,
             } => return self.committed(tab_id, &cwd, &message, result),
+            Action::Pushed {
+                tab_id,
+                cwd,
+                result,
+            } => return self.pushed(tab_id, &cwd, result),
             Action::ToggleInspector => {
                 self.ui.inspector_open = !self.ui.inspector_open;
                 self.refresh();
@@ -498,11 +503,8 @@ impl Desktop {
             Action::Compare => {
                 self.open_compare_dialog();
             }
-            Action::ToggleBroadcast => {
-                if s.compare_group.is_some() {
-                    s.broadcast = !s.broadcast;
-                }
-            }
+            Action::ToggleBroadcast if s.compare_group.is_some() => s.broadcast = !s.broadcast,
+            Action::ToggleBroadcast => {}
             Action::RewindToTurn(turn_index) => {
                 self.rewind_tab_to_turn(i, turn_index)?;
             }
@@ -710,11 +712,10 @@ impl Desktop {
                 }
             }
             Action::Clear => s.attachments.clear(),
-            Action::RemoveAttachment(idx) => {
-                if idx < s.attachments.len() {
-                    s.attachments.remove(idx);
-                }
+            Action::RemoveAttachment(idx) if idx < s.attachments.len() => {
+                s.attachments.remove(idx);
             }
+            Action::RemoveAttachment(_) => {}
             Action::RemoveLastAttachment => {
                 s.attachments.pop();
             }

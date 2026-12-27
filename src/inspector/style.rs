@@ -221,6 +221,7 @@ impl Inspector {
             &mut self.lbl_sub_meta,
             &mut self.lbl_chg_summary,
             &mut self.lbl_chg_meta,
+            &mut self.lbl_chg_branch,
         ] {
             lbl.set_frame(FrameType::NoBox);
             lbl.set_label_size((t.size - 2).max(10));
@@ -231,11 +232,13 @@ impl Inspector {
         self.lbl_context_summary.set_label_color(t.color("dim"));
         self.lbl_sub_meta.set_label_color(t.color("dim"));
         self.lbl_chg_meta.set_label_color(t.color("dim"));
+        self.lbl_chg_branch.set_label_color(t.color("dim"));
         self.lbl_sub_usage.set_label_font(Font::HelveticaBold);
         self.lbl_chg_summary.set_label_font(Font::HelveticaBold);
 
         // Buttons
         paint::button(&mut self.btn_perm_allow, t, true);
+        paint::button(&mut self.btn_chg_commit, t, true);
         for b in [
             &mut self.btn_manage_schemas,
             &mut self.btn_system_prompt,
@@ -265,7 +268,7 @@ impl Inspector {
             &mut self.btn_chg_unstage_all,
             &mut self.btn_chg_commits,
             &mut self.btn_chg_draft,
-            &mut self.btn_chg_commit,
+            &mut self.btn_chg_push,
         ] {
             paint::button(b, t, false);
         }

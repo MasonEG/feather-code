@@ -425,6 +425,22 @@ impl Desktop {
                     });
                 });
             }
+            InspectorCommand::Push => {
+                let tab_id = self.tabs[self.active].id;
+                let cwd = self.tabs[self.active].session.cwd.clone();
+                let Some(to) = self.ui.inspector.begin_push(&cwd) else {
+                    return Ok(());
+                };
+                let tx = self.tx;
+                std::thread::spawn(move || {
+                    let result = crate::git_push::push(Path::new(&cwd), &to);
+                    tx.send(Action::Pushed {
+                        tab_id,
+                        cwd,
+                        result,
+                    });
+                });
+            }
             InspectorCommand::RewindCheckpoint(turn_index) => {
                 self.rewind_tab_to_turn(self.active, turn_index)?;
             }
@@ -532,6 +548,29 @@ impl Desktop {
         result
             .map(|_| ())
             .map_err(|e| format!("Nothing was committed in {cwd}. Your message was kept.\n\n{e}"))
+    }
+
+    pub(super) fn pushed(
+        &mut self,
+        tab_id: usize,
+        cwd: &str,
+        result: Result<String, String>,
+    ) -> Result<(), String> {
+        self.ui.inspector.end_push(cwd);
+        if let Some(i) = self.tabs.iter().position(|t| t.id == tab_id) {
+            if let Ok(summary) = &result {
+                self.ensure_tab_log(i);
+                self.tabs[i].show(&json!({
+                    "kind": "note",
+                    "text": format!("Pushed {summary}"),
+                }));
+            }
+            self.schedule_changes_refresh(i, true);
+            self.drain_changes_due();
+        }
+        result
+            .map(|_| ())
+            .map_err(|e| format!("The push from {cwd} failed.\n\n{e}"))
     }
 }
 

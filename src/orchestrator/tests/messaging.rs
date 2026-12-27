@@ -6,7 +6,7 @@ fn setup(
     change: impl FnOnce(&mut MultiAgentSchema),
 ) -> (Orchestrator, Arc<Mutex<Vec<StartOpts>>>, Emits, PathBuf) {
     let dir = temp_dir(name);
-    let mut schema = default_same_model();
+    let mut schema = default_schema();
     schema.max_depth = 3;
     change(&mut schema);
     let (spawner, starts, emits) = manual_spawner();
@@ -294,7 +294,7 @@ fn tool_limits_reach_the_backend_and_its_children() {
         open.disallowed_tools = vec!["Bash".into()];
         let mut codex = open.clone();
         codex.id = "codex".into();
-        codex.inherit_parent = false;
+        codex.source = AgentSource::Fixed;
         codex.backend = "codex".into();
         s.workers.extend([open, codex]);
     });

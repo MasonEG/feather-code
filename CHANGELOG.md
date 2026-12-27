@@ -7,20 +7,34 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
+- Roles in a multi-agent schema can offer a choice of agents. **Runs on** can be the spawner's own connection, a list of connections and models, any connection that is set up, one fixed agent, or the spawner's own agent. The agent that starts a worker picks with the new `connection`, `model` and `effort` of `spawn_subagent` (`--connection`, `--model`, `--effort` for `--orch-ctl spawn`), and `list_subagent_profiles` lists the choices, with `search` for long model lists.
+- **May start** and **Main chat may start** decide which roles an agent can start, so that for example Claude starts orchestrators on Codex and only those start workers on Antigravity.
 - Workers can message their parent, their siblings (workers started by the same parent) and their own subagents, with the new `send_message` and `read_messages` tools (`--orch-ctl send` and `inbox` for scripts and Gemini). Messages to the main chat end `wait_subagents` and go along with your next prompt. Switch: **Workers can message each other and their parent** (on by default).
 - Worker slots have **Allowed tools** and **Blocked tools**, enforced for Claude and API workers. A worker never gets a tool its starter lacks, and an allowlist also limits MCP servers.
 - Worker slots have a **Check command** with retries (default 2, max 5). It runs in the worker's folder, outside the sandbox, for up to 10 minutes, and its failure output goes back to the worker.
-- Run records: each session that starts workers writes a private JSON-lines file in `~/.config/feather-code/orchestrator-runs` (newest 200 kept). Turn off with `"orch_run_records": false`. **Show run record** is in the Subagents tab.
-- The Subagents tab shows each worker's cost (where the backend reports it), check result and unread messages.
+- Run records: each session that starts workers writes a private JSON-lines file in `~/.config/feather-code/orchestrator-runs` (newest 200 kept). Turn off with `"orch_run_records": false`. **Show run record** is in the Tasks tab.
+- The Tasks tab shows each worker's cost (where the backend reports it), check result and unread messages.
 - Worker slots have **Contacts**: **Parent, siblings and own subagents** (default) or **Every agent in the session**, which also lets `list_subagents` list everyone under `contacts`.
-- Two optional group chats, both off by default: **Group chat for workers of the same parent** (`#siblings`) and **Group chat for all agents** (`#global`, within one tab). Agents post and read with `send_message` and `read_messages`, and an @mention notifies the agent it names. You can read and post in them from the Subagents tab.
+- Two optional group chats, both off by default: **Group chat for workers of the same parent** (`#siblings`) and **Group chat for all agents** (`#global`, within one tab). Agents post and read with `send_message` and `read_messages`, and an @mention notifies the agent it names. You can read and post in them from the Tasks tab.
 - Syntax highlighting in the theme's colours for code blocks, JSON, tool calls and their output, diffs, permission requests, and context and rule files. Diffs keep their red and green tint behind the code. A `.theme` file can set its own colours with `syn_keyword`, `syn_string` and so on.
-- The Subagents tab shows logs and group chats like the main chat: Markdown, highlighted code and JSON, coloured tool, error and check lines, links, **Copy code**, and @mentions.
+- The Tasks tab shows logs and group chats like the main chat: Markdown, highlighted code and JSON, coloured tool, error and check lines, links, **Copy code**, and @mentions.
 - **Send messages with** in Settings: **Enter** (default) or **Ctrl+Enter**, which leaves Enter for new lines.
 - Empty fields say what they are for.
+- **Push** in the Changes tab pushes the current branch to the branch of the same name on its remote, creates it there if needed, and never forces. A line below shows the branch, where it goes, and how many commits wait to be pushed or pulled.
+- `wait_subagents` says what each running worker is doing, and returns once with `waiting_for_approval` when a worker's permission request has had no answer for 30 seconds. `list_subagents` shows the same.
+- `read_subagent_log` (`--orch-ctl log --id <id>`) shows an agent what a worker below it is doing and the latest lines of its log.
+- A worker that was stopped or failed can be continued with `message_subagent` and keeps its conversation: always on Claude Code, Codex, Gemini and API connections once its session has begun, and on Antigravity and other ACP agents that can reopen a conversation. A worker that you stopped goes on only after you write to it or to the main chat.
+- A worker that waits for your approval is announced in the chat and marked **needs your approval** in the Tasks tab. If you do not answer, a notification reminds you after 2, 15 and 60 minutes.
+- Run records also have tool results with their duration, errors, how long each approval waited, withdrawn approvals, who stopped a worker, and token usage. Logs name the command or file of a tool call.
 
 ### Changed
 
+- The inspector's Subagents tab is now called **Tasks**.
+- The Changes tab groups its buttons: those for the selected file are below the list, and those for the whole repository are below the diff in the order of the work: stage, message, commit, push.
+- The built-in multi-agent schema is now **Default — Same Connection**: a worker still gets the model and effort of the agent that starts it, but that agent may choose others of its own connection. New roles start with the same setting. Schemas saved by the editor behave as before. In a file written by hand, a role with neither `inherit_parent` nor `backend` is now `same_connection`, so its `model` is a default that the spawner can change.
+- The schema editor puts the team first, shows who starts whom, refuses to save roles that nothing can start, and asks before it discards unsaved changes.
+- A worker on another connection than its spawner uses that connection's default effort if its role names none, instead of the spawner's.
+- The question whether to trust a project names the connections that its schemas use.
 - The chat reads like a document. Your messages are in bubbles on the right, replies run down the page, and neither is labelled. Exports still say who wrote what.
 - Code blocks are rounded cards with a **Copy** button that fold when you click their header. Each tool call is one such card, with its headline in the header and an **Input** and an **Output** section below. `Code in backticks` has a rounded background, and tables wrap inside their cells.
 - The steps of a chat show their state as a small icon: a green dot when done, a red circle with an exclamation mark when failed, an open ring before that.
@@ -42,6 +56,10 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Fixed
 
+- Interrupting a chat on an API connection no longer makes the model forget the tools that it had already run in that turn.
+- A message to a worker whose check command is running is delivered when the check passes, instead of staying unread.
+- A late idle report of a worker's last turn no longer ends its next one.
+- Stopping a worker also clears its open permission requests from the counts in the window.
 - Text no longer sits too low, overlaps or shows widely spaced digits on systems whose color emoji font is made of bitmaps, such as Debian, Ubuntu and Pop!_OS.
 - Status tab content stopped short of the right edge of the tab buttons.
 - Text with `@` was drawn as `@@` in chat titles and other places.

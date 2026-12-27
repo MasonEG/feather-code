@@ -87,7 +87,7 @@ fn ask_user_interview_rpc_caller_attribution_and_shutdown_unblock() {
     // 1. Without interview_handler -> clear error
     {
         let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch, _) = start_test_orch(&dir, default_same_model(), pctx.clone(), None, spawner);
+        let (orch, _) = start_test_orch(&dir, default_schema(), pctx.clone(), None, spawner);
         let err = orch
             .dispatch_rpc(
                 "ask_user_interview",
@@ -148,7 +148,7 @@ fn ask_user_interview_rpc_caller_attribution_and_shutdown_unblock() {
         let orch = Orchestrator::start_with_options(OrchestratorOptions {
             tab_id: 9,
             schema_slug: "test".into(),
-            schema: default_same_model(),
+            schema: default_schema(),
             parent_ctx: pctx.clone(),
             parent_emit: emit,
             spawner: Some(spawner),
@@ -258,7 +258,7 @@ fn ask_user_interview_rpc_caller_attribution_and_shutdown_unblock() {
             Orchestrator::start_with_options(OrchestratorOptions {
                 tab_id: 10,
                 schema_slug: "test".into(),
-                schema: default_same_model(),
+                schema: default_schema(),
                 parent_ctx: pctx,
                 parent_emit: emit,
                 spawner: Some(spawner),

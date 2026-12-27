@@ -43,7 +43,7 @@ struct Session {
 impl Session {
     fn new(name: &str, change: impl FnOnce(&mut MultiAgentSchema)) -> Self {
         let dir = temp_dir(name);
-        let mut schema = default_same_model();
+        let mut schema = default_schema();
         schema.max_depth = 4;
         change(&mut schema);
         let (inner, starts, prompts) = make_mock_spawner(MockBehavior::HoldRunning);

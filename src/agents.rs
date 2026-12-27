@@ -58,6 +58,7 @@ pub fn scan_standalone_defs(cwd: &str) -> Vec<AgentDef> {
 }
 
 /// Parse a single Markdown agent file with optional YAML frontmatter.
+#[cfg(test)]
 pub fn parse_agent_file(path: &Path, source: &str, plugin_id: Option<&str>) -> Option<AgentDef> {
     parse_agent_text(
         &std::fs::read_to_string(path).ok()?,
@@ -144,6 +145,23 @@ pub fn parse_agent_text(
     })
 }
 
+/// Where the lines between `---` and `---` are, and where the text after them starts. None without frontmatter.
+pub fn frontmatter_span(text: &str) -> Option<(std::ops::Range<usize>, usize)> {
+    let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let first = text[start..].find('\n')? + start + 1;
+    if text[start..first].trim() != "---" {
+        return None;
+    }
+    let mut at = first;
+    for line in text[first..].split_inclusive('\n') {
+        if matches!(line.trim(), "---" | "...") {
+            return Some((first..at, at + line.len()));
+        }
+        at += line.len();
+    }
+    None
+}
+
 /// Split YAML frontmatter (`--- ... ---`) from the Markdown body.
 ///
 /// Supports quoted values (`"..."`, `'...'`), block scalars (`>`, `>-`, `|`, `|-`),
@@ -152,41 +170,11 @@ pub fn parse_frontmatter(text: &str) -> (BTreeMap<String, String>, String) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = BTreeMap::new();
 
-    // Check first line is `---`
-    let first_nl = match text.find('\n') {
-        Some(i) => i,
-        None => return (out, text.to_string()),
-    };
-    if text[..first_nl].trim() != "---" {
-        return (out, text.to_string());
-    }
-
-    // Find closing `---` (or `...`) line.
-    let rest = &text[first_nl + 1..];
-    let mut fm_end: Option<usize> = None;
-    let mut body_start: usize = rest.len();
-    let mut offset = 0;
-    for segment in rest.split_inclusive('\n') {
-        let trimmed = segment.trim();
-        if trimmed == "---" || trimmed == "..." {
-            fm_end = Some(offset);
-            body_start = offset + segment.len();
-            break;
-        }
-        offset += segment.len();
-    }
-    // Handle closing `---` at EOF without trailing newline
-    if fm_end.is_none() && rest[offset..].trim() == "---" {
-        fm_end = Some(offset);
-        body_start = rest.len();
-    }
-
-    let Some(fm_end) = fm_end else {
+    let Some((range, body_start)) = frontmatter_span(text) else {
         return (out, text.to_string());
     };
-
-    let fm_text = &rest[..fm_end];
-    let body = rest[body_start..]
+    let fm_text = &text[range];
+    let body = text[body_start..]
         .trim_start_matches(['\r', '\n'])
         .to_string();
 
@@ -464,36 +452,39 @@ fn unquote_yaml_scalar(s: &str) -> String {
 }
 
 /// `*.md` in `dir` and one folder level below it.
-fn read_dir_agent_defs(dir: &Path, source: &str, out: &mut BTreeMap<String, AgentDef>) {
+pub fn agent_files_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
+    let is_md = |p: &PathBuf| p.extension().is_some_and(|x| x == "md");
     let mut files = Vec::new();
-    for e in rd.flatten() {
-        let p = e.path();
+    for p in rd.flatten().map(|e| e.path()) {
         if p.is_dir() {
             if let Ok(sub) = std::fs::read_dir(&p) {
-                files.extend(
-                    sub.flatten()
-                        .map(|e| e.path())
-                        .filter(|p| p.extension().is_some_and(|x| x == "md")),
-                );
+                files.extend(sub.flatten().map(|e| e.path()).filter(is_md));
             }
-        } else if p.extension().is_some_and(|x| x == "md") {
+        } else if is_md(&p) {
             files.push(p);
         }
     }
     files.sort();
-    // A project's own agents may not be links to files elsewhere.
-    let project = dir.parent().and_then(Path::parent);
-    for p in files {
-        let def = if source == "project" {
-            project
-                .and_then(|root| crate::trust::read_inside(root, &p).ok())
-                .and_then(|text| parse_agent_text(&text, &p, source, None))
-        } else {
-            parse_agent_file(&p, source, None)
-        };
+    files
+}
+
+/// The text of an agent file found in `dir`. A project's own agents may not be links to files elsewhere.
+pub fn read_agent_file(dir: &Path, file: &Path, source: &str) -> Option<String> {
+    if source == "project" {
+        let root = dir.parent().and_then(Path::parent)?;
+        crate::trust::read_inside(root, file).ok()
+    } else {
+        std::fs::read_to_string(file).ok()
+    }
+}
+
+fn read_dir_agent_defs(dir: &Path, source: &str, out: &mut BTreeMap<String, AgentDef>) {
+    for p in agent_files_in(dir) {
+        let def = read_agent_file(dir, &p, source)
+            .and_then(|text| parse_agent_text(&text, &p, source, None));
         if let Some(def) = def {
             out.insert(def.name.clone(), def);
         }

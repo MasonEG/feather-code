@@ -202,6 +202,10 @@ impl Desktop {
                 self.push_tab_error(self.active, &e);
             }
         }
+        // The schema editor also opens the agent manager.
+        for tab in &mut self.tabs {
+            tab.session.refresh_plugins(&self.cfg);
+        }
         if let Some(chosen) = chosen {
             if orchestrator_schema::is_untrusted_schema(&chosen, &cwd, &self.cfg) {
                 self.ask_project_trust(&cwd, true);

@@ -2,6 +2,18 @@
 use super::*;
 
 impl Desktop {
+    /// Has every tab look at the plugins, agents and schemas again.
+    fn reload_plugins(&mut self) {
+        self.ui.load(&self.tabs[self.active], &self.cfg);
+        self.ensure_orchestrator(self.active);
+        for i in 0..self.tabs.len() {
+            self.tabs[i].session.refresh_plugins(&self.cfg);
+            if self.tabs[i].session.orchestrator.is_some() {
+                self.ensure_orchestrator(i);
+            }
+        }
+    }
+
     pub(crate) fn handle(&mut self, a: Action) -> Result<(), String> {
         self.sync_draft();
         let active = self.tabs[self.active].id;
@@ -812,14 +824,35 @@ impl Desktop {
                 self.inspector_scan = None;
                 if plugins_ui::dialog(&mut self.cfg, &cwd) {
                     self.persist()?;
-                    self.ui.load(&self.tabs[self.active], &self.cfg);
-                    self.ensure_orchestrator(self.active);
-                    for i in 0..self.tabs.len() {
-                        self.tabs[i].session.refresh_plugins(&self.cfg);
-                        if self.tabs[i].session.orchestrator.is_some() {
-                            self.ensure_orchestrator(i);
-                        }
+                    self.reload_plugins();
+                }
+            }
+            Action::Agents => {
+                let s = &self.tabs[self.active].session;
+                let (cwd, agent) = (s.cwd.clone(), s.agent.clone());
+                // A running agent keeps the definition it was started with.
+                let label = s.live.is_none().then_some("Use in this chat");
+                let empty = trust::empty_hash(&cwd);
+                let trusted = crate::agents_ui::project_counts(&self.cfg, &cwd);
+                let out = crate::agents_ui::dialog(
+                    &self.cfg,
+                    &cwd,
+                    &config_dir(),
+                    trusted,
+                    &agent,
+                    label,
+                );
+                self.inspector_scan = None;
+                if out.changed {
+                    // Agents the user just saved to the project need no question.
+                    if trust::absorb_own_edits(&mut self.cfg, &cwd, empty) {
+                        self.persist()?;
                     }
+                    self.reload_plugins();
+                }
+                if let Some(name) = out.chosen {
+                    self.ui.set_agent_value(&name);
+                    self.tabs[self.active].session.agent = name;
                 }
             }
             Action::McpSettings => {

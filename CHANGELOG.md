@@ -7,6 +7,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
+- **Agents…** (menu, message box menu and command palette) views, creates, edits, duplicates and deletes agent definitions of the user and the project, as a form or as Markdown text. It keeps fields it does not know, shows which definition is overridden or untrusted, and shows those of plugins to read or copy. The schema editor opens it with **Manage…**.
 - Roles in a multi-agent schema can offer a choice of agents. **Runs on** can be the spawner's own connection, a list of connections and models, any connection that is set up, one fixed agent, or the spawner's own agent. The agent that starts a worker picks with the new `connection`, `model` and `effort` of `spawn_subagent` (`--connection`, `--model`, `--effort` for `--orch-ctl spawn`), and `list_subagent_profiles` lists the choices, with `search` for long model lists.
 - **May start** and **Main chat may start** decide which roles an agent can start, so that for example Claude starts orchestrators on Codex and only those start workers on Antigravity.
 - Workers can message their parent, their siblings (workers started by the same parent) and their own subagents, with the new `send_message` and `read_messages` tools (`--orch-ctl send` and `inbox` for scripts). Messages to the main chat end `wait_subagents` and go along with your next prompt. Switch: **Workers can message each other and their parent** (on by default).

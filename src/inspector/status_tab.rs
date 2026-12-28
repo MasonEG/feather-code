@@ -6,15 +6,31 @@ use super::types::{
     InspectorCommand, PERM_BEHAVIOR_ALLOW, PERM_BEHAVIOR_ALWAYS, PERM_BEHAVIOR_DENY,
 };
 use super::widgets::measure_wrapped_height;
-use super::Inspector;
+use super::{gauges, Inspector, CONNECTION_CLOSED};
+use crate::{paint, Theme};
 use fltk::prelude::*;
+
+/// FLTK indents a label by this much. Taking it back lines captions up with the bars and tiles.
+const LABEL_INSET: i32 = 3;
+
+macro_rules! show_if {
+    ($shown:expr, $($widget:expr),+) => {
+        if $shown {
+            $($widget.show();)+
+        } else {
+            $($widget.hide();)+
+        }
+    };
+}
 
 impl Inspector {
     pub(super) fn wire_status_callbacks(&mut self) {
         // Collapsible section header toggles
         for (hdr, key) in [
             (&mut self.hdr_session, "session"),
-            (&mut self.hdr_usage_details, "usage_details"),
+            (&mut self.hdr_usage, "usage_details"),
+            (&mut self.hdr_checkpoints, "checkpoints"),
+            (&mut self.hdr_connection, CONNECTION_CLOSED),
         ] {
             let cmd_cb = self.on_cmd.clone();
             hdr.set_callback(move |_| {
@@ -67,7 +83,7 @@ impl Inspector {
         }
         {
             let cmd_cb = self.on_cmd.clone();
-            self.btn_system_prompt.set_callback(move |_| {
+            self.btn_view_context.set_callback(move |_| {
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                     (cb)(InspectorCommand::OpenSystemPrompt);
                 }
@@ -103,6 +119,14 @@ impl Inspector {
             self.btn_compact.set_callback(move |_| {
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
                     (cb)(InspectorCommand::Compact);
+                }
+            });
+        }
+        {
+            let cmd_cb = self.on_cmd.clone();
+            self.btn_continue.set_callback(move |_| {
+                if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
+                    (cb)(InspectorCommand::ContinueInNewChat);
                 }
             });
         }
@@ -233,13 +257,15 @@ impl Inspector {
         let card_gap = 6;
         let mut sy = body_y;
 
-        let (has_perms, fold_session, fold_usage_details, raw_budget) = {
+        let (theme, has_perms, session_open, usage_open, checkpoints_open, connection_open) = {
             let s = self.state.borrow();
             (
+                s.theme.clone().unwrap_or_else(Theme::current),
                 !s.pending_permissions.is_empty(),
-                !s.open_sections.contains("session"),
-                !s.open_sections.contains("usage_details"),
-                s.raw_budget_text.clone(),
+                s.is_open("session"),
+                s.is_open("usage_details"),
+                s.is_open("checkpoints"),
+                s.is_open(CONNECTION_CLOSED),
             )
         };
 
@@ -287,170 +313,123 @@ impl Inspector {
             self.btn_perm_deny.hide();
         }
 
-        // 2. Unified "Session" card (Live Session -> Config -> Usage & Budget -> Turn Checkpoints)
-        if fold_session {
-            let h = card_pad * 2 + hdr_h - 4;
-            self.card_session.resize(cx, sy, sw, h);
-            self.hdr_session
-                .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
-            self.lbl_state.hide();
-            self.lbl_session_id.hide();
-            self.lbl_pid_mem.hide();
-            self.sep_config.hide();
-            self.lbl_agent.hide();
-            self.choice_agent.hide();
-            self.lbl_schema.hide();
-            self.choice_schema.hide();
-            self.btn_manage_schemas.hide();
-            self.lbl_prompt.hide();
-            self.btn_system_prompt.hide();
-            self.sep_usage.hide();
-            self.usage_visual.hide();
-            self.btn_compact.hide();
-            self.hdr_usage_details.hide();
-            self.usage_tokens_bar.hide();
-            self.lbl_tokens.hide();
-            self.lbl_cache_tokens.hide();
-            self.lbl_cost_dur.hide();
-            self.lbl_budget.hide();
-            self.btn_budget.hide();
-            self.btn_clear_budget.hide();
-            self.sep_checkpoints.hide();
-            self.lbl_checkpoints.hide();
-            self.choice_checkpoints.hide();
-            self.btn_rewind_checkpoint.hide();
-            sy += h + card_gap;
-        } else {
-            let ix = cx + card_pad;
-            let sep_h = 9;
-            let lbl_w = (t_size * 5 + 2).min(inner_w / 3).max(48);
-            let ctrl_x = ix + lbl_w + 4;
-            let ctrl_w = (inner_w - lbl_w - 4).max(54);
+        // Both cards have the same columns: captions, then values and controls.
+        let ix = cx + card_pad;
+        let caption_w = ["Session ID", "Memory", "Schema"]
+            .into_iter()
+            .map(|text| paint::label_width(text, paint::control_size(&theme)))
+            .max()
+            .unwrap_or(0)
+            .min(inner_w / 2);
+        let value_x = ix + caption_w;
+        let value_w = inner_w - caption_w;
+        let half_w = (inner_w - 4) / 2;
+        let gap = 6;
 
-            self.hdr_session
-                .resize(ix, sy + card_pad - 2, inner_w, hdr_h);
-            let mut ry = sy + card_pad + hdr_h + 2;
+        // 2. The Session card: the same for every agent.
+        self.show_session(session_open, usage_open, checkpoints_open);
+        self.hdr_session
+            .resize(ix, sy + card_pad - 2, inner_w, hdr_h);
+        let mut ry = sy + card_pad + hdr_h - 4;
+        if session_open {
+            ry += gap;
+            for (caption, value) in [
+                (&mut self.lbl_state, &mut self.val_state),
+                (&mut self.lbl_memory, &mut self.val_memory),
+            ] {
+                caption.resize(ix - LABEL_INSET, ry, caption_w, line_h);
+                value.resize(value_x, ry, value_w, line_h);
+                ry += line_h;
+            }
+            ry += 4;
 
-            // --- Live Session fields at top ---
-            self.lbl_state.resize(ix, ry, inner_w, line_h);
-            self.lbl_state.show();
-            ry += line_h;
-            self.lbl_session_id.resize(ix, ry, inner_w, line_h);
-            self.lbl_session_id.show();
-            ry += line_h;
-            self.lbl_pid_mem.resize(ix, ry, inner_w, line_h);
-            self.lbl_pid_mem.show();
-            ry += line_h + 2;
-
-            // --- Session Config (Agent, Schema, Prompt -> Context Viewer) ---
-            self.sep_config.resize(ix, ry, inner_w, sep_h);
-            self.sep_config.show();
-            ry += sep_h + 2;
-
-            self.lbl_agent.resize(ix, ry, lbl_w, row_h);
-            self.choice_agent.resize(ctrl_x, ry, ctrl_w, row_h);
-            self.lbl_agent.show();
-            self.choice_agent.show();
+            self.lbl_agent
+                .resize(ix - LABEL_INSET, ry, caption_w, row_h);
+            self.choice_agent.resize(value_x, ry, value_w, row_h);
             ry += row_h + 4;
-
-            let manage_w = (t_size * 5 + 8).min(ctrl_w / 2).max(58);
-            self.lbl_schema.resize(ix, ry, lbl_w, row_h);
+            let manage_w = (t_size * 5 + 8).min(value_w / 2);
+            self.lbl_schema
+                .resize(ix - LABEL_INSET, ry, caption_w, row_h);
             self.choice_schema
-                .resize(ctrl_x, ry, (ctrl_w - manage_w - 4).max(40), row_h);
+                .resize(value_x, ry, value_w - manage_w - 4, row_h);
             self.btn_manage_schemas
-                .resize(ctrl_x + ctrl_w - manage_w, ry, manage_w, row_h);
-            self.lbl_schema.show();
-            self.choice_schema.show();
-            self.btn_manage_schemas.show();
+                .resize(ix + inner_w - manage_w, ry, manage_w, row_h);
             ry += row_h + 4;
+            self.btn_view_context.resize(ix, ry, inner_w, row_h);
+            ry += row_h + gap;
 
-            self.lbl_prompt.resize(ix, ry, lbl_w, row_h);
-            self.btn_system_prompt.resize(ctrl_x, ry, ctrl_w, row_h);
-            self.lbl_prompt.show();
-            self.btn_system_prompt.show();
-            ry += row_h + 4;
-
-            // --- Usage & Budget (fancy graphics + minimizable details) ---
-            self.sep_usage.resize(ix, ry, inner_w, sep_h);
-            self.sep_usage.show();
-            ry += sep_h + 2;
-
-            let visual_h = (line_h + 3 + 8 + 8 + 44).max(78);
-            self.usage_visual.resize(ix, ry, inner_w, visual_h);
-            self.usage_visual.show();
-            ry += visual_h + 6;
-
-            self.btn_compact.resize(ix, ry, inner_w, row_h);
-            self.btn_compact.show();
-            ry += row_h + 4;
-
-            self.hdr_usage_details.resize(ix, ry, inner_w, hdr_h);
-            self.hdr_usage_details.show();
-            ry += hdr_h + 2;
-
-            if fold_usage_details {
-                self.usage_tokens_bar.hide();
-                self.lbl_tokens.hide();
-                self.lbl_cache_tokens.hide();
-                self.lbl_cost_dur.hide();
-                self.lbl_budget.hide();
-                self.btn_budget.hide();
-                self.btn_clear_budget.hide();
-            } else {
-                self.usage_tokens_bar.resize(ix, ry + 2, inner_w, 7);
-                self.usage_tokens_bar.show();
-                ry += 13;
-
-                self.lbl_tokens.resize(ix, ry, inner_w, line_h);
-                self.lbl_tokens.show();
-                ry += line_h;
-                self.lbl_cache_tokens.resize(ix, ry, inner_w, line_h);
-                self.lbl_cache_tokens.show();
-                ry += line_h;
-                self.lbl_cost_dur.resize(ix, ry, inner_w, line_h);
-                self.lbl_cost_dur.show();
-                ry += line_h + 4;
-
-                let budget_lbl_h =
-                    measure_wrapped_height(&raw_budget, inner_w, info_font, line_h, 4);
-                self.lbl_budget.resize(ix, ry, inner_w, budget_lbl_h);
-                self.lbl_budget.show();
-                ry += budget_lbl_h + 4;
-
-                let bud_w = ((inner_w - 4) / 2).max(62);
-                self.btn_budget.resize(ix, ry, bud_w, row_h);
-                self.btn_clear_budget.resize(
-                    ix + bud_w + 4,
-                    ry,
-                    (inner_w - bud_w - 4).max(62),
-                    row_h,
-                );
-                self.btn_budget.show();
-                self.btn_clear_budget.show();
-                ry += row_h + 4;
+            // Usage and Checkpoints: a heading, two tiles, and controls that fold away.
+            let tiles_h = gauges::tiles_height(&theme);
+            self.sep_usage.resize(ix, ry, inner_w, 1);
+            ry += gap;
+            self.hdr_usage.resize(ix, ry, inner_w, hdr_h);
+            ry += hdr_h + 4;
+            self.usage_tiles.resize(ix, ry, inner_w, tiles_h);
+            ry += tiles_h + gap;
+            if usage_open {
+                let tokens_h = gauges::tokens_height(&theme);
+                self.usage_tokens.resize(ix, ry + 2, inner_w, tokens_h);
+                ry += tokens_h + 6;
+                let budget = self.state.borrow().raw_budget_text.clone();
+                let budget_h = measure_wrapped_height(&budget, inner_w, info_font, line_h, 4);
+                self.lbl_budget
+                    .resize(ix - LABEL_INSET, ry, inner_w + LABEL_INSET, budget_h);
+                ry += budget_h + 4;
+                self.btn_budget.resize(ix, ry, half_w, row_h);
+                self.btn_clear_budget
+                    .resize(ix + half_w + 4, ry, inner_w - half_w - 4, row_h);
+                ry += row_h + gap;
             }
 
-            // --- Turn Checkpoints dropdown at the end ---
-            self.sep_checkpoints.resize(ix, ry, inner_w, sep_h);
-            self.sep_checkpoints.show();
-            ry += sep_h + 2;
-
-            let rewind_w = (t_size * 5 + 8).min(inner_w / 3).max(58);
-            self.lbl_checkpoints.resize(ix, ry, inner_w, line_h);
-            self.lbl_checkpoints.show();
-            ry += line_h + 2;
-            self.choice_checkpoints
-                .resize(ix, ry, (inner_w - rewind_w - 4).max(50), row_h);
-            self.btn_rewind_checkpoint
-                .resize(ix + inner_w - rewind_w, ry, rewind_w, row_h);
-            self.choice_checkpoints.show();
-            self.btn_rewind_checkpoint.show();
-            ry += row_h;
-
-            let session_h = (ry - sy) + card_pad;
-            self.card_session.resize(cx, sy, sw, session_h);
-            sy += session_h + card_gap;
+            self.sep_checkpoints.resize(ix, ry, inner_w, 1);
+            ry += gap;
+            self.hdr_checkpoints.resize(ix, ry, inner_w, hdr_h);
+            ry += hdr_h + 4;
+            self.checkpoint_tiles.resize(ix, ry, inner_w, tiles_h);
+            ry += tiles_h;
+            if checkpoints_open {
+                ry += gap;
+                let rewind_w = (t_size * 5 + 8).min(inner_w / 2);
+                self.choice_checkpoints
+                    .resize(ix, ry, inner_w - rewind_w - 4, row_h);
+                self.btn_rewind_checkpoint
+                    .resize(ix + inner_w - rewind_w, ry, rewind_w, row_h);
+                ry += row_h;
+            }
         }
+        let card_h = ry + card_pad - sy;
+        self.card_session.resize(cx, sy, sw, card_h);
+        sy += card_h + card_gap;
+
+        // 3. The connection's card: whatever depends on the agent that answers.
+        self.show_connection(connection_open);
+        self.hdr_connection
+            .resize(ix, sy + card_pad - 2, inner_w, hdr_h);
+        let mut ry = sy + card_pad + hdr_h - 4;
+        if connection_open {
+            ry += gap;
+            for (caption, value) in [
+                (&mut self.lbl_session_id, &mut self.val_session_id),
+                (&mut self.lbl_process, &mut self.val_process),
+            ] {
+                caption.resize(ix - LABEL_INSET, ry, caption_w, line_h);
+                value.resize(value_x, ry, value_w, line_h);
+                ry += line_h;
+            }
+            ry += 4;
+            let count = self.state.borrow().figures.meters.len();
+            let meters_h = gauges::meters_height(count.max(1), &theme);
+            self.connection_meters.resize(ix, ry, inner_w, meters_h);
+            ry += meters_h + 8;
+            let compact_w = inner_w * 3 / 8;
+            self.btn_compact.resize(ix, ry, compact_w, row_h);
+            self.btn_continue
+                .resize(ix + compact_w + 4, ry, inner_w - compact_w - 4, row_h);
+            ry += row_h;
+        }
+        let card_h = ry + card_pad - sy;
+        self.card_connection.resize(cx, sy, sw, card_h);
+        sy += card_h + card_gap;
 
         // Small bottom spacer so the last card isn't flush with the viewport edge.
         self.status_bottom_spacer.resize(cx, sy, 4, 6);
@@ -458,6 +437,53 @@ impl Inspector {
         let max_scroll = (content_h - body_h).max(0);
         self.status_scroll
             .scroll_to(0, prev_scroll.clamp(0, max_scroll));
+    }
+
+    fn show_session(&mut self, open: bool, usage: bool, checkpoints: bool) {
+        show_if!(
+            open,
+            self.lbl_state,
+            self.val_state,
+            self.lbl_memory,
+            self.val_memory,
+            self.lbl_agent,
+            self.choice_agent,
+            self.lbl_schema,
+            self.choice_schema,
+            self.btn_manage_schemas,
+            self.btn_view_context,
+            self.sep_usage,
+            self.hdr_usage,
+            self.usage_tiles,
+            self.sep_checkpoints,
+            self.hdr_checkpoints,
+            self.checkpoint_tiles
+        );
+        show_if!(
+            open && usage,
+            self.usage_tokens,
+            self.lbl_budget,
+            self.btn_budget,
+            self.btn_clear_budget
+        );
+        show_if!(
+            open && checkpoints,
+            self.choice_checkpoints,
+            self.btn_rewind_checkpoint
+        );
+    }
+
+    fn show_connection(&mut self, open: bool) {
+        show_if!(
+            open,
+            self.lbl_session_id,
+            self.val_session_id,
+            self.lbl_process,
+            self.val_process,
+            self.connection_meters,
+            self.btn_compact,
+            self.btn_continue
+        );
     }
 
     /// Synchronize only the dropdown selections and lock states (e.g. when composer options change).

@@ -331,6 +331,7 @@ impl Desktop {
 
         let data = InspectorStatusData {
             backend: s.backend.clone(),
+            connection_label: ui::backend_label(&s.backend, &self.cfg),
             model: s.model.clone(),
             effort,
             mode,

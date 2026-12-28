@@ -1,13 +1,13 @@
 //! Status tab: shows new `InspectorStatusData`.
 
 use super::format::{
-    esc, format_budget_status_line, format_checkpoint_row, format_commas, format_duration_ms,
-    format_rss_kb, next_permission_selection, permission_detail, permission_row,
+    esc, format_budget_status_line, format_checkpoint_row, format_duration_ms, format_rss_kb,
+    next_permission_selection, permission_detail, permission_row,
 };
 use super::types::{BudgetInputValues, InspectorStatusData, PendingPermissionItem};
 use super::widgets::{refill, sync_choice_items};
-use super::{Inspector, UsageVisualState};
-use crate::highlight;
+use super::{gauges, Figures, Inspector, CONNECTION_CLOSED};
+use crate::{highlight, session::short_tokens};
 use fltk::prelude::*;
 use std::time::{Duration, Instant};
 
@@ -23,11 +23,87 @@ fn detail_styles(detail: &str) -> String {
     styles
 }
 
+fn figures(data: &InspectorStatusData) -> Figures {
+    let share = |used: f64, cap: Option<f64>| cap.filter(|c| *c > 0.0).map(|c| used / c);
+    // Whichever cap is close colours its own tile.
+    let color = |over: Option<f64>, warned: bool| match over {
+        Some(f) if f >= 1.0 => "bad",
+        _ if warned => "exec",
+        _ => "text",
+    };
+    let billed = data
+        .billed_tokens
+        .max(data.input_tokens.saturating_add(data.output_tokens));
+    let cost_share = share(data.total_cost_usd, data.budget_max_cost);
+    let token_share = share(billed as f64, data.budget_max_tokens.map(|n| n as f64));
+    let cost_warned = data
+        .budget_warn_cost
+        .is_some_and(|w| data.total_cost_usd >= w);
+    let tokens_warned = data.budget_warn_tokens.is_some_and(|w| billed >= w);
+    let tile = |caption, value, color, filled| gauges::Tile {
+        caption,
+        value,
+        color,
+        filled,
+    };
+    let cost = if data.total_cost_usd > 0.0 {
+        format!("${:.4}", data.total_cost_usd)
+    } else {
+        "—".into()
+    };
+    let latest =
+        data.checkpoints
+            .last()
+            .map_or("—".to_string(), |c| match c.timestamp_label.trim() {
+                "" => format!("Turn {}", c.turn_index),
+                age => format!("Turn {} · {age}", c.turn_index),
+            });
+    let of_window =
+        |n: u64| (data.context_window > 0).then(|| n as f64 / data.context_window as f64);
+    let mut meters = vec![gauges::Meter {
+        caption: "Context".into(),
+        value: match data.context_label.as_str() {
+            "" => "Not reported".into(),
+            label => label.into(),
+        },
+        filled: of_window(data.context_used),
+        mark: of_window(data.context_compact_at).filter(|m| *m > 0.0),
+    }];
+    meters.extend(gauges::limit_meters(&data.rate_limits_summary));
+    Figures {
+        usage: vec![
+            tile("Cost", cost, color(cost_share, cost_warned), cost_share),
+            tile(
+                "Tokens",
+                short_tokens(billed),
+                color(token_share, tokens_warned),
+                token_share,
+            ),
+        ],
+        tokens: gauges::Tokens {
+            input: data.input_tokens,
+            output: data.output_tokens,
+            cache_read: data.cache_read_tokens,
+            cache_write: data.cache_write_tokens,
+        },
+        last_turn: format_duration_ms(data.last_duration_ms),
+        checkpoints: vec![
+            tile("Saved", data.checkpoints.len().to_string(), "text", None),
+            tile("Latest", latest, "text", None),
+        ],
+        meters,
+    }
+}
+
 impl Inspector {
     pub fn set_status(&mut self, data: &InspectorStatusData) {
-        let (had_perms, prev_budget) = {
+        let (had_perms, prev_budget, prev_meters) = {
             let s = self.state.borrow();
-            (!s.pending_permissions.is_empty(), s.raw_budget_text.clone())
+            (
+                !s.pending_permissions.is_empty(),
+                s.raw_budget_text.clone(),
+                s.figures.meters.len(),
+            )
         };
         let has_perms = !data.pending_permissions.is_empty();
 
@@ -66,11 +142,11 @@ impl Inspector {
             );
         }
 
-        self.btn_system_prompt
-            .set_label(if data.has_custom_system_prompt {
-                "Context Viewer ●"
+        self.btn_view_context
+            .set_tooltip(if data.has_custom_system_prompt {
+                "Show the system prompt, rules and everything else the model gets. This chat has a custom system prompt."
             } else {
-                "Context Viewer"
+                "Show the system prompt, rules and everything else the model gets"
             });
 
         if data.live_locked {
@@ -91,8 +167,8 @@ impl Inspector {
             "Not connected" | "Exited" => "○",
             _ => "●",
         };
-        self.lbl_state
-            .set_label(&esc(&format!("State: {state_glyph} {state_txt}")));
+        self.val_state
+            .set_label(&esc(&format!("{state_glyph} {state_txt}")));
         if let Some(theme) = self.state.borrow().theme.clone() {
             let color_key = match state_txt {
                 "Running" | "Waiting" => "good",
@@ -100,79 +176,37 @@ impl Inspector {
                 "Loading history" => "accent",
                 _ => "text",
             };
-            self.lbl_state.set_label_color(theme.color(color_key));
+            self.val_state.set_label_color(theme.color(color_key));
         }
 
-        let sid = if data.native_session_id.trim().is_empty() {
-            "—"
-        } else {
-            data.native_session_id.trim()
-        };
-        self.lbl_session_id
-            .set_label(&esc(&format!("Session ID: {sid}")));
-        self.lbl_session_id
-            .set_tooltip(&format!("Session ID: {sid}"));
+        self.val_memory.set_label(&format_rss_kb(data.rss_kb));
 
-        let pid_str = data
-            .pid
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "—".to_string());
-        let mem_str = format_rss_kb(data.rss_kb);
-        let pid_mem = format!("PID: {pid_str}  ·  Memory: {mem_str}");
-        self.lbl_pid_mem.set_label(&esc(&pid_mem));
-        self.lbl_pid_mem.set_tooltip(&pid_mem);
-
-        // Usage & Budget visual state + tooltip
-        let cost_str = if data.total_cost_usd > 0.0 {
-            format!("${:.4}", data.total_cost_usd)
-        } else {
-            "—".to_string()
+        // The connection's card. Its rows and buttons stay the same; what an agent lacks says so.
+        self.hdr_connection.set_label(&esc(&data.connection_label));
+        let sid = match data.native_session_id.trim() {
+            "" => "—",
+            id => id,
         };
-        let lim_tip = if data.rate_limits_summary.trim().is_empty() {
-            "Limits: —".to_string()
+        self.val_session_id.set_label(&esc(sid));
+        self.val_session_id.set_tooltip(sid);
+        let pid = data.pid.map_or("—".to_string(), |p| format!("PID {p}"));
+        self.val_process.set_label(&pid);
+        self.connection_meters.set_tooltip(&data.context_tooltip);
+        self.btn_compact.set_tooltip(if data.can_compact {
+            "Have the agent replace the older part of the conversation with a summary"
         } else {
-            format!("Limits: {}", data.rate_limits_summary.trim())
-        };
-        self.usage_visual.set_tooltip(&format!(
-            "{}\nCost: {cost_str}\n{lim_tip}",
-            data.context_tooltip
-        ));
-
-        if data.can_compact {
-            self.btn_compact.set_label("Compact context");
-            self.btn_compact.set_tooltip(
-                "Have the agent replace the older part of the conversation with a summary",
-            );
-        } else {
-            self.btn_compact.set_label("Continue in new chat…");
-            self.btn_compact.set_tooltip(
-                "Continue in a new chat that starts with the first request and the newest messages",
-            );
-        }
-        if data.can_shorten {
+            "This agent cannot be asked to compact its context from here"
+        });
+        if data.can_compact && data.can_shorten {
             self.btn_compact.activate();
         } else {
             self.btn_compact.deactivate();
         }
-
-        // Collapsible Usage & Budget details
-        let tokens_txt = format!(
-            "In: {}  ·  Out: {}",
-            format_commas(data.input_tokens),
-            format_commas(data.output_tokens)
-        );
-        self.lbl_tokens.set_label(&esc(&tokens_txt));
-        self.lbl_tokens.set_tooltip(&tokens_txt);
-        let cache_txt = format!(
-            "Cache R: {}  ·  W: {}",
-            format_commas(data.cache_read_tokens),
-            format_commas(data.cache_write_tokens)
-        );
-        self.lbl_cache_tokens.set_label(&esc(&cache_txt));
-        self.lbl_cache_tokens.set_tooltip(&cache_txt);
-        let dur_txt = format!("Last turn: {}", format_duration_ms(data.last_duration_ms));
-        self.lbl_cost_dur.set_label(&esc(&dur_txt));
-        self.lbl_cost_dur.set_tooltip(&dur_txt);
+        if data.can_shorten {
+            self.btn_continue.activate();
+        } else {
+            self.btn_continue.deactivate();
+        }
 
         // Cost & Token Guardrails
         {
@@ -183,24 +217,14 @@ impl Inspector {
                 warn_tokens: data.budget_warn_tokens,
                 max_tokens: data.budget_max_tokens,
             };
-            st.budget_warned = data.budget_warned;
-            st.budget_exceeded = data.budget_exceeded;
-            st.usage_visual = UsageVisualState {
-                context_used: data.context_used,
-                context_window: data.context_window,
-                context_compact_at: data.context_compact_at,
-                context_label: data.context_label.clone(),
-                total_cost_usd: data.total_cost_usd,
-                budget_max_cost: data.budget_max_cost,
-                budget_warned: data.budget_warned,
-                budget_exceeded: data.budget_exceeded,
-                rate_limits_summary: data.rate_limits_summary.clone(),
-                input_tokens: data.input_tokens,
-                output_tokens: data.output_tokens,
-                cache_read_tokens: data.cache_read_tokens,
-                cache_write_tokens: data.cache_write_tokens,
-            };
+            st.figures = figures(data);
         }
+        self.usage_tiles
+            .set_tooltip(if data.budget_unpriced.is_empty() {
+                "What this chat and its subagents have used"
+            } else {
+                "What this chat and its subagents have used. Not every agent here reports its cost."
+            });
         let (budget_txt, budget_color_key) = format_budget_status_line(data);
         self.lbl_budget.set_label(&esc(&budget_txt));
         self.lbl_budget.set_tooltip(&budget_txt);
@@ -331,24 +355,49 @@ impl Inspector {
             st.raw_budget_text = budget_txt.clone();
             st.section_badges
                 .insert("session".into(), data.state_label.clone());
-            let total_toks = data.input_tokens.saturating_add(data.output_tokens);
-            let details_badge = if total_toks > 0 {
-                format!("{} tok", format_commas(total_toks))
-            } else {
-                String::new()
-            };
+            for key in ["usage_details", "checkpoints"] {
+                st.section_badges.insert(key.into(), "Details".into());
+            }
             st.section_badges
-                .insert("usage_details".into(), details_badge);
+                .insert(CONNECTION_CLOSED.into(), data.context_label.clone());
             st.updating = false;
         }
 
-        let layout_changed = had_perms != has_perms || prev_budget != budget_txt;
+        let layout_changed = had_perms != has_perms
+            || prev_budget != budget_txt
+            || prev_meters != self.state.borrow().figures.meters.len();
         if layout_changed {
             self.relayout();
         }
-        self.usage_visual.redraw();
-        self.usage_tokens_bar.redraw();
         self.tab_status.redraw();
         self.status_scroll.redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_card_keeps_its_shape_whatever_the_agent_reports() {
+        let silent = figures(&InspectorStatusData::default());
+        let full = figures(&InspectorStatusData {
+            context_label: "42% full".into(),
+            context_used: 42,
+            context_window: 100,
+            context_compact_at: 80,
+            rate_limits_summary: "five_hour: 12%".into(),
+            total_cost_usd: 3.0,
+            budget_max_cost: Some(2.0),
+            ..Default::default()
+        });
+        assert_eq!(silent.meters.len(), full.meters.len());
+        assert_eq!(silent.usage.len(), full.usage.len());
+        assert_eq!(silent.meters[0].value, "Not reported");
+        assert_eq!(silent.meters[0].filled, None);
+        assert_eq!(full.meters[0].filled, Some(0.42));
+        assert_eq!(full.meters[0].mark, Some(0.8));
+        assert_eq!(full.usage[0].color, "bad");
+        assert_eq!(full.usage[1].color, "text");
     }
 }

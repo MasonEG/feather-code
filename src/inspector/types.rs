@@ -65,8 +65,8 @@ pub enum InspectorCommand {
         max_tokens: Option<u64>,
     },
     ClearBudgetCap,
-    /// Compact the context, or continue in a new chat where the agent cannot.
     Compact,
+    ContinueInNewChat,
     /// Opens or closes a card of the Status tab.
     ToggleSection(String),
     /// Makes this folder a git repository.
@@ -120,6 +120,8 @@ pub struct PayloadSection {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InspectorStatusData {
     pub backend: String,
+    /// The connection's name, as the menu below the message box has it.
+    pub connection_label: String,
     pub model: String,
     pub effort: String,
     pub mode: String,

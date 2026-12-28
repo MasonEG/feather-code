@@ -69,36 +69,24 @@ impl Inspector {
 
         let card_session = make_card();
         let hdr_session = make_section_header("Session");
-        let lbl_state = make_info_line(false);
-        let lbl_session_id = make_info_line(false);
-        let lbl_pid_mem = make_info_line(false);
-
-        let sep_config = make_card();
+        let lbl_state = make_row_label("State");
+        let val_state = make_info_line(false);
+        let lbl_memory = make_row_label("Memory");
+        let val_memory = make_info_line(false);
         let lbl_agent = make_row_label("Agent");
         let mut choice_agent = Choice::default();
-        choice_agent.set_tooltip("Claude plugin/standalone agent");
-
+        choice_agent.set_tooltip("Agent definition for this chat");
         let lbl_schema = make_row_label("Schema");
         let mut choice_schema = Choice::default();
         choice_schema.set_tooltip("Multi-agent orchestration schema");
         let mut btn_manage_schemas = Button::default().with_label("Manage…");
         btn_manage_schemas.set_tooltip("Open Multi-Agent Schema Manager");
-
-        let lbl_prompt = make_row_label("Prompt");
-        let mut btn_system_prompt = Button::default().with_label("Context Viewer");
-        btn_system_prompt.set_tooltip(
-            "Open Context Viewer (System Prompt, Active Context & Rules, Full Model Preview)",
-        );
+        let btn_view_context = Button::default().with_label("View Context");
 
         let sep_usage = make_card();
-        let usage_visual = make_card();
-        let mut btn_compact = Button::default().with_label("Compact");
-        btn_compact.deactivate();
-        let hdr_usage_details = make_section_header("Usage & Budget Details");
-        let usage_tokens_bar = make_card();
-        let lbl_tokens = make_info_line(false);
-        let lbl_cache_tokens = make_info_line(false);
-        let lbl_cost_dur = make_info_line(false);
+        let hdr_usage = make_section_header("Usage & Budget");
+        let usage_tiles = make_card();
+        let usage_tokens = make_card();
         let lbl_budget = make_info_line(true);
         let mut btn_budget = Button::default().with_label("Budget…");
         btn_budget.set_tooltip("Configure session cost & token guardrails");
@@ -107,13 +95,29 @@ impl Inspector {
         btn_clear_budget.deactivate();
 
         let sep_checkpoints = make_card();
-        let lbl_checkpoints = make_row_label("Checkpoints");
+        let hdr_checkpoints = make_section_header("Checkpoints");
+        let checkpoint_tiles = make_card();
         let mut choice_checkpoints = Choice::default();
         choice_checkpoints.set_tooltip("Select a turn checkpoint to rewind to");
         choice_checkpoints.deactivate();
         let mut btn_rewind_checkpoint = Button::default().with_label("Rewind");
         btn_rewind_checkpoint.set_tooltip("Restore files and transcript to before selected turn");
         btn_rewind_checkpoint.deactivate();
+
+        let card_connection = make_card();
+        let hdr_connection = make_section_header("Connection");
+        let lbl_session_id = make_row_label("Session ID");
+        let val_session_id = make_info_line(false);
+        let lbl_process = make_row_label("Process");
+        let val_process = make_info_line(false);
+        let connection_meters = make_card();
+        let mut btn_compact = Button::default().with_label("Compact");
+        btn_compact.deactivate();
+        let mut btn_continue = Button::default().with_label("Continue in New Chat");
+        btn_continue.set_tooltip(
+            "Continue in a new chat that starts with the first request and the newest messages",
+        );
+        btn_continue.deactivate();
 
         let mut status_bottom_spacer = Frame::default();
         status_bottom_spacer.set_frame(fltk::enums::FrameType::NoBox);
@@ -231,31 +235,36 @@ impl Inspector {
             card_session,
             hdr_session,
             lbl_state,
-            lbl_session_id,
-            lbl_pid_mem,
-            sep_config,
+            val_state,
+            lbl_memory,
+            val_memory,
             lbl_agent,
             choice_agent,
             lbl_schema,
             choice_schema,
             btn_manage_schemas,
-            lbl_prompt,
-            btn_system_prompt,
+            btn_view_context,
             sep_usage,
-            usage_visual,
-            btn_compact,
-            hdr_usage_details,
-            usage_tokens_bar,
-            lbl_tokens,
-            lbl_cache_tokens,
-            lbl_cost_dur,
+            hdr_usage,
+            usage_tiles,
+            usage_tokens,
             lbl_budget,
             btn_budget,
             btn_clear_budget,
             sep_checkpoints,
-            lbl_checkpoints,
+            hdr_checkpoints,
+            checkpoint_tiles,
             choice_checkpoints,
             btn_rewind_checkpoint,
+            card_connection,
+            hdr_connection,
+            lbl_session_id,
+            val_session_id,
+            lbl_process,
+            val_process,
+            connection_meters,
+            btn_compact,
+            btn_continue,
             card_perms,
             hdr_perms,
             lbl_perms_empty,

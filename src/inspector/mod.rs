@@ -13,6 +13,7 @@ mod dialogs;
 mod diff;
 mod drafts;
 mod format;
+mod gauges;
 mod revert;
 mod snapshot;
 mod status;
@@ -77,22 +78,20 @@ pub(super) struct ChoiceState {
     labels: Vec<String>,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct UsageVisualState {
-    pub context_used: u64,
-    pub context_window: u64,
-    pub context_compact_at: u64,
-    pub context_label: String,
-    pub total_cost_usd: f64,
-    pub budget_max_cost: Option<f64>,
-    pub budget_warned: bool,
-    pub budget_exceeded: bool,
-    pub rate_limits_summary: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+/// What the drawn parts of the Status tab show.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Figures {
+    usage: Vec<gauges::Tile>,
+    tokens: gauges::Tokens,
+    last_turn: String,
+    checkpoints: Vec<gauges::Tile>,
+    /// The connection's context and limits.
+    meters: Vec<gauges::Meter>,
 }
+
+/// The connection's card is open unless this is among the chat's sections, so that chats saved before there
+/// was such a card show it.
+pub(super) const CONNECTION_CLOSED: &str = "connection_closed";
 
 struct SharedState {
     active_tab: InspectorTab,
@@ -108,9 +107,7 @@ struct SharedState {
     selected_perm: Option<PendingPermissionItem>,
     perms_emptied_at: Option<Instant>,
     budget_current: BudgetInputValues,
-    budget_warned: bool,
-    budget_exceeded: bool,
-    usage_visual: UsageVisualState,
+    figures: Figures,
     checkpoints: Vec<CheckpointListItem>,
     selected_checkpoint_turn: Option<usize>,
     /// The cards/sub-sections of the Status tab that are open in this chat.
@@ -154,9 +151,7 @@ impl Default for SharedState {
             selected_perm: None,
             perms_emptied_at: None,
             budget_current: BudgetInputValues::default(),
-            budget_warned: false,
-            budget_exceeded: false,
-            usage_visual: UsageVisualState::default(),
+            figures: Figures::default(),
             checkpoints: Vec::new(),
             selected_checkpoint_turn: None,
             open_sections: BTreeSet::new(),
@@ -184,6 +179,12 @@ impl Default for SharedState {
     }
 }
 
+impl SharedState {
+    fn is_open(&self, section: &str) -> bool {
+        self.open_sections.contains(section) != (section == CONNECTION_CLOSED)
+    }
+}
+
 /// The callback every inspector control reports to.
 type CommandSink = Rc<RefCell<Box<dyn FnMut(InspectorCommand)>>>;
 
@@ -195,36 +196,42 @@ pub struct Inspector {
     tab_subagents: Button,
     tab_changes: Button,
 
-    // Status tab widgets (unified Session card + urgent Pending Permissions)
+    // Status tab widgets: what every agent has, then what depends on the connection
     status_scroll: Scroll,
     card_session: Frame,
     hdr_session: Button,
     lbl_state: Frame,
-    lbl_session_id: Frame,
-    lbl_pid_mem: Frame,
-    sep_config: Frame,
+    val_state: Frame,
+    lbl_memory: Frame,
+    val_memory: Frame,
     lbl_agent: Frame,
     choice_agent: Choice,
     lbl_schema: Frame,
     choice_schema: Choice,
     btn_manage_schemas: Button,
-    lbl_prompt: Frame,
-    btn_system_prompt: Button,
+    btn_view_context: Button,
     sep_usage: Frame,
-    usage_visual: Frame,
-    btn_compact: Button,
-    hdr_usage_details: Button,
-    usage_tokens_bar: Frame,
-    lbl_tokens: Frame,
-    lbl_cache_tokens: Frame,
-    lbl_cost_dur: Frame,
+    hdr_usage: Button,
+    usage_tiles: Frame,
+    usage_tokens: Frame,
     lbl_budget: Frame,
     btn_budget: Button,
     btn_clear_budget: Button,
     sep_checkpoints: Frame,
-    lbl_checkpoints: Frame,
+    hdr_checkpoints: Button,
+    checkpoint_tiles: Frame,
     choice_checkpoints: Choice,
     btn_rewind_checkpoint: Button,
+
+    card_connection: Frame,
+    hdr_connection: Button,
+    lbl_session_id: Frame,
+    val_session_id: Frame,
+    lbl_process: Frame,
+    val_process: Frame,
+    connection_meters: Frame,
+    btn_compact: Button,
+    btn_continue: Button,
 
     card_perms: Frame,
     hdr_perms: Frame,

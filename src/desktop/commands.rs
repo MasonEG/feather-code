@@ -873,6 +873,7 @@ impl Desktop {
             Action::McpSettings => {
                 let cwd = self.tabs[self.active].session.cwd.clone();
                 if theme::mcp_settings(&mut self.cfg, &cwd) {
+                    self.inspector_scan = None;
                     self.persist()?;
                     self.ensure_orchestrator(self.active);
                 }

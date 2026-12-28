@@ -333,10 +333,7 @@ pub fn inject_orchestrator_opts(
             // Never force strict_mcp = true unless already set by user config.
             append_instructions(backend, opts, ctx);
         }
-        b if crate::backends::api::is_api_backend(b) => {
-            opts.mcp_servers = crate::mcp::to_acp_mcp_servers(extra_servers);
-            append_instructions(backend, opts, ctx);
-        }
+        b if crate::backends::api::is_api_backend(b) => append_instructions(backend, opts, ctx),
         "codex" | "acp" | "antigravity" => {
             let mut next = crate::mcp::to_acp_mcp_servers(&merged);
             for existing in std::mem::take(&mut opts.mcp_servers) {
@@ -408,12 +405,10 @@ pub fn prepare_start_opts(
         BackendHandler::Acp => {
             opts.mcp_servers = crate::mcp::to_acp_mcp_servers(&merged);
         }
-        BackendHandler::Generic => {
-            // Codex and API backends also consume stdio MCP server entries from `opts.mcp_servers`.
-            if backend == "codex" || crate::backends::api::is_api_backend(backend) {
-                opts.mcp_servers = crate::mcp::to_acp_mcp_servers(&merged);
-            }
+        BackendHandler::Generic if backend == "codex" => {
+            opts.mcp_servers = crate::mcp::to_acp_mcp_servers(&merged);
         }
+        BackendHandler::Generic => {}
     }
     Ok(warnings)
 }

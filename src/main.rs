@@ -6,7 +6,6 @@ mod agent_files;
 mod agents;
 mod agents_ui;
 mod backends;
-mod browser;
 mod chat_layout;
 mod chat_view;
 mod checkpoint;

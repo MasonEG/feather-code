@@ -224,10 +224,6 @@ pub fn merged_servers_for_session(registry: &crate::plugins::PluginRegistry, cfg
         });
     }
 
-    if let Some((name, entry)) = crate::browser::mcp_server_entry(cfg) {
-        out.entry(name).or_insert(entry);
-    }
-
     Value::Object(out)
 }
 

@@ -860,7 +860,6 @@ pub struct ApiBackend {
     cancelled: Arc<AtomicBool>,
     active_pid: Arc<Mutex<Option<u32>>>,
     active_orch_stream: ActiveOrchStream,
-    browser_mcp: Arc<Mutex<Option<crate::browser::BrowserMcpClient>>>,
     turn: AtomicU64,
     emit: Emit,
 }
@@ -967,7 +966,6 @@ impl ApiBackend {
             cancelled: Arc::new(AtomicBool::new(false)),
             active_pid: Arc::new(Mutex::new(None)),
             active_orch_stream: Arc::new(Mutex::new(None)),
-            browser_mcp: Arc::new(Mutex::new(None)),
             turn: AtomicU64::new(0),
             emit,
         })
@@ -1021,34 +1019,8 @@ fn is_orch_tool(name: &str) -> bool {
     )
 }
 
-fn is_browser_tool(name: &str) -> bool {
-    name.starts_with(crate::browser::TOOL_PREFIX)
-}
-
-fn browser_server_allowed(opts: &StartOpts) -> bool {
-    let whole = format!("mcp__{}", crate::browser::SERVER_NAME);
-    if opts.disallowed_tools.iter().any(|t| t == &whole) {
-        return false;
-    }
-    opts.tools.is_empty()
-        || opts
-            .tools
-            .iter()
-            .any(|t| t == &whole || t.starts_with(crate::browser::TOOL_PREFIX))
-}
-
-/// A built-in or browser MCP tool that this worker's tool lists leave out. Orchestrator tools are never limited by them.
+/// A built-in tool that this worker's tool lists leave out. Orchestrator tools are never limited by them.
 fn refused_by_policy(opts: &StartOpts, name: &str) -> bool {
-    if is_browser_tool(name) {
-        let whole = format!("mcp__{}", crate::browser::SERVER_NAME);
-        let denied = opts
-            .disallowed_tools
-            .iter()
-            .any(|t| t == &whole || t == name);
-        let allowed = opts.tools.is_empty()
-            || opts.tools.iter().any(|t| t == &whole || t == name);
-        return denied || !allowed;
-    }
     matches!(
         name,
         "read_file" | "list_files" | "write_file" | "edit_file" | "run_command"
@@ -1327,17 +1299,9 @@ fn tool_definitions(mode: &str, orch: Option<&OrchEnv>) -> Vec<Value> {
     tools
 }
 
-fn tool_needs_permission(
-    mode: &str,
-    tool_name: &str,
-    always: &HashSet<String>,
-    browser_read_only: bool,
-) -> bool {
+fn tool_needs_permission(mode: &str, tool_name: &str, always: &HashSet<String>) -> bool {
     if always.contains(tool_name) || is_orch_tool(tool_name) {
         return false;
-    }
-    if is_browser_tool(tool_name) {
-        return mode != "auto" && !browser_read_only;
     }
     match tool_name {
         "read_file" | "list_files" => false,
@@ -1698,17 +1662,8 @@ pub fn compose_api_system_prompt(
     s
 }
 
-fn build_system_prompt(opts: &StartOpts, tools_enabled: bool, browser_instructions: &str) -> String {
-    let mut s = compose_api_system_prompt(&opts.cwd, &opts.system_prompt, tools_enabled);
-    if tools_enabled && !browser_instructions.trim().is_empty() {
-        s.push_str("\n\n<blood_browser>\n");
-        s.push_str(
-            "Headless browser tools are available under the `mcp__blood-browser__*` prefix. ",
-        );
-        s.push_str(browser_instructions.trim());
-        s.push_str("\n</blood_browser>");
-    }
-    s
+fn build_system_prompt(opts: &StartOpts, tools_enabled: bool) -> String {
+    compose_api_system_prompt(&opts.cwd, &opts.system_prompt, tools_enabled)
 }
 
 #[derive(Default)]
@@ -2167,7 +2122,6 @@ impl Backend for ApiBackend {
         let cancelled = self.cancelled.clone();
         let active_pid = self.active_pid.clone();
         let active_orch_stream = self.active_orch_stream.clone();
-        let browser_mcp = self.browser_mcp.clone();
 
         emit(json!({"kind": "state", "state": "running"}));
 
@@ -2197,29 +2151,6 @@ impl Backend for ApiBackend {
             };
             let orch = orch_env_from(&opts.env);
             let mut tools = tool_definitions(&mode, orch.as_ref());
-            let mut browser_instructions = String::new();
-            if mode != "chat" && browser_server_allowed(&opts) {
-                if let Some((cmd, args)) =
-                    crate::browser::mcp_command_from_servers(&opts.mcp_servers)
-                {
-                    let mut guard = browser_mcp.lock().unwrap();
-                    if guard.is_none() {
-                        match crate::browser::BrowserMcpClient::start(&cmd, &args) {
-                            Ok(client) => *guard = Some(client),
-                            Err(e) => {
-                                emit(json!({
-                                    "kind": "note",
-                                    "text": format!("Blood Browser MCP unavailable: {e}")
-                                }));
-                            }
-                        }
-                    }
-                    if let Some(client) = guard.as_ref() {
-                        browser_instructions = client.instructions().to_string();
-                        tools.extend(client.openai_tool_definitions(mode == "plan"));
-                    }
-                }
-            }
             tools.retain(|t| {
                 !refused_by_policy(&opts, t["function"]["name"].as_str().unwrap_or(""))
             });
@@ -2243,7 +2174,7 @@ impl Backend for ApiBackend {
                 let mut req_msgs = Vec::new();
                 req_msgs.push(json!({
                     "role": "system",
-                    "content": build_system_prompt(&opts, !tools.is_empty(), &browser_instructions)
+                    "content": build_system_prompt(&opts, !tools.is_empty())
                 }));
                 req_msgs.extend(messages.lock().unwrap().iter().cloned());
 
@@ -2391,18 +2322,9 @@ impl Backend for ApiBackend {
                     }));
 
                     let refused = refused_by_policy(&opts, &tc.name);
-                    let browser_read_only = if is_browser_tool(&tc.name) {
-                        browser_mcp
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .is_some_and(|c| c.is_read_only_tool(&tc.name))
-                    } else {
-                        false
-                    };
                     let needs_ask = !refused && {
                         let always = always_allowed.lock().unwrap();
-                        tool_needs_permission(&mode, &tc.name, &always, browser_read_only)
+                        tool_needs_permission(&mode, &tc.name, &always)
                     };
                     let allowed = if !needs_ask {
                         true
@@ -2429,37 +2351,17 @@ impl Backend for ApiBackend {
                         }
                     };
 
-                    let (content, tool_err, tool_images) = if cancelled.load(Ordering::Acquire) {
-                        ("Interrupted".into(), true, Vec::new())
+                    let (content, tool_err) = if cancelled.load(Ordering::Acquire) {
+                        ("Interrupted".into(), true)
                     } else if refused {
                         (
                             format!("Refused: this agent is not allowed to use {}", tc.name),
                             true,
-                            Vec::new(),
                         )
                     } else if !allowed {
-                        ("Denied by user".into(), true, Vec::new())
-                    } else if is_browser_tool(&tc.name) {
-                        let mut guard = browser_mcp.lock().unwrap();
-                        if let Some(client) = guard.as_mut() {
-                            match client.call_tool(&tc.name, &input, Some(&cancelled)) {
-                                Ok(res) => (truncate_output(res.text), res.is_error, res.images),
-                                Err(err) => {
-                                    if err.contains("closed") {
-                                        *guard = None;
-                                    }
-                                    (err, true, Vec::new())
-                                }
-                            }
-                        } else {
-                            (
-                                "Blood Browser MCP is not running in this session".into(),
-                                true,
-                                Vec::new(),
-                            )
-                        }
+                        ("Denied by user".into(), true)
                     } else {
-                        let (c, e) = exec_tool(
+                        exec_tool(
                             &tc.name,
                             &input,
                             &opts.cwd,
@@ -2468,20 +2370,15 @@ impl Backend for ApiBackend {
                             &active_pid,
                             &active_orch_stream,
                             &cancelled,
-                        );
-                        (c, e, Vec::new())
+                        )
                     };
 
-                    let mut tr_ev = json!({
+                    emit(json!({
                         "kind": "tool_result",
                         "id": ui_id,
                         "content": content,
                         "is_error": tool_err
-                    });
-                    if !tool_images.is_empty() {
-                        tr_ev["images"] = Value::Array(tool_images);
-                    }
-                    emit(tr_ev);
+                    }));
 
                     messages.lock().unwrap().push(json!({
                         "role": "tool",
@@ -2579,9 +2476,6 @@ impl Backend for ApiBackend {
 
     fn stop(&self) {
         let _ = self.interrupt();
-        if let Some(mut client) = self.browser_mcp.lock().unwrap().take() {
-            client.shutdown();
-        }
     }
 
     fn history(&self) -> Option<Vec<Value>> {
@@ -2596,14 +2490,11 @@ impl Backend for ApiBackend {
     }
 
     fn pids(&self) -> Vec<u32> {
-        let mut out = Vec::new();
-        if let Some(p) = *self.active_pid.lock().unwrap() {
-            out.push(p);
-        }
-        if let Some(c) = self.browser_mcp.lock().unwrap().as_ref() {
-            out.push(c.pid());
-        }
-        out
+        self.active_pid
+            .lock()
+            .unwrap()
+            .map(|p| vec![p])
+            .unwrap_or_default()
     }
 }
 
@@ -3412,15 +3303,12 @@ exit 1
             system_prompt: "Keep it brief.\n\n<orchestrator_instructions>\nspawn stuff\n</orchestrator_instructions>\n\n<team_instructions>\ntalk\n</team_instructions>".into(),
             ..Default::default()
         };
-        let chat_sys = build_system_prompt(&opts, false, "Start with goto.");
+        let chat_sys = build_system_prompt(&opts, false);
         assert!(chat_sys.contains("Keep it brief."));
         assert!(!chat_sys.contains("orchestrator_instructions"));
         assert!(!chat_sys.contains("team_instructions"));
-        assert!(!chat_sys.contains("blood_browser"));
-        let tool_sys = build_system_prompt(&opts, true, "Start with goto.");
+        let tool_sys = build_system_prompt(&opts, true);
         assert!(tool_sys.contains("orchestrator_instructions"));
-        assert!(tool_sys.contains("<blood_browser>"));
-        assert!(tool_sys.contains("Start with goto."));
     }
 
     #[test]

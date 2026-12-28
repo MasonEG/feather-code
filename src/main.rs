@@ -38,10 +38,9 @@ mod model_picker;
 mod navigation;
 mod orch_mcp;
 mod orchestrator;
-mod orchestrator_schema;
-mod orchestrator_ui;
 mod paint;
 mod palette;
+mod permission_modes;
 mod platform;
 mod plugin_bridge;
 mod plugins;
@@ -53,6 +52,9 @@ mod signals;
 mod store;
 mod suggest;
 mod sys;
+mod team_plan;
+mod teams;
+mod teams_ui;
 mod theme;
 mod thumbs;
 mod tool_policy;
@@ -73,7 +75,6 @@ use session::Session;
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{atomic::AtomicUsize, Arc},
     time::{Duration, Instant},
 };
 use theme::Theme;
@@ -171,7 +172,6 @@ fn main() {
         memory: String::new(),
         query: String::new(),
         declined_hook_projects: std::collections::HashSet::new(),
-        global_active: Arc::new(AtomicUsize::new(0)),
         interview_queue: VecDeque::new(),
         interview_active: false,
         compare_seq: 0,

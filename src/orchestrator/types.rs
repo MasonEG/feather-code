@@ -14,7 +14,6 @@ pub struct ParentContext {
     pub effort: String,
     pub mode: String,
     pub cwd: String,
-    pub system_prompt: String,
     pub trusted_project: bool,
     pub cfg: Value,
     pub config_dir: PathBuf,
@@ -23,11 +22,10 @@ pub struct ParentContext {
 /// Configuration options for starting a per-session [`Orchestrator`].
 pub struct OrchestratorOptions {
     pub tab_id: usize,
-    pub schema_slug: String,
-    pub schema: MultiAgentSchema,
+    pub team_slug: String,
+    pub team: TeamPlan,
     pub parent_ctx: ParentContext,
     pub parent_emit: Emit,
-    pub global_active: Option<Arc<AtomicUsize>>,
     pub spawner: Option<BackendSpawner>,
     pub sock_path_override: Option<PathBuf>,
     pub worktree_base_override: Option<PathBuf>,
@@ -38,11 +36,10 @@ impl Default for OrchestratorOptions {
     fn default() -> Self {
         Self {
             tab_id: 0,
-            schema_slug: String::new(),
-            schema: MultiAgentSchema::default(),
+            team_slug: String::new(),
+            team: TeamPlan::default(),
             parent_ctx: ParentContext::default(),
             parent_emit: Arc::new(|_| {}),
-            global_active: None,
             spawner: None,
             sock_path_override: None,
             worktree_base_override: None,
@@ -174,10 +171,7 @@ pub struct ChatView {
 /// Per-slot active/limit usage summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct SlotUsageSnapshot {
-    pub slot_id: String,
     pub label: String,
     pub active: usize,
     pub limit: usize,
-    pub concurrent_limit: Option<usize>,
-    pub worktree_isolation: bool,
 }

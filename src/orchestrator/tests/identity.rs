@@ -6,10 +6,10 @@ use std::os::unix::fs::PermissionsExt;
 #[test]
 fn callers_are_identified_by_token_and_reach_only_their_own_descendants() {
     let dir = temp_dir("tokens");
-    let mut schema = default_schema();
-    schema.max_depth = 3;
+    let mut team = TeamPlan::of_one(10);
+    team = team.open(3);
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
-    let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let (orch, events) = start_test_orch(&dir, team, test_ctx(&dir, &dir), spawner);
     let a = spawn(&orch, "a");
     let b = spawn(&orch, "b");
 
@@ -68,7 +68,7 @@ fn config_files_are_per_process_and_removed() {
     std::fs::write(cfg.join("mcp.generated.p999999999-t1-sub-1.json"), "{}").unwrap();
     std::fs::write(cfg.join("mcp.generated.json"), "{}").unwrap();
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
-    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     assert!(!cfg.join("mcp.generated.p999999999-t1-sub-1.json").exists());
     spawn(&orch, "a");
     let path = starts.lock().unwrap()[0].mcp_config.clone();
@@ -117,8 +117,8 @@ fn socket_path_permissions_and_clean_shutdown() {
     let (emit, _) = noop_emit();
     let orch = Orchestrator::start_with_options(OrchestratorOptions {
         tab_id: 1,
-        schema_slug: "default-same-model".into(),
-        schema: default_schema(),
+        team_slug: "default-same-model".into(),
+        team: TeamPlan::of_one(10),
         parent_ctx: ParentContext {
             backend: "claude".into(),
             cwd: dir.to_string_lossy().into(),
@@ -126,7 +126,6 @@ fn socket_path_permissions_and_clean_shutdown() {
             ..Default::default()
         },
         parent_emit: emit,
-        global_active: None,
         spawner: Some(spawner),
         sock_path_override: Some(sock.clone()),
         worktree_base_override: Some(dir.join("wt")),
@@ -155,7 +154,7 @@ fn all_six_rpc_commands_over_unix_socket() {
     let (spawner, _, _) = make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
     let (orch, _events) = start_test_orch(
         &dir,
-        default_schema(),
+        TeamPlan::of_one(10),
         ParentContext {
             backend: "claude".into(),
             model: "claude-sonnet-4-6".into(),
@@ -164,7 +163,6 @@ fn all_six_rpc_commands_over_unix_socket() {
             config_dir: dir.join("cfg"),
             ..Default::default()
         },
-        None,
         spawner,
     );
     let sock = orch.sock_path().to_path_buf();
@@ -191,8 +189,7 @@ fn all_six_rpc_commands_over_unix_socket() {
     let profs = rpc_call(&sock, 3, "list_subagent_profiles", json!({}));
     assert_eq!(profs["ok"], true);
     assert_eq!(profs["result"]["profiles"][0]["id"], "worker");
-    assert_eq!(profs["result"]["concurrent_cap"], 10);
-    assert_eq!(profs["result"]["session_limit"], 10);
+    assert_eq!(profs["result"]["profiles"][0]["limit"], 10);
 
     // 2. spawn_subagent
     let spawned = rpc_call(

@@ -1,10 +1,12 @@
-//! Worker slots: profile listing, lookup, usage counts and the summary given to agents.
+//! The slots of the team: listing them for agents, lookup and usage counts.
 
 use super::*;
 use crate::agent_catalog::{self, AgentSource, Pick, Request, Spawner};
 
-pub(super) const LEAF: &str =
-    "This worker is configured as a leaf worker and cannot spawn subagents.";
+pub(super) const LEAF: &str = "Your team does not let you start agents.";
+const NO_TEAM: &str =
+    "This chat has no team, so no agents can be started here. The user can choose a team in the \
+    inspector's Status tab.";
 
 /// Whether a backend reports what a turn cost in USD. For the others a USD budget cap cannot be enforced.
 pub fn reports_cost(backend: &str) -> bool {
@@ -20,70 +22,42 @@ pub fn reports_cost_for(backend: &str, cfg: &Value) -> bool {
             ))
 }
 
-/// The model and effort a worker runs with: what was picked for it, then its agent definition's, then the
-/// connection's or the spawner's.
+/// The model and effort a worker runs with: what was picked for it, then its agent definition's, then the spawner's on
+/// the same connection or the default of another.
 pub(super) fn worker_agent(
     slot: &WorkerSlot,
     pick: &Pick,
     parent: &ParentContext,
     agent: Option<&AgentDef>,
 ) -> (String, String) {
+    if slot.source == AgentSource::Fixed {
+        return (pick.model.clone(), pick.effort.clone());
+    }
     let backend = pick.backend.as_str();
-    let same_agent = slot.source == AgentSource::SameAgent;
     let same_connection = backend == spawner(parent).backend;
-    let api_default = || {
-        if crate::backends::api::is_api_backend(backend) {
+    let default_model = || {
+        if same_connection && !parent.model.trim().is_empty() {
+            parent.model.clone()
+        } else if crate::backends::api::is_api_backend(backend) {
             crate::backends::api::default_model_for_api(backend, &parent.cfg)
         } else {
             String::new()
         }
     };
-    let def_model = agent
-        .map(|a| a.model.trim())
-        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("inherit") && !same_agent)
-        .unwrap_or_default();
-    // An agent definition written for another vendor must not break a role whose connection is up to the spawner.
-    let def_model = if matches!(slot.source, AgentSource::Fixed)
-        || agent_catalog::surely_offers_model(&parent.cfg, backend, def_model)
-    {
-        def_model
-    } else {
-        ""
-    };
-
+    let def_model = agent.map(AgentDef::own_model).unwrap_or_default();
     let model = if !pick.model.is_empty() {
         pick.model.clone()
-    } else if same_connection
-        && matches!(
-            slot.source,
-            AgentSource::SameConnection | AgentSource::AnyConnection
-        )
+    } else if !def_model.is_empty()
+        // An agent definition written for another vendor must not break the start.
+        && agent_catalog::surely_offers_model(&parent.cfg, backend, def_model)
     {
-        // The endpoint's default must not replace the model that the spawner runs.
-        if !def_model.is_empty() {
-            def_model.to_string()
-        } else if parent.model.trim().is_empty() {
-            api_default()
-        } else {
-            parent.model.clone()
-        }
+        def_model.to_string()
     } else {
-        let default = api_default();
-        if !default.is_empty() {
-            default
-        } else if !def_model.is_empty() {
-            def_model.to_string()
-        } else if same_connection {
-            parent.model.clone()
-        } else {
-            String::new()
-        }
+        default_model()
     };
 
     let def_effort = agent.map(|a| a.effort.trim()).unwrap_or_default();
-    let effort = if same_agent {
-        parent.effort.clone()
-    } else if !pick.effort.is_empty() {
+    let effort = if !pick.effort.is_empty() {
         pick.effort.clone()
     } else if !def_effort.is_empty() {
         def_effort.to_string()
@@ -111,26 +85,17 @@ pub(super) fn spawner(ctx: &ParentContext) -> Spawner<'_> {
     }
 }
 
-/// Whether a role may only run where tool limits are enforced. The lists of an agent definition count when the
-/// spawner has a say in the connection: it must not shed them by choosing one that ignores them.
-pub(super) fn needs_tool_limits(
-    slot: &WorkerSlot,
-    agent: Option<&AgentDef>,
-    caller: &(Vec<String>, Vec<String>),
-) -> bool {
-    let set = |allow: &[String], deny: &[String]| !allow.is_empty() || !deny.is_empty();
-    set(&slot.tools, &slot.disallowed_tools)
-        || set(&caller.0, &caller.1)
-        || (matches!(
-            slot.source,
-            AgentSource::Catalog | AgentSource::AnyConnection
-        ) && agent.is_some_and(|a| set(&a.tools, &a.disallowed_tools)))
+/// Whether a slot may only run where tool limits are enforced. The lists of an agent definition count when the spawner
+/// has a say in the connection: it must not shed them by choosing one that ignores them.
+pub(super) fn needs_tool_limits(slot: &WorkerSlot, agent: Option<&AgentDef>) -> bool {
+    slot.source == AgentSource::AnyConnection
+        && agent.is_some_and(|a| !a.tools.is_empty() || !a.disallowed_tools.is_empty())
 }
 
-/// Why a role cannot run on a connection: its program or key is missing, or it cannot enforce the tool limits.
+/// Why a slot cannot run on a connection: its program or key is missing, or it cannot enforce the tool limits.
 pub(super) fn unready(backend: &str, limited: bool, parent: &ParentContext) -> Option<String> {
     if limited && !enforces_tool_limits(backend) {
-        return Some("it cannot enforce this role's tool limits".into());
+        return Some("it cannot enforce this agent's tool limits".into());
     }
     // The spawner evidently runs. In tests, which programs this computer has must not matter.
     if cfg!(test) || backend == spawner(parent).backend {
@@ -143,23 +108,16 @@ pub(super) fn enforces_tool_limits(backend: &str) -> bool {
     backend == "claude" || crate::backends::api::is_api_backend(backend)
 }
 
-/// The roles that the main chat (`None`) or an agent in the given role may start, one per line.
-pub(super) fn format_slot_summary(schema: &MultiAgentSchema, spawner: Option<&str>) -> String {
-    schema
-        .spawnable(spawner)
+/// The agents that the main chat (`None`) or the agent in the given slot may start, one per line.
+pub(super) fn format_slot_summary(team: &TeamPlan, spawner: Option<&str>) -> String {
+    team.spawnable(spawner)
         .into_iter()
         .map(|w| {
-            let role = if w.label.is_empty() {
-                w.id.as_str()
-            } else {
-                w.label.as_str()
-            };
             format!(
-                "- {} ({}, runs on: {}, limit={}): {}",
+                "- {} (runs on: {}, limit={}): {}",
                 w.id,
-                role,
                 agent_catalog::summary_for_agent(w),
-                w.effective_session_limit(schema.session_limit.max(1)),
+                w.limit,
                 w.purpose
             )
         })
@@ -168,55 +126,65 @@ pub(super) fn format_slot_summary(schema: &MultiAgentSchema, spawner: Option<&st
 }
 
 pub(super) fn resolve_slot<'a>(
-    schema: &'a MultiAgentSchema,
+    team: &'a TeamPlan,
     spawner: Option<&str>,
     slot_id: &str,
 ) -> Result<&'a WorkerSlot, String> {
-    if schema.workers.is_empty() {
-        return Err("Active schema has no worker slots".to_string());
+    if team.workers.is_empty() {
+        return Err(NO_TEAM.into());
     }
     let requested = slot_id.trim();
-    let allowed = schema.spawnable(spawner);
-    if allowed.is_empty() && spawner.is_some() {
+    let allowed = team.spawnable(spawner);
+    if allowed.is_empty() {
         return Err(LEAF.into());
     }
     let ids = || {
         let ids: Vec<&str> = allowed.iter().map(|w| w.id.as_str()).collect();
-        if ids.is_empty() {
-            "none".to_string()
-        } else {
-            ids.join(", ")
-        }
+        ids.join(", ")
     };
-    if !requested.is_empty() {
-        if let Some(w) = allowed.iter().find(|w| w.id == requested) {
-            return Ok(w);
-        }
-        return Err(if schema.workers.iter().any(|w| w.id == requested) {
-            format!(
-                "You may not start worker slot '{requested}'. You may start: {}",
+    if requested.is_empty() {
+        return match allowed.as_slice() {
+            [only] => Ok(only),
+            _ => Err(format!(
+                "There are several agents; specify slot_id. You may start: {}",
                 ids()
-            )
-        } else {
-            format!(
-                "Unknown worker slot '{requested}'. You may start: {}",
-                ids()
-            )
-        });
+            )),
+        };
     }
-    match allowed.as_slice() {
-        [] => Err("This schema lets you start no worker slots".to_string()),
-        [only] => Ok(only),
-        many => many
+    allowed
+        .iter()
+        .find(|w| w.id == requested)
+        .copied()
+        .ok_or_else(|| {
+            let why = if team.slot(requested).is_some() {
+                "You may not start"
+            } else {
+                "There is no agent"
+            };
+            format!("{why} '{requested}'. You may start: {}", ids())
+        })
+}
+
+impl OrchState {
+    /// Refuses one more agent in a slot that is full, counting those that are just starting.
+    pub(super) fn check_limit(&self, slot: &WorkerSlot) -> Result<(), String> {
+        let active = self
+            .subagents
             .iter()
-            .find(|w| w.id == "worker")
-            .copied()
-            .ok_or_else(|| {
-                format!(
-                    "Multiple worker slots configured; specify slot_id. You may start: {}",
-                    ids()
-                )
-            }),
+            .filter(|r| r.active_counted && r.status == "running" && r.slot_id == slot.id)
+            .count()
+            + self
+                .pending_spawns
+                .values()
+                .filter(|id| *id == &slot.id)
+                .count();
+        if active >= slot.limit {
+            return Err(format!(
+                "The limit for '{}' is reached ({active}/{} running). Wait for one to finish",
+                slot.id, slot.limit
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -224,28 +192,17 @@ impl Orchestrator {
     pub fn active_slot_counts(&self) -> Vec<SlotUsageSnapshot> {
         let (lock, _) = &*self.inner.state;
         let st = lock.lock().unwrap();
-        let session_limit = st.schema.session_limit.max(1);
-        st.schema
+        st.team
             .workers
             .iter()
-            .map(|w| {
-                let active = st
+            .map(|w| SlotUsageSnapshot {
+                label: w.label.clone(),
+                active: st
                     .subagents
                     .iter()
                     .filter(|r| r.active_counted && r.status == "running" && r.slot_id == w.id)
-                    .count();
-                SlotUsageSnapshot {
-                    slot_id: w.id.clone(),
-                    label: if w.label.is_empty() {
-                        w.id.clone()
-                    } else {
-                        w.label.clone()
-                    },
-                    active,
-                    limit: w.effective_session_limit(session_limit),
-                    concurrent_limit: w.concurrent_limit,
-                    worktree_isolation: w.worktree_isolation,
-                }
+                    .count(),
+                limit: w.limit,
             })
             .collect()
     }
@@ -261,10 +218,9 @@ impl OrchestratorInner {
         let (lock, _) = &*self.state;
         let st = lock.lock().unwrap();
         let parent = st.caller_context(caller)?.into_owned();
-        let caller_limits = st.caller_limits(caller);
         let caller_slot = st.caller_slot(caller).map(str::to_string);
-        let schema = st.schema.clone();
-        let schema_slug = st.schema_slug.clone();
+        let team = st.team.clone();
+        let team_slug = st.team_slug.clone();
         let session = st.parent_ctx.clone();
         let mut active: HashMap<String, usize> = HashMap::new();
         for r in &st.subagents {
@@ -274,15 +230,13 @@ impl OrchestratorInner {
         }
         // What follows looks for programs and reads files, which the UI must not wait for.
         drop(st);
-        let roles = schema.spawnable(caller_slot.as_deref());
-        let registry = roles
+        let slots = team.spawnable(caller_slot.as_deref());
+        let registry = slots
             .iter()
             .any(|w| w.agent_def.is_some())
             .then(|| PluginRegistry::discover(&session.cwd, &session.cfg));
         let active_count: usize = active.values().sum();
-        let session_limit = schema.session_limit.max(1);
-        let max_depth = schema.max_depth.max(1);
-        let profiles: Vec<Value> = roles
+        let profiles: Vec<Value> = slots
             .into_iter()
             .map(|w| {
                 let slot_active = active.get(&w.id).copied().unwrap_or(0);
@@ -291,7 +245,7 @@ impl OrchestratorInner {
                     .as_deref()
                     .zip(registry.as_ref())
                     .and_then(|(name, reg)| reg.find_agent(&session.cwd, name.trim()));
-                let limited = needs_tool_limits(w, def.as_ref(), &caller_limits);
+                let limited = needs_tool_limits(w, def.as_ref());
                 let unready = |b: &str| unready(b, limited, &parent);
                 let me = spawner(&parent);
                 let default =
@@ -305,34 +259,25 @@ impl OrchestratorInner {
                 } else {
                     worker_agent(w, &pick, &parent, def.as_ref())
                 };
-                let eff_perm = w
-                    .permission_mode
-                    .as_opt_str()
-                    .or_else(|| schema.permission_mode.as_opt_str())
+                let mode = def
+                    .as_ref()
+                    .map(|a| a.permission_mode.trim())
+                    .filter(|m| !m.is_empty())
                     .unwrap_or("inherit");
                 let mut profile = json!({
                     "id": w.id,
-                    "label": w.label,
-                    "source": w.source,
                     "backend": pick.backend,
                     "model": model,
                     "effort": effort,
                     "purpose": w.purpose,
-                    "session_limit": w.effective_session_limit(session_limit),
-                    "concurrent_limit": w.concurrent_limit,
+                    "limit": w.limit,
                     "active_count": slot_active,
-                    "permission_mode": eff_perm,
-                    "worktree_isolation": wants_worktree(w, def.as_ref(), &parent.cwd),
+                    "permission_mode": mode,
+                    "worktree_isolation": wants_worktree(def.as_ref(), &parent.cwd),
                     "agent_def": w.agent_def,
-                    "tools": w.tools,
-                    "disallowed_tools": w.disallowed_tools,
                     "check_command": w.check_command,
                     "usd_cap_enforced": reports_cost_for(&pick.backend, &parent.cfg),
-                    "can_spawn": schema
-                        .spawnable(Some(&w.id))
-                        .iter()
-                        .map(|c| c.id.as_str())
-                        .collect::<Vec<_>>(),
+                    "can_spawn": w.can_spawn,
                 });
                 let choices = agent_catalog::choices(w, me, &parent.cfg, search, &unready);
                 if !choices.is_empty() {
@@ -346,13 +291,9 @@ impl OrchestratorInner {
             .collect();
 
         Ok(json!({
-            "schema_slug": schema_slug,
-            "schema_name": schema.name,
-            "max_depth": max_depth,
-            "concurrent_cap_enabled": schema.concurrent_cap_enabled,
-            "concurrent_cap": schema.concurrent_cap,
-            "global_active": self.global_active.load(Ordering::Acquire),
-            "session_limit": session_limit,
+            "team": team.name,
+            "team_slug": team_slug,
+            "max_depth": team.max_depth,
             "active_count": active_count,
             "profiles": profiles,
         }))
@@ -391,20 +332,12 @@ fn worker_defaults_respect_source_connection_and_agent_definition() {
         assert_eq!((got.0.as_str(), got.1.as_str()), want);
     };
     use AgentSource::*;
-    is(run(Fixed, "api-other", "", None), ("other-default", ""));
-    is(
-        run(Fixed, "api-local", "", Some(&agent)),
-        ("local-default", "max"),
-    );
-    is(run(Fixed, "claude", "", Some(&agent)), ("sonnet", ""));
     is(
         run(Fixed, "api-other", "explicit", Some(&agent)),
         ("explicit", ""),
     );
-    is(
-        run(SameAgent, "api-local", "live-model", Some(&agent)),
-        ("live-model", "max"),
-    );
+    is(run(Connection, "claude", "", Some(&agent)), ("sonnet", ""));
+    is(run(Connection, "codex", "", Some(&agent)), ("", ""));
     // The connection has no "sonnet", so the definition's model is passed over.
     is(
         run(SameConnection, "api-local", "", Some(&agent)),

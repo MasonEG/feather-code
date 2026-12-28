@@ -15,8 +15,8 @@ pub enum InspectorTab {
 #[derive(Clone, Debug, PartialEq)]
 pub enum InspectorCommand {
     SetAgent(String),
-    SelectSchema(String),
-    OpenSchemas,
+    SelectTeam(String),
+    OpenTeams,
     OpenSystemPrompt,
     RespondPermission {
         subagent_id: Option<String>,
@@ -126,7 +126,7 @@ pub struct InspectorStatusData {
     pub effort: String,
     pub mode: String,
     pub plugin_agent: String,
-    pub schema_slug: String,
+    pub team_slug: String,
     pub has_custom_system_prompt: bool,
     pub live_locked: bool,
     pub backend_choices: Vec<(String, String)>,
@@ -134,7 +134,7 @@ pub struct InspectorStatusData {
     pub effort_choices: Vec<(String, String)>,
     pub mode_choices: Vec<(String, String)>,
     pub agent_choices: Vec<String>,
-    pub schema_choices: Vec<(String, String)>,
+    pub team_choices: Vec<(String, String)>,
     pub state_label: String,
     pub native_session_id: String,
     pub pid: Option<u32>,

@@ -2,8 +2,8 @@
 use super::*;
 
 impl Desktop {
-    /// Has every tab look at the plugins, agents and schemas again.
-    fn reload_plugins(&mut self) {
+    /// Has every tab look at the plugins, agents and teams again.
+    pub(super) fn reload_plugins(&mut self) {
         self.links_of = None;
         self.ui.load(&self.tabs[self.active], &self.cfg);
         self.ensure_orchestrator(self.active);
@@ -334,12 +334,12 @@ impl Desktop {
                 self.refresh();
                 return Ok(());
             }
-            Action::OpenSchemas => {
-                self.open_schemas_dialog();
+            Action::OpenTeams => {
+                self.open_teams_dialog();
                 return Ok(());
             }
-            Action::SelectSchema(slug) => {
-                self.select_schema(&slug);
+            Action::SelectTeam(slug) => {
+                self.select_team(&slug);
                 self.refresh();
                 return Ok(());
             }
@@ -590,7 +590,7 @@ impl Desktop {
                     dummy.backend = backend.clone();
                     dummy.mode = self.tabs[i].session.mode.clone();
                     dummy.agent = self.tabs[i].session.agent.clone();
-                    dummy.schema = self.tabs[i].session.schema.clone();
+                    dummy.team = self.tabs[i].session.team.clone();
                     dummy.orch_prompt_block = if let Some(orch) = &self.tabs[i].session.orchestrator
                     {
                         crate::plugin_bridge::format_orchestrator_instructions(
@@ -854,7 +854,7 @@ impl Desktop {
                     &cwd,
                     &config_dir(),
                     trusted,
-                    &agent,
+                    Some(&agent),
                     label,
                 );
                 self.inspector_scan = None;

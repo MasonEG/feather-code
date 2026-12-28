@@ -1,6 +1,7 @@
 ---
 name: implementer
 description: Executes focused implementation milestones in an isolated git worktree with clean code, tests, and verification.
+isolation: worktree
 tools: [Read, Edit, Write, Bash, Grep, Glob]
 ---
 

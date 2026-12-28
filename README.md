@@ -305,7 +305,7 @@ Claude Code normally starts a separate process for each local MCP server in each
 <details>
 <summary><b>Plugins and project trust</b></summary>
 
-Projects can define plugins, schemas, rules and agents in `.feather-code/plugins`, `.feather-code/schemas`, `.feather-code/rules`, `.feather-code/agents` and `.claude/agents`. These files can instruct the agent or run commands.
+Projects can define plugins, teams, rules and agents in `.feather-code/plugins`, `.feather-code/teams`, `.feather-code/rules`, `.feather-code/agents` and `.claude/agents`. These files can instruct the agent or run commands.
 
 **Trust this project?** lists new or changed content. Choose **Trust project** to approve the listed versions or **Don't trust** to continue without them. You can review that decision later under **Menu → Plugins…**. The app also shows staged plugin installs and updates before applying them.
 
@@ -353,73 +353,69 @@ An agent definition is a Markdown file with instructions for a specialist, such 
 - Those in a project that you have not trusted are marked **untrusted** and are not used.
 - Those of plugins can be read, and copied with **Duplicate**.
 - Fields that the form does not show, comments and the order of the file are kept when you save. **Delete** moves the file to the Trash.
-- **Use in this chat** has a chat that is not running start as that agent. In the schema editor, **Manage…** next to **Agent definition** opens the same window for a role.
+- **Use in this chat** has a chat that is not running start as that agent.
+- **Builds on** (`extends: other-agent`) takes over what this agent does not say itself. Its instructions follow the other's.
+
+These fields matter when the agent works in a [team](#teams-of-agents):
+
+| In the file | What it does |
+| :--- | :--- |
+| `connection: codex` and `model: gpt-5.4` | Always runs on exactly this. `effort` can be set too |
+| `connection: codex` | Runs on this connection; the agent that starts it may choose the model |
+| `connection: any` | The agent that starts it may choose any connection that is set up, and any model |
+| no `connection` | Runs on the connection of the agent that starts it, which may choose the model. `model` is the default |
+| `check: cargo test` | Must succeed before the work counts as done |
+| `check_retries: 2` | How often a failed check sends the agent back (default 2, max 5) |
+| `isolation: worktree` | Works in a Git worktree of its own, if the folder is in a repository |
+
+A connection is `claude`, `codex`, `antigravity`, `acp`, or the ID or name of an API endpoint. An agent on another connection sends your code to that service.
 
 </details>
 
 <a id="teams-of-agents"></a>
 <details>
-<summary><b>Teams of agents: roles, connections and who starts whom</b></summary>
+<summary><b>Teams of agents: who works together and who starts whom</b></summary>
 
-A multi-agent schema is a team of roles. Edit schemas with **Multi-agent schemas…** in the command palette, or as JSON in `~/.config/feather-code/schemas`.
+A team is a list of [agent definitions](#agent-definitions) with instructions. Choose one for a chat under **Team** in the inspector's **Status** tab. **None** is the default: the chat then starts no agents.
 
-**Runs on** decides which agents a role can be started as. The agent that starts it (the spawner) chooses within that:
+**Menu → Teams…** creates and edits them. The team is drawn as a tree, with the main chat at the top. **Add agent** puts an agent below the selected one, which may then start it. **At once** says how many of an agent may run at the same time, and **Edit agent…** opens its definition.
 
-| Runs on | `source` in JSON | What the spawner may choose |
-|---|---|---|
-| **Same connection as its spawner** (default) | `same_connection` | Any model and effort of its own connection |
-| **Choice from a list** | `catalog` | One of the listed agents; the first is the default. An entry without a model allows every model of that connection |
-| **Any connection** | `any_connection` | Any connection that is set up on this computer, and any model of it |
-| **One fixed agent** | `fixed` | Nothing |
-| **Same agent as its spawner** | `same_agent` | Nothing: it gets the spawner's connection, model and effort |
+A team is also a short Markdown file, in `~/.config/feather-code/teams`, in `.feather-code/teams` of a project, or in the `teams` folder of a plugin:
 
-**May start** lists the roles that a role can start, and **Main chat may start** does the same for the chat itself. **Max depth** limits how many levels there can be. A schema with a role that nothing can start cannot be saved.
-
-For example, a Claude chat that starts orchestrators on Codex, which start workers on Antigravity:
-
-```json
-{
-  "name": "Mixed team",
-  "max_depth": 2,
-  "main_can_spawn": ["orchestrator"],
-  "workers": [
-    {
-      "id": "orchestrator",
-      "source": "catalog",
-      "catalog": [{ "backend": "codex" }],
-      "can_spawn": ["worker"],
-      "purpose": "Plans a part of the work and hands it out."
-    },
-    {
-      "id": "worker",
-      "source": "catalog",
-      "catalog": [{ "backend": "antigravity" }],
-      "can_spawn": [],
-      "purpose": "Implements one task."
-    }
-  ]
-}
+```markdown
+---
+name: Ship a feature
+agents:
+  - planner -> implementer, reviewer
+  - implementer x3
+  - reviewer
+budget: $5
+---
+Plan first. Give every implementer its own files, then have the result reviewed.
 ```
 
-Leaving out `main_can_spawn` or `can_spawn` allows every role. Agents see their choices with `list_subagent_profiles` and pass `connection`, `model` and `effort` to `spawn_subagent` (`--orch-ctl spawn --connection codex --model …`). Roles with tool limits can only run on Claude and API connections, so other connections are not offered for them. A worker on another connection sends your code to that service.
+- `planner -> implementer, reviewer` means that the planner may start these two. The main chat may start every agent that no other agent starts, here the planner. A line `main -> planner, reviewer` says it exactly.
+- `implementer x3` allows three of them at once. Without a number it is one.
+- `budget` stops the agents when the chat has cost this much. It needs a connection that reports its cost.
+- `chat: all` or `chat: siblings` adds a group chat (see below).
+- The text is for the main chat and for every agent that may start others.
 
-Older schema files keep working: `"inherit_parent": true` means `same_agent`, a `backend` without a `source` means `fixed`, and a role with neither means `same_connection`, where its `model` is now a default that the spawner can change. `"inherit_orchestrator_instructions": false` without a `source` or `can_spawn` means that the role may start no one.
+Agents see whom they may start with `list_subagent_profiles`, and start one with `spawn_subagent` (`--orch-ctl spawn --slot implementer --model …`). A team can have agents on different connections, for example a Claude chat whose planner runs on Codex: set `connection` in the planner's definition.
+
+An agent with few tools may start one that has more, if the team says so. Its permission mode is never broader than that of the agent that starts it, except for agents that the main chat starts, which use the mode of their definition.
 
 </details>
 
 <details>
-<summary><b>Workers: messages, group chats, tools and checks</b></summary>
+<summary><b>Agents at work: messages, group chats, tools and checks</b></summary>
 
-A chat can start subagents (workers) in separate Git worktrees. Each worker slot can specify tool permissions, messaging rules and a command to check the result.
-
-A worker gets its own worktree if its slot has **Isolate in git worktree**, which fails outside a Git repository. If only the slot's agent definition asks for one (`isolation: worktree`), it gets one inside a repository and works in the chat's folder elsewhere. The agent that starts the worker can decide otherwise with `worktree` (`--worktree false`).
+The agents that a chat starts are its subagents. An agent works in the chat's folder, or in a Git worktree of its own if its definition has `isolation: worktree` and the folder is in a repository. The agent that starts it can decide otherwise with `worktree` (`--worktree false`).
 
 - **Messages.** A worker can message its parent, its siblings (workers started by the same parent) and its own subagents, with `send_message` and `read_messages`. Scripts use `--orch-ctl send` and `inbox`. A busy worker gets a message when it reads its messages or when its turn ends. An idle one starts a new turn for it. Messages to the main chat end its `wait_subagents`, show as a note, and go along with your next prompt. Agents can start at most 10 turns of one worker before its parent has to give it work again.
-- **Trust.** Messages are marked as coming from an agent, not from you. A worker with fewer permissions can still influence one with more, so keep that in mind. The schema switch **Workers can message each other and their parent** is on by default.
-- **Contacts.** Each worker slot has **Contacts**. The default, **Parent, siblings and own subagents**, is the same as above. **Every agent in the session** also lets the worker message any agent, and `list_subagents` lists everyone under `contacts`. An agent that was messaged can always answer. Wider contacts let a worker with few permissions influence one with more. Needs **Workers can message each other and their parent**.
-- **Group chats.** Two schema switches, both off by default, add shared chats. **Group chat for workers of the same parent** (`#siblings`) and **Group chat for all agents** (`#global`, which includes the main chat, only within one tab). Agents post with `send_message` to those names and read with `read_messages`. Posts wake nobody: agents see them when they read their messages or with their next turn. An @mention (`@sub-3`, `@main`) notifies that agent and starts a turn if it is idle, within the same limit of 10 turns. Reads give at most the newest 20 unseen posts. The main chat gets only mentions, along with your next prompt. Every agent reads every post, so chats cost more tokens as the number of agents grows. Needs **Workers can message each other and their parent**.
-- **Tools.** Each worker slot has **Allowed tools** and **Blocked tools**. They are enforced for Claude and API workers. Other agents refuse to start with limits set. A worker never gets a tool that the worker which started it lacks. An allowlist also limits MCP servers (`mcp__server`). The orchestrator's own tools always stay available. Allowing Bash allows everything a shell can do.
-- **Checks.** Each slot can have a **Check command** and **retries** (default 2, max 5). The check runs in the worker's folder with your own rights, outside the agent's sandbox, for up to 10 minutes. If it fails, its output goes back to the worker. When the retries run out, the worker fails.
+- **Trust.** Messages are marked as coming from an agent, not from you. A worker with fewer permissions can still influence one with more, so keep that in mind.
+- **Group chats.** A team can have a shared chat, which is off by default: one for the agents that the same agent started (`chat: siblings`, named `#siblings`), or one for everyone (`chat: all`, named `#global`), which includes the main chat, only within one tab. Agents post with `send_message` to those names and read with `read_messages`. Posts wake nobody: agents see them when they read their messages or with their next turn. An @mention (`@sub-3`, `@main`) notifies that agent and starts a turn if it is idle, within the same limit of 10 turns. Reads give at most the newest 20 unseen posts. The main chat gets only mentions, along with your next prompt. Every agent reads every post, so chats cost more tokens as the number of agents grows.
+- **Tools.** `tools` and `disallowedTools` of an agent definition are enforced on Claude and API connections. Codex and ACP agents ignore them, so an agent with such lists and `connection: any` is not offered there. An allowlist on an API connection also limits MCP servers (`mcp__server`). The tools for working with other agents always stay available. Allowing Bash allows everything a shell can do.
+- **Checks.** The `check` command of an agent definition runs in the agent's folder with your own rights, outside its sandbox, for up to 10 minutes. If it fails, its output goes back to the agent. When the retries run out, the agent fails.
 - **Approvals.** A worker that needs your permission stops until you answer in the inspector's **Status** tab (`Ctrl+J`). The chat says so, and a notification reminds you after 2, 15 and 60 minutes. After 30 seconds without an answer, the agent waiting for the worker is told as well. It cannot answer for you.
 - **Auto mode.** Antigravity's Auto mode asks before every tool that changes something, so also before each subagent. feather-code answers that for you, only for its own tools that start and manage subagents and only in Auto mode. **Settings → Subagents in Auto mode** can make it ask again. What a worker does is still subject to its own permissions.
 - **Following and continuing workers.** An agent can see what its workers are doing with `read_subagent_log` (`--orch-ctl log --id <id>`), and continue one that failed or was stopped with `message_subagent`. The worker keeps its conversation, except on ACP agents that cannot reopen one. If you stopped it, it goes on only after you write to it or to the main chat.

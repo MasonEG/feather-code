@@ -733,7 +733,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
         json!({
             "name": "list_subagents",
             "annotations": {"readOnlyHint": true, "destructiveHint": false},
-            "description": "List active and optionally completed subagents in the current session. Called by a subagent, it also returns 'you' and 'peers' (its siblings), and 'contacts' if it may message every agent.",
+            "description": "List active and optionally completed subagents in the current session. Called by a subagent, it also returns 'you' and 'peers' (its siblings).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1611,10 +1611,10 @@ mod tests {
         BackendSpawner, InterviewAnswer, InterviewHandler, InterviewResponse, Orchestrator,
         OrchestratorOptions, ParentContext,
     };
-    use crate::orchestrator_schema::{default_schema, WorkerSlot};
+    use crate::team_plan::{TeamPlan, WorkerSlot};
     use std::collections::BTreeMap;
     use std::io::Cursor;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use crate::util::temp_dir;
@@ -1699,8 +1699,8 @@ mod tests {
             }))
         });
 
-        let mut schema = default_schema();
-        schema.workers.push(WorkerSlot {
+        let mut team = TeamPlan::of_one(10);
+        team.add(WorkerSlot {
             id: "reviewer".to_string(),
             label: "Code Reviewer".to_string(),
             source: AgentSource::Fixed,
@@ -1708,14 +1708,14 @@ mod tests {
             model: "gpt-5".to_string(),
             effort: "high".to_string(),
             purpose: "Review changes".to_string(),
-            session_limit: Some(5),
+            limit: 5,
             ..WorkerSlot::default()
         });
 
         let orch = Orchestrator::start_with_options(OrchestratorOptions {
             tab_id: 1,
-            schema_slug: "test-schema".to_string(),
-            schema,
+            team_slug: "test-team".to_string(),
+            team,
             parent_ctx: ParentContext {
                 backend: "claude".to_string(),
                 model: "sonnet".to_string(),
@@ -1725,10 +1725,8 @@ mod tests {
                 trusted_project: false,
                 cfg: json!({}),
                 config_dir: dir.join("cfg"),
-                ..ParentContext::default()
             },
             parent_emit: Arc::new(|_| {}),
-            global_active: Some(Arc::new(AtomicUsize::new(0))),
             spawner: Some(spawner),
             sock_path_override: Some(sock_path),
             worktree_base_override: Some(dir.join("worktrees")),
@@ -1925,7 +1923,7 @@ mod tests {
         assert_eq!(resps[3]["id"], 4);
         let (profiles_json, is_err) = extract_tool_json(&resps[3]);
         assert!(!is_err);
-        assert_eq!(profiles_json["schema_slug"], "test-schema");
+        assert_eq!(profiles_json["team_slug"], "test-team");
         assert_eq!(profiles_json["profiles"].as_array().unwrap().len(), 2);
 
         // 5. spawn_subagent (the token, not FEATHER_ORCH_DEPTH, decides the depth)
@@ -2350,7 +2348,7 @@ mod tests {
 
         let m1 = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"});
         let m2 = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        let m3 = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "spawn_subagent", "arguments": {"prompt": "mixed stream"}}});
+        let m3 = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "spawn_subagent", "arguments": {"slot_id": "worker", "prompt": "mixed stream"}}});
         let m4 = json!({"jsonrpc": "2.0", "id": 3, "method": "ping"});
 
         let mut input = String::new();
@@ -2423,8 +2421,8 @@ mod tests {
         });
         let orch = Orchestrator::start_with_options(OrchestratorOptions {
             tab_id: 2,
-            schema_slug: "interview-test".to_string(),
-            schema: default_schema(),
+            team_slug: "interview-test".to_string(),
+            team: TeamPlan::of_one(10),
             parent_ctx: ParentContext {
                 backend: "claude".to_string(),
                 model: "sonnet".to_string(),
@@ -2434,10 +2432,8 @@ mod tests {
                 trusted_project: false,
                 cfg: json!({}),
                 config_dir: dir.join("cfg"),
-                ..ParentContext::default()
             },
             parent_emit: Arc::new(|_| {}),
-            global_active: Some(Arc::new(AtomicUsize::new(0))),
             spawner: Some(spawner),
             sock_path_override: Some(sock_path),
             worktree_base_override: Some(dir.join("worktrees")),
@@ -2462,7 +2458,10 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         let (orch, dir, _) = start_test_orchestrator("mcp-ping", MockBehavior::HoldRunning);
         let id = orch
-            .dispatch_rpc("spawn_subagent", &json!({"prompt": "slow"}))
+            .dispatch_rpc(
+                "spawn_subagent",
+                &json!({"slot_id": "worker", "prompt": "slow"}),
+            )
             .unwrap()["id"]
             .clone();
         let token = orch.orchestrator_context().token;

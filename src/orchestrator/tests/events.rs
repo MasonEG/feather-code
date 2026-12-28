@@ -6,8 +6,7 @@ use super::*;
 fn late_results_and_killed_children_get_the_right_status() {
     let dir = temp_dir("late");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, events) =
-        start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, events) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     orch.stop_subagent(&a).unwrap();
     finish(&emits, 0, "too late");
@@ -29,8 +28,7 @@ fn late_results_and_killed_children_get_the_right_status() {
 fn a_cancelled_permission_request_is_dropped_and_reported() {
     let dir = temp_dir("perm-cancel");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, events) =
-        start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, events) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     spawn(&orch, "a");
     let emit = emits.lock().unwrap()[0].clone();
     for id in ["r1", "r2"] {
@@ -86,8 +84,7 @@ fn a_permission_answer_that_did_not_get_through_can_be_given_again() {
             Err(gone),
         ]))))
     });
-    let (orch, events) =
-        start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, events) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     let id = spawn(&orch, "a");
     let emit = emits.lock().unwrap()[0].clone();
     let resolved = || {
@@ -151,19 +148,18 @@ fn subagent_start_and_stop_hooks_dispatch() {
     )
     .unwrap();
 
-    let mut schema = default_schema();
-    schema.workers = vec![
+    let team = TeamPlan::of(vec![
         WorkerSlot {
             id: "blocked-slot".into(),
-            source: AgentSource::SameAgent,
+            source: AgentSource::SameConnection,
             ..Default::default()
         },
         WorkerSlot {
             id: "ctx-slot".into(),
-            source: AgentSource::SameAgent,
+            source: AgentSource::SameConnection,
             ..Default::default()
         },
-    ];
+    ]);
 
     // Untrusted project skips project hooks
     {
@@ -171,7 +167,7 @@ fn subagent_start_and_stop_hooks_dispatch() {
             make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
         let (orch, _) = start_test_orch(
             &dir,
-            schema.clone(),
+            team.clone(),
             ParentContext {
                 backend: "claude".into(),
                 cwd: dir.to_string_lossy().into(),
@@ -179,7 +175,6 @@ fn subagent_start_and_stop_hooks_dispatch() {
                 config_dir: dir.join("cfg"),
                 ..Default::default()
             },
-            None,
             spawner,
         );
         orch.dispatch_rpc(
@@ -198,7 +193,7 @@ fn subagent_start_and_stop_hooks_dispatch() {
             make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
         let (orch, _) = start_test_orch(
             &dir,
-            schema,
+            team,
             ParentContext {
                 backend: "claude".into(),
                 cwd: dir.to_string_lossy().into(),
@@ -207,7 +202,6 @@ fn subagent_start_and_stop_hooks_dispatch() {
                 config_dir: dir.join("cfg"),
                 ..Default::default()
             },
-            None,
             spawner,
         );
         let err = orch
@@ -217,7 +211,7 @@ fn subagent_start_and_stop_hooks_dispatch() {
             )
             .unwrap_err();
         assert_eq!(err, "nope from hook");
-        assert_eq!(orch.global_active_count(), 0);
+        assert_eq!(orch.session_active_count(), 0);
 
         orch.dispatch_rpc(
             "spawn_subagent",
@@ -249,7 +243,7 @@ fn codex_state_idle_and_exited_failure_mapping() {
     // state: idle with failed: true -> failed
     {
         let (spawner, _, _) = make_mock_spawner(MockBehavior::StateIdle { failed: true });
-        let (orch, _) = start_test_orch(&dir, default_schema(), pctx.clone(), None, spawner);
+        let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), pctx.clone(), spawner);
         let r = orch
             .dispatch_rpc("spawn_subagent", &json!({"prompt": "fail turn"}))
             .unwrap();
@@ -260,14 +254,14 @@ fn codex_state_idle_and_exited_failure_mapping() {
             )
             .unwrap();
         assert_eq!(w["completed"][0]["status"], "failed");
-        assert_eq!(orch.global_active_count(), 0);
+        assert_eq!(orch.session_active_count(), 0);
         orch.shutdown();
     }
 
     // state: idle with failed: false -> completed
     {
         let (spawner, _, _) = make_mock_spawner(MockBehavior::StateIdle { failed: false });
-        let (orch, _) = start_test_orch(&dir, default_schema(), pctx.clone(), None, spawner);
+        let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), pctx.clone(), spawner);
         let r = orch
             .dispatch_rpc("spawn_subagent", &json!({"prompt": "ok turn"}))
             .unwrap();
@@ -285,7 +279,7 @@ fn codex_state_idle_and_exited_failure_mapping() {
     // state: exited with code != 0 -> failed
     {
         let (spawner, _, _) = make_mock_spawner(MockBehavior::ExitedCrash { code: 127 });
-        let (orch, _) = start_test_orch(&dir, default_schema(), pctx, None, spawner);
+        let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), pctx, spawner);
         let r = orch
             .dispatch_rpc("spawn_subagent", &json!({"prompt": "crash"}))
             .unwrap();
@@ -296,7 +290,7 @@ fn codex_state_idle_and_exited_failure_mapping() {
             )
             .unwrap();
         assert_eq!(w["completed"][0]["status"], "failed");
-        assert_eq!(orch.global_active_count(), 0);
+        assert_eq!(orch.session_active_count(), 0);
         orch.shutdown();
     }
 
@@ -370,7 +364,7 @@ fn telemetry_permissions_wait_partial_and_snapshots() {
 
     let (orch, events) = start_test_orch(
         &dir,
-        default_schema(),
+        TeamPlan::of_one(10),
         ParentContext {
             backend: "claude".into(),
             model: "sonnet".into(),
@@ -378,7 +372,6 @@ fn telemetry_permissions_wait_partial_and_snapshots() {
             config_dir: dir.join("cfg"),
             ..Default::default()
         },
-        None,
         spawner,
     );
 
@@ -437,11 +430,11 @@ fn telemetry_permissions_wait_partial_and_snapshots() {
         orch.orchestrator_context().sock_path,
         orch.socket_path_str()
     );
-    let (slug, mut next_schema) = orch.schema_snapshot();
-    assert_eq!(slug, "test-schema");
-    next_schema.session_limit = 7;
-    orch.update_schema("updated".into(), next_schema);
-    assert_eq!(orch.schema_snapshot().0, "updated");
+    let (slug, mut next_team) = orch.team_snapshot();
+    assert_eq!(slug, "test-team");
+    next_team.max_depth = 7;
+    orch.update_team("updated".into(), next_team);
+    assert_eq!(orch.team_snapshot().0, "updated");
     assert!(orch.tab_id() > 0 || orch.tab_id() == 0);
     orch.update_parent_context(ParentContext {
         backend: "codex".into(),
@@ -502,18 +495,17 @@ fn subagent_stop_matches_agent_def_when_slot_id_differs() {
     )
     .unwrap();
 
-    let mut schema = default_schema();
-    schema.workers = vec![WorkerSlot {
+    let team = TeamPlan::of(vec![WorkerSlot {
         id: "custom-slot".into(),
-        source: AgentSource::SameAgent,
+        source: AgentSource::SameConnection,
         agent_def: Some("reviewer".into()),
         ..Default::default()
-    }];
+    }]);
 
     let (spawner, _, _) = make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
     let (orch, _) = start_test_orch(
         &dir,
-        schema,
+        team,
         ParentContext {
             backend: "claude".into(),
             cwd: dir.to_string_lossy().into(),
@@ -522,7 +514,6 @@ fn subagent_stop_matches_agent_def_when_slot_id_differs() {
             config_dir: dir.join("cfg"),
             ..Default::default()
         },
-        None,
         spawner,
     );
 
@@ -581,14 +572,13 @@ fn budget_exceeded_gate_and_child_cost_usage_forwarding() {
 
     let (orch, events) = start_test_orch(
         &dir,
-        default_schema(),
+        TeamPlan::of_one(10),
         ParentContext {
             backend: "claude".into(),
             cwd: dir.to_string_lossy().into(),
             config_dir: dir.join("cfg"),
             ..Default::default()
         },
-        None,
         spawner,
     );
 

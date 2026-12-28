@@ -6,11 +6,11 @@ argument-hint: "<goal or feature request>"
 
 Coordinate a disciplined multi-agent engineering workflow for: $ARGUMENTS
 
-Follow the Teamwork workflow:
+Follow the Teamwork workflow. It needs the agents of the Teamwork team: if `list_subagent_profiles` does not offer them, ask the user to choose **Teamwork** as this chat's team in the inspector's Status tab, and wait.
 
 1. **Clarify Requirements (Interview if Needed)**
    - Inspect the workspace briefly first so you do not ask questions that the codebase already answers.
-   - If key requirements, tradeoffs, or scope boundaries are genuinely ambiguous, run a structured interactive interview with the user using `ask_user_interview` (MCP tool `mcp__feather-orchestrator__ask_user_interview`) or `--orch-ctl interview` (CLI fallback), or spawn the `interviewer` worker slot (`teamwork:interviewer`).
+   - If key requirements, tradeoffs, or scope boundaries are genuinely ambiguous, run a structured interactive interview with the user using `ask_user_interview` (MCP tool `mcp__feather-orchestrator__ask_user_interview`) or `--orch-ctl interview` (CLI fallback), or spawn the `interviewer` agent (`teamwork:interviewer`).
    - Prefer `ask_user_interview` / `--orch-ctl interview` over plain-text questions or built-in CLI question tools that do not surface in the desktop UI.
 
 2. **Design & Disjoint Decomposition**

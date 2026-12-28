@@ -3,56 +3,48 @@
 use super::*;
 
 #[test]
-fn nested_workers_use_the_callers_profile_and_custom_prompt() {
-    use crate::orchestrator_schema::SystemPromptPolicy;
+fn nested_workers_use_the_callers_profile_and_only_starters_get_the_instructions() {
     let dir = temp_dir("worker-prompt");
-    let mut schema = default_schema();
-    schema.max_depth = 3;
-    schema.peer_messaging = false; // It adds to the prompt.
-    schema.workers = vec![
+    let mut team = TeamPlan::of(vec![
         WorkerSlot {
             id: "lead".into(),
             source: AgentSource::Fixed,
             backend: "claude".into(),
             model: "lead-model".into(),
-            system_prompt_policy: SystemPromptPolicy::Custom,
-            system_prompt: "Lead prompt".into(),
+            can_spawn: vec!["helper".into()],
             ..Default::default()
         },
         WorkerSlot {
             id: "helper".into(),
-            source: AgentSource::SameAgent,
-            system_prompt_policy: SystemPromptPolicy::Inherit,
-            inherit_orchestrator_instructions: false,
-            can_spawn: Some(Vec::new()),
             ..Default::default()
         },
-    ];
+    ]);
+    team.instructions = "Plan first.".into();
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
     let orch = Orchestrator::in_process(OrchestratorOptions {
-        schema,
+        team,
         parent_ctx: test_ctx(&dir, &dir),
         spawner: Some(spawner),
         sock_path_override: Some(dir.join("orch.sock")),
         worktree_base_override: Some(dir.join("wt")),
         ..Default::default()
     });
-    let lead = orch
-        .dispatch_rpc(
-            "spawn_subagent",
-            &json!({"slot_id":"lead","prompt":"review"}),
-        )
-        .unwrap();
+    let task = json!({"slot_id":"lead","prompt":"review"});
+    let lead = orch.dispatch_rpc("spawn_subagent", &task).unwrap();
     let caller = Caller {
         id: Some(lead["id"].as_str().unwrap().into()),
         depth: 1,
     };
-    orch.update_parent_system_prompt("New root prompt".into());
     let profiles = orch
         .inner
         .dispatch_rpc(&caller, "list_subagent_profiles", &json!({}))
         .unwrap();
-    assert_eq!(profiles["profiles"][1]["model"], "lead-model");
+    let profiles = profiles["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(
+        (&profiles[0]["id"], &profiles[0]["model"]),
+        (&json!("helper"), &json!("lead-model"))
+    );
     let task = json!({"slot_id":"helper","prompt":"check"});
     let child = orch
         .inner
@@ -66,12 +58,11 @@ fn nested_workers_use_the_callers_profile_and_custom_prompt() {
         .inner
         .dispatch_rpc(&leaf, "spawn_subagent", &task)
         .unwrap_err()
-        .contains("leaf worker"));
-    orch.dispatch_rpc("spawn_subagent", &task).unwrap();
+        .contains("does not let you start agents"));
     {
         let starts = starts.lock().unwrap();
-        assert_eq!(starts[1].system_prompt, "Lead prompt");
-        assert_eq!(starts[2].system_prompt, "New root prompt");
+        assert!(starts[0].system_prompt.contains("Plan first."));
+        assert!(!starts[1].system_prompt.contains("Plan first."));
     }
     orch.shutdown();
     let _ = std::fs::remove_dir_all(dir);
@@ -82,34 +73,42 @@ fn grandchildren_inherit_worktree_model_and_mode_from_their_caller() {
     let dir = temp_dir("inherit");
     let repo = dir.join("repo");
     init_repo(&repo);
-    let mut schema = default_schema();
-    schema.max_depth = 3;
-    schema.workers = vec![
+    write_agent(
+        &repo,
+        "impl",
+        "permissionMode: acceptEdits\nisolation: worktree",
+    );
+    write_agent(
+        &repo,
+        "wild",
+        "permissionMode: bypassPermissions\nisolation: worktree",
+    );
+    let team = TeamPlan::of(vec![
         WorkerSlot {
             id: "impl".into(),
             source: AgentSource::Fixed,
             backend: "claude".into(),
             model: "impl-model".into(),
-            permission_mode: PermissionModePolicy::Override("acceptEdits".into()),
-            worktree_isolation: true,
+            agent_def: Some("impl".into()),
+            can_spawn: vec!["helper".into(), "wild".into()],
             ..Default::default()
         },
         WorkerSlot {
             id: "helper".into(),
-            source: AgentSource::SameAgent,
             ..Default::default()
         },
         WorkerSlot {
             id: "wild".into(),
             source: AgentSource::Fixed,
             backend: "codex".into(),
-            permission_mode: PermissionModePolicy::Override("danger-full-access".into()),
-            worktree_isolation: true,
+            agent_def: Some("wild".into()),
             ..Default::default()
         },
-    ];
+    ]);
+    let mut ctx = test_ctx(&dir, &repo);
+    ctx.cfg = crate::trust::trusting(&repo);
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
-    let (orch, _) = start_test_orch(&dir, schema, test_ctx(&dir, &repo), None, spawner);
+    let (orch, _) = start_test_orch(&dir, team, ctx, spawner);
     let a = orch
         .dispatch_rpc("spawn_subagent", &json!({"slot_id": "impl", "prompt": "a"}))
         .unwrap();
@@ -177,8 +176,6 @@ fn a_spawn_in_flight_is_undone_by_shutdown_and_by_stop() {
         let dir = temp_dir("race");
         let repo = dir.join("repo");
         init_repo(&repo);
-        let mut schema = default_schema();
-        schema.workers[0].worktree_isolation = true;
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped2 = Arc::clone(&stopped);
         let (inner, starts, prompts) = make_mock_spawner(MockBehavior::HoldRunning);
@@ -207,13 +204,13 @@ fn a_spawn_in_flight_is_undone_by_shutdown_and_by_stop() {
             gate2.wait(); // the test has begun the stop
             Ok(Arc::new(Tracked(inner(opts, emit)?, Arc::clone(&stopped2))))
         });
-        let (orch, _) = start_test_orch(&dir, schema, test_ctx(&dir, &repo), None, spawner);
+        let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &repo), spawner);
 
         // An already open connection.
         let stream = UnixStream::connect(orch.sock_path()).unwrap();
         let token = orch.orchestrator_context().token;
         let request = |mut s: &UnixStream| {
-            let req = json!({"id": 1, "token": token, "method": "spawn_subagent", "params": {"prompt": "p"}});
+            let req = json!({"id": 1, "token": token, "method": "spawn_subagent", "params": {"prompt": "p", "worktree": true}});
             writeln!(s, "{req}").unwrap();
         };
         let reply = |s: &UnixStream| {
@@ -238,7 +235,7 @@ fn a_spawn_in_flight_is_undone_by_shutdown_and_by_stop() {
         assert!(stopped.load(Ordering::Acquire));
         assert!(prompts.lock().unwrap().is_empty());
         assert!(orch.subagent_snapshots().is_empty());
-        assert_eq!(orch.global_active_count(), 0);
+        assert_eq!(orch.session_active_count(), 0);
         assert_eq!(std::fs::read_dir(dir.join("worktrees")).unwrap().count(), 0);
 
         if shut_down {
@@ -255,164 +252,71 @@ fn a_spawn_in_flight_is_undone_by_shutdown_and_by_stop() {
 }
 
 #[test]
-fn limit_and_depth_enforcement_matrix() {
+fn each_agent_has_its_own_limit_and_teams_a_depth() {
     let dir = temp_dir("limits");
-    let pctx = ParentContext {
-        backend: "claude".into(),
-        cwd: dir.to_string_lossy().into(),
-        config_dir: dir.join("cfg"),
+    let ctx = test_ctx(&dir, &dir);
+    let task = |slot: &str| json!({"slot_id": slot, "prompt": "p"});
+    let slot = |id: &str, limit: usize| WorkerSlot {
+        id: id.into(),
+        limit,
         ..Default::default()
     };
 
-    // Case A: Default schema (concurrent_cap=10, session_limit=10) -> 10 succeed, 11th blocked
-    {
-        let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch, _) = start_test_orch(&dir, default_schema(), pctx.clone(), None, spawner);
-        for i in 0..10 {
-            let r = orch
-                .dispatch_rpc("spawn_subagent", &json!({"prompt": format!("task {i}")}))
-                .unwrap();
-            assert_eq!(r["status"], "running");
-        }
-        assert_eq!(orch.global_active_count(), 10);
+    // A full slot leaves the others open, and a stopped agent makes room.
+    let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
+    let team = TeamPlan::of(vec![slot("two", 2), slot("one", 1)]);
+    let (orch, _) = start_test_orch(&dir, team, ctx.clone(), spawner);
+    let first = orch.dispatch_rpc("spawn_subagent", &task("two")).unwrap();
+    orch.dispatch_rpc("spawn_subagent", &task("two")).unwrap();
+    let err = orch
+        .dispatch_rpc("spawn_subagent", &task("two"))
+        .unwrap_err();
+    assert!(
+        err.contains("limit for 'two' is reached (2/2 running)"),
+        "{err}"
+    );
+    orch.dispatch_rpc("spawn_subagent", &task("one")).unwrap();
+    let id = first["id"].as_str().unwrap();
+    orch.stop_subagent(id).unwrap();
+    assert_eq!(orch.session_active_count(), 2);
+    orch.dispatch_rpc("spawn_subagent", &task("two")).unwrap();
+    orch.shutdown();
+    assert_eq!(orch.session_active_count(), 0);
+
+    // Depth.
+    let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
+    let team = TeamPlan::of_one(10).open(2);
+    let (orch, _) = start_test_orch(&dir, team, ctx.clone(), spawner);
+    spawn(&orch, "d1");
+    let d2 = as_child(&orch, &starts, 0, "spawn_subagent", json!({"prompt": "d2"})).unwrap();
+    assert_eq!(d2["depth"], 2);
+    // A caller-supplied depth or parent is ignored: this caller is at depth 2.
+    let forged = json!({"prompt": "d3", "depth": 0, "parent_id": null});
+    let err = as_child(&orch, &starts, 1, "spawn_subagent", forged).unwrap_err();
+    assert!(err.contains("Max orchestration depth"));
+    orch.shutdown();
+
+    // A start that fails does not take up a place.
+    let (spawner, _, _) = make_mock_spawner(MockBehavior::SendError);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(1), ctx.clone(), spawner);
+    for _ in 0..2 {
         let err = orch
-            .dispatch_rpc("spawn_subagent", &json!({"prompt": "task 10"}))
-            .unwrap_err();
-        assert!(err.contains("Concurrent max cap reached"));
-        assert_eq!(orch.global_active_count(), 10);
-        orch.shutdown();
-        assert_eq!(orch.global_active_count(), 0);
-    }
-
-    // Case B: Disabled concurrent cap with session_limit=14 -> 14 succeed, 15th blocked
-    {
-        let mut schema = default_schema();
-        schema.concurrent_cap_enabled = false;
-        schema.concurrent_cap = 10;
-        schema.session_limit = 14;
-        let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch, _) = start_test_orch(&dir, schema, pctx.clone(), None, spawner);
-        for i in 0..14 {
-            orch.dispatch_rpc("spawn_subagent", &json!({"prompt": format!("task {i}")}))
-                .unwrap();
-        }
-        assert_eq!(orch.global_active_count(), 14);
-        let err = orch
-            .dispatch_rpc("spawn_subagent", &json!({"prompt": "task 14"}))
-            .unwrap_err();
-        assert!(err.contains("Per-session subagent limit reached"));
-        assert_eq!(orch.global_active_count(), 14);
-        orch.shutdown();
-    }
-
-    // Case C: Enabled concurrent_cap=10 with session_limit=15 -> 10 succeed, 11th blocked, after stop 11th succeeds
-    {
-        let mut schema = default_schema();
-        schema.concurrent_cap_enabled = true;
-        schema.concurrent_cap = 10;
-        schema.session_limit = 15;
-        let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch, _) = start_test_orch(&dir, schema, pctx.clone(), None, spawner);
-        let mut ids = Vec::new();
-        for i in 0..10 {
-            let r = orch
-                .dispatch_rpc("spawn_subagent", &json!({"prompt": format!("task {i}")}))
-                .unwrap();
-            ids.push(r["id"].as_str().unwrap().to_string());
-        }
-        let err = orch
-            .dispatch_rpc("spawn_subagent", &json!({"prompt": "task 10"}))
-            .unwrap_err();
-        assert!(err.contains("Concurrent max cap reached"));
-        orch.stop_subagent(&ids[0]).unwrap();
-        assert_eq!(orch.global_active_count(), 9);
-        orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "task 11"}))
-            .unwrap();
-        assert_eq!(orch.global_active_count(), 10);
-        orch.shutdown();
-    }
-
-    // Case D: session_limit=3 < concurrent_cap=10 -> 3 succeed, 4th blocked; per-slot limit enforced
-    {
-        let mut schema = default_schema();
-        schema.concurrent_cap_enabled = true;
-        schema.concurrent_cap = 10;
-        schema.session_limit = 3;
-        schema.workers[0].session_limit = Some(2);
-        let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch, _) = start_test_orch(&dir, schema, pctx.clone(), None, spawner);
-        orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "a"}))
-            .unwrap();
-        orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "b"}))
-            .unwrap();
-        let err = orch
-            .dispatch_rpc("spawn_subagent", &json!({"prompt": "c"}))
-            .unwrap_err();
-        assert!(err.contains("Slot 'worker' session limit reached"));
-        assert_eq!(orch.global_active_count(), 2);
-        orch.shutdown();
-    }
-
-    // Case E: max_depth enforcement
-    {
-        let mut schema = default_schema();
-        schema.max_depth = 2;
-        let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch, _) = start_test_orch(&dir, schema, pctx.clone(), None, spawner);
-        orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "d1"}))
-            .unwrap();
-        let d2 = as_child(&orch, &starts, 0, "spawn_subagent", json!({"prompt": "d2"})).unwrap();
-        assert_eq!(d2["depth"], 2);
-        // A caller-supplied depth or parent is ignored: this caller is at depth 2.
-        let forged = json!({"prompt": "d3", "depth": 0, "parent_id": null});
-        let err = as_child(&orch, &starts, 1, "spawn_subagent", forged).unwrap_err();
-        assert!(err.contains("Max orchestration depth"));
-        orch.shutdown();
-    }
-
-    // Case F: message_subagent limit re-check
-    {
-        let mut schema = default_schema();
-        schema.concurrent_cap_enabled = true;
-        schema.concurrent_cap = 1;
-        schema.session_limit = 5;
-        let (spawner, _, _) = make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
-        let shared_global = Arc::new(AtomicUsize::new(0));
-        let (orch, _) = start_test_orch(
-            &dir,
-            schema,
-            pctx.clone(),
-            Some(Arc::clone(&shared_global)),
-            spawner,
-        );
-        let r = orch
-            .dispatch_rpc("spawn_subagent", &json!({"prompt": "done fast"}))
-            .unwrap();
-        let sub_id = r["id"].as_str().unwrap().to_string();
-        assert_eq!(shared_global.load(Ordering::Acquire), 0);
-        // Simulate another tab holding the global slot
-        shared_global.store(1, Ordering::Release);
-        let err = orch.message_subagent(&sub_id, "retry").unwrap_err();
-        assert!(err.contains("Concurrent max cap reached"));
-        assert_eq!(shared_global.load(Ordering::Acquire), 1);
-        shared_global.store(0, Ordering::Release);
-        orch.message_subagent(&sub_id, "now ok").unwrap();
-        orch.shutdown();
-    }
-
-    // Case G: SendError rolls back global_active cleanly
-    {
-        let (spawner, _, _) = make_mock_spawner(MockBehavior::SendError);
-        let (orch, _) = start_test_orch(&dir, default_schema(), pctx, None, spawner);
-        let err = orch
-            .dispatch_rpc("spawn_subagent", &json!({"prompt": "will fail"}))
+            .dispatch_rpc("spawn_subagent", &task("worker"))
             .unwrap_err();
         assert!(err.contains("mock send failure"));
-        assert_eq!(orch.global_active_count(), 0);
         assert_eq!(orch.session_active_count(), 0);
-        orch.shutdown();
     }
+    orch.shutdown();
 
+    // No team.
+    let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::default(), ctx, spawner);
+    let err = orch
+        .dispatch_rpc("spawn_subagent", &task("worker"))
+        .unwrap_err();
+    assert!(err.contains("has no team"), "{err}");
+    assert!(starts.lock().unwrap().is_empty());
+    orch.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -427,42 +331,30 @@ fn agent_def_attachment_and_cross_backend_permission_normalization() {
     )
     .unwrap();
 
-    let mut schema = default_schema();
-    schema.workers = vec![
-        WorkerSlot {
-            id: "claude-auditor".into(),
-            source: AgentSource::Fixed,
-            backend: "claude".into(),
-            agent_def: Some("auditor".into()),
-            ..Default::default()
-        },
-        WorkerSlot {
-            id: "codex-auditor".into(),
-            source: AgentSource::Fixed,
-            backend: "codex".into(),
-            agent_def: Some("auditor".into()),
-            ..Default::default()
-        },
-        WorkerSlot {
-            id: "codex-plan".into(),
-            source: AgentSource::Fixed,
-            backend: "codex".into(),
-            permission_mode: PermissionModePolicy::Inherit,
-            ..Default::default()
-        },
-        WorkerSlot {
-            id: "missing-agent".into(),
-            source: AgentSource::SameAgent,
-            agent_def: Some("does-not-exist".into()),
-            ..Default::default()
-        },
-    ];
+    let slot = |id: &str, backend: &str, agent: Option<&str>| WorkerSlot {
+        id: id.into(),
+        source: AgentSource::Fixed,
+        backend: backend.into(),
+        agent_def: agent.map(str::to_string),
+        ..Default::default()
+    };
+    let auditor = |id: &str, backend: &str| WorkerSlot {
+        model: "gpt-5.4".into(),
+        effort: "high".into(),
+        ..slot(id, backend, Some("auditor"))
+    };
+    let team = TeamPlan::of(vec![
+        auditor("claude-auditor", "claude"),
+        auditor("codex-auditor", "codex"),
+        slot("codex-plan", "codex", None),
+        slot("missing-agent", "claude", Some("does-not-exist")),
+    ]);
 
     let (spawner, starts, prompts) =
         make_mock_spawner(MockBehavior::ImmediateResult { is_error: false });
     let (orch, _) = start_test_orch(
         &dir,
-        schema,
+        team,
         ParentContext {
             backend: "claude".into(),
             model: "claude-sonnet-4-6".into(),
@@ -472,7 +364,6 @@ fn agent_def_attachment_and_cross_backend_permission_normalization() {
             config_dir: dir.join("cfg"),
             ..Default::default()
         },
-        None,
         spawner,
     );
 
@@ -527,7 +418,7 @@ fn agent_def_attachment_and_cross_backend_permission_normalization() {
         "<agent_instructions name=\"auditor\">\nAlways verify invariants.\n</agent_instructions>"
     ));
 
-    use crate::orchestrator_schema::resolve_permission_mode;
+    use crate::permission_modes::resolve_permission_mode;
     assert_eq!(resolve_permission_mode("codex", "plan", ""), "read-only");
     assert_eq!(
         resolve_permission_mode("codex", "acceptEdits", ""),
@@ -556,200 +447,57 @@ fn agent_def_attachment_and_cross_backend_permission_normalization() {
 }
 
 #[test]
-fn multi_tab_concurrent_global_cap_stress() {
-    let dir = temp_dir("multi-tab-stress");
-    let pctx = ParentContext {
-        backend: "claude".into(),
-        cwd: dir.to_string_lossy().into(),
-        config_dir: dir.join("cfg"),
-        ..Default::default()
-    };
-
-    // Phase 1: two tabs sharing global_active with concurrent_cap = 5, 12 concurrent spawners
-    {
-        let shared_global = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut schema = default_schema();
-        schema.concurrent_cap_enabled = true;
-        schema.concurrent_cap = 5;
-        schema.session_limit = 10;
-
-        let (spawner_a, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (spawner_b, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch_a, _) = start_test_orch(
-            &dir,
-            schema.clone(),
-            pctx.clone(),
-            Some(Arc::clone(&shared_global)),
-            spawner_a,
-        );
-        let (orch_b, _) = start_test_orch(
-            &dir,
-            schema,
-            pctx.clone(),
-            Some(Arc::clone(&shared_global)),
-            spawner_b,
-        );
-        let orch_a = Arc::new(orch_a);
-        let orch_b = Arc::new(orch_b);
-
-        let barrier = Arc::new(std::sync::Barrier::new(12));
-        let mut handles = Vec::new();
-        for i in 0..12 {
-            let b = Arc::clone(&barrier);
-            let target = if i % 2 == 0 {
-                Arc::clone(&orch_a)
-            } else {
-                Arc::clone(&orch_b)
-            };
-            let g = Arc::clone(&shared_global);
-            let pk = Arc::clone(&peak);
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                let res = target
-                    .dispatch_rpc("spawn_subagent", &json!({"prompt": format!("stress {i}")}));
-                let cur = g.load(Ordering::Acquire);
-                pk.fetch_max(cur, Ordering::AcqRel);
-                res
-            }));
-        }
-        let mut ok_count = 0usize;
-        let mut cap_err_count = 0usize;
-        for h in handles {
-            match h.join().unwrap() {
-                Ok(_) => ok_count += 1,
-                Err(e) if e.contains("Concurrent max cap reached") => cap_err_count += 1,
-                Err(other) => panic!("unexpected error: {other}"),
-            }
-        }
-        assert_eq!(ok_count, 5);
-        assert_eq!(cap_err_count, 7);
-        assert_eq!(shared_global.load(Ordering::Acquire), 5);
-        assert!(peak.load(Ordering::Acquire) <= 5);
-        assert_eq!(
-            orch_a.session_active_count() + orch_b.session_active_count(),
-            5
-        );
-
-        orch_a.shutdown();
-        orch_b.shutdown();
-        assert_eq!(shared_global.load(Ordering::Acquire), 0);
-    }
-
-    // Phase 2: concurrent_cap_enabled = false with concurrent_cap = 2, session_limit = 6 per tab
-    {
-        let shared_global = Arc::new(AtomicUsize::new(0));
-        let mut schema = default_schema();
-        schema.concurrent_cap_enabled = false;
-        schema.concurrent_cap = 2;
-        schema.session_limit = 6;
-
-        let (spawner_a, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (spawner_b, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch_a, _) = start_test_orch(
-            &dir,
-            schema.clone(),
-            pctx.clone(),
-            Some(Arc::clone(&shared_global)),
-            spawner_a,
-        );
-        let (orch_b, _) = start_test_orch(
-            &dir,
-            schema,
-            pctx,
-            Some(Arc::clone(&shared_global)),
-            spawner_b,
-        );
-        let orch_a = Arc::new(orch_a);
-        let orch_b = Arc::new(orch_b);
-
-        let barrier = Arc::new(std::sync::Barrier::new(14));
-        let mut handles = Vec::new();
-        for i in 0..14 {
-            let b = Arc::clone(&barrier);
-            let is_a = i < 7;
-            let target = if is_a {
-                Arc::clone(&orch_a)
-            } else {
-                Arc::clone(&orch_b)
-            };
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                (
-                    is_a,
-                    target.dispatch_rpc("spawn_subagent", &json!({"prompt": format!("nocap {i}")})),
-                )
-            }));
-        }
-        let mut a_ok = 0usize;
-        let mut b_ok = 0usize;
-        let mut sess_err = 0usize;
-        for h in handles {
-            let (is_a, res) = h.join().unwrap();
-            match res {
-                Ok(_) if is_a => a_ok += 1,
-                Ok(_) => b_ok += 1,
-                Err(e) if e.contains("Per-session subagent limit reached") => sess_err += 1,
-                Err(other) => panic!("unexpected error: {other}"),
-            }
-        }
-        assert_eq!(a_ok, 6);
-        assert_eq!(b_ok, 6);
-        assert_eq!(sess_err, 2);
-        assert_eq!(shared_global.load(Ordering::Acquire), 12);
-
-        orch_a.shutdown();
-        orch_b.shutdown();
-        assert_eq!(shared_global.load(Ordering::Acquire), 0);
-    }
-
+fn spawns_at_the_same_time_never_pass_the_limit() {
+    let dir = temp_dir("limit-stress");
+    let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(5), test_ctx(&dir, &dir), spawner);
+    let barrier = std::sync::Barrier::new(12);
+    let results: Vec<_> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..12)
+            .map(|_| {
+                s.spawn(|| {
+                    barrier.wait();
+                    orch.dispatch_rpc("spawn_subagent", &json!({"prompt": "p"}))
+                })
+            })
+            .collect();
+        all.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let refused: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    assert_eq!(refused.len(), 7);
+    assert!(refused.iter().all(|e| e.contains("limit for 'worker'")));
+    assert_eq!(orch.session_active_count(), 5);
+    orch.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Claude leads; it may start orchestrators on Codex, and only those may start workers, on Antigravity.
 #[test]
 fn a_team_can_mix_connections_by_role() {
-    use crate::agent_catalog::AgentChoice;
     let dir = temp_dir("mixed-team");
-    let mut schema = default_schema();
-    schema.main_can_spawn = Some(vec!["orchestrator".into()]);
-    schema.workers = vec![
+    let mut team = TeamPlan::of(vec![
         WorkerSlot {
             id: "orchestrator".into(),
-            source: AgentSource::Catalog,
-            catalog: vec![AgentChoice {
-                backend: "codex".into(),
-                ..Default::default()
-            }],
-            can_spawn: Some(vec!["worker".into()]),
+            source: AgentSource::Connection,
+            backend: "codex".into(),
+            can_spawn: vec!["worker".into()],
             ..Default::default()
         },
         WorkerSlot {
             id: "worker".into(),
-            source: AgentSource::Catalog,
-            catalog: vec![
-                AgentChoice {
-                    backend: "antigravity".into(),
-                    model: "ag-pro".into(),
-                    ..Default::default()
-                },
-                AgentChoice {
-                    backend: "antigravity".into(),
-                    model: "ag-flash".into(),
-                    ..Default::default()
-                },
-            ],
-            can_spawn: Some(Vec::new()),
+            source: AgentSource::Connection,
+            backend: "antigravity".into(),
             ..Default::default()
         },
-    ];
+    ]);
+    team.main_can_spawn = vec!["orchestrator".into()];
     let mut ctx = test_ctx(&dir, &dir);
     ctx.backend = "claude".into();
     ctx.model = "opus".into();
     ctx.effort = "max".into();
-    ctx.cfg["cached_models"] = json!({"codex": ["gpt-test"]});
+    ctx.cfg["cached_models"] = json!({"codex": ["gpt-test"], "antigravity": ["ag-flash"]});
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
-    let (orch, _) = start_test_orch(&dir, schema, ctx, None, spawner);
+    let (orch, _) = start_test_orch(&dir, team, ctx, spawner);
 
     let listed = orch
         .dispatch_rpc("list_subagent_profiles", &json!({}))
@@ -775,7 +523,7 @@ fn a_team_can_mix_connections_by_role() {
             &json!({"connection": "claude", "prompt": "x"}),
         )
         .unwrap_err();
-    assert!(e.contains("does not offer"), "{e}");
+    assert!(e.contains("runs on the connection 'codex' only"), "{e}");
 
     let lead = json!({"model": "gpt-test", "prompt": "plan"});
     let lead = orch.dispatch_rpc("spawn_subagent", &lead).unwrap();
@@ -789,7 +537,7 @@ fn a_team_can_mix_connections_by_role() {
     assert_eq!(worker["backend"], "antigravity");
     assert_eq!(worker["model"], "ag-flash");
     let e = as_child(&orch, &starts, 1, "spawn_subagent", task).unwrap_err();
-    assert!(e.contains("leaf worker"), "{e}");
+    assert!(e.contains("does not let you start agents"), "{e}");
 
     orch.shutdown();
     let _ = std::fs::remove_dir_all(dir);
@@ -805,14 +553,14 @@ fn choosing_a_connection_does_not_shed_an_agent_definitions_tool_limits() {
         "---\nname: reader\ndescription: Reads\nmodel: sonnet\ntools: [Read, Grep]\n---\nOnly read.",
     )
     .unwrap();
-    let mut schema = default_schema();
-    schema.workers[0].source = AgentSource::AnyConnection;
-    schema.workers[0].agent_def = Some("reader".into());
+    let mut team = TeamPlan::of_one(10);
+    team.workers[0].source = AgentSource::AnyConnection;
+    team.workers[0].agent_def = Some("reader".into());
     let mut ctx = test_ctx(&dir, &dir);
     ctx.backend = "claude".into();
     ctx.cfg = crate::trust::trusting(&dir);
     let (spawner, starts, _) = make_mock_spawner(MockBehavior::HoldRunning);
-    let (orch, _) = start_test_orch(&dir, schema, ctx, None, spawner);
+    let (orch, _) = start_test_orch(&dir, team, ctx, spawner);
     let e = orch
         .dispatch_rpc(
             "spawn_subagent",

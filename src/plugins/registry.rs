@@ -137,59 +137,24 @@ impl PluginRegistry {
             .collect()
     }
 
-    /// Merge standalone user/project agents and enabled plugin agents with
-    /// project > user > plugin precedence.
+    /// The user's, the project's and the enabled plugins' agents, each complete with what it `extends`.
     pub fn all_agents(&self, cwd: &str) -> Vec<AgentDef> {
         let mut by_key: BTreeMap<String, AgentDef> = BTreeMap::new();
-        for a in self.agents() {
-            let key = if a.qualified_name.is_empty() {
-                a.name.clone()
-            } else {
-                a.qualified_name.clone()
-            };
-            by_key.insert(key, a.clone());
-        }
         // `scan_standalone_defs` already resolves project > user precedence.
         let standalone = crate::trust::reading(self.project_files.as_ref(), || {
             scan_standalone_defs(if self.project_trusted { cwd } else { "" })
         });
-        for a in standalone {
-            let key = if a.qualified_name.is_empty() {
-                a.name.clone()
-            } else {
-                a.qualified_name.clone()
-            };
-            by_key.insert(key, a);
+        for a in self.agents().into_iter().cloned().chain(standalone) {
+            by_key.insert(a.key().to_string(), a);
         }
-        by_key.into_values().collect()
+        let mut all: Vec<AgentDef> = by_key.into_values().collect();
+        crate::agents::resolve_extends(&mut all);
+        all
     }
 
     /// Find an agent by qualified name or short name, preferring project > user > plugin.
     pub fn find_agent(&self, cwd: &str, name: &str) -> Option<AgentDef> {
-        let target = name.trim();
-        if target.is_empty() {
-            return None;
-        }
-        let all = self.all_agents(cwd);
-        let rank = |a: &AgentDef| -> u8 {
-            match a.source.as_str() {
-                "project" => 0,
-                "user" => 1,
-                _ => 2,
-            }
-        };
-
-        // 1. Exact qualified_name match
-        let mut exact: Vec<&AgentDef> = all.iter().filter(|a| a.qualified_name == target).collect();
-        exact.sort_by_key(|a| rank(a));
-        if let Some(a) = exact.first() {
-            return Some((*a).clone());
-        }
-
-        // 2. Short name match
-        let mut short: Vec<&AgentDef> = all.iter().filter(|a| a.name == target).collect();
-        short.sort_by_key(|a| rank(a));
-        short.first().map(|a| (*a).clone())
+        crate::agents::find(&self.all_agents(cwd), name, None).cloned()
     }
 
     /// Resolve a slash command or user-invocable skill by qualified name (`plugin:name`)
@@ -248,11 +213,11 @@ impl PluginRegistry {
             .collect()
     }
 
-    /// All multi-agent schemas contributed by enabled plugins.
-    pub fn schemas(&self) -> Vec<&PluginSchemaDef> {
+    /// All teams of agents from enabled plugins.
+    pub fn teams(&self) -> Vec<&TeamFile> {
         self.enabled_plugins()
             .into_iter()
-            .flat_map(|p| p.schemas.iter())
+            .flat_map(|p| p.teams.iter())
             .collect()
     }
 }
@@ -380,10 +345,7 @@ mod tests {
             &base.join(".feather-code/plugin.json"),
             r#"{"name": "direct-repo-plugin", "version": "1.0.0"}"#,
         );
-        write_file(
-            &base.join("schemas/direct.json"),
-            r#"{"name": "Direct", "workers": [{"id": "w1", "inherit_parent": true}]}"#,
-        );
+        write_file(&base.join("teams/direct.md"), "---\nagents: [a]\n---\n");
 
         let reg = PluginRegistry::discover(sub.to_str().unwrap(), &json!({}));
         let found = reg
@@ -392,8 +354,8 @@ mod tests {
             .find(|p| p.id == "direct-repo-plugin")
             .expect("should discover direct .feather-code/plugin.json");
         assert_eq!(found.scope, PluginScope::Project);
-        assert_eq!(found.schemas.len(), 1);
-        assert_eq!(found.schemas[0].slug, "direct");
+        assert_eq!(found.teams.len(), 1);
+        assert_eq!(found.teams[0].slug, "direct");
 
         let _ = std::fs::remove_dir_all(&base);
     }

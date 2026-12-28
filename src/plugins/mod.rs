@@ -5,7 +5,7 @@ use crate::agents::{
     parse_agent_text, parse_bool, parse_frontmatter, parse_list, scan_standalone_defs, AgentDef,
 };
 use crate::backends::home;
-use crate::orchestrator_schema::{cap_modes, check_loaded, validate_slug, MultiAgentSchema};
+use crate::teams::{self, TeamFile};
 pub use crate::trust::is_project_trusted;
 use crate::trust::{is_inside, read_inside};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -29,8 +29,8 @@ mod types;
 use crate::util::expand_tilde;
 use builtin::builtin_plugins;
 use components::{
-    load_agents_from, load_commands_from, load_hooks_file, load_mcp_file, load_schemas_from,
-    load_skills_from, parse_command_text, parse_hooks_value, parse_mcp_value, parse_skill_text,
+    load_agents_from, load_commands_from, load_hooks_file, load_mcp_file, load_skills_from,
+    load_teams_from, parse_command_text, parse_hooks_value, parse_mcp_value, parse_skill_text,
 };
 pub use config::{
     add_plugin_dir, is_plugin_enabled, registered_dir_of, remove_plugin_dir, set_plugin_enabled,
@@ -50,5 +50,5 @@ pub(crate) use manifest::{extract_path_list, resolve_inside_root};
 pub use registry::project_plugins_in;
 pub use types::{
     CommandDef, ExpandedPrompt, HookCommand, HookEntry, ImportCandidate, Plugin, PluginManifest,
-    PluginMcpServer, PluginRegistry, PluginSchemaDef, PluginScope, SkillDef, SlashTarget,
+    PluginMcpServer, PluginRegistry, PluginScope, SkillDef, SlashTarget,
 };

@@ -24,7 +24,7 @@ pub(super) fn builtin_plugins() -> Vec<Plugin> {
         teamwork!("agents/interviewer.md"),
         teamwork!("agents/reviewer.md"),
     ];
-    let schema = at(teamwork!("schemas/teamwork.json"));
+    let team = at(teamwork!("teams/teamwork.md"));
     let command = at(teamwork!("commands/teamwork.md"));
     let skill = at(teamwork!("skills/teamwork-workflow/SKILL.md"));
     vec![Plugin {
@@ -43,15 +43,11 @@ pub(super) fn builtin_plugins() -> Vec<Plugin> {
             .map(at)
             .filter_map(|(p, t)| parse_agent_text(t, &p, "plugin:teamwork", Some(id)))
             .collect(),
-        schemas: serde_json::from_str(schema.1)
-            .into_iter()
-            .map(|s| PluginSchemaDef {
-                plugin_id: id.to_string(),
-                slug: id.to_string(),
-                path: schema.0.clone(),
-                schema: s,
-            })
-            .collect(),
+        teams: vec![TeamFile::new(
+            teams::Place::Plugin(id.to_string()),
+            team.0,
+            team.1.to_string(),
+        )],
         root,
         ..Default::default()
     }]
@@ -106,23 +102,20 @@ mod tests {
             "interviewer.md must document --orch-ctl interview"
         );
 
-        assert_eq!(plugin.schemas.len(), 1);
-        let ts = &plugin.schemas[0];
-        assert_eq!(ts.slug, "teamwork");
-        assert_eq!(ts.schema.name, "Teamwork");
-        assert_eq!(ts.schema.max_depth, 2);
-        assert!(ts.schema.concurrent_cap_enabled);
-        assert_eq!(ts.schema.concurrent_cap, 6);
-        assert_eq!(ts.schema.session_limit, 16);
-        assert_eq!(ts.schema.workers.len(), 4);
-        let impl_slot = ts
-            .schema
-            .workers
-            .iter()
-            .find(|w| w.id == "implementer")
-            .unwrap();
-        assert!(impl_slot.worktree_isolation);
-        assert_eq!(impl_slot.agent_def.as_deref(), Some("teamwork:implementer"));
+        assert_eq!(plugin.teams.len(), 1);
+        assert_eq!(plugin.teams[0].slug, "teamwork");
+        let team = plugin.teams[0].team.as_ref().unwrap();
+        assert_eq!(team.name, "Teamwork");
+        assert_eq!(team.members.len(), 4);
+        let plan = team.plan(&plugin.agents, Some("teamwork"), &Value::Null);
+        for slot in &plan.workers {
+            let def = slot.agent_def.as_deref().unwrap();
+            assert_eq!(def, format!("teamwork:{}", slot.id));
+            assert!(!slot.purpose.is_empty());
+        }
+        assert!(plan.slot("implementer").unwrap().limit > 1);
+        let implementer = plugin.agents.iter().find(|a| a.name == "implementer");
+        assert_eq!(implementer.unwrap().isolation, "worktree");
 
         assert!(interviewer
             .tools
@@ -138,7 +131,7 @@ mod tests {
         assert!(built_in.warnings.is_empty(), "{:?}", built_in.warnings);
         assert_eq!(built_in.agents.len(), plugin.agents.len());
         assert_eq!(built_in.commands[0].body, plugin.commands[0].body);
-        assert!(reg.schemas().iter().any(|s| s.slug == "teamwork"));
+        assert!(reg.teams().iter().any(|t| t.slug == "teamwork"));
         assert!(reg
             .expand_slash_prompt("/teamwork do it")
             .unwrap()
@@ -151,7 +144,7 @@ mod tests {
             .any(|s| s.plugin_id == "teamwork"));
         let off =
             PluginRegistry::discover(cwd, &json!({"plugins": {"enabled": {"teamwork": false}}}));
-        assert!(!off.schemas().iter().any(|s| s.slug == "teamwork"));
+        assert!(!off.teams().iter().any(|t| t.slug == "teamwork"));
         let _ = std::fs::remove_dir_all(&elsewhere);
     }
 }

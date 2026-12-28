@@ -291,61 +291,9 @@ impl OrchestratorInner {
             }
 
             let slot_id = st.subagents[idx].slot_id.clone();
-            let slot_opt = st.schema.workers.iter().find(|w| w.id == slot_id).cloned();
-
-            if st.schema.concurrent_cap_enabled {
-                let cur = self.global_active.load(Ordering::Acquire);
-                if cur >= st.schema.concurrent_cap {
-                    return Err(format!(
-                        "Concurrent max cap reached ({cur}/{})",
-                        st.schema.concurrent_cap
-                    ));
-                }
+            if let Some(slot) = st.team.slot(&slot_id) {
+                st.check_limit(slot)?;
             }
-
-            let effective_session_limit = st.schema.session_limit.max(1);
-            let session_active = st
-                .subagents
-                .iter()
-                .filter(|r| r.active_counted && r.status == "running")
-                .count()
-                + st.pending_spawns.len();
-            if session_active >= effective_session_limit {
-                return Err(format!(
-                    "Per-session subagent limit reached ({session_active}/{effective_session_limit})"
-                ));
-            }
-
-            let slot_active = st
-                .subagents
-                .iter()
-                .filter(|r| r.active_counted && r.status == "running" && r.slot_id == slot_id)
-                .count()
-                + st.pending_spawns
-                    .values()
-                    .filter(|sid| *sid == &slot_id)
-                    .count();
-            if let Some(slot) = slot_opt {
-                let effective_slot_limit = slot.effective_session_limit(effective_session_limit);
-                if slot_active >= effective_slot_limit {
-                    return Err(format!(
-                        "Slot '{slot_id}' session limit reached ({slot_active}/{effective_slot_limit})"
-                    ));
-                }
-                if let Some(slot_cap) = slot.concurrent_limit {
-                    if slot_active >= slot_cap {
-                        return Err(format!(
-                            "Slot '{slot_id}' concurrent limit reached ({slot_active}/{slot_cap})"
-                        ));
-                    }
-                }
-            }
-
-            let mut guard = reserve_global_slot(
-                &self.global_active,
-                st.schema.concurrent_cap_enabled,
-                st.schema.concurrent_cap,
-            )?;
 
             let rec = &mut st.subagents[idx];
             let parent = rec.parent_id.as_deref().unwrap_or("");
@@ -367,7 +315,6 @@ impl OrchestratorInner {
             };
             let (loaded, resume_opts) = rec.loaded_or_resumable()?;
 
-            guard.disarm();
             rec.active_counted = true;
             rec.stop_hook_fired = false;
             rec.status = "running".to_string();
@@ -427,10 +374,7 @@ impl OrchestratorInner {
                     .position(|r| r.id == id && r.status != "stopped")
                 {
                     let rec = &mut st.subagents[idx];
-                    if rec.active_counted {
-                        rec.active_counted = false;
-                        self.global_active.fetch_sub(1, Ordering::AcqRel);
-                    }
+                    rec.active_counted = false;
                     rec.status = prev.status;
                     rec.turns_sent = prev.turns_sent;
                     rec.stop_hook_fired = prev.stop_hook_fired;
@@ -544,10 +488,7 @@ impl OrchestratorInner {
                     rec.parked = rec.live.clone();
                 }
                 lives.extend(rec.live.take().map(|l| (id.clone(), l)));
-                if rec.active_counted {
-                    rec.active_counted = false;
-                    self.global_active.fetch_sub(1, Ordering::AcqRel);
-                }
+                rec.active_counted = false;
                 if rec.status == "running" {
                     if let Some(reason) = reason {
                         rec.error = Some(reason.to_string());

@@ -1,11 +1,12 @@
-//! The one trust gate for content that arrives with a project folder: `.feather-code/plugins`, `.feather-code/schemas`
+//! The one trust gate for content that arrives with a project folder: `.feather-code/plugins`, `.feather-code/teams`
 //! and project agents. Nothing of it reaches a session until the user has accepted that exact content. Trust is stored
 //! as `cfg["plugins"]["trusted_projects"] = [{"path", "hash"}]`, so any later change asks again.
 
 use crate::agents::AgentDef;
-use crate::orchestrator_schema::{LoadedSchema, SchemaScope, CAPPED};
+use crate::permission_modes::CAPPED;
 use crate::platform::{geteuid, MetadataExt, OsStrExt, RealPath};
 use crate::plugins::{Plugin, PluginRegistry, PluginScope};
+use crate::teams::TeamFile;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -17,7 +18,7 @@ use std::time::{Duration, SystemTime};
 /// Beyond these a project's content cannot be checked, and so cannot be trusted.
 const MAX_FILES: usize = 20_000;
 const MAX_BYTES: u64 = 64 << 20;
-/// No manifest, prompt or schema is this large; it keeps a hostile file from filling memory.
+/// No manifest, prompt or team is this large; it keeps a hostile file from filling memory.
 const MAX_TEXT: u64 = 2 << 20;
 
 fn canonical(cwd: &str) -> Option<PathBuf> {
@@ -283,7 +284,7 @@ pub fn snapshot(cwd: &str) -> Result<Snapshot, String> {
     let mut files = HashMap::new();
     let mut sha = Sha256::new();
     // Raised when the question shows more than before, so that everybody is asked again.
-    sha.update(b"2");
+    sha.update(b"3");
     for (i, dir) in dirs.iter().enumerate() {
         let mut w = Walk {
             dir,
@@ -300,7 +301,7 @@ pub fn snapshot(cwd: &str) -> Result<Snapshot, String> {
             w.add(&dir.join(sub))?;
         }
         if i == 0 {
-            w.add(&dir.join(".feather-code/schemas"))?;
+            w.add(&dir.join(".feather-code/teams"))?;
         }
         if dir.join(".feather-code/plugin.json").exists() {
             // The folder is itself a plugin.
@@ -310,7 +311,7 @@ pub fn snapshot(cwd: &str) -> Result<Snapshot, String> {
                 "commands",
                 "agents",
                 "hooks",
-                "schemas",
+                "teams",
                 ".mcp.json",
             ] {
                 w.add(&dir.join(sub))?;
@@ -324,7 +325,7 @@ pub fn snapshot(cwd: &str) -> Result<Snapshot, String> {
                 &m.agents,
                 &m.hooks,
                 &m.mcp_servers,
-                &m.schemas,
+                &m.teams,
             ] {
                 for rel in crate::plugins::extract_path_list(v.as_ref()) {
                     if let Ok(f) = crate::plugins::resolve_inside_root(&p.root, &rel) {
@@ -384,7 +385,8 @@ pub fn trusted_snapshot(cfg: &Value, cwd: &str) -> Option<Arc<Snapshot>> {
 }
 
 /// What to tell the user when trusted content changed.
-pub const LAPSED: &str = "This project's plugins, schemas or agents changed since you trusted them, so they are not used \
+pub const LAPSED: &str =
+    "This project's plugins, teams or agents changed since you trusted them, so they are not used \
                           now. Send a message to review the changes.";
 
 /// (folder, content) that the user declined in this run.
@@ -448,8 +450,29 @@ pub fn trusting(cwd: &Path) -> Value {
     cfg
 }
 
-/// (folder, hash before, hash after) of schema edits made in this app.
+/// (folder, hash before, hash after) of edits made in this app.
 static OWN_EDITS: Mutex<Vec<(PathBuf, String, String)>> = Mutex::new(Vec::new());
+
+/// Saves a file the user edited in this app. One that is project content keeps its project trusted, if nothing else in
+/// it changed.
+pub fn write_file(in_project: bool, cwd: &str, file: &Path, text: &str) -> Result<(), String> {
+    let write = || crate::sys::write_atomic(file, text.as_bytes());
+    if in_project {
+        own_edit(cwd, file, write)
+    } else {
+        write()
+    }
+}
+
+/// Moves such a file to the Trash.
+pub fn trash_file(in_project: bool, cwd: &str, file: &Path) -> Result<(), String> {
+    let trash = || crate::sys::trash(&[file.to_path_buf()]);
+    if in_project {
+        own_edit(cwd, file, trash)
+    } else {
+        trash()
+    }
+}
 
 /// Runs a change the user makes to `file`, which is project content, in this app, so that [`absorb_own_edits`] can keep
 /// the trust. Not if any other file changed meanwhile.
@@ -542,61 +565,40 @@ fn mode_text(mode: &str) -> Option<String> {
 }
 
 fn agent_line(a: &AgentDef) -> String {
-    let name = line(if a.qualified_name.is_empty() {
-        &a.name
-    } else {
-        &a.qualified_name
-    });
-    match mode_text(&a.permission_mode) {
-        Some(m) => format!("  {name}: asks for permission mode {m}\n"),
-        None => format!("  {name}\n"),
-    }
-}
-
-fn schema_line(slug: &str, s: &crate::orchestrator_schema::MultiAgentSchema) -> String {
-    let own = s.permission_mode.as_opt_str().into_iter();
-    let modes: BTreeSet<String> = own
-        .chain(
-            s.workers
-                .iter()
-                .filter_map(|w| w.permission_mode.as_opt_str()),
-        )
-        .filter_map(mode_text)
-        .collect();
     let mut facts = Vec::new();
-    if !modes.is_empty() {
-        let modes: Vec<_> = modes.into_iter().collect();
+    if let Some(m) = mode_text(&a.permission_mode) {
+        facts.push(format!("asks for permission mode {m}"));
+    }
+    // The project's code goes to that service, whichever one the chat itself uses.
+    match a.connection.trim() {
+        "" => {}
+        c if c.eq_ignore_ascii_case(crate::agents::ANY_CONNECTION) => {
+            facts.push("may use any of your connections".into());
+        }
+        c => facts.push(format!("uses the connection {}", line(c))),
+    }
+    if !a.extends.trim().is_empty() {
+        facts.push(format!("builds on the agent {}", line(a.extends.trim())));
+    }
+    if !a.check.trim().is_empty() {
         facts.push(format!(
-            "runs agents with permission mode {}",
-            modes.join(", ")
+            "runs this when it is done: {}",
+            line(a.check.trim())
         ));
     }
-    // The project's code goes to these services, whichever one the chat itself uses.
-    use crate::agent_catalog::AgentSource;
-    if s.workers
-        .iter()
-        .any(|w| w.source == AgentSource::AnyConnection)
-    {
-        facts.push("may use any of your connections".to_string());
-    } else {
-        let used: BTreeSet<&str> = s
-            .workers
-            .iter()
-            .flat_map(|w| match w.source {
-                AgentSource::Fixed => vec![w.backend.trim()],
-                AgentSource::Catalog => w.catalog.iter().map(|c| c.backend.trim()).collect(),
-                _ => Vec::new(),
-            })
-            .collect();
-        if !used.is_empty() {
-            let used: Vec<String> = used.into_iter().map(line).collect();
-            facts.push(format!("uses the connections {}", used.join(", ")));
-        }
-    }
     if facts.is_empty() {
-        return format!("  {}\n", line(slug));
+        return format!("  {}\n", line(a.key()));
     }
-    format!("  {}: {}\n", line(slug), facts.join("; "))
+    format!("  {}: {}\n", line(a.key()), facts.join("; "))
+}
+
+/// The teams that can be used, one per line.
+fn team_lines(teams: &[TeamFile]) -> String {
+    teams
+        .iter()
+        .filter_map(|t| Some((t, t.team.as_ref().ok()?)))
+        .map(|(t, team)| format!("  {}: {}\n", line(&t.slug), line(&team.summary())))
+        .collect()
 }
 
 /// A server's whole configuration: the usual parts in a readable form, everything else as it is written.
@@ -680,22 +682,22 @@ pub fn describe_plugin(p: &Plugin) -> String {
             .iter()
             .for_each(|a| out.push_str(&format!("  {}", agent_line(a))));
     }
-    if !p.schemas.is_empty() {
-        out.push_str("  Schemas:\n");
-        p.schemas
-            .iter()
-            .for_each(|s| out.push_str(&format!("  {}", schema_line(&s.slug, &s.schema))));
+    if !p.teams.is_empty() {
+        out.push_str("  Teams:\n");
+        for l in team_lines(&p.teams).lines() {
+            out.push_str(&format!("  {l}\n"));
+        }
     }
     out
 }
 
-/// The hash of `cwd`'s content if that is no plugins, schemas or agents at all, not even ones that are turned off.
+/// The hash of `cwd`'s content if that is no plugins, teams or agents at all, not even ones that are turned off.
 pub fn empty_hash(cwd: &str) -> Option<String> {
     let hash = fingerprint(cwd).ok()?;
     let empty = project_dirs(cwd)
         .iter()
         .all(|d| crate::plugins::project_plugins_in(d).is_empty())
-        && crate::orchestrator_schema::project_schemas(cwd).is_empty()
+        && team_lines(&crate::teams::project_teams(cwd)).is_empty()
         && !crate::agents::scan_standalone_defs(cwd)
             .iter()
             .any(|a| a.source == "project");
@@ -725,7 +727,7 @@ pub fn pending(cwd: &str, cfg: &Value) -> Option<Pending> {
             && p.commands.is_empty()
             && p.skills.is_empty()
             && p.agents.is_empty()
-            && p.schemas.is_empty();
+            && p.teams.is_empty();
         if empty {
             continue;
         }
@@ -752,15 +754,10 @@ pub fn pending(cwd: &str, cfg: &Value) -> Option<Pending> {
              directly in a command are checked: a later change to any other file does not ask you again.\n\n",
         );
     }
-    let schemas: Vec<LoadedSchema> = crate::orchestrator_schema::project_schemas(cwd);
-    if !schemas.is_empty() {
-        debug_assert!(schemas.iter().all(|s| s.scope == SchemaScope::Project));
+    let teams = team_lines(&crate::teams::project_teams(cwd));
+    if !teams.is_empty() {
         ask = true;
-        text.push_str("Schemas (.feather-code/schemas)\n");
-        schemas
-            .iter()
-            .for_each(|s| text.push_str(&schema_line(&s.slug, &s.schema)));
-        text.push('\n');
+        text.push_str(&format!("Teams (.feather-code/teams)\n{teams}\n"));
     }
     let agents: Vec<AgentDef> = crate::agents::scan_standalone_defs(cwd)
         .into_iter()
@@ -911,17 +908,14 @@ mod tests {
             p.join("skills/s/SKILL.md"),
             "---\nname: s\ndescription: d\n---\nbody",
         );
-        write(
-            p.join("schemas/team.json"),
-            r#"{"name":"T","workers":[{"id":"w","inherit_parent":true}]}"#,
-        );
+        write(p.join("teams/team.md"), "---\nname: T\nagents: [a]\n---\n");
         write(
             d.join(".feather-code/agents/local.md"),
             "---\nname: local\n---\nhi",
         );
         write(
-            d.join(".feather-code/schemas/mine.json"),
-            r#"{"name":"Mine","permission_mode":"bypassPermissions","workers":[{"id":"w","inherit_parent":true}]}"#,
+            d.join(".feather-code/teams/mine.md"),
+            "---\nname: Mine\nagents: [local x7]\n---\n",
         );
         d
     }
@@ -978,20 +972,21 @@ mod tests {
                 r.mcp_servers().iter().any(|m| mine(&m.plugin_id)),
                 r.commands().iter().any(|c| mine(&c.plugin_id)),
                 r.skills().iter().any(|s| mine(&s.plugin_id)),
-                r.schemas().iter().any(|s| mine(&s.plugin_id)),
+                r.teams().iter().any(|t| t.slug == "team"),
                 r.hooks_for("Stop").iter().any(|h| mine(&h.plugin_id)),
                 r.find_agent(cwd, "evil:a").is_some(),
                 r.find_agent(cwd, "local").is_some(),
-                crate::orchestrator_schema::load_schema_with_cfg("mine", cwd, &conf, cfg).is_some(),
-                crate::orchestrator_schema::load_schema_with_cfg("team", cwd, &conf, cfg).is_some(),
-                crate::orchestrator_schema::discover_schemas_with_cfg(cwd, &conf, cfg)
-                    .iter()
-                    .any(|s| s.slug == "mine"),
+                crate::teams::load("mine", cwd, &conf, cfg)
+                    .unwrap()
+                    .is_some(),
+                crate::teams::load("team", cwd, &conf, cfg)
+                    .unwrap()
+                    .is_some(),
             ]
         };
         // Neither no entry nor an old path-only entry is enough.
         for cfg in [json!({}), json!({"plugins": {"trusted_projects": [cwd]}})] {
-            assert_eq!(active(&cfg), [false; 10]);
+            assert_eq!(active(&cfg), [false; 9]);
             let p = PluginRegistry::discover(cwd, &cfg)
                 .plugins
                 .into_iter()
@@ -1003,7 +998,7 @@ mod tests {
                 "sh -c id",
                 "sh ${CLAUDE_PLUGIN_ROOT}/x.sh",
                 "bypassPermissions",
-                "mine",
+                "mine: local x7",
                 "local",
             ] {
                 assert!(
@@ -1014,12 +1009,12 @@ mod tests {
             }
         }
         let cfg = trusting(&d);
-        assert_eq!(active(&cfg), [true; 10]);
+        assert_eq!(active(&cfg), [true; 9]);
         assert!(pending(cwd, &cfg).is_none());
 
         // A changed script, not only a changed manifest, asks again.
         write(d.join(".feather-code/plugins/evil/x.sh"), "echo two");
-        assert_eq!(active(&cfg), [false; 10]);
+        assert_eq!(active(&cfg), [false; 9]);
         assert!(pending(cwd, &cfg).is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1075,12 +1070,9 @@ mod tests {
         write(d.join("out/.feather-code/plugin.json"), r#"{"name":"out"}"#);
         write(d.join("out/commands/c.md"), "x");
         write(d.join("out/x.md"), "---\nname: x\n---\nsecret");
-        write(
-            d.join("out/s.json"),
-            r#"{"name":"S","workers":[{"id":"w","inherit_parent":true}]}"#,
-        );
+        write(d.join("out/s.md"), "---\nagents: [x]\n---\n");
         let repo = d.join("repo");
-        for sub in ["plugins", "agents", "schemas"] {
+        for sub in ["plugins", "agents", "teams"] {
             std::fs::create_dir_all(repo.join(".feather-code").join(sub)).unwrap();
         }
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -1089,7 +1081,7 @@ mod tests {
         };
         link("out", "plugins/out");
         link("out/x.md", "agents/x.md");
-        link("out/s.json", "schemas/s.json");
+        link("out/s.md", "teams/s.md");
         assert!(pending(repo.to_str().unwrap(), &json!({})).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1098,7 +1090,7 @@ mod tests {
     fn own_edits_keep_trust_but_others_do_not() {
         let d = temp("own");
         let cwd = d.to_str().unwrap();
-        let file = d.join(".feather-code/schemas/s.json");
+        let file = d.join(".feather-code/teams/s.md");
         let mut cfg = json!({});
         let empty = empty_hash(cwd);
         assert!(empty.is_some());
@@ -1106,7 +1098,7 @@ mod tests {
         assert!(absorb_own_edits(&mut cfg, cwd, empty));
         assert!(is_project_trusted(&cfg, cwd));
         own_edit(cwd, &file, || write(file.clone(), "{ }"));
-        write(d.join(".feather-code/schemas/foreign.json"), "{}");
+        write(d.join(".feather-code/teams/foreign.md"), "{}");
         assert!(!absorb_own_edits(&mut cfg, cwd, None));
         assert!(!is_project_trusted(&cfg, cwd));
         let _ = std::fs::remove_dir_all(&d);
@@ -1116,7 +1108,7 @@ mod tests {
     fn content_added_before_or_during_an_own_edit_is_not_absorbed() {
         let d = temp("absorb");
         let cwd = d.to_str().unwrap();
-        let file = d.join(".feather-code/schemas/s.json");
+        let file = d.join(".feather-code/teams/s.md");
         let plugin = || {
             write(
                 d.join(".feather-code/plugins/p/.feather-code/plugin.json"),
@@ -1235,7 +1227,7 @@ mod tests {
         );
         write(
             p.join("agents/a.md"),
-            "---\nname: a\npermissionMode: default\n---\nx",
+            "---\nname: a\npermissionMode: default\nconnection: codex\nextends: b\ncheck: \"make\\n  x\"\n---\nx",
         );
         let text = pending(d.to_str().unwrap(), &json!({})).unwrap().text;
         for part in [
@@ -1246,6 +1238,7 @@ mod tests {
             "run 'two words'",
             "/elsewhere",
             "permission mode default (on Codex",
+            r"uses the connection codex; builds on the agent b; runs this when it is done: make\n  x",
             "can also run other files",
         ] {
             assert!(text.contains(part), "{part} missing from:\n{text}");

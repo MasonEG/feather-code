@@ -9,7 +9,7 @@ impl Session {
         }
     }
 
-    /// Schema edits also affect live API sessions. CLI prompts are fixed at startup.
+    /// Changes of the team also affect live API sessions. CLI prompts are fixed at startup.
     pub(crate) fn sync_orchestrator_prompt(&mut self, cfg: &Value) -> Result<(), String> {
         if self.live.is_none() || !backends::api::is_api_backend(&self.backend) {
             return Ok(());
@@ -309,57 +309,28 @@ impl Session {
             });
         }
 
-        // 6. Multi-agent schema / orchestrator instructions
+        // 6. Team / orchestrator instructions
         if !is_api || tools_enabled {
-            let (schema_label, orch_body) = if let Some(orch) = &self.orchestrator {
-                let (_slug, schema) = orch.schema_snapshot();
-                let block = crate::plugin_bridge::format_orchestrator_instructions(
+            let orch_body = if let Some(orch) = &self.orchestrator {
+                crate::plugin_bridge::format_orchestrator_instructions(
                     &self.backend,
                     &orch.orchestrator_context(),
-                );
-                (Some(schema.name), block)
-            } else if !self.orch_prompt_block.trim().is_empty() {
-                let name = crate::orchestrator_schema::discover_schemas_with_cfg(
-                    &self.cwd,
-                    &crate::config_dir(),
-                    cfg,
                 )
-                .into_iter()
-                .find(|ls| ls.slug == self.schema)
-                .map(|ls| ls.schema.name);
-                (name, self.orch_prompt_block.clone())
+            } else if !self.orch_prompt_block.trim().is_empty() {
+                self.orch_prompt_block.clone()
             } else {
-                let schemas = crate::orchestrator_schema::discover_schemas_with_cfg(
-                    &self.cwd,
-                    &crate::config_dir(),
-                    cfg,
+                let team = crate::teams::load(&self.team, &self.cwd, &crate::config_dir(), cfg);
+                let ctx = crate::orchestrator::preview_orchestrator_context(
+                    &team.ok().flatten().unwrap_or_default(),
                 );
-                let picked = schemas
-                    .iter()
-                    .find(|ls| ls.slug == self.schema)
-                    .or_else(|| {
-                        if self.schema.is_empty() {
-                            schemas.first()
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(loaded) = picked {
-                    let ctx = crate::orchestrator::preview_orchestrator_context(&loaded.schema);
-                    let block =
-                        crate::plugin_bridge::format_orchestrator_instructions(&self.backend, &ctx);
-                    (Some(loaded.schema.name.clone()), block)
-                } else {
-                    (None, String::new())
-                }
+                crate::plugin_bridge::format_orchestrator_instructions(&self.backend, &ctx)
             };
             let body = orch_body.trim().to_string();
             if !body.is_empty() {
-                let title = match schema_label {
-                    Some(name) if !name.trim().is_empty() => {
-                        format!("Multi-Agent Schema ({})", name.trim())
-                    }
-                    _ => "Multi-Agent Schema & Orchestrator".to_string(),
+                let title = if self.team == crate::teams::NONE {
+                    "Tools for questions to the user".to_string()
+                } else {
+                    format!("Team ({})", self.team)
                 };
                 sections.push(PayloadSection {
                     title,
@@ -447,9 +418,6 @@ impl Session {
     /// the session prompt or updating an endpoint default in Connections Manager).
     pub fn sync_live_system_prompt(&self, cfg: &Value) -> Result<bool, String> {
         let custom = self.effective_custom_system_prompt(cfg);
-        if let Some(orch) = &self.orchestrator {
-            orch.update_parent_system_prompt(custom.trim().to_string());
-        }
         let Some(live) = &self.live else {
             return Ok(true);
         };
@@ -614,7 +582,6 @@ impl Session {
                 effort: self.effort.clone(),
                 mode: self.mode.clone(),
                 cwd: self.cwd.clone(),
-                system_prompt: effective_custom.trim().to_string(),
                 trusted_project: trusted,
                 cfg: cfg.clone(),
                 config_dir: config_dir.clone(),
@@ -679,8 +646,8 @@ mod tests {
     use crate::session::tests_support::MockBackend;
 
     #[test]
-    fn live_api_schema_and_inherited_options_follow_session_changes() {
-        let tmp = crate::util::temp_dir("live-schema");
+    fn live_api_team_and_inherited_options_follow_session_changes() {
+        let tmp = crate::util::temp_dir("live-team");
         let cfg = json!({});
         let mut tab = Session::new(&cfg);
         tab.backend = "api-local".into();
@@ -690,10 +657,10 @@ mod tests {
         tab.plugin_registry = Some(Default::default());
         let mock = MockBackend::new(false);
         tab.live = Some(mock.clone());
-        let mut schema = crate::orchestrator_schema::default_schema();
+        let mut team = crate::team_plan::TeamPlan::of_one(1);
         let orch = Arc::new(Orchestrator::in_process(
             crate::orchestrator::OrchestratorOptions {
-                schema: schema.clone(),
+                team: team.clone(),
                 parent_ctx: ParentContext {
                     config_dir: tmp.clone(),
                     ..Default::default()
@@ -705,9 +672,10 @@ mod tests {
         ));
         tab.orchestrator = Some(orch.clone());
         tab.sync_orchestrator_prompt(&cfg).unwrap();
-        schema.orchestrator_instructions = "Delegate reviews".into();
-        schema.workers[0].id = "reviewer".into();
-        orch.update_schema("review".into(), schema);
+        team.instructions = "Delegate reviews".into();
+        team.workers[0].id = "reviewer".into();
+        team.main_can_spawn = vec!["reviewer".into()];
+        orch.update_team("review".into(), team);
         tab.sync_orchestrator_prompt(&cfg).unwrap();
         let prompt = mock.options.lock().unwrap()["system_prompt"].clone();
         assert!(prompt.contains("Keep this prompt"));

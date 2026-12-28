@@ -1,7 +1,6 @@
 //! Contacts beyond the family, and the siblings and global group chats.
 use super::*;
 use crate::orchestrator::messaging::MAX_PEER_TURNS;
-use crate::orchestrator_schema::ContactScope;
 
 /// The mock backend, with a switch that makes sending fail.
 struct Switchable {
@@ -41,11 +40,11 @@ struct Session {
 }
 
 impl Session {
-    fn new(name: &str, change: impl FnOnce(&mut MultiAgentSchema)) -> Self {
+    fn new(name: &str, change: impl FnOnce(&mut TeamPlan)) -> Self {
         let dir = temp_dir(name);
-        let mut schema = default_schema();
-        schema.max_depth = 4;
-        change(&mut schema);
+        let mut team = TeamPlan::of_one(10);
+        team = team.open(4);
+        change(&mut team);
         let (inner, starts, prompts) = make_mock_spawner(MockBehavior::HoldRunning);
         let emits: Emits = Arc::default();
         let fail = Arc::new(AtomicBool::new(false));
@@ -57,7 +56,7 @@ impl Session {
                 fail: Arc::clone(&f2),
             }))
         });
-        let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+        let (orch, events) = start_test_orch(&dir, team, test_ctx(&dir, &dir), spawner);
         Self {
             orch,
             starts,
@@ -138,7 +137,7 @@ fn texts(read: &Value) -> Vec<&str> {
 }
 
 #[test]
-fn chats_and_contacts_are_off_by_default() {
+fn chats_are_off_by_default() {
     let s = Session::new("chat-off", |_| {});
     s.spawn_under(0);
     s.spawn_under(0);
@@ -150,84 +149,7 @@ fn chats_and_contacts_are_off_by_default() {
     }
     assert!(s.send(1, "#other", "x").unwrap_err().contains("#global"));
     assert!(s.send(3, "sub-2", "x").is_err());
-    let list = s.call(3, "list_subagents", json!({})).unwrap();
-    assert!(list.get("contacts").is_none());
     assert!(s.orch.chats().is_empty());
-    s.close();
-
-    // Without messages between agents the other settings do nothing.
-    let s = Session::new("chat-master", |s| {
-        s.peer_messaging = false;
-        s.siblings_chat = true;
-        s.global_chat = true;
-        s.workers[0].contacts = ContactScope::Everyone;
-    });
-    s.spawn_under(0);
-    s.spawn_under(1);
-    assert!(s.send(1, "#global", "x").is_err());
-    assert!(s.send(2, "main", "x").is_err());
-    let list = s.call(2, "list_subagents", json!({})).unwrap();
-    assert!(list.get("contacts").is_none());
-    assert!(s.orch.chats().is_empty());
-    s.close();
-}
-
-#[test]
-fn a_worker_with_all_contacts_reaches_everyone_and_can_be_answered() {
-    let s = Session::new("contacts", |s| {
-        let mut open = s.workers[0].clone();
-        open.id = "open".into();
-        open.purpose = "asks around".into();
-        open.contacts = ContactScope::Everyone;
-        s.workers.push(open);
-    });
-    s.spawn_under(0); // sub-1
-    s.spawn_under(0); // sub-2
-    s.call(
-        1,
-        "spawn_subagent",
-        json!({"prompt": "x", "slot_id": "open"}),
-    )
-    .unwrap(); // sub-3
-    s.spawn_under(3); // sub-4
-    s.spawn_under(2); // sub-5
-
-    let list = s.call(3, "list_subagents", json!({})).unwrap();
-    let ids: Vec<&str> = list["contacts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, ["main", "sub-1", "sub-2", "sub-5"]);
-    assert_eq!(list["contacts"][2]["parent"], "main");
-    assert_eq!(list["contacts"][3]["parent"], "sub-2");
-    let family = s.call(5, "list_subagents", json!({})).unwrap();
-    assert!(family.get("contacts").is_none());
-
-    // sub-5 may answer sub-3, but only once that has written to it.
-    assert!(s
-        .send(5, "sub-3", "x")
-        .unwrap_err()
-        .contains("list_subagents"));
-    s.send(3, "sub-5", "question").unwrap();
-    assert_eq!(s.read(5)["messages"][0]["relation"], "contact");
-    s.send(5, "sub-3", "answer").unwrap();
-    assert_eq!(s.read(3)["messages"][0]["relation"], "contact");
-    assert!(s.send(5, "sub-1", "x").is_err());
-    s.send(3, "main", "hello").unwrap();
-    assert_eq!(s.read(0)["messages"][0]["relation"], "contact");
-    assert!(s.send(3, "sub-3", "x").is_err());
-    // Family stays family.
-    s.send(3, "sub-1", "x").unwrap();
-    assert_eq!(s.read(1)["messages"][0]["relation"], "child");
-    s.send(0, "sub-5", "x").unwrap();
-    assert_eq!(s.read(5)["messages"][0]["relation"], "ancestor");
-    s.send(5, "main", "x").unwrap();
-
-    s.orch.stop_subagent("sub-2").unwrap();
-    let list = s.call(3, "list_subagents", json!({})).unwrap();
-    assert_eq!(list["contacts"].as_array().unwrap().len(), 2);
     s.close();
 }
 

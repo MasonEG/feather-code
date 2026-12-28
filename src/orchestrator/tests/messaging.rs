@@ -3,14 +3,14 @@ use super::*;
 
 fn setup(
     name: &str,
-    change: impl FnOnce(&mut MultiAgentSchema),
+    change: impl FnOnce(&mut TeamPlan),
 ) -> (Orchestrator, Arc<Mutex<Vec<StartOpts>>>, Emits, PathBuf) {
     let dir = temp_dir(name);
-    let mut schema = default_schema();
-    schema.max_depth = 3;
-    change(&mut schema);
+    let mut team = TeamPlan::of_one(10);
+    team = team.open(3);
+    change(&mut team);
     let (spawner, starts, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, team, test_ctx(&dir, &dir), spawner);
     (orch, starts, emits, dir)
 }
 
@@ -130,21 +130,6 @@ fn only_family_can_be_messaged() {
     assert!(send(0, &b).unwrap_err().contains("stopped"));
     drop(orch);
     let _ = std::fs::remove_dir_all(&dir);
-
-    let (orch, starts, _, dir) = setup("msg-off", |s| s.peer_messaging = false);
-    spawn(&orch, "a");
-    let err = as_child(
-        &orch,
-        &starts,
-        0,
-        "send_message",
-        json!({"to": "parent", "message": "x"}),
-    );
-    assert!(err.unwrap_err().contains("turned off"));
-    let list = as_child(&orch, &starts, 0, "list_subagents", json!({})).unwrap();
-    assert!(list.get("peers").is_none());
-    drop(orch);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -212,10 +197,10 @@ fn a_message_during_a_turn_is_delivered_before_completion() {
     eventually(|| (snap(&orch, &b).unread == 0).then_some(()));
     // The follow-up is sent right after the inbox is emptied.
     eventually(|| snap(&orch, &b).output.ends_with("\n\n").then_some(()));
-    assert_eq!(orch.global_active_count(), 2);
+    assert_eq!(orch.session_active_count(), 2);
     end_turn(&emits, 1, "two");
     assert_eq!(status_of(&orch, &b), "completed");
-    assert_eq!(orch.global_active_count(), 1);
+    assert_eq!(orch.session_active_count(), 1);
     drop(orch);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -244,7 +229,7 @@ fn a_failing_check_sends_the_worker_back() {
         (
             s.check.unwrap().attempts,
             s.error,
-            orch.global_active_count()
+            orch.session_active_count()
         ),
         (2, None, 0)
     );
@@ -279,48 +264,49 @@ fn stopping_ends_a_running_check() {
     orch.stop_subagent(&id).unwrap();
     eventually(|| (!crate::platform::process_exists(pid)).then_some(()));
     assert_eq!(status_of(&orch, &id), "stopped");
-    assert_eq!(orch.global_active_count(), 0);
+    assert_eq!(orch.session_active_count(), 0);
     drop(orch);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn tool_limits_reach_the_backend_and_its_children() {
-    let (orch, starts, _, dir) = setup("tool-limits", |s| {
-        s.workers[0].tools = vec!["Read".into(), "Bash".into()];
-        let mut open = s.workers[0].clone();
-        open.id = "open".into();
-        open.tools = Vec::new();
-        open.disallowed_tools = vec!["Bash".into()];
-        let mut codex = open.clone();
-        codex.id = "codex".into();
-        codex.source = AgentSource::Fixed;
-        codex.backend = "codex".into();
-        s.workers.extend([open, codex]);
-    });
-    spawn(&orch, "a");
-    // A worker without limits of its own is still held to those of the one that starts it.
-    as_child(
-        &orch,
-        &starts,
-        0,
-        "spawn_subagent",
-        json!({"prompt": "b", "slot_id": "open"}),
-    )
-    .unwrap();
+fn a_definitions_tool_limits_reach_an_api_agent_but_not_the_agents_it_starts() {
+    let dir = temp_dir("tool-limits");
+    write_agent(
+        &dir,
+        "reader",
+        "tools: [Read, Bash(git log)]\ndisallowedTools: [WebFetch]",
+    );
+    let api = |id: &str| WorkerSlot {
+        id: id.into(),
+        source: AgentSource::Fixed,
+        backend: "openrouter".into(),
+        model: "m".into(),
+        ..Default::default()
+    };
+    let team = TeamPlan::of(vec![
+        WorkerSlot {
+            agent_def: Some("reader".into()),
+            can_spawn: vec!["coder".into()],
+            ..api("reader")
+        },
+        api("coder"),
+    ]);
+    let mut ctx = test_ctx(&dir, &dir);
+    ctx.cfg = crate::trust::trusting(&dir);
+    add_endpoint(&mut ctx);
+    let (spawner, starts, _) = manual_spawner();
+    let (orch, _) = start_test_orch(&dir, team, ctx, spawner);
+    let task = json!({"prompt": "a", "slot_id": "reader"});
+    orch.dispatch_rpc("spawn_subagent", &task).unwrap();
+    // The team says who may start whom: a planner that only reads can start an agent that writes.
+    let task = json!({"prompt": "b", "slot_id": "coder"});
+    as_child(&orch, &starts, 0, "spawn_subagent", task).unwrap();
     let s = starts.lock().unwrap();
     assert_eq!(s[0].tools, ["Read", "Bash"]);
-    assert_eq!(
-        (&s[1].tools, &s[1].disallowed_tools),
-        (&s[0].tools, &vec!["Bash".to_string()])
-    );
+    assert_eq!(s[0].disallowed_tools, ["WebFetch"]);
+    assert!(s[1].tools.is_empty() && s[1].disallowed_tools.is_empty());
     drop(s);
-    let err = orch.dispatch_rpc(
-        "spawn_subagent",
-        &json!({"prompt": "c", "slot_id": "codex"}),
-    );
-    assert!(err.unwrap_err().contains("cannot enforce"));
-    assert_eq!(orch.global_active_count(), 2);
     drop(orch);
     let _ = std::fs::remove_dir_all(&dir);
 }

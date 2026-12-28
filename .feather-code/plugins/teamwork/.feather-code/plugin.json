@@ -8,5 +8,5 @@
   "commands": "commands",
   "agents": "agents",
   "hooks": "hooks/hooks.json",
-  "schemas": "schemas"
+  "teams": "teams"
 }

@@ -28,14 +28,13 @@ impl Drop for WorktreeGuard {
     }
 }
 
-/// Whether a role gets its own worktree when the spawn does not say. A slot that asks for one must get it. An agent
-/// definition is written for any folder, so its wish counts only where there is a repository.
-pub(super) fn wants_worktree(slot: &WorkerSlot, agent: Option<&AgentDef>, cwd: &str) -> bool {
-    slot.worktree_isolation
-        || agent.is_some_and(|a| a.isolation.eq_ignore_ascii_case("worktree"))
-            && Path::new(cwd)
-                .ancestors()
-                .any(|dir| dir.join(".git").exists())
+/// Whether an agent gets its own worktree when the spawn does not say. Its definition is written for any folder, so its
+/// wish counts only where there is a repository.
+pub(super) fn wants_worktree(agent: Option<&AgentDef>, cwd: &str) -> bool {
+    agent.is_some_and(|a| a.isolation.eq_ignore_ascii_case("worktree"))
+        && Path::new(cwd)
+            .ancestors()
+            .any(|dir| dir.join(".git").exists())
 }
 
 pub(super) fn create_git_worktree(

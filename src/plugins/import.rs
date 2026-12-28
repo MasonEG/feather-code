@@ -109,7 +109,7 @@ pub fn scan_importable(backend_filter: Option<&str>) -> Vec<ImportCandidate> {
 /// (`gemini-extension.json`, `antigravity/{plugins,skills}`), Codex plugins and skills
 /// (`codex/{plugins,skills}`, `plugin.json`), feather-code plugins (`.feather-code/plugin.json`),
 /// standalone skills (`SKILL.md`), and user-bundle roots (`skills/`, `commands/`, `agents/`,
-/// `hooks/`, `.mcp.json`, `schemas/`), including nested layouts up to depth 3.
+/// `hooks/`, `.mcp.json`, `teams/`), including nested layouts up to depth 3.
 pub fn scan_importable_from_folder(folder: &Path) -> Vec<ImportCandidate> {
     scan_importable_from_folder_in(folder, &user_plugins_dir())
 }
@@ -243,7 +243,7 @@ fn scan_nested_folder(
             && root_is_user_bundle
             && matches!(
                 name.as_ref(),
-                "skills" | "commands" | "agents" | "hooks" | "schemas"
+                "skills" | "commands" | "agents" | "hooks" | "teams"
             )
         {
             continue;
@@ -441,9 +441,9 @@ fn candidate_from_user_bundle(
     let n_agents = count_md_files(&dir.join("agents"));
     let has_hooks = dir.join("hooks").join("hooks.json").is_file();
     let has_mcp = dir.join(".mcp.json").is_file();
-    let n_schemas = count_json_files(&dir.join("schemas"));
+    let n_teams = count_md_files(&dir.join("teams"));
 
-    if n_skills + n_cmds + n_agents + n_schemas == 0 && !has_hooks && !has_mcp {
+    if n_skills + n_cmds + n_agents + n_teams == 0 && !has_hooks && !has_mcp {
         return None;
     }
 
@@ -508,7 +508,7 @@ pub fn stage_candidate(
         copy_dir_recursive(&cand.source_path, &dest_skill, &mut links)?;
     } else {
         // Copy standard component directories & .mcp.json if present
-        for sub in ["skills", "commands", "agents", "hooks", "schemas"] {
+        for sub in ["skills", "commands", "agents", "hooks", "teams"] {
             let src = cand.source_path.join(sub);
             if src.is_symlink() {
                 links += 1;
@@ -771,18 +771,6 @@ fn count_md_files(dir: &Path) -> usize {
     count
 }
 
-fn count_json_files(dir: &Path) -> usize {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    rd.flatten()
-        .filter(|e| {
-            let p = e.path();
-            p.is_file() && p.extension().is_some_and(|x| x == "json")
-        })
-        .count()
-}
-
 fn gemini_extension_has_mcp(dir: &Path) -> bool {
     let Some(v) = read_json_file(&dir.join("gemini-extension.json")) else {
         return false;
@@ -812,9 +800,9 @@ fn summarize_plugin_dir(dir: &Path) -> String {
     if dir.join(".mcp.json").is_file() || gemini_extension_has_mcp(dir) {
         parts.push("mcp".to_string());
     }
-    let sch = count_json_files(&dir.join("schemas"));
-    if sch > 0 {
-        parts.push(format!("{sch} schemas"));
+    let t = count_md_files(&dir.join("teams"));
+    if t > 0 {
+        parts.push(format!("{t} teams"));
     }
     parts.join(", ")
 }
@@ -863,7 +851,7 @@ fn build_imported_manifest(cand: &ImportCandidate, id: &str, skip_mcp_servers: b
             "agents",
             "hooks",
             "mcpServers",
-            "schemas",
+            "teams",
         ] {
             if skip_mcp_servers && key == "mcpServers" {
                 continue;

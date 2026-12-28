@@ -51,12 +51,7 @@ fn prune(dir: &Path) {
 }
 
 impl RunLog {
-    pub(super) fn new(
-        tab_id: usize,
-        slug: &str,
-        schema: &str,
-        ctx: &ParentContext,
-    ) -> Option<Self> {
+    pub(super) fn new(tab_id: usize, slug: &str, team: &str, ctx: &ParentContext) -> Option<Self> {
         if ctx.config_dir.as_os_str().is_empty() || ctx.cfg["orch_run_records"] == false {
             return None;
         }
@@ -72,8 +67,8 @@ impl RunLog {
             header: json!({
                 "version": 1,
                 "app": env!("CARGO_PKG_VERSION"),
-                "schema_slug": slug,
-                "schema": schema,
+                "team_slug": slug,
+                "team": team,
                 "cwd": ctx.cwd,
                 "backend": ctx.backend,
                 "model": ctx.model,

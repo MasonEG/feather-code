@@ -57,7 +57,7 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
         agents: Vec::new(),
         hooks: Vec::new(),
         mcp_servers: Vec::new(),
-        schemas: Vec::new(),
+        teams: Vec::new(),
         warnings: Vec::new(),
     };
 
@@ -208,28 +208,20 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
         }
     }
 
-    // 6. Bundled Schemas
-    let mut schema_roots = Vec::new();
-    let default_schemas = canon_root.join("schemas");
-    if default_schemas.exists() {
-        schema_roots.push(default_schemas);
-    }
-    for rel in extract_path_list(manifest.schemas.as_ref()) {
+    // 6. Teams
+    let mut team_roots = vec![canon_root.join("teams")];
+    for rel in extract_path_list(manifest.teams.as_ref()) {
         match resolve_inside_root(&canon_root, &rel) {
-            Ok(p) => schema_roots.push(p),
-            Err(w) => plugin.warnings.push(format!("schemas path skipped: {w}")),
+            Ok(p) => team_roots.push(p),
+            Err(w) => plugin.warnings.push(format!("teams path skipped: {w}")),
         }
     }
-    let mut seen_schema_paths = BTreeSet::new();
-    let mut seen_schema_slugs = BTreeSet::new();
-    for sp in schema_roots {
-        load_schemas_from(
-            &sp,
+    for path in team_roots {
+        load_teams_from(
+            &path,
             &id,
             &canon_root,
-            &mut seen_schema_paths,
-            &mut seen_schema_slugs,
-            &mut plugin.schemas,
+            &mut plugin.teams,
             &mut plugin.warnings,
         );
     }
@@ -252,12 +244,8 @@ pub fn load_plugin(root: &Path, scope: PluginScope, enabled: bool) -> Result<Plu
     if matches!(scope, PluginScope::User | PluginScope::Custom) {
         // An installed plugin's agents may restrict themselves, but not outdo the session that starts them.
         for a in &mut plugin.agents {
-            a.permission_mode = crate::orchestrator_schema::capped(&a.permission_mode);
+            a.permission_mode = crate::permission_modes::capped(&a.permission_mode);
         }
-        plugin
-            .schemas
-            .iter_mut()
-            .for_each(|s| cap_modes(&mut s.schema));
     }
     Ok(plugin)
 }

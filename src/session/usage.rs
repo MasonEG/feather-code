@@ -70,20 +70,15 @@ impl BudgetConfig {
     }
 }
 
-/// Resolve effective budget limits: `session_budget > active schema > global cfg defaults`.
+/// Resolve effective budget limits: `session_budget > active team > global cfg defaults`.
 pub fn effective_budget(
     session_budget: &BudgetConfig,
-    schema: Option<&MultiAgentSchema>,
+    team_max_cost: Option<f64>,
     cfg: &Value,
 ) -> BudgetConfig {
     let warn_cost_usd = session_budget
         .warn_cost_usd
         .filter(|v| v.is_finite() && *v > 0.0)
-        .or_else(|| {
-            schema
-                .and_then(|s| s.warn_cost_usd)
-                .filter(|v| v.is_finite() && *v > 0.0)
-        })
         .or_else(|| {
             cfg["warn_cost_usd"]
                 .as_f64()
@@ -92,11 +87,7 @@ pub fn effective_budget(
     let max_cost_usd = session_budget
         .max_cost_usd
         .filter(|v| v.is_finite() && *v > 0.0)
-        .or_else(|| {
-            schema
-                .and_then(|s| s.max_cost_usd)
-                .filter(|v| v.is_finite() && *v > 0.0)
-        })
+        .or(team_max_cost)
         .or_else(|| {
             cfg["max_cost_usd"]
                 .as_f64()
@@ -105,12 +96,10 @@ pub fn effective_budget(
     let warn_tokens = session_budget
         .warn_tokens
         .filter(|v| *v > 0)
-        .or_else(|| schema.and_then(|s| s.warn_tokens).filter(|v| *v > 0))
         .or_else(|| cfg["warn_tokens"].as_u64().filter(|v| *v > 0));
     let max_tokens = session_budget
         .max_tokens
         .filter(|v| *v > 0)
-        .or_else(|| schema.and_then(|s| s.max_tokens).filter(|v| *v > 0))
         .or_else(|| cfg["max_tokens"].as_u64().filter(|v| *v > 0));
 
     BudgetConfig {
@@ -277,8 +266,11 @@ impl Session {
     }
 
     pub fn effective_budget(&self, cfg: &Value) -> BudgetConfig {
-        let schema = self.orchestrator.as_ref().map(|o| o.schema_snapshot().1);
-        effective_budget(&self.budget, schema.as_ref(), cfg)
+        let team = self
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.team_snapshot().1.max_cost_usd);
+        effective_budget(&self.budget, team, cfg)
     }
 
     pub fn is_budget_exceeded(&self) -> bool {
@@ -362,18 +354,16 @@ impl Session {
 mod tests {
     use super::*;
     use crate::session::tests_support::*;
+    use crate::team_plan::TeamPlan;
 
     #[test]
     fn budget_guardrails_warn_cap_subagent_usage_orch_sync_and_override() {
         let tmp = temp_session_dir("budget");
         let sock = tmp.join("orch.sock");
 
-        // 1. Precedence: session > schema > cfg
-        let schema = MultiAgentSchema {
-            warn_cost_usd: Some(2.0),
+        // 1. Precedence: session > team > cfg
+        let team = TeamPlan {
             max_cost_usd: Some(5.0),
-            warn_tokens: Some(500),
-            max_tokens: Some(1000),
             ..Default::default()
         };
         let cfg = json!({
@@ -389,18 +379,18 @@ mod tests {
             max_tokens: Some(300),
             ..Default::default()
         };
-        let eff = effective_budget(&sess_budget, Some(&schema), &cfg);
+        let eff = effective_budget(&sess_budget, team.max_cost_usd, &cfg);
         assert_eq!(eff.warn_cost_usd, Some(0.50));
         assert_eq!(eff.max_cost_usd, Some(5.0));
-        assert_eq!(eff.warn_tokens, Some(500));
+        assert_eq!(eff.warn_tokens, Some(9000));
         assert_eq!(eff.max_tokens, Some(300));
 
         // 2. Wire real Orchestrator to verify set_budget_exceeded sync
         let orch = Arc::new(
             Orchestrator::start_with_options(crate::orchestrator::OrchestratorOptions {
                 tab_id: 99,
-                schema_slug: "budget-test".into(),
-                schema,
+                team_slug: "budget-test".into(),
+                team,
                 parent_ctx: ParentContext {
                     cwd: tmp.to_string_lossy().into_owned(),
                     ..Default::default()
@@ -488,19 +478,19 @@ mod tests {
     }
 
     #[test]
-    fn raising_cap_via_schema_switch_clears_exceeded_flag_and_unblocks_orch() {
-        let tmp = temp_session_dir("schema-switch-budget");
+    fn raising_cap_via_team_switch_clears_exceeded_flag_and_unblocks_orch() {
+        let tmp = temp_session_dir("team-switch-budget");
         let sock = tmp.join("orch.sock");
 
-        let capped_schema = MultiAgentSchema {
+        let capped_team = TeamPlan {
             max_cost_usd: Some(1.0),
             ..Default::default()
         };
         let orch = Arc::new(
             Orchestrator::start_with_options(crate::orchestrator::OrchestratorOptions {
                 tab_id: 101,
-                schema_slug: "capped".into(),
-                schema: capped_schema,
+                team_slug: "capped".into(),
+                team: capped_team,
                 parent_ctx: ParentContext {
                     cwd: tmp.to_string_lossy().into_owned(),
                     ..Default::default()
@@ -520,7 +510,7 @@ mod tests {
         tab.live = Some(MockBackend::new(false));
         let emit: Emit = Arc::new(|_| {});
 
-        // Exceed the $1.00 schema cap
+        // Exceed the $1.00 team cap
         tab.event(
             &json!({"kind": "result", "cost": 1.25, "usage": {"input_tokens": 10, "output_tokens": 10}}),
             &cfg,
@@ -534,19 +524,19 @@ mod tests {
         assert!(tab.is_budget_exceeded());
         assert!(orch.is_budget_exceeded());
 
-        // 1. Switch to a schema with a higher cap that puts us in Warn ($1.25 >= $1.10 warn, < $5.00 max)
-        let higher_schema = MultiAgentSchema {
-            warn_cost_usd: Some(1.10),
+        // 1. Switch to a team with a higher cap that puts us in Warn ($1.25 >= $1.10 warn, < $5.00 max)
+        let cfg = json!({"warn_cost_usd": 1.10});
+        let higher_team = TeamPlan {
             max_cost_usd: Some(5.00),
             ..Default::default()
         };
-        orch.update_schema("higher".into(), higher_schema);
+        orch.update_team("higher".into(), higher_team);
         let status = tab.evaluate_budget(&cfg, &emit);
         assert!(matches!(status, BudgetStatus::Warn(_)));
         assert!(!tab.is_budget_exceeded());
         assert!(!orch.is_budget_exceeded());
 
-        // Re-exceed $5.00 cap, then switch to an uncapped schema (BudgetStatus::Ok)
+        // Re-exceed $5.00 cap, then switch to an uncapped team (BudgetStatus::Ok)
         tab.event(
             &json!({"kind": "result", "cost": 5.50, "usage": {"input_tokens": 10, "output_tokens": 10}}),
             &cfg,
@@ -555,14 +545,15 @@ mod tests {
         assert!(tab.is_budget_exceeded());
         assert!(orch.is_budget_exceeded());
 
-        orch.update_schema("uncapped".into(), MultiAgentSchema::default());
+        orch.update_team("uncapped".into(), TeamPlan::default());
+        let cfg = json!({});
         let status = tab.evaluate_budget(&cfg, &emit);
         assert_eq!(status, BudgetStatus::Ok);
         assert!(!tab.is_budget_exceeded());
         assert!(!orch.is_budget_exceeded());
 
         // Session::send is unblocked again
-        tab.draft = "Continue after schema switch".into();
+        tab.draft = "Continue after team switch".into();
         tab.send(&cfg, emit).unwrap();
         assert!(tab.draft.is_empty());
 

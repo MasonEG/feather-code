@@ -23,9 +23,136 @@ pub struct AgentDef {
     pub mcp_servers: Vec<String>,
     pub isolation: String,
     pub background: bool,
+    /// Where it runs: empty for the connection of whoever starts it, [`ANY_CONNECTION`], or a connection.
+    #[serde(default)]
+    pub connection: String,
+    /// Shell command that must succeed before its work counts as completed, when it runs in a team.
+    #[serde(default)]
+    pub check: String,
+    #[serde(default)]
+    pub check_retries: Option<usize>,
+    /// The agent that this one builds on. [`resolve_extends`] empties it once that agent's values are filled in.
+    #[serde(default)]
+    pub extends: String,
     pub system_prompt: String,
     pub source: String,
     pub path: PathBuf,
+}
+
+/// The `connection` that leaves the choice to whoever starts the agent.
+pub const ANY_CONNECTION: &str = "any";
+pub const DEFAULT_CHECK_RETRIES: usize = 2;
+pub const MAX_CHECK_RETRIES: usize = 5;
+
+impl AgentDef {
+    /// The name that is unique among all agents: `plugin:name` for a plugin's.
+    pub fn key(&self) -> &str {
+        if self.qualified_name.is_empty() {
+            &self.name
+        } else {
+            &self.qualified_name
+        }
+    }
+
+    /// The plugin it comes from.
+    pub fn plugin(&self) -> Option<&str> {
+        self.qualified_name.split_once(':').map(|(id, _)| id)
+    }
+
+    /// The model it asks for, if any.
+    pub fn own_model(&self) -> &str {
+        let model = self.model.trim();
+        if model.eq_ignore_ascii_case("inherit") {
+            ""
+        } else {
+            model
+        }
+    }
+
+    /// Fills what is empty with `base`'s, and puts `base`'s prompt first.
+    fn build_on(&mut self, base: &AgentDef) {
+        fn fill<T: Clone + Default + PartialEq>(own: &mut T, base: &T) {
+            if *own == T::default() {
+                *own = base.clone();
+            }
+        }
+        // A model belongs to its connection.
+        if self.connection.trim().is_empty() {
+            fill(&mut self.connection, &base.connection);
+            fill(&mut self.model, &base.model);
+            fill(&mut self.effort, &base.effort);
+        }
+        fill(&mut self.description, &base.description);
+        fill(&mut self.tools, &base.tools);
+        fill(&mut self.disallowed_tools, &base.disallowed_tools);
+        if self.permission_mode.trim().is_empty() {
+            self.permission_mode = base.permission_mode.clone();
+            // A plugin's agent gets no broader mode by building on one of the user's.
+            if self.plugin().is_some() {
+                self.permission_mode = crate::permission_modes::capped(&self.permission_mode);
+            }
+        }
+        fill(&mut self.max_turns, &base.max_turns);
+        fill(&mut self.skills, &base.skills);
+        fill(&mut self.mcp_servers, &base.mcp_servers);
+        fill(&mut self.isolation, &base.isolation);
+        fill(&mut self.background, &base.background);
+        fill(&mut self.check, &base.check);
+        fill(&mut self.check_retries, &base.check_retries);
+        self.system_prompt = [base.system_prompt.trim(), self.system_prompt.trim()]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.extends.clear();
+    }
+}
+
+/// Finds an agent by its full or its short name, preferring project > user > plugin. For something that comes with
+/// `plugin`, that plugin's agents come first.
+pub fn find<'a>(all: &'a [AgentDef], name: &str, plugin: Option<&str>) -> Option<&'a AgentDef> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let rank = |a: &AgentDef| match a.source.as_str() {
+        _ if plugin.is_some() && a.plugin() == plugin => 0,
+        "project" => 1,
+        "user" => 2,
+        _ => 3,
+    };
+    let best = |by_name: &dyn Fn(&AgentDef) -> bool| {
+        all.iter().filter(|a| by_name(a)).min_by_key(|a| rank(a))
+    };
+    if plugin.is_some() {
+        if let Some(own) = best(&|a| a.name == name && a.plugin() == plugin) {
+            return Some(own);
+        }
+    }
+    best(&|a| a.qualified_name == name).or_else(|| best(&|a| a.name == name))
+}
+
+/// Gives every agent that `extends` another one that agent's values. What cannot be resolved, because the other agent
+/// is missing or they build on each other, keeps its `extends`; such an agent must not be started in a team.
+pub fn resolve_extends(all: &mut [AgentDef]) {
+    // Each round completes at least one agent, whose heirs can follow in the next.
+    loop {
+        let ready: Vec<(usize, AgentDef)> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.extends.trim().is_empty())
+            .filter_map(|(i, a)| {
+                let base = find(all, &a.extends, a.plugin())?;
+                base.extends.trim().is_empty().then(|| (i, base.clone()))
+            })
+            .collect();
+        if ready.is_empty() {
+            return;
+        }
+        for (i, base) in ready {
+            all[i].build_on(&base);
+        }
+    }
 }
 
 /// Scan standalone user and project agent definitions.
@@ -124,6 +251,12 @@ pub fn parse_agent_text(
     let mcp_servers = parse_list(&get_any(&["mcpServers", "mcp_servers", "mcp-servers"]));
     let isolation = get_any(&["isolation"]);
     let background = parse_bool(&get_any(&["background"]), false);
+    let check_retries = get_any(&["checkRetries", "check_retries", "check-retries"])
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .map(|n| n.min(MAX_CHECK_RETRIES));
+    let connection = get_any(&["connection"]).trim().to_string();
 
     Some(AgentDef {
         name,
@@ -139,6 +272,10 @@ pub fn parse_agent_text(
         mcp_servers,
         isolation,
         background,
+        connection,
+        check: get_any(&["check"]).trim().to_string(),
+        check_retries,
+        extends: get_any(&["extends"]).trim().to_string(),
         system_prompt: body,
         source: source.to_string(),
         path: path.to_path_buf(),
@@ -309,17 +446,10 @@ pub fn claude_agents_arg(agents: &[AgentDef], selected: &str) -> (Option<String>
     let mut map = Map::new();
     let mut size = 2;
     let mut left_out = Vec::new();
-    let key_of = |a: &AgentDef| {
-        if a.qualified_name.is_empty() {
-            a.name.clone()
-        } else {
-            a.qualified_name.clone()
-        }
-    };
     let mut order: Vec<&AgentDef> = agents.iter().collect();
-    order.sort_by_key(|a| key_of(a) != selected);
+    order.sort_by_key(|a| a.key() != selected);
     for a in order {
-        let key = key_of(a);
+        let key = a.key().to_string();
         if key.is_empty() {
             continue;
         }
@@ -332,7 +462,9 @@ pub fn claude_agents_arg(agents: &[AgentDef], selected: &str) -> (Option<String>
         if !a.disallowed_tools.is_empty() {
             entry.insert("disallowedTools".into(), json!(a.disallowed_tools));
         }
-        if !a.model.is_empty() {
+        // The model of another connection means nothing to Claude.
+        let for_claude = matches!(a.connection.as_str(), "" | ANY_CONNECTION | "claude");
+        if !a.model.is_empty() && for_claude {
             entry.insert("model".into(), json!(a.model));
         }
         if let Some(turns) = a.max_turns {
@@ -419,7 +551,7 @@ fn fold_block_lines(lines: &[&str]) -> String {
     out
 }
 
-fn unquote_yaml_scalar(s: &str) -> String {
+pub(crate) fn unquote_yaml_scalar(s: &str) -> String {
     let s = s.trim();
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
         let inner = &s[1..s.len() - 1];
@@ -494,6 +626,106 @@ fn read_dir_agent_defs(dir: &Path, source: &str, out: &mut BTreeMap<String, Agen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn def(name: &str, extends: &str) -> AgentDef {
+        AgentDef {
+            name: name.into(),
+            extends: extends.into(),
+            source: "user".into(),
+            system_prompt: format!("I am {name}."),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_agent_takes_over_what_it_does_not_say_itself() {
+        let mut all = vec![
+            def("strict", "reviewer"),
+            def("reviewer", "base"),
+            AgentDef {
+                model: "gpt-5.4".into(),
+                connection: "codex".into(),
+                tools: vec!["Read".into()],
+                check: "make test".into(),
+                ..def("base", "")
+            },
+            AgentDef {
+                connection: "claude".into(),
+                tools: vec!["Bash".into()],
+                ..def("other", "base")
+            },
+        ];
+        resolve_extends(&mut all);
+        assert!(all.iter().all(|a| a.extends.is_empty()));
+        assert_eq!(
+            all[0].system_prompt,
+            "I am base.\n\nI am reviewer.\n\nI am strict."
+        );
+        assert_eq!(
+            (all[0].connection.as_str(), all[0].model.as_str()),
+            ("codex", "gpt-5.4")
+        );
+        assert_eq!(
+            (&all[0].tools, all[0].check.as_str()),
+            (&all[2].tools, "make test")
+        );
+        // Another connection does not get the base's model, which it may not have.
+        assert_eq!(
+            (all[3].model.as_str(), &all[3].tools),
+            ("", &vec!["Bash".to_string()])
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_resolved_stays_marked() {
+        let mut all = vec![
+            def("a", "b"),
+            def("b", "a"),
+            def("self", "self"),
+            def("heir", "a"),
+            def("lost", "nobody"),
+        ];
+        resolve_extends(&mut all);
+        assert!(all.iter().all(|a| !a.extends.is_empty()));
+    }
+
+    #[test]
+    fn names_are_found_near_first_and_a_plugins_own_before_all() {
+        let plugin = |id: &str| AgentDef {
+            qualified_name: format!("{id}:reviewer"),
+            source: "plugin".into(),
+            permission_mode: String::new(),
+            ..def("reviewer", "")
+        };
+        let project = AgentDef {
+            source: "project".into(),
+            ..def("reviewer", "")
+        };
+        let all = vec![plugin("p"), def("reviewer", ""), project, plugin("q")];
+        let got = |name: &str, from: Option<&str>| {
+            find(&all, name, from).map(|a| (a.source.as_str(), a.key()))
+        };
+        assert_eq!(got("reviewer", None), Some(("project", "reviewer")));
+        assert_eq!(got("q:reviewer", None), Some(("plugin", "q:reviewer")));
+        assert_eq!(got("reviewer", Some("q")), Some(("plugin", "q:reviewer")));
+        assert_eq!(got("nobody", Some("q")), None);
+
+        // One of a plugin gets no broad mode from one of the user's.
+        let mut all = vec![
+            AgentDef {
+                permission_mode: "bypassPermissions".into(),
+                ..def("free", "")
+            },
+            AgentDef {
+                extends: "free".into(),
+                ..plugin("p")
+            },
+            def("mine", "free"),
+        ];
+        resolve_extends(&mut all);
+        assert_ne!(all[1].permission_mode, "bypassPermissions");
+        assert_eq!(all[2].permission_mode, "bypassPermissions");
+    }
 
     #[test]
     fn frontmatter_quotes_block_scalars_lists_and_body() {

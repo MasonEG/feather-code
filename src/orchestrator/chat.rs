@@ -83,12 +83,11 @@ fn format_posts(posts: &[ChatPost], skipped: usize) -> String {
 
 impl OrchState {
     fn chat_is_on(&self, channel: &str) -> bool {
-        self.schema.peer_messaging
-            && match channel {
-                SIBLINGS_CHAT => self.schema.siblings_chat,
-                GLOBAL_CHAT => self.schema.global_chat,
-                _ => false,
-            }
+        match channel {
+            SIBLINGS_CHAT => self.team.siblings_chat,
+            GLOBAL_CHAT => self.team.global_chat,
+            _ => false,
+        }
     }
 
     /// Whether an agent (None is the main session) reads the chat.
@@ -108,7 +107,7 @@ impl OrchState {
             ));
         }
         if !self.chat_is_on(channel) {
-            return Err(format!("The {channel} chat is turned off in this schema"));
+            return Err(format!("The {channel} chat is turned off in this team"));
         }
         if channel == GLOBAL_CHAT {
             return Ok(String::new());

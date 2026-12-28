@@ -175,9 +175,7 @@ impl OrchState {
             return Err(refused());
         }
         let relation = self.relation(from, receiver);
-        if relation == "contact"
-            && !me.is_some_and(|r| r.contacts_everyone || r.heard_from.contains(to))
-        {
+        if relation == "contact" && !me.is_some_and(|r| r.heard_from.contains(to)) {
             return Err(refused());
         }
         Ok((receiver.map(String::from), relation))
@@ -255,9 +253,6 @@ impl OrchestratorInner {
         let (receiver, relation, idle, mut event) = {
             let (lock, cvar) = &*self.state;
             let mut st = lock.lock().unwrap();
-            if !st.schema.peer_messaging {
-                return Err("Messages between agents are turned off in this schema".to_string());
-            }
             let (receiver, relation) = st.receiver(caller, to)?;
             let to_label = st.label_of(receiver.as_deref());
             let message = AgentMessage {

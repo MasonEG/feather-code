@@ -22,8 +22,6 @@ pub enum Width {
 enum Part {
     Plain(Widget),
     Model(ModelField),
-    /// One below the other.
-    Stack(Vec<Widget>),
 }
 
 pub struct Cell {
@@ -46,24 +44,10 @@ impl Cell {
         }
     }
 
-    pub fn stack<W: WidgetExt>(all: &[&W], width: i32) -> Self {
-        Self {
-            part: Part::Stack(all.iter().map(|w| w.as_base_widget()).collect()),
-            width: Width::Fixed(width),
-        }
-    }
-
     fn place(&mut self, x: i32, y: i32, w: i32, h: i32) {
         match &mut self.part {
             Part::Plain(p) => p.resize(x, y, w, h),
             Part::Model(m) => m.resize(x, y, w, h),
-            Part::Stack(all) => {
-                let n = all.len().max(1) as i32;
-                let each = (h - (n - 1) * 4) / n;
-                for (i, p) in all.iter_mut().enumerate() {
-                    p.resize(x, y + i as i32 * (each + 4), w, each);
-                }
-            }
         }
     }
 
@@ -73,7 +57,6 @@ impl Cell {
             Part::Plain(p) => set(p),
             Part::Model(m) if on => m.show(),
             Part::Model(m) => m.hide(),
-            Part::Stack(all) => all.iter_mut().for_each(set),
         }
     }
 }
@@ -228,10 +211,6 @@ impl<K: PartialEq + Copy> Form<K> {
         }
     }
 
-    pub fn set_height(&mut self, key: K, h: i32) {
-        self.keyed(key).for_each(|r| r.height = Height::Fixed(h));
-    }
-
     /// The narrowest column that cuts nothing off.
     fn min_column(&self) -> i32 {
         self.sections
@@ -296,6 +275,15 @@ impl<K: PartialEq + Copy> Form<K> {
         let left = self.scroll.x() + PAD;
         let top = self.scroll.y() + edge - scrolled;
         self.extent.resize(left, top, 1, total + PAD);
+        // The scroll measures hidden widgets as well, so they must not lie outside.
+        for r in self.sections.iter_mut().flat_map(|(_, rows)| rows) {
+            if r.hidden {
+                if let Some(c) = &mut r.caption {
+                    c.resize(left, top, 1, 1);
+                }
+                r.cells.iter_mut().for_each(|c| c.place(left, top, 1, 1));
+            }
+        }
         let mut at = [top; 2];
         for ((second, rows), heights) in self.sections.iter_mut().zip(&heights) {
             let col = usize::from(two && *second);

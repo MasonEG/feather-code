@@ -2,35 +2,6 @@
 
 use super::*;
 use crate::agent_catalog::{self, Request};
-use crate::tool_policy::narrow;
-
-/// RAII guard rolling back a reserved `global_active` slot on any pre-commit failure.
-pub(super) struct ActiveSlotGuard {
-    counter: Arc<AtomicUsize>,
-    armed: bool,
-}
-
-impl ActiveSlotGuard {
-    pub(super) fn new(counter: Arc<AtomicUsize>) -> Self {
-        Self {
-            counter,
-            armed: true,
-        }
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ActiveSlotGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.counter.fetch_sub(1, Ordering::AcqRel);
-            self.armed = false;
-        }
-    }
-}
 
 /// RAII guard removing a reserved `pending_spawns` slot on any pre-commit failure.
 struct PendingSpawnGuard {
@@ -79,58 +50,20 @@ pub fn spawn_real_backend(opts: &StartOpts, emit: Emit) -> Result<Arc<dyn Backen
     }
 }
 
-pub(super) fn reserve_global_slot(
-    counter: &Arc<AtomicUsize>,
-    cap_enabled: bool,
-    cap: usize,
-) -> Result<ActiveSlotGuard, String> {
-    if cap_enabled {
-        let mut cur = counter.load(Ordering::Acquire);
-        loop {
-            if cur >= cap {
-                return Err(format!("Concurrent max cap reached ({cur}/{cap})"));
-            }
-            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-    } else {
-        counter.fetch_add(1, Ordering::AcqRel);
-    }
-    Ok(ActiveSlotGuard::new(Arc::clone(counter)))
-}
-
-/// The tools a worker is limited to and those it is denied: its slot's, within those of the agent that starts it.
-fn worker_tools(
-    slot: &WorkerSlot,
-    backend: &str,
-    is_api: bool,
-    agent: Option<&AgentDef>,
-    caller: &(Vec<String>, Vec<String>),
-) -> Result<(Vec<String>, Vec<String>), String> {
-    // Claude applies an agent definition's own lists itself. Elsewhere `Bash(git *)` can only mean all of Bash.
+/// The tools an API agent is limited to and those it is denied by its definition. Claude applies the lists itself, and
+/// other agents have no such limits.
+fn worker_tools(is_api: bool, agent: Option<&AgentDef>) -> (Vec<String>, Vec<String>) {
+    // `Bash(git *)` can only mean all of Bash here.
     let names = |list: &[String]| -> Vec<String> {
         list.iter()
             .map(|t| t.split('(').next().unwrap_or_default().trim().to_string())
-            .filter(|t| is_api && !t.is_empty() && t != "*")
+            .filter(|t| !t.is_empty() && t != "*")
             .collect()
     };
-    let (def_allow, def_deny) = agent.map_or_else(Default::default, |a| {
-        (names(&a.tools), names(&a.disallowed_tools))
-    });
-    let own = narrow(
-        (&slot.tools, &slot.disallowed_tools),
-        (&def_allow, &def_deny),
-    )?;
-    let limits = narrow((&caller.0, &caller.1), (&own.0, &own.1))?;
-    if (!limits.0.is_empty() || !limits.1.is_empty()) && !profiles::enforces_tool_limits(backend) {
-        return Err(format!(
-            "Worker '{}' has tool limits, which {backend} cannot enforce. Use Claude or an API connection for it, or remove the limits.",
-            slot.id
-        ));
+    match agent.filter(|_| is_api) {
+        Some(a) => (names(&a.tools), names(&a.disallowed_tools)),
+        None => Default::default(),
     }
-    Ok(limits)
 }
 
 /// Leaves out MCP servers that the limits do not allow, so they are not even started.
@@ -191,23 +124,19 @@ impl OrchestratorInner {
         let (
             subagent_id,
             slot,
-            schema_snapshot,
+            team,
             session_ctx,
             parent_ctx,
             stop_epoch,
-            caller_limits,
             mut pending_guard,
-            mut slot_guard,
             pending_seq,
         ) = {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap();
 
-            // 1. Resolve worker slot
-            let slot = resolve_slot(&st.schema, st.caller_slot(caller), requested_slot)?.clone();
+            let slot = resolve_slot(&st.team, st.caller_slot(caller), requested_slot)?.clone();
 
-            // 2. Depth check (saturating to prevent overflow/wraparound bypass)
-            let max_depth = st.schema.max_depth.max(1);
+            let max_depth = st.team.max_depth;
             if child_depth > max_depth {
                 return Err(format!("Max orchestration depth ({max_depth}) exceeded"));
             }
@@ -217,65 +146,7 @@ impl OrchestratorInner {
             let session_ctx = st.parent_ctx.clone();
             let parent_ctx = st.caller_context(caller)?.into_owned();
 
-            let caller_limits = st.caller_limits(caller);
-
-            // 3. Fast concurrent cap check (matches §4.3 order without transient global_active spikes)
-            if st.schema.concurrent_cap_enabled {
-                let cur = self.global_active.load(Ordering::Acquire);
-                if cur >= st.schema.concurrent_cap {
-                    return Err(format!(
-                        "Concurrent max cap reached ({cur}/{})",
-                        st.schema.concurrent_cap
-                    ));
-                }
-            }
-
-            // 4. Per-session limit check (including in-flight pending spawns)
-            let effective_session_limit = st.schema.session_limit.max(1);
-            let session_active = st
-                .subagents
-                .iter()
-                .filter(|r| r.active_counted && r.status == "running")
-                .count()
-                + st.pending_spawns.len();
-            if session_active >= effective_session_limit {
-                return Err(format!(
-                    "Per-session subagent limit reached ({session_active}/{effective_session_limit})"
-                ));
-            }
-
-            // 5. Per-slot limit check (including in-flight pending spawns for this slot)
-            let slot_active = st
-                .subagents
-                .iter()
-                .filter(|r| r.active_counted && r.status == "running" && r.slot_id == slot.id)
-                .count()
-                + st.pending_spawns
-                    .values()
-                    .filter(|sid| *sid == &slot.id)
-                    .count();
-            let effective_slot_limit = slot.effective_session_limit(effective_session_limit);
-            if slot_active >= effective_slot_limit {
-                return Err(format!(
-                    "Slot '{}' session limit reached ({slot_active}/{effective_slot_limit})",
-                    slot.id
-                ));
-            }
-            if let Some(slot_cap) = slot.concurrent_limit {
-                if slot_active >= slot_cap {
-                    return Err(format!(
-                        "Slot '{}' concurrent limit reached ({slot_active}/{slot_cap})",
-                        slot.id
-                    ));
-                }
-            }
-
-            // 6. Atomic Concurrent Max Cap CAS reservation (with RAII rollback)
-            let guard = reserve_global_slot(
-                &self.global_active,
-                st.schema.concurrent_cap_enabled,
-                st.schema.concurrent_cap,
-            )?;
+            st.check_limit(&slot)?;
 
             st.next_seq += 1;
             let seq = st.next_seq;
@@ -285,18 +156,16 @@ impl OrchestratorInner {
             (
                 id,
                 slot,
-                st.schema.clone(),
+                st.team.clone(),
                 session_ctx,
                 parent_ctx,
                 st.stop_epoch,
-                caller_limits,
                 p_guard,
-                guard,
                 seq,
             )
         };
 
-        let max_depth = schema_snapshot.max_depth.max(1);
+        let max_depth = team.max_depth;
         let label = label_override.unwrap_or_else(|| {
             if slot.label.trim().is_empty() {
                 format!("{} ({})", slot.id, subagent_id)
@@ -317,13 +186,19 @@ impl OrchestratorInner {
             let def = registry
                 .find_agent(&session_ctx.cwd, agent_name)
                 .ok_or_else(|| format!("Configured agent definition '{agent_name}' not found"))?;
+            if !def.extends.is_empty() {
+                return Err(format!(
+                    "The agent definition '{agent_name}' extends '{}', which was not found or extends it in turn",
+                    def.extends
+                ));
+            }
             Some(def)
         } else {
             None
         };
 
         // Resolve backend, model, effort, permission_mode
-        let limited = profiles::needs_tool_limits(&slot, agent_def.as_ref(), &caller_limits);
+        let limited = profiles::needs_tool_limits(&slot, agent_def.as_ref());
         let pick = agent_catalog::pick(
             &slot,
             profiles::spawner(&parent_ctx),
@@ -334,22 +209,13 @@ impl OrchestratorInner {
         let (model, effort) = profiles::worker_agent(&slot, &pick, &parent_ctx, agent_def.as_ref());
         let backend = pick.backend;
 
-        let raw_mode = slot
-            .permission_mode
-            .as_opt_str()
-            .or_else(|| schema_snapshot.permission_mode.as_opt_str())
-            .or_else(|| {
-                agent_def
-                    .as_ref()
-                    .map(|a| a.permission_mode.trim())
-                    .filter(|s| !s.is_empty())
-            })
+        let raw_mode = agent_def
+            .as_ref()
+            .map(|a| a.permission_mode.trim())
+            .filter(|s| !s.is_empty())
             .unwrap_or(parent_ctx.mode.as_str());
-        let permission_mode = crate::orchestrator_schema::resolve_permission_mode(
-            &backend,
-            raw_mode,
-            &parent_ctx.mode,
-        );
+        let permission_mode =
+            crate::permission_modes::resolve_permission_mode(&backend, raw_mode, &parent_ctx.mode);
         let permission_mode = if parent_id.is_some() {
             cap_permission_mode(
                 &backend,
@@ -362,8 +228,7 @@ impl OrchestratorInner {
         };
 
         let is_api = crate::backends::api::is_api_backend(&backend);
-        let (tools, disallowed_tools) =
-            worker_tools(&slot, &backend, is_api, agent_def.as_ref(), &caller_limits)?;
+        let (tools, disallowed_tools) = worker_tools(is_api, agent_def.as_ref());
 
         // Run SubagentStart hooks BEFORE creating worktree or spawning backend
         let hook_target = agent_def
@@ -407,7 +272,7 @@ impl OrchestratorInner {
         }
 
         let use_worktree = worktree_override
-            .unwrap_or_else(|| wants_worktree(&slot, agent_def.as_ref(), &parent_ctx.cwd));
+            .unwrap_or_else(|| wants_worktree(agent_def.as_ref(), &parent_ctx.cwd));
         let mut wt_guard = WorktreeGuard {
             base: self.worktree_base.clone(),
             record: None,
@@ -522,24 +387,8 @@ impl OrchestratorInner {
             }
         }
 
-        // Resolve per-worker custom/inherited system prompt
-        let endpoint_default = if is_api {
-            crate::backends::api::endpoint_system_prompt(&backend, &parent_ctx.cfg)
-        } else {
-            String::new()
-        };
-        let worker_prompt =
-            slot.resolve_system_prompt(&parent_ctx.system_prompt, &endpoint_default);
-        if !worker_prompt.is_empty() && (backend == "claude" || is_api) {
-            if !start_opts.system_prompt.trim().is_empty() {
-                start_opts.system_prompt.push_str("\n\n");
-            }
-            start_opts.system_prompt.push_str(&worker_prompt);
-        }
-
         // Inject orchestrator MCP + env vars (+ orchestrator instructions if there is something it may start)
-        let can_orchestrate =
-            child_depth < max_depth && !schema_snapshot.spawnable(Some(&slot.id)).is_empty();
+        let can_orchestrate = child_depth < max_depth && !team.spawnable(Some(&slot.id)).is_empty();
         let token = new_token()?;
         let orch_ctx = OrchestratorContext {
             token: token.clone(),
@@ -551,17 +400,10 @@ impl OrchestratorInner {
                 child_depth
             },
             parent_id: Some(subagent_id.clone()),
-            instructions: if slot.inherit_orchestrator_instructions {
-                schema_snapshot.orchestrator_instructions.clone()
-            } else {
-                String::new()
-            },
-            slot_summary: format_slot_summary(&schema_snapshot, Some(&slot.id)),
-            peer_messaging: schema_snapshot.peer_messaging,
-            contacts_everyone: schema_snapshot.peer_messaging
-                && slot.contacts == ContactScope::Everyone,
-            siblings_chat: schema_snapshot.peer_messaging && schema_snapshot.siblings_chat,
-            global_chat: schema_snapshot.peer_messaging && schema_snapshot.global_chat,
+            instructions: team.instructions.clone(),
+            slot_summary: format_slot_summary(&team, Some(&slot.id)),
+            siblings_chat: team.siblings_chat,
+            global_chat: team.global_chat,
         };
         let mut extra_servers = mcp::merged_servers_for_session(&registry, &parent_ctx.cfg);
         keep_allowed_servers(
@@ -584,7 +426,7 @@ impl OrchestratorInner {
             &mcp_dir,
         )?;
 
-        // Prepare turn-1 prompt (additionalContext -> system prompt -> agent instructions -> orchestrator instructions)
+        // Prepare turn-1 prompt (additionalContext -> agent instructions -> orchestrator instructions)
         let mut initial_prompt = prompt_raw.to_string();
         let extra_ctx: Vec<String> = hook_outcome
             .additional_context
@@ -593,14 +435,6 @@ impl OrchestratorInner {
             .collect();
         if !extra_ctx.is_empty() {
             initial_prompt = format!("{}\n\n{}", extra_ctx.join("\n\n"), initial_prompt);
-        }
-        if !worker_prompt.is_empty() && backend != "claude" && !is_api {
-            let block = format!("<system_prompt>\n{worker_prompt}\n</system_prompt>");
-            if initial_prompt.is_empty() {
-                initial_prompt = block;
-            } else {
-                initial_prompt = format!("{block}\n\n{initial_prompt}");
-            }
         }
         initial_prompt =
             prepend_agent_instructions(&backend, &initial_prompt, true, agent_def.as_ref());
@@ -647,7 +481,6 @@ impl OrchestratorInner {
                 parent_id,
                 depth: child_depth,
                 can_orchestrate,
-                system_prompt: worker_prompt,
                 backend: backend.clone(),
                 model: model.clone(),
                 effort: effort.clone(),
@@ -698,7 +531,6 @@ impl OrchestratorInner {
                 inbox: Vec::new(),
                 peer_turns: 0,
                 chat_seen: 0,
-                contacts_everyone: slot.contacts == ContactScope::Everyone,
                 heard_from: HashSet::new(),
                 check: None,
                 check_command: slot.check_command.trim().to_string(),
@@ -710,7 +542,6 @@ impl OrchestratorInner {
             st.subagents.push(rec);
             let snap = st.subagents[st.subagents.len() - 1].snapshot(&st);
             st.join_chats(&subagent_id);
-            slot_guard.disarm();
             wt_guard.disarm();
             snap
         };
@@ -748,10 +579,6 @@ impl OrchestratorInner {
                 let mut st = lock.lock().unwrap();
                 if let Some(idx) = st.subagents.iter().position(|r| r.id == subagent_id) {
                     let mut rec = st.subagents.remove(idx);
-                    if rec.active_counted {
-                        rec.active_counted = false;
-                        self.global_active.fetch_sub(1, Ordering::AcqRel);
-                    }
                     removed_wt = rec.worktree.take();
                 }
                 cvar.notify_all();

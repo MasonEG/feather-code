@@ -191,7 +191,7 @@ impl Desktop {
                 s.effort = original.effort.clone();
                 s.mode = original.mode.clone();
                 s.agent = original.agent.clone();
-                s.schema = original.schema.clone();
+                s.team = original.team.clone();
                 s.system_prompt = original.system_prompt.clone();
                 s.include_workspace_rules = original.include_workspace_rules;
                 self.open(s);

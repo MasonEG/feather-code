@@ -76,11 +76,11 @@ impl Inspector {
         let lbl_agent = make_row_label("Agent");
         let mut choice_agent = Choice::default();
         choice_agent.set_tooltip("Agent definition for this chat");
-        let lbl_schema = make_row_label("Schema");
-        let mut choice_schema = Choice::default();
-        choice_schema.set_tooltip("Multi-agent orchestration schema");
-        let mut btn_manage_schemas = Button::default().with_label("Manage…");
-        btn_manage_schemas.set_tooltip("Open Multi-Agent Schema Manager");
+        let lbl_team = make_row_label("Team");
+        let mut choice_team = Choice::default();
+        choice_team.set_tooltip("The agents that this chat can start");
+        let mut btn_manage_teams = Button::default().with_label("Edit…");
+        btn_manage_teams.set_tooltip("Create and edit teams of agents");
         let btn_view_context = Button::default().with_label("View Context");
 
         let sep_usage = make_card();
@@ -240,9 +240,9 @@ impl Inspector {
             val_memory,
             lbl_agent,
             choice_agent,
-            lbl_schema,
-            choice_schema,
-            btn_manage_schemas,
+            lbl_team,
+            choice_team,
+            btn_manage_teams,
             btn_view_context,
             sep_usage,
             hdr_usage,

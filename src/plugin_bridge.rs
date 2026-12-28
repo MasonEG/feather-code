@@ -46,10 +46,6 @@ pub struct OrchestratorContext {
     pub parent_id: Option<String>,
     pub instructions: String,
     pub slot_summary: String,
-    /// The worker may message its parent and siblings.
-    pub peer_messaging: bool,
-    /// The worker may message every agent of the session.
-    pub contacts_everyone: bool,
     /// The worker is in a group chat with its siblings.
     pub siblings_chat: bool,
     /// All agents, the main chat included, share a group chat.
@@ -109,20 +105,45 @@ pub fn prepend_agent_instructions(
     }
 }
 
+const CLAUDE_INTERVIEW: &str = "IMPORTANT (Claude): To ask the user interactive questions, ALWAYS use \
+    `ask_user_interview` (`mcp__feather-orchestrator__ask_user_interview`) instead of the built-in `AskUserQuestion` \
+    tool, which cannot collect interactive answers under `-p` stdio mode.";
+
 /// Formats `<orchestrator_instructions>` when `ctx.depth < ctx.max_depth`.
 pub fn format_orchestrator_instructions(backend: &str, ctx: &OrchestratorContext) -> String {
     if ctx.depth >= ctx.max_depth {
         return String::new();
+    }
+    let is_api = crate::backends::api::is_api_backend(backend);
+    // Without a team there is still the interview.
+    if ctx.slot_summary.trim().is_empty() {
+        let ask = if is_api {
+            "function tool `ask_user_interview`"
+        } else {
+            "tool `ask_user_interview` of the `feather-orchestrator` MCP server"
+        };
+        let claude = if backend == "claude" {
+            format!(" {CLAUDE_INTERVIEW}")
+        } else {
+            String::new()
+        };
+        return format!(
+            "<orchestrator_instructions>\nTo ask the user structured questions, use the {ask} (1..=16 `questions` \
+             of the types `single_choice`, `multi_choice` or `text`; optional `title`, `description`, \
+             `timeout_ms`), or in a shell `\"$FEATHER_ORCH_BIN\" --orch-ctl interview`.{claude}\n\nNo team of agents \
+             is chosen for this chat, so `spawn_subagent` starts nothing. The user can choose a team in the \
+             inspector's Status tab.\n</orchestrator_instructions>"
+        );
     }
     let mut parts = Vec::new();
     parts.push(format!(
         "You can orchestrate specialized subagents (depth {}/{}).",
         ctx.depth, ctx.max_depth
     ));
-    if crate::backends::api::is_api_backend(backend) {
+    if is_api {
         parts.push(
             "Use the built-in orchestration function tools directly:\n\
-             - `list_subagent_profiles` — see the worker slots you may start, their limits, and the connections and models to choose from\n\
+             - `list_subagent_profiles` — see the agents you may start, their limits, and the connections and models to choose from\n\
              - `spawn_subagent` — launch a subagent (`slot_id`, `prompt`, optional `connection`, `model`, `effort`, `label`, `worktree`)\n\
              - `wait_subagents` — wait for completion (`ids`, `timeout_ms`, `wait_all`) and read outputs/files\n\
              - `message_subagent` — give a subagent that is not running another turn, also one that failed or was stopped (`id`, `message`)\n\
@@ -138,7 +159,7 @@ pub fn format_orchestrator_instructions(backend: &str, ctx: &OrchestratorContext
     } else {
         parts.push(
             "Use the `feather-orchestrator` MCP tools when available:\n\
-             - `list_subagent_profiles` — see the worker slots you may start, their limits, and the connections and models to choose from\n\
+             - `list_subagent_profiles` — see the agents you may start, their limits, and the connections and models to choose from\n\
              - `spawn_subagent` — launch a subagent (`slot_id`, `prompt`, optional `connection`, `model`, `effort`, `label`, `worktree`)\n\
              - `wait_subagents` — wait for completion (`ids`, `timeout_ms`, `wait_all`) and read outputs/files\n\
              - `message_subagent` — give a subagent that is not running another turn, also one that failed or was stopped (`id`, `message`)\n\
@@ -152,10 +173,7 @@ pub fn format_orchestrator_instructions(backend: &str, ctx: &OrchestratorContext
                 .to_string(),
         );
         if backend == "claude" {
-            parts.push(
-                "IMPORTANT (Claude): To ask the user interactive questions, ALWAYS use `ask_user_interview` (`mcp__feather-orchestrator__ask_user_interview`) instead of the built-in `AskUserQuestion` tool, which cannot collect interactive answers under `-p` stdio mode."
-                    .to_string(),
-            );
+            parts.push(CLAUDE_INTERVIEW.to_string());
         }
     }
     // Workers learn of the chat from their team block; this is for the main session.
@@ -167,12 +185,15 @@ pub fn format_orchestrator_instructions(backend: &str, ctx: &OrchestratorContext
     }
     if !ctx.slot_summary.trim().is_empty() {
         parts.push(format!(
-            "Available worker slots:\n{}",
+            "Agents you may start (`slot_id` first):\n{}",
             ctx.slot_summary.trim()
         ));
     }
     if !ctx.instructions.trim().is_empty() {
-        parts.push(format!("Schema instructions:\n{}", ctx.instructions.trim()));
+        parts.push(format!(
+            "Instructions for your team:\n{}",
+            ctx.instructions.trim()
+        ));
     }
     format!(
         "<orchestrator_instructions>\n{}\n</orchestrator_instructions>",
@@ -185,14 +206,8 @@ const CHAT_RULES: &str = "Posts wake nobody; `@<id>` in the text (`@sub-3`, `@ma
     wakes it if idle. A post from `user` is from the user. Post what several agents need and message one agent \
     directly otherwise; no chit-chat or acknowledgements.";
 
-/// What the team block adds for wider contacts and group chats, or nothing.
-fn team_extras(ctx: &OrchestratorContext) -> String {
-    let mut out = String::new();
-    if ctx.contacts_everyone {
-        out.push_str(
-            "You may also message any other agent: ids are in `contacts` from `list_subagents`.\n",
-        );
-    }
+/// What the team block adds for group chats, or nothing.
+fn chat_lines(ctx: &OrchestratorContext) -> String {
     let chats: Vec<&str> = [
         (ctx.siblings_chat, "`#siblings` (you and your siblings)"),
         (ctx.global_chat, "`#global` (all agents, `main` included)"),
@@ -201,27 +216,26 @@ fn team_extras(ctx: &OrchestratorContext) -> String {
     .filter_map(|(on, name)| on.then_some(*name))
     .collect();
     if chats.is_empty() {
-        return out;
+        return String::new();
     }
     let first = if ctx.siblings_chat {
         "#siblings"
     } else {
         "#global"
     };
-    out.push_str(&format!(
+    format!(
         "Group chats: {}. Post with `send_message` with `to` set to `{first}`; new posts come when you read messages. {CHAT_RULES}\n",
         chats.join(" and ")
-    ));
-    out
+    )
 }
 
 /// Formats `<team_instructions>` for a worker that may message its parent and siblings.
 pub fn format_peer_instructions(ctx: &OrchestratorContext) -> String {
     // `parent_id` is the worker's own id: it is the parent of whatever the worker spawns.
-    let Some(id) = ctx.parent_id.as_deref().filter(|_| ctx.peer_messaging) else {
+    let Some(id) = ctx.parent_id.as_deref() else {
         return String::new();
     };
-    let extras = team_extras(ctx);
+    let extras = chat_lines(ctx);
     format!(
         "<team_instructions>\nYou are worker `{id}`. You can message the agent that started you (`parent`) \
          and your siblings, the other workers it started. Send with `send_message` (`to`, `message`) and \
@@ -997,8 +1011,6 @@ mod tests {
             parent_id: None,
             instructions: "Delegate code reviews.".to_string(),
             slot_summary: "- worker: General purpose".to_string(),
-            peer_messaging: false,
-            contacts_everyone: false,
             siblings_chat: false,
             global_chat: false,
         };
@@ -1106,8 +1118,6 @@ mod tests {
             parent_id: None,
             instructions: "Use worker slot.".to_string(),
             slot_summary: "- worker: default".to_string(),
-            peer_messaging: false,
-            contacts_everyone: false,
             siblings_chat: false,
             global_chat: false,
         };
@@ -1144,8 +1154,6 @@ mod tests {
             parent_id: None,
             instructions: String::new(),
             slot_summary: String::new(),
-            peer_messaging: false,
-            contacts_everyone: false,
             siblings_chat: false,
             global_chat: false,
         };
@@ -1177,8 +1185,6 @@ mod tests {
             parent_id: None,
             instructions: "Delegate coding tasks.".to_string(),
             slot_summary: "- worker (Worker, backend=inherit, limit=4): General worker".to_string(),
-            peer_messaging: false,
-            contacts_everyone: false,
             siblings_chat: false,
             global_chat: false,
         };
@@ -1231,8 +1237,6 @@ mod tests {
             depth: 2,
             max_depth: 2,
             parent_id: Some("sub-3".into()),
-            peer_messaging: true,
-            contacts_everyone: false,
             siblings_chat: false,
             global_chat: false,
             ..Default::default()
@@ -1255,26 +1259,16 @@ mod tests {
         }
         let main = OrchestratorContext {
             parent_id: None,
-            ..ctx.clone()
-        };
-        assert!(format_peer_instructions(&main).is_empty());
-        let off = OrchestratorContext {
-            peer_messaging: false,
-            contacts_everyone: false,
-            siblings_chat: false,
-            global_chat: false,
             ..ctx
         };
-        assert!(format_peer_instructions(&off).is_empty());
+        assert!(format_peer_instructions(&main).is_empty());
     }
 
-    fn team_ctx(contacts: bool, siblings: bool, global: bool) -> OrchestratorContext {
+    fn team_ctx(siblings: bool, global: bool) -> OrchestratorContext {
         OrchestratorContext {
             depth: 1,
             max_depth: 2,
             parent_id: Some("sub-3".into()),
-            peer_messaging: true,
-            contacts_everyone: contacts,
             siblings_chat: siblings,
             global_chat: global,
             ..Default::default()
@@ -1282,22 +1276,16 @@ mod tests {
     }
 
     #[test]
-    fn team_block_mentions_contacts_and_chats_only_when_on() {
-        let off = format_peer_instructions(&team_ctx(false, false, false));
+    fn team_block_mentions_chats_only_when_on() {
+        let off = format_peer_instructions(&team_ctx(false, false));
         assert!(off.ends_with("goes in your normal reply.\n</team_instructions>"));
-        for (contacts, siblings, global) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-            (true, true, true),
-        ] {
-            let ctx = team_ctx(contacts, siblings, global);
+        for (siblings, global) in [(true, false), (false, true), (true, true)] {
+            let ctx = team_ctx(siblings, global);
             let block = format_peer_instructions(&ctx);
-            assert_eq!(block.contains("`contacts`"), contacts, "{block}");
             assert_eq!(block.contains("#siblings"), siblings, "{block}");
             assert_eq!(block.contains("#global"), global, "{block}");
-            assert_eq!(block.contains("Posts wake nobody"), siblings || global);
-            assert_eq!(block.contains("`@<id>`"), siblings || global);
+            assert!(block.contains("Posts wake nobody"));
+            assert!(block.contains("`@<id>`"));
         }
     }
 
@@ -1307,7 +1295,8 @@ mod tests {
             depth: 0,
             parent_id: None,
             global_chat,
-            ..team_ctx(false, false, false)
+            slot_summary: "- worker: default".into(),
+            ..team_ctx(false, false)
         };
         for backend in ["claude", "codex", "openrouter"] {
             let off = format_orchestrator_instructions(backend, &main(false));
@@ -1316,7 +1305,7 @@ mod tests {
             assert!(on.contains("#global") && on.contains("Posts wake nobody"));
             assert!(format_peer_instructions(&main(true)).is_empty());
             // A worker hears of the chat once, in its team block.
-            let worker = team_ctx(false, false, true);
+            let worker = team_ctx(false, true);
             assert!(!format_orchestrator_instructions(backend, &worker).contains("#global"));
         }
     }

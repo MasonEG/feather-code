@@ -155,24 +155,12 @@ pub(super) fn subtree(subagents: &[SubagentRecord], id: &str) -> Vec<String> {
 }
 
 impl OrchState {
-    /// The role of the caller, or `None` for the main chat.
+    /// The slot of the caller, or `None` for the main chat.
     pub(super) fn caller_slot(&self, caller: &Caller) -> Option<&str> {
         let id = caller.id.as_ref()?;
-        // An unknown caller gets a role that no schema has, and with it no rights.
+        // An unknown caller gets a slot that no team has, and with it no rights.
         let rec = self.subagents.iter().find(|r| &r.id == id);
         Some(rec.map_or("", |r| r.slot_id.as_str()))
-    }
-
-    /// The tools the caller is limited to and those it is denied, which bind its workers too.
-    pub(super) fn caller_limits(&self, caller: &Caller) -> (Vec<String>, Vec<String>) {
-        self.subagents
-            .iter()
-            .find(|r| Some(&r.id) == caller.id.as_ref())
-            .map(|r| {
-                let o = &r.start_opts;
-                (o.tools.clone(), o.disallowed_tools.clone())
-            })
-            .unwrap_or_default()
     }
 
     /// Profiles and spawns must agree on whose settings a nested worker inherits.
@@ -197,7 +185,6 @@ impl OrchState {
             effort: rec.effort.clone(),
             mode: rec.permission_mode.clone(),
             cwd: rec.cwd.clone(),
-            system_prompt: rec.system_prompt.clone(),
             ..self.parent_ctx.clone()
         }))
     }

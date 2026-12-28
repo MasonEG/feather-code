@@ -33,11 +33,11 @@ impl Desktop {
                 }
                 self.refresh();
             }
-            InspectorCommand::SelectSchema(slug) => {
-                return self.handle(Action::SelectSchema(slug));
+            InspectorCommand::SelectTeam(slug) => {
+                return self.handle(Action::SelectTeam(slug));
             }
-            InspectorCommand::OpenSchemas => {
-                self.open_schemas_dialog();
+            InspectorCommand::OpenTeams => {
+                self.open_teams_dialog();
             }
             InspectorCommand::OpenSystemPrompt => {
                 return self.handle(Action::OpenSystemPrompt);
@@ -187,7 +187,7 @@ impl Desktop {
                     if !effort.is_empty() {
                         new_sess.effort = effort;
                     }
-                    new_sess.schema = s.schema.clone();
+                    new_sess.team = s.team.clone();
                     new_sess.title = label.clone();
                     self.open(new_sess);
                     let new_idx = self.tabs.len() - 1;

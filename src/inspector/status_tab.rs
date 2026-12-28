@@ -40,7 +40,7 @@ impl Inspector {
             });
         }
 
-        // Session config controls (Agent, Schema, Context Viewer)
+        // Session config controls (Agent, Team, Context Viewer)
         {
             let st = self.state.clone();
             let cmd_cb = self.on_cmd.clone();
@@ -60,24 +60,24 @@ impl Inspector {
         {
             let st = self.state.clone();
             let cmd_cb = self.on_cmd.clone();
-            self.choice_schema.set_callback(move |c| {
+            self.choice_team.set_callback(move |c| {
                 let s = st.borrow();
                 if s.updating {
                     return;
                 }
-                if let Some(val) = s.schema_state.values.get(c.value() as usize).cloned() {
+                if let Some(val) = s.team_state.values.get(c.value() as usize).cloned() {
                     drop(s);
                     if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
-                        (cb)(InspectorCommand::SelectSchema(val));
+                        (cb)(InspectorCommand::SelectTeam(val));
                     }
                 }
             });
         }
         {
             let cmd_cb = self.on_cmd.clone();
-            self.btn_manage_schemas.set_callback(move |_| {
+            self.btn_manage_teams.set_callback(move |_| {
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
-                    (cb)(InspectorCommand::OpenSchemas);
+                    (cb)(InspectorCommand::OpenTeams);
                 }
             });
         }
@@ -315,7 +315,7 @@ impl Inspector {
 
         // Both cards have the same columns: captions, then values and controls.
         let ix = cx + card_pad;
-        let caption_w = ["Session ID", "Memory", "Schema"]
+        let caption_w = ["Session ID", "Memory", "Team"]
             .into_iter()
             .map(|text| paint::label_width(text, paint::control_size(&theme)))
             .max()
@@ -347,12 +347,11 @@ impl Inspector {
                 .resize(ix - LABEL_INSET, ry, caption_w, row_h);
             self.choice_agent.resize(value_x, ry, value_w, row_h);
             ry += row_h + 4;
-            let manage_w = (t_size * 5 + 8).min(value_w / 2);
-            self.lbl_schema
-                .resize(ix - LABEL_INSET, ry, caption_w, row_h);
-            self.choice_schema
+            let manage_w = (t_size * 7 / 2 + 8).min(value_w / 2);
+            self.lbl_team.resize(ix - LABEL_INSET, ry, caption_w, row_h);
+            self.choice_team
                 .resize(value_x, ry, value_w - manage_w - 4, row_h);
-            self.btn_manage_schemas
+            self.btn_manage_teams
                 .resize(ix + inner_w - manage_w, ry, manage_w, row_h);
             ry += row_h + 4;
             self.btn_view_context.resize(ix, ry, inner_w, row_h);
@@ -448,9 +447,9 @@ impl Inspector {
             self.val_memory,
             self.lbl_agent,
             self.choice_agent,
-            self.lbl_schema,
-            self.choice_schema,
-            self.btn_manage_schemas,
+            self.lbl_team,
+            self.choice_team,
+            self.btn_manage_teams,
             self.btn_view_context,
             self.sep_usage,
             self.hdr_usage,
@@ -487,7 +486,7 @@ impl Inspector {
     }
 
     /// Synchronize only the dropdown selections and lock states (e.g. when composer options change).
-    pub fn sync_controls_only(&mut self, agent: &str, schema_slug: &str, live_locked: bool) {
+    pub fn sync_controls_only(&mut self, agent: &str, team_slug: &str, live_locked: bool) {
         self.state.borrow_mut().updating = true;
 
         {
@@ -495,8 +494,8 @@ impl Inspector {
             if let Some(i) = st.agent_state.values.iter().position(|v| v == agent) {
                 self.choice_agent.set_value(i as i32);
             }
-            if let Some(i) = st.schema_state.values.iter().position(|v| v == schema_slug) {
-                self.choice_schema.set_value(i as i32);
+            if let Some(i) = st.team_state.values.iter().position(|v| v == team_slug) {
+                self.choice_team.set_value(i as i32);
             }
         }
 

@@ -1,5 +1,5 @@
 //! Reusable searchable, scrollable, bounded-height model selector widget (`ModelField`)
-//! used in the composer bar, Inspector Status tab, Connections Manager, and Schema Editor.
+//! used in the composer bar, Inspector Status tab, Connections Manager, and agent editor.
 
 use crate::{paint, Theme};
 use fltk::prelude::*;
@@ -461,11 +461,6 @@ impl ModelField {
             // A caret at the end would scroll a narrow field off its first letters.
             let _ = self.input.set_position(0);
         }
-    }
-
-    /// Raw text value inside the input (`"Default"` or custom/model ID).
-    pub fn value(&self) -> String {
-        self.input.value()
     }
 
     /// Normalized model ID (`""` when blank or `"Default"`).

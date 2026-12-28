@@ -1,4 +1,4 @@
-//! Sets up each tab's orchestrator and picks its multi-agent schema.
+//! Sets up each tab's orchestrator and picks its team of agents.
 use super::*;
 
 /// The orchestrator's shutdown signal and flag, filled in once it has started.
@@ -12,7 +12,6 @@ impl Desktop {
             effort: s.effort.clone(),
             mode: s.mode.clone(),
             cwd: s.cwd.clone(),
-            system_prompt: s.effective_custom_system_prompt(&self.cfg),
             trusted_project: plugins::is_project_trusted(&self.cfg, &s.cwd),
             cfg: self.cfg.clone(),
             config_dir: config_dir(),
@@ -33,30 +32,18 @@ impl Desktop {
             return;
         };
         let parent_ctx = self.parent_ctx_for(&tab.session);
-        let cfg_dir = config_dir();
-        let (schema_slug, loaded_schema) = match orchestrator_schema::load_schema_with_cfg(
-            &tab.session.schema,
-            &tab.session.cwd,
-            &cfg_dir,
-            &self.cfg,
-        ) {
-            Some(loaded) => (loaded.slug, loaded.schema),
-            None => (
-                orchestrator_schema::DEFAULT_SCHEMA_SLUG.to_string(),
-                orchestrator_schema::default_schema(),
-            ),
-        };
-        // Keep the choice of a schema that only waits for the user's trust; the default stands in until then.
+        let (slug, plan) = self.load_team(tab_idx);
+        // Keep the choice of a team that only waits for the user's trust; until then the chat works without.
         let session = &self.tabs[tab_idx].session;
         let waiting =
-            orchestrator_schema::is_untrusted_schema(&session.schema, &session.cwd, &self.cfg);
+            plan.workers.is_empty() && teams::is_untrusted(&session.team, &session.cwd, &self.cfg);
         let tab = &mut self.tabs[tab_idx];
         if !waiting {
-            tab.session.schema = schema_slug.clone();
+            tab.session.team = slug.clone();
         }
         if let Some(orch) = &tab.session.orchestrator {
             orch.update_parent_context(parent_ctx);
-            orch.update_schema(schema_slug, loaded_schema);
+            orch.update_team(slug, plan);
             orch.set_budget_exceeded(tab.session.is_budget_exceeded());
             if let Err(err) = tab.session.sync_orchestrator_prompt(&self.cfg) {
                 self.push_tab_error(tab_idx, &err);
@@ -136,11 +123,10 @@ impl Desktop {
 
             match Orchestrator::start_with_options(OrchestratorOptions {
                 tab_id: tab.id,
-                schema_slug,
-                schema: loaded_schema,
+                team_slug: slug,
+                team: plan,
                 parent_ctx,
                 parent_emit: emitter(self.tx, tab.id),
-                global_active: Some(Arc::clone(&self.global_active)),
                 spawner: None,
                 sock_path_override: None,
                 worktree_base_override: None,
@@ -161,22 +147,28 @@ impl Desktop {
         }
     }
 
-    pub(super) fn select_schema(&mut self, slug: &str) {
-        let cfg_dir = config_dir();
-        let tab_cwd = self.tabs[self.active].session.cwd.clone();
-        let (resolved_slug, loaded_schema) =
-            match orchestrator_schema::load_schema_with_cfg(slug, &tab_cwd, &cfg_dir, &self.cfg) {
-                Some(loaded) => (loaded.slug, loaded.schema),
-                None => (
-                    orchestrator_schema::DEFAULT_SCHEMA_SLUG.to_string(),
-                    orchestrator_schema::default_schema(),
-                ),
-            };
+    /// The team of a tab as it is on disk now. A chat whose team is gone goes on with none.
+    fn load_team(&mut self, tab_idx: usize) -> (String, TeamPlan) {
+        let s = &self.tabs[tab_idx].session;
+        match teams::load(&s.team, &s.cwd, &config_dir(), &self.cfg) {
+            Ok(Some(plan)) => (s.team.clone(), plan),
+            Ok(None) => (teams::NONE.into(), TeamPlan::default()),
+            Err(e) => {
+                let text = format!("The team '{}' cannot be used: {e}", s.team);
+                self.push_tab_error(tab_idx, &text);
+                (teams::NONE.into(), TeamPlan::default())
+            }
+        }
+    }
+
+    pub(super) fn select_team(&mut self, slug: &str) {
+        self.tabs[self.active].session.team = slug.to_string();
+        let (slug, plan) = self.load_team(self.active);
         let tab = &mut self.tabs[self.active];
-        tab.session.schema = resolved_slug.clone();
-        self.ui.last_schema_slug = resolved_slug.clone();
+        tab.session.team = slug.clone();
+        self.ui.last_team_slug = slug.clone();
         if let Some(orch) = &tab.session.orchestrator {
-            orch.update_schema(resolved_slug, loaded_schema);
+            orch.update_team(slug, plan);
             let tab_id = tab.id;
             let _ = tab
                 .session
@@ -190,36 +182,25 @@ impl Desktop {
         self.sync_inspector();
     }
 
-    pub(super) fn open_schemas_dialog(&mut self) {
-        let tab = &self.tabs[self.active];
-        let cwd = tab.session.cwd.clone();
-        let active_slug = tab.session.schema.clone();
-        let backend = tab.session.backend.clone();
+    pub(super) fn open_teams_dialog(&mut self) {
+        let session = &self.tabs[self.active].session;
+        let (cwd, current) = (session.cwd.clone(), session.team.clone());
         let empty_hash = trust::empty_hash(&cwd);
-        let chosen = orchestrator_ui::dialog_with_cfg(
-            &self.cfg,
-            &cwd,
-            &active_slug,
-            &backend,
-            &config_dir(),
-        );
-        // Schemas the user just saved to the project need no question.
-        if trust::absorb_own_edits(&mut self.cfg, &cwd, empty_hash) {
-            if let Err(e) = self.persist() {
-                self.push_tab_error(self.active, &e);
+        let out = teams_ui::dialog(&self.cfg, &cwd, &config_dir(), &current);
+        if out.changed {
+            // Teams and agents the user just saved to the project need no question.
+            if trust::absorb_own_edits(&mut self.cfg, &cwd, empty_hash) {
+                if let Err(e) = self.persist() {
+                    self.push_tab_error(self.active, &e);
+                }
             }
+            self.reload_plugins();
         }
-        // The schema editor also opens the agent manager.
-        for tab in &mut self.tabs {
-            tab.session.refresh_plugins(&self.cfg);
-        }
-        if let Some(chosen) = chosen {
-            if orchestrator_schema::is_untrusted_schema(&chosen, &cwd, &self.cfg) {
+        if let Some(chosen) = out.chosen {
+            if teams::is_untrusted(&chosen, &cwd, &self.cfg) {
                 self.ask_project_trust(&cwd, true);
             }
-            self.select_schema(&chosen);
-        } else {
-            self.select_schema(&active_slug);
+            self.select_team(&chosen);
         }
         self.inspector_scan = None;
         self.refresh();

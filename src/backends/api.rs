@@ -34,7 +34,7 @@ fn default_true() -> bool {
 pub struct ApiEndpoint {
     /// Stable backend ID, always `"api-<slug>"` (no colons; safe for saved keys & archive dirs).
     pub id: String,
-    /// Display name shown in Connection Manager, backend selector, palette, and schemas.
+    /// Display name shown in Connection Manager, backend selector, palette, and agent definitions.
     pub name: String,
     /// Base URL without trailing slash (e.g. `https://openrouter.ai/api/v1`, `http://localhost:11434/v1`).
     pub base_url: String,
@@ -123,7 +123,7 @@ pub fn is_api_backend(backend: &str) -> bool {
         || matches!(backend, "openrouter" | "huggingface")
 }
 
-/// Strict validator for API backend IDs accepted in saved keys and multi-agent schemas.
+/// Strict validator for API backend IDs accepted in saved keys.
 pub fn is_valid_api_backend_id(backend: &str) -> bool {
     is_api_backend(backend)
         && !backend.is_empty()
@@ -1121,7 +1121,7 @@ fn orchestrator_tool_definitions(can_spawn: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "list_subagents",
-                "description": "List active and optionally completed subagents in the current session. Called by a subagent, it also returns 'you' and 'peers' (its siblings), and 'contacts' if it may message every agent.",
+                "description": "List active and optionally completed subagents in the current session. Called by a subagent, it also returns 'you' and 'peers' (its siblings).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2766,7 +2766,7 @@ mod tests {
                 "id": req["id"],
                 "ok": true,
                 "result": {
-                    "schema_slug": "teamwork",
+                    "team_slug": "teamwork",
                     "profiles": [{"id": "worker", "backend": "openrouter"}]
                 }
             });
@@ -3288,7 +3288,7 @@ exit 1
         for (name, word) in [
             ("send_message", "#global"),
             ("read_messages", "posts"),
-            ("list_subagents", "contacts"),
+            ("list_subagents", "peers"),
         ] {
             assert!(leaf_tools.iter().any(|t| {
                 t["function"]["name"] == name

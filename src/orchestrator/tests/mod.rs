@@ -13,7 +13,6 @@ mod worktree;
 use super::*;
 use crate::agent_catalog::AgentSource;
 use crate::backends::Attachment;
-use crate::orchestrator_schema::{default_schema, PermissionModePolicy};
 use crate::util::temp_dir;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -181,9 +180,8 @@ fn rpc_call(sock: &Path, token: &str, id: u64, method: &str, params: Value) -> V
 
 fn start_test_orch(
     dir: &Path,
-    schema: MultiAgentSchema,
+    team: TeamPlan,
     parent_ctx: ParentContext,
-    global_active: Option<Arc<AtomicUsize>>,
     spawner: BackendSpawner,
 ) -> (Orchestrator, Arc<Mutex<Vec<Value>>>) {
     let (emit, events) = noop_emit();
@@ -192,11 +190,10 @@ fn start_test_orch(
     let wt_base = dir.join("worktrees");
     let orch = Orchestrator::start_with_options(OrchestratorOptions {
         tab_id: n as usize,
-        schema_slug: "test-schema".to_string(),
-        schema,
+        team_slug: "test-team".to_string(),
+        team,
         parent_ctx,
         parent_emit: emit,
-        global_active,
         spawner: Some(spawner),
         sock_path_override: Some(sock),
         worktree_base_override: Some(wt_base),
@@ -204,6 +201,14 @@ fn start_test_orch(
     })
     .unwrap();
     (orch, events)
+}
+
+/// A project agent definition with these lines in its header.
+fn write_agent(project: &Path, name: &str, header: &str) {
+    let dir = project.join(".feather-code/agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = format!("---\nname: {name}\ndescription: Test\n{header}\n---\nWork.");
+    std::fs::write(dir.join(format!("{name}.md")), text).unwrap();
 }
 
 fn child_token(starts: &Mutex<Vec<StartOpts>>, n: usize) -> String {
@@ -258,6 +263,13 @@ fn test_ctx(dir: &Path, cwd: &Path) -> ParentContext {
         config_dir: dir.join("cfg"),
         ..Default::default()
     }
+}
+
+/// An API connection named "openrouter".
+fn add_endpoint(ctx: &mut ParentContext) {
+    ctx.cfg["api_endpoints"] = json!([
+        {"id": "openrouter", "name": "OpenRouter", "base_url": "http://localhost/v1", "model": "m"}
+    ]);
 }
 
 fn spawn(orch: &Orchestrator, prompt: &str) -> String {

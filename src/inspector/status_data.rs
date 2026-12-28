@@ -131,14 +131,14 @@ impl Inspector {
             );
         }
 
-        // Schema choices
+        // Team choices
         {
             sync_choice_items(
-                &mut self.choice_schema,
+                &mut self.choice_team,
                 &self.state,
-                |st| &mut st.schema_state,
-                &data.schema_choices,
-                &data.schema_slug,
+                |st| &mut st.team_state,
+                &data.team_choices,
+                &data.team_slug,
             );
         }
 

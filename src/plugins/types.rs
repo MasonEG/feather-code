@@ -78,16 +78,7 @@ pub struct PluginManifest {
     #[serde(default, rename = "mcpServers")]
     pub mcp_servers: Option<Value>,
     #[serde(default)]
-    pub schemas: Option<Value>,
-}
-
-/// A multi-agent orchestration schema bundled with a plugin (`schemas/*.json`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PluginSchemaDef {
-    pub plugin_id: String,
-    pub slug: String,
-    pub path: PathBuf,
-    pub schema: MultiAgentSchema,
+    pub teams: Option<Value>,
 }
 
 /// A parsed plugin skill (`skills/<name>/SKILL.md`).
@@ -192,8 +183,9 @@ pub struct Plugin {
     pub agents: Vec<AgentDef>,
     pub hooks: Vec<HookEntry>,
     pub mcp_servers: Vec<PluginMcpServer>,
-    #[serde(default)]
-    pub schemas: Vec<PluginSchemaDef>,
+    /// Those that can be used; `warnings` has the others.
+    #[serde(skip)]
+    pub teams: Vec<TeamFile>,
     pub warnings: Vec<String>,
 }
 

@@ -3,9 +3,9 @@ use crate::{
     inspector::{Inspector, DEFAULT_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH, MIN_INSPECTOR_WIDTH},
     message_box::MessageBox,
     navigation::Navigation,
-    orchestrator_schema::DEFAULT_SCHEMA_SLUG,
     paint,
     suggest::Suggest,
+    teams,
     thumbs::ThumbStrip,
     welcome::Welcome,
     Action, Key, Sender, Tab, Theme,
@@ -353,7 +353,7 @@ pub struct Ui {
     pub inspector_open: bool,
     pub inspector_width: i32,
     pub toggle_inspector: Button,
-    pub last_schema_slug: String,
+    pub last_team_slug: String,
     pub sidebar_width: Option<i32>,
     pub composer_max_width_pct: i32,
     pub right: Option<usize>,
@@ -778,7 +778,7 @@ impl Ui {
             inspector_open: true,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
             toggle_inspector,
-            last_schema_slug: DEFAULT_SCHEMA_SLUG.to_string(),
+            last_team_slug: teams::NONE.to_string(),
             sidebar_width: None,
             composer_max_width_pct: crate::theme::DEFAULT_COMPOSER_MAX_WIDTH_PCT,
             right: None,
@@ -1066,7 +1066,7 @@ impl Ui {
 
     pub fn load(&mut self, tab: &Tab, cfg: &serde_json::Value) {
         let s = &tab.session;
-        self.last_schema_slug = s.schema.clone();
+        self.last_team_slug = s.team.clone();
         self.inspector.set_open_sections(&s.open_sections);
         self.update_backends(&s.backend, cfg);
         self.cwd.set_value(&s.cwd);
@@ -1120,9 +1120,9 @@ impl Ui {
             }
         }
         let agent = self.agent_value();
-        let schema_slug = self.last_schema_slug.clone();
+        let team_slug = self.last_team_slug.clone();
         self.inspector
-            .sync_controls_only(&agent, &schema_slug, locked);
+            .sync_controls_only(&agent, &team_slug, locked);
     }
 
     pub fn in_edit_mode(&self) -> bool {

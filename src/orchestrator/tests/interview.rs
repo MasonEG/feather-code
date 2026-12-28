@@ -87,7 +87,7 @@ fn ask_user_interview_rpc_caller_attribution_and_shutdown_unblock() {
     // 1. Without interview_handler -> clear error
     {
         let (spawner, _, _) = make_mock_spawner(MockBehavior::HoldRunning);
-        let (orch, _) = start_test_orch(&dir, default_schema(), pctx.clone(), None, spawner);
+        let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), pctx.clone(), spawner);
         let err = orch
             .dispatch_rpc(
                 "ask_user_interview",
@@ -147,15 +147,14 @@ fn ask_user_interview_rpc_caller_attribution_and_shutdown_unblock() {
         let sock = dir.join("interview.sock");
         let orch = Orchestrator::start_with_options(OrchestratorOptions {
             tab_id: 9,
-            schema_slug: "test".into(),
-            schema: default_schema(),
+            team_slug: "test".into(),
+            team: TeamPlan::of_one(10),
             parent_ctx: pctx.clone(),
             parent_emit: emit,
             spawner: Some(spawner),
             sock_path_override: Some(sock.clone()),
             worktree_base_override: Some(dir.join("wt")),
             interview_handler: Some(handler),
-            ..Default::default()
         })
         .unwrap();
 
@@ -257,15 +256,14 @@ fn ask_user_interview_rpc_caller_attribution_and_shutdown_unblock() {
         let orch = Arc::new(
             Orchestrator::start_with_options(OrchestratorOptions {
                 tab_id: 10,
-                schema_slug: "test".into(),
-                schema: default_schema(),
+                team_slug: "test".into(),
+                team: TeamPlan::of_one(10),
                 parent_ctx: pctx,
                 parent_emit: emit,
                 spawner: Some(spawner),
                 sock_path_override: Some(sock.clone()),
                 worktree_base_override: Some(dir.join("wt")),
                 interview_handler: Some(handler),
-                ..Default::default()
             })
             .unwrap(),
         );

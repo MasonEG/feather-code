@@ -183,6 +183,10 @@ pub struct Form {
     pub description: String,
     pub model: String,
     pub effort: String,
+    pub connection: String,
+    pub extends: String,
+    pub check: String,
+    pub check_retries: String,
     pub permission_mode: String,
     pub tools: String,
     pub blocked: String,
@@ -195,6 +199,10 @@ const NAME: &[&str] = &["name"];
 const DESCRIPTION: &[&str] = &["description"];
 const MODEL: &[&str] = &["model"];
 const EFFORT: &[&str] = &["effort"];
+const CONNECTION: &[&str] = &["connection"];
+const EXTENDS: &[&str] = &["extends"];
+const CHECK: &[&str] = &["check"];
+const RETRIES: &[&str] = &["checkRetries", "check_retries", "check-retries"];
 const PERMISSION: &[&str] = &["permissionMode", "permission_mode", "permission-mode"];
 const TOOLS: &[&str] = &["tools"];
 const BLOCKED: &[&str] = &["disallowedTools", "disallowed_tools", "disallowed-tools"];
@@ -217,6 +225,10 @@ impl Form {
             description: def.description.trim().into(),
             model: def.model.clone(),
             effort: def.effort.clone(),
+            connection: def.connection.clone(),
+            extends: def.extends.clone(),
+            check: def.check.clone(),
+            check_retries: def.check_retries.map(|n| n.to_string()).unwrap_or_default(),
             permission_mode: def.permission_mode.clone(),
             tools: def.tools.join(", "),
             blocked: def.disallowed_tools.join(", "),
@@ -233,6 +245,10 @@ impl Form {
             description: value_of(text, DESCRIPTION).trim().into(),
             model: value_of(text, MODEL).trim().into(),
             effort: value_of(text, EFFORT).trim().into(),
+            connection: value_of(text, CONNECTION).trim().into(),
+            extends: value_of(text, EXTENDS).trim().into(),
+            check: value_of(text, CHECK).trim().into(),
+            check_retries: value_of(text, RETRIES).trim().into(),
             permission_mode: value_of(text, PERMISSION).trim().into(),
             tools: list(TOOLS),
             blocked: list(BLOCKED),
@@ -254,6 +270,8 @@ impl Form {
         for (keys, new, old) in [
             (NAME, self.name.as_str(), old.name.as_str()),
             (DESCRIPTION, &self.description, &old.description),
+            (EXTENDS, &self.extends, &old.extends),
+            (CONNECTION, &self.connection, &old.connection),
             (MODEL, &self.model, &old.model),
             (EFFORT, &self.effort, &old.effort),
             (PERMISSION, &self.permission_mode, &old.permission_mode),
@@ -261,6 +279,8 @@ impl Form {
             (BLOCKED, &self.blocked, &old.blocked),
             (TURNS, &self.max_turns, &old.max_turns),
             (ISOLATION, isolation, was_isolated),
+            (CHECK, &self.check, &old.check),
+            (RETRIES, &self.check_retries, &old.check_retries),
         ] {
             if new.trim() != old {
                 out = set_field(&out, keys, new.trim());
@@ -292,6 +312,16 @@ impl Form {
         if !turns.is_empty() && !turns.parse::<u32>().is_ok_and(|n| n > 0) {
             return Err("Max turns must be a whole number above 0, or empty.".into());
         }
+        let retries = self.check_retries.trim();
+        let most = agents::MAX_CHECK_RETRIES;
+        if !retries.is_empty() && !retries.parse::<usize>().is_ok_and(|n| n <= most) {
+            return Err(format!(
+                "Retries must be a whole number from 0 to {most}, or empty."
+            ));
+        }
+        if self.extends.trim() == self.name.trim() {
+            return Err("An agent cannot build on itself.".into());
+        }
         Ok(())
     }
 }
@@ -308,6 +338,10 @@ pub fn other_fields(text: &str) -> Vec<String> {
         BLOCKED,
         TURNS,
         ISOLATION,
+        CONNECTION,
+        EXTENDS,
+        CHECK,
+        RETRIES,
     ];
     agents::parse_frontmatter(text)
         .0
@@ -317,17 +351,21 @@ pub fn other_fields(text: &str) -> Vec<String> {
 }
 
 /// Sets the first of `keys` that is there, or adds the first one. An empty value removes the field.
-fn set_field(text: &str, keys: &[&str], value: &str) -> String {
+pub(crate) fn set_field(text: &str, keys: &[&str], value: &str) -> String {
+    if value.is_empty() {
+        return set_lines(text, keys, "");
+    }
+    set_lines(text, keys, &format!(" {}", yaml_scalar(value)))
+}
+
+/// Like [`set_field`], with everything that follows the colon as it is written in the file.
+pub(crate) fn set_lines(text: &str, keys: &[&str], value: &str) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let Some((range, _)) = agents::frontmatter_span(text) else {
         if value.is_empty() {
             return text.into();
         }
-        return format!(
-            "---{nl}{}: {}{nl}---{nl}{nl}{text}",
-            keys[0],
-            yaml_scalar(value)
-        );
+        return format!("---{nl}{}:{value}{nl}---{nl}{nl}{text}", keys[0]);
     };
     let mut lines: Vec<&str> = text[range.clone()].split_inclusive('\n').collect();
     let key_of = |line: &str| -> Option<String> {
@@ -364,7 +402,7 @@ fn set_field(text: &str, keys: &[&str], value: &str) -> String {
     let line;
     if !value.is_empty() {
         let key = kept_key.as_deref().unwrap_or(keys[0]);
-        line = format!("{key}: {}{nl}", yaml_scalar(value));
+        line = format!("{key}:{value}{nl}");
         lines.insert(at, &line);
     }
     format!(
@@ -375,7 +413,7 @@ fn set_field(text: &str, keys: &[&str], value: &str) -> String {
     )
 }
 
-fn set_prompt(text: &str, prompt: &str) -> String {
+pub(crate) fn set_prompt(text: &str, prompt: &str) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let head = agents::frontmatter_span(text).map_or("", |(_, body)| &text[..body]);
     let mut prompt = prompt.trim_end().replace("\r\n", "\n");
@@ -390,11 +428,11 @@ fn set_prompt(text: &str, prompt: &str) -> String {
 }
 
 /// `value` as YAML that reads back as the same text, plain where that is safe.
-fn yaml_scalar(value: &str) -> String {
+pub(crate) fn yaml_scalar(value: &str) -> String {
     let plain = value
         .chars()
         .next()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '/')
+        .is_some_and(|c| c.is_alphanumeric() || "_/$".contains(c))
         && !value.contains(": ")
         && !value.contains(" #")
         && !value.ends_with(':')
@@ -449,23 +487,12 @@ pub fn new_path(place: &Place, config_dir: &Path, name: &str) -> Result<PathBuf,
 }
 
 pub fn save(place: &Place, cwd: &str, path: &Path, text: &str) -> Result<(), String> {
-    let write = || crate::sys::write_atomic(path, text.as_bytes());
-    if place.is_project() {
-        // Keeps the project trusted, if nothing else in it changed.
-        crate::trust::own_edit(cwd, path, write)
-    } else {
-        write()
-    }
+    crate::trust::write_file(place.is_project(), cwd, path, text)
 }
 
 /// Moves the file to the Trash.
 pub fn delete(place: &Place, cwd: &str, path: &Path) -> Result<(), String> {
-    let trash = || crate::sys::trash(&[path.to_path_buf()]);
-    if place.is_project() {
-        crate::trust::own_edit(cwd, path, trash)
-    } else {
-        trash()
-    }
+    crate::trust::trash_file(place.is_project(), cwd, path)
 }
 
 /// A name like `base` that no agent in `taken` has.
@@ -582,6 +609,29 @@ Be careful.
     }
 
     #[test]
+    fn the_fields_for_teams_are_written_and_read_by_the_agent_parser() {
+        let form = Form {
+            name: "coder".into(),
+            description: "Codes".into(),
+            connection: "codex".into(),
+            extends: "base".into(),
+            check: "cargo test && echo 'a: b' # all".into(),
+            check_retries: "3".into(),
+            ..Default::default()
+        };
+        assert!(form.check().is_ok());
+        let text = form.write_into("");
+        assert_eq!(Form::read(&text), form);
+        let def = crate::agents::parse_agent_text(&text, Path::new("coder.md"), "user", None);
+        let def = def.unwrap();
+        assert_eq!(
+            (def.connection, def.extends),
+            ("codex".into(), "base".into())
+        );
+        assert_eq!((def.check, def.check_retries), (form.check, Some(3)));
+    }
+
+    #[test]
     fn a_form_is_checked_before_it_is_saved() {
         let ok = Form {
             name: "a".into(),
@@ -608,6 +658,14 @@ Be careful.
             },
             Form {
                 max_turns: "x".into(),
+                ..ok.clone()
+            },
+            Form {
+                check_retries: "6".into(),
+                ..ok.clone()
+            },
+            Form {
+                extends: "a".into(),
                 ..ok.clone()
             },
         ] {

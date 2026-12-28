@@ -1,8 +1,8 @@
 //! `SessionSnap`, the saved form of a tab.
 use super::*;
 
-fn default_schema_slug() -> String {
-    DEFAULT_SCHEMA_SLUG.to_string()
+fn no_team() -> String {
+    teams::NONE.to_string()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -35,8 +35,8 @@ pub struct SessionSnap {
     pub fork_context: String,
     #[serde(default)]
     pub attachments: Vec<Value>,
-    #[serde(default = "default_schema_slug")]
-    pub schema: String,
+    #[serde(default = "no_team")]
+    pub team: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_sections: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,10 +72,10 @@ impl Session {
             .chain(&self.attachments)
             .map(|a| json!({"path":a.path, "mime":a.mime, "name":a.name}))
             .collect();
-        let schema = if self.schema.trim().is_empty() {
-            DEFAULT_SCHEMA_SLUG.to_string()
+        let team = if self.team.trim().is_empty() {
+            no_team()
         } else {
-            self.schema.clone()
+            self.team.clone()
         };
         SessionSnap {
             backend: self.backend.clone(),
@@ -92,7 +92,7 @@ impl Session {
             fork: self.fork,
             fork_context: self.fork_context.clone(),
             attachments,
-            schema,
+            team,
             open_sections: Some(self.open_sections.clone()),
             system_prompt: self.system_prompt.clone(),
             include_workspace_rules: self.include_workspace_rules,
@@ -124,22 +124,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_and_restore_preserves_schema_and_loads_legacy_snapshots() {
+    fn snapshot_and_restore_preserves_the_team_and_loads_legacy_snapshots() {
         let cfg = json!({});
 
-        // 1. Custom schema survives snapshot() -> SessionSnap / Session::restore()
+        // 1. The team survives snapshot() -> SessionSnap / Session::restore()
         let mut tab = Session::new(&cfg);
-        assert_eq!(tab.schema, DEFAULT_SCHEMA_SLUG);
-        tab.schema = "custom-team".to_string();
+        assert_eq!(tab.team, teams::NONE);
+        tab.team = "custom-team".to_string();
         tab.system_prompt = Some("Be terse and show diffs.".to_string());
         tab.include_workspace_rules = Some(false);
         let snap_val = tab.snapshot();
-        assert_eq!(snap_val["schema"], "custom-team");
+        assert_eq!(snap_val["team"], "custom-team");
         assert_eq!(snap_val["system_prompt"], "Be terse and show diffs.");
         assert_eq!(snap_val["include_workspace_rules"], false);
 
         let snap_struct: SessionSnap = serde_json::from_value(snap_val.clone()).unwrap();
-        assert_eq!(snap_struct.schema, "custom-team");
+        assert_eq!(snap_struct.team, "custom-team");
         assert_eq!(
             snap_struct.system_prompt.as_deref(),
             Some("Be terse and show diffs.")
@@ -147,14 +147,14 @@ mod tests {
         assert_eq!(snap_struct.include_workspace_rules, Some(false));
 
         let restored = Session::restore(&snap_val, &cfg);
-        assert_eq!(restored.schema, "custom-team");
+        assert_eq!(restored.team, "custom-team");
         assert_eq!(
             restored.system_prompt.as_deref(),
             Some("Be terse and show diffs.")
         );
         assert_eq!(restored.include_workspace_rules, Some(false));
 
-        // 2. Legacy snapshot without `schema` field deserializes cleanly with default-same-model
+        // 2. Legacy snapshot from before there were teams has none
         let legacy = json!({
             "backend": "claude",
             "cwd": "/tmp",
@@ -168,13 +168,14 @@ mod tests {
             "historyPath": "/tmp/hist.jsonl",
             "selections": {},
             "fork": false,
-            "attachments": []
+            "attachments": [],
+            "schema": "default-same-model"
         });
         let legacy_struct: SessionSnap = serde_json::from_value(legacy.clone()).unwrap();
-        assert_eq!(legacy_struct.schema, DEFAULT_SCHEMA_SLUG);
+        assert_eq!(legacy_struct.team, teams::NONE);
 
         let restored_legacy = Session::restore(&legacy, &cfg);
-        assert_eq!(restored_legacy.schema, DEFAULT_SCHEMA_SLUG);
+        assert_eq!(restored_legacy.team, teams::NONE);
         assert_eq!(restored_legacy.resume, "abc-123");
     }
 
@@ -259,13 +260,13 @@ mod tests {
             .expect("chat history section");
         assert!(hist.default_collapsed);
         assert!(hist.body.contains("User: hello"));
-        // Built-in default multi-agent schema is previewed even before the session starts.
+        // What it is told about teams and questions is previewed even before the session starts.
         assert!(
             sections
                 .iter()
-                .any(|sec| sec.title.starts_with("Multi-Agent Schema")
+                .any(|sec| sec.title.starts_with("Tools for questions")
                     && sec.body.contains("<orchestrator_instructions>")),
-            "expected Multi-Agent Schema section in {:?}",
+            "expected the section in {:?}",
             sections.iter().map(|s| &s.title).collect::<Vec<_>>()
         );
     }

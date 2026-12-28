@@ -90,7 +90,7 @@ impl Inspector {
             &mut self.lbl_state,
             &mut self.lbl_memory,
             &mut self.lbl_agent,
-            &mut self.lbl_schema,
+            &mut self.lbl_team,
             &mut self.lbl_session_id,
             &mut self.lbl_process,
         ] {
@@ -109,7 +109,7 @@ impl Inspector {
             }};
         }
         synced_choice!(choice_agent, agent_state);
-        synced_choice!(choice_schema, schema_state);
+        synced_choice!(choice_team, team_state);
         synced_choice!(choice_checkpoints, checkpoint_state);
         synced_choice!(choice_wt, wt_state);
         synced_choice!(choice_sub_chat, chat.choice);
@@ -264,7 +264,7 @@ impl Inspector {
         paint::button(&mut self.btn_perm_allow, t, true);
         paint::button(&mut self.btn_chg_commit, t, true);
         for b in [
-            &mut self.btn_manage_schemas,
+            &mut self.btn_manage_teams,
             &mut self.btn_view_context,
             &mut self.btn_budget,
             &mut self.btn_compact,

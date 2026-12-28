@@ -1,6 +1,6 @@
 //! The agent manager: view, create, edit and delete agent definitions (`agent_files.rs`).
 
-use crate::agent_catalog::{available_models_for_backend, STANDARD_EFFORTS};
+use crate::agent_catalog::{self, available_models_for_backend, STANDARD_EFFORTS};
 use crate::agent_files::{self, AgentFile, Form as Fields, Place, Status};
 use crate::agents::{self, AgentDef};
 use crate::form_layout::{Cell, Form, Width};
@@ -46,20 +46,12 @@ pub struct Outcome {
     pub changed: bool,
     /// The agent to use, if that button was pressed.
     pub chosen: Option<String>,
-    /// The agents that are in use now.
+    /// The agents that are in use now, see [`agents_in_use`].
     pub agents: Vec<AgentDef>,
 }
 
 fn esc(s: &str) -> String {
     s.replace('@', "@@")
-}
-
-fn name_of(def: &AgentDef) -> &str {
-    if def.qualified_name.is_empty() {
-        &def.name
-    } else {
-        &def.qualified_name
-    }
 }
 
 fn row_text(f: &AgentFile) -> String {
@@ -72,13 +64,7 @@ fn row_text(f: &AgentFile) -> String {
 }
 
 fn matches(f: &AgentFile, query: &str) -> bool {
-    let all = format!(
-        "{} {} {}",
-        name_of(&f.def),
-        f.def.description,
-        f.place.label()
-    )
-    .to_lowercase();
+    let all = format!("{} {} {}", f.def.key(), f.def.description, f.place.label()).to_lowercase();
     query
         .to_lowercase()
         .split_whitespace()
@@ -96,10 +82,17 @@ struct Open {
     saved: String,
 }
 
+/// The rows that come and go.
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    Note,
+}
+
 struct Ui {
+    cfg: Value,
     /// The text editors take no input.
     read_only: Rc<Shared<bool>>,
-    form: Rc<RefCell<Form<()>>>,
+    form: Rc<RefCell<Form<Row>>>,
     scroll: Scroll,
     editor: TextEditor,
     raw: TextBuffer,
@@ -111,7 +104,14 @@ struct Ui {
     name: Input,
     place: Choice,
     description: MultilineInput,
+    extends: Choice,
+    bases: Vec<String>,
+    connection: Choice,
+    connections: Vec<String>,
     model: crate::model_picker::ModelField,
+    runs_on: Frame,
+    check: Input,
+    retries: Input,
     effort: Choice,
     efforts: Vec<String>,
     mode: Choice,
@@ -131,7 +131,7 @@ struct Ui {
     choose: Option<Button>,
 }
 
-fn fill(choice: &mut Choice, options: &[(&str, &str)], now: &str) -> Vec<String> {
+pub(crate) fn fill(choice: &mut Choice, options: &[(&str, &str)], now: &str) -> Vec<String> {
     choice.clear();
     let mut values = Vec::new();
     for (value, label) in options {
@@ -148,7 +148,7 @@ fn fill(choice: &mut Choice, options: &[(&str, &str)], now: &str) -> Vec<String>
     values
 }
 
-fn set_active<W: WidgetExt>(w: &mut W, on: bool) {
+pub(crate) fn set_active<W: WidgetExt>(w: &mut W, on: bool) {
     if on {
         w.activate();
     } else {
@@ -157,19 +157,25 @@ fn set_active<W: WidgetExt>(w: &mut W, on: bool) {
     w.redraw();
 }
 
+/// The value of the selected entry, see [`fill`].
+pub(crate) fn pick(choice: &Choice, values: &[String]) -> String {
+    usize::try_from(choice.value())
+        .ok()
+        .and_then(|i| values.get(i).cloned())
+        .unwrap_or_default()
+}
+
 impl Ui {
     fn fields(&self) -> Fields {
-        let pick = |c: &Choice, values: &[String]| {
-            usize::try_from(c.value())
-                .ok()
-                .and_then(|i| values.get(i).cloned())
-                .unwrap_or_default()
-        };
         Fields {
             name: self.name.value().trim().into(),
             description: self.description.value().trim().into(),
             model: self.model.normalized_value().trim().into(),
             effort: pick(&self.effort, &self.efforts),
+            connection: pick(&self.connection, &self.connections),
+            extends: pick(&self.extends, &self.bases),
+            check: self.check.value().trim().into(),
+            check_retries: self.retries.value().trim().into(),
             permission_mode: pick(&self.mode, &self.modes),
             tools: agents::parse_list(&self.tools.value()).join(", "),
             blocked: agents::parse_list(&self.blocked.value()).join(", "),
@@ -194,20 +200,44 @@ impl Ui {
     }
 
     /// Shows `open` in the form or as text.
-    fn show(&mut self, open: &Open, places: &[Place], theme: &Theme) {
+    fn show(&mut self, open: &Open, places: &[Place], files: &[AgentFile], theme: &Theme) {
         let writable = !open.place.is_plugin();
         let f = Fields::read(&open.text);
         self.raw.set_text(&open.text);
         self.name.set_value(&f.name);
         self.description.set_value(&f.description);
         let _ = self.description.set_position(0);
+        let mut bases = vec![("", "Nothing")];
+        bases.extend(
+            files
+                .iter()
+                .filter(|o| o.status == Status::InUse && o.def.name != f.name)
+                .map(|o| (o.def.key(), o.def.key())),
+        );
+        self.bases = fill(&mut self.extends, &bases, &f.extends);
+        let known = agent_catalog::available_backends_for_cfg(&self.cfg);
+        let mut connections = vec![
+            ("", "Same as whoever starts it"),
+            (agents::ANY_CONNECTION, "Any connection"),
+        ];
+        connections.extend(known.iter().map(|(id, l)| (id.as_str(), l.as_str())));
+        let connection = if f.connection.eq_ignore_ascii_case(agents::ANY_CONNECTION) {
+            agents::ANY_CONNECTION.to_string()
+        } else {
+            agent_catalog::connection_id(&self.cfg, &f.connection)
+        };
+        self.connections = fill(&mut self.connection, &connections, &connection);
+        // Written as a name in the file: saving must not count that as a change.
+        if let Some(own) = self.connections.iter_mut().find(|c| **c == connection) {
+            *own = f.connection.clone();
+        }
         self.model.set_value(&f.model);
-        let mut efforts = vec![("", "Default")];
-        efforts.extend(STANDARD_EFFORTS.iter().map(|e| (*e, *e)));
-        self.efforts = fill(&mut self.effort, &efforts, &f.effort);
+        self.check.set_value(&f.check);
+        self.retries.set_value(&f.check_retries);
         self.modes = fill(&mut self.mode, MODES, &f.permission_mode);
         self.tools.set_value(&f.tools);
         self.blocked.set_value(&f.blocked);
+        self.show_runs_on(&f.effort);
         self.turns.set_value(&f.max_turns);
         self.worktree.set_value(f.worktree);
         self.prompt.set_text(&f.prompt);
@@ -226,7 +256,7 @@ impl Ui {
         set_active(&mut self.place, open.file.is_none());
 
         let title = match &open.file {
-            Some(file) => format!("Agent: {}", name_of(&file.def)),
+            Some(file) => format!("Agent: {}", file.def.key()),
             None => "New agent".into(),
         };
         self.heading.set_label(&esc(&title));
@@ -258,11 +288,17 @@ impl Ui {
             ));
         }
         self.note.set_label(&esc(&notes.join(" ")));
-        self.form.borrow_mut().set_visible((), !notes.is_empty());
+        self.form
+            .borrow_mut()
+            .set_visible(Row::Note, !notes.is_empty());
         self.read_only.set(!writable);
         for mut w in [
             self.name.as_base_widget(),
             self.description.as_base_widget(),
+            self.extends.as_base_widget(),
+            self.connection.as_base_widget(),
+            self.check.as_base_widget(),
+            self.retries.as_base_widget(),
             self.effort.as_base_widget(),
             self.mode.as_base_widget(),
             self.tools.as_base_widget(),
@@ -283,6 +319,39 @@ impl Ui {
             set_active(b, usable);
         }
         self.arrange(theme);
+    }
+
+    /// Offers the models and efforts of the chosen connection, and says what the choice means.
+    fn show_runs_on(&mut self, effort: &str) {
+        let def = AgentDef {
+            connection: pick(&self.connection, &self.connections),
+            model: self.model.normalized_value(),
+            effort: effort.into(),
+            tools: agents::parse_list(&self.tools.value()),
+            disallowed_tools: agents::parse_list(&self.blocked.value()),
+            ..Default::default()
+        };
+        let id = agent_catalog::connection_id(&self.cfg, &def.connection);
+        let mut models = match id.as_str() {
+            // Which connection it will be is not known. Claude Code's agent files name its models.
+            "" | agents::ANY_CONNECTION => available_models_for_backend(&self.cfg, "claude"),
+            id => available_models_for_backend(&self.cfg, id),
+        };
+        models.insert(0, "inherit".into());
+        self.model.set_models(models);
+        let efforts: Vec<(String, String)> = match id.as_str() {
+            "" | agents::ANY_CONNECTION => std::iter::once(("", "Default"))
+                .chain(STANDARD_EFFORTS.iter().map(|e| (*e, *e)))
+                .map(|(v, l)| (v.into(), l.into()))
+                .collect(),
+            id => agent_catalog::available_efforts_for_backend(id, def.own_model(), &def.effort),
+        };
+        let efforts: Vec<(&str, &str)> = efforts.iter().map(|(v, l)| (&**v, &**l)).collect();
+        self.efforts = fill(&mut self.effort, &efforts, &def.effort);
+        self.effort.redraw();
+        self.runs_on
+            .set_label(&esc(&agent_catalog::explain(&def, &self.cfg)));
+        self.form.borrow_mut().place();
     }
 
     fn arrange(&mut self, theme: &Theme) {
@@ -398,13 +467,30 @@ pub fn project_counts(cfg: &Value, cwd: &str) -> bool {
     crate::trust::is_project_trusted(cfg, cwd) || crate::trust::empty_hash(cwd).is_some()
 }
 
-/// Opens the manager with `current` selected. `trusted` is from [`project_counts`]. `use_label` names a button that returns an agent to the caller.
+/// The agents in use, with what each `extends`. Counts the project's own like [`dialog`] does.
+pub fn agents_in_use(cfg: &Value, cwd: &str, config_dir: &Path, trusted: bool) -> Vec<AgentDef> {
+    let registry = PluginRegistry::discover(cwd, cfg);
+    in_use(agent_files::list(cwd, config_dir, &registry, trusted))
+}
+
+fn in_use(files: Vec<AgentFile>) -> Vec<AgentDef> {
+    let mut all: Vec<AgentDef> = files
+        .into_iter()
+        .filter(|f| f.status == Status::InUse)
+        .map(|f| f.def)
+        .collect();
+    agents::resolve_extends(&mut all);
+    all
+}
+
+/// Opens the manager with `current` selected, or a new agent if that is `None`. `trusted` is from [`project_counts`].
+/// `use_label` names a button that returns an agent to the caller.
 pub fn dialog(
     cfg: &Value,
     cwd: &str,
     config_dir: &Path,
     trusted: bool,
-    current: &str,
+    current: Option<&str>,
     use_label: Option<&str>,
 ) -> Outcome {
     #[derive(Clone, Copy)]
@@ -415,6 +501,7 @@ pub fn dialog(
         Duplicate,
         Delete,
         Place,
+        RunsOn,
         Toggle,
         Reveal,
         Save,
@@ -525,7 +612,7 @@ pub fn dialog(
     let mut scroll = Scroll::new(right_x, pane_y, right_w, pane_h, None);
     scroll.set_type(ScrollType::Vertical);
     paint::scroll(&mut scroll, &theme, true);
-    let caption_w = ["Description", "Permission mode", "Allowed tools"]
+    let caption_w = ["Permission mode", "Allowed tools", "Check command"]
         .iter()
         .map(|l| paint::label_width(l, size))
         .max()
@@ -553,14 +640,14 @@ pub fn dialog(
     };
     let wide = |min: i32| Width::Fill(min);
 
-    let mut form: Form<()> = Form::new(&scroll, caption_w, &theme);
+    let mut form: Form<Row> = Form::new(&scroll, caption_w, &theme);
     form.section(false);
     let heading = frame("", paint::heading);
     form.heading(vec![Cell::new(&heading, wide(100))]);
     let note = frame("", paint::hint);
-    form.hint(&note, false).key(());
+    form.hint(&note, false).key(Row::Note);
     let name = input(
-        "What agents and schemas call it. Lowercase words joined by hyphens work everywhere.",
+        "What teams and other agents call it. Lowercase words joined by hyphens work everywhere.",
     );
     form.field(&caption("Name"), vec![Cell::new(&name, wide(200))]);
     let mut place = choice("The folder for the file. Claude Code itself reads the shared ones.");
@@ -576,15 +663,23 @@ pub fn dialog(
         vec![Cell::new(&description, wide(200))],
     )
     .tall(row_h * 5 / 2);
+    let extends = choice(
+        "Takes what is empty here from that agent, and puts its instructions before the ones below.\nFor variants, such as the same reviewer on another model.",
+    );
+    form.field(&caption("Builds on"), vec![Cell::new(&extends, wide(200))]);
+    let mut connection = choice(
+        "Where it runs when a team starts it. As the agent of a chat itself it uses the chat's connection.",
+    );
+    connection.emit_to(&tx, Msg::RunsOn);
+    form.field(&caption("Runs on"), vec![Cell::new(&connection, wide(200))]);
     let mut model = crate::model_picker::ModelField::new(0, 0, 200, row_h, None);
     model.apply_dialog_theme(&theme);
-    let mut models = available_models_for_backend(cfg, "claude");
-    models.insert(0, "inherit".into());
-    model.set_models(models);
-    model.set_tooltip(
-        "Blank or inherit: the model of whoever starts it.\nA schema role on another connection ignores a model that is not offered there.",
-    );
-    let effort = choice("Used when a schema role runs as this agent");
+    model.set_tooltip("Default or inherit leaves the model open, see the note below.");
+    {
+        let tx = tx.clone();
+        model.set_on_change(move |_| tx.send(Msg::RunsOn));
+    }
+    let effort = choice("Used when a team starts it");
     form.field(
         &caption("Model"),
         vec![
@@ -593,8 +688,10 @@ pub fn dialog(
             Cell::new(&effort, Width::Fixed((theme.size * 8).max(120))),
         ],
     );
+    let runs_on = frame("", paint::hint);
+    form.hint(&runs_on, true);
     let mode =
-        choice("What it may do without asking. It never gets more than the chat that starts it.");
+        choice("What it may do without asking. Started by another agent, it never gets more than that one has.");
     let turns = input("Stops after this many turns. Empty: no limit.");
     form.field(
         &caption("Permission mode"),
@@ -618,6 +715,19 @@ pub fn dialog(
     let mut worktree = CheckButton::new(0, 0, 100, row_h, "Work in a git worktree of its own");
     paint::check(&mut worktree, &theme);
     form.line(0, vec![Cell::new(&worktree, wide(200))]);
+    let check = input(
+        "Runs in the agent's folder when it is done, if a team started it, and must succeed.\nFor example: cargo test",
+    );
+    let retries =
+        input("How often a failed check sends the agent back to fix it: 0 to 5, or empty for 2");
+    form.field(
+        &caption("Check command"),
+        vec![
+            Cell::new(&check, wide(150)),
+            side("Retries"),
+            Cell::new(&retries, Width::Fixed((theme.size * 4).max(60))),
+        ],
+    );
     form.section(true);
     form.heading(vec![Cell::new(
         &frame("Instructions", paint::heading),
@@ -695,6 +805,14 @@ pub fn dialog(
     }
 
     let mut ui = Ui {
+        cfg: cfg.clone(),
+        extends,
+        bases: Vec::new(),
+        connection,
+        connections: Vec::new(),
+        runs_on,
+        check,
+        retries,
         read_only,
         form,
         scroll,
@@ -729,11 +847,15 @@ pub fn dialog(
     };
     let mut open = files
         .iter()
-        .find(|f| name_of(&f.def) == current && f.status == Status::InUse)
+        .find(|f| Some(f.def.key()) == current && f.status == Status::InUse)
         .or(files.first())
+        .filter(|_| current.is_some())
         .map_or_else(|| new_agent(&places, &files), open_file);
-    ui.show(&open, &places, &theme);
+    ui.show(&open, &places, &files, &theme);
     ui.fill_list(&files, "", &open);
+    if open.file.is_none() {
+        ui.focus_name();
+    }
     if files.is_empty() {
         ui.say("No agents yet. Fill this in to make the first.");
     }
@@ -757,7 +879,7 @@ pub fn dialog(
                     Some(1) => save_now = true,
                     Some(_) => {
                         open.text = open.saved.clone();
-                        ui.show(&open, &places, &theme);
+                        ui.show(&open, &places, &files, &theme);
                     }
                     None => {
                         ui.fill_list(&files, &filter.value(), &open);
@@ -783,7 +905,7 @@ pub fn dialog(
                         if let Some(f) = files.iter().find(|f| same_file(f.path(), &path)) {
                             open = open_file(f);
                         }
-                        ui.show(&open, &places, &theme);
+                        ui.show(&open, &places, &files, &theme);
                         ui.fill_list(&files, &filter.value(), &open);
                         ui.say("Saved. Running chats use it after a restart.");
                     }
@@ -802,14 +924,14 @@ pub fn dialog(
                         continue;
                     };
                     open = open_file(f);
-                    ui.show(&open, &places, &theme);
+                    ui.show(&open, &places, &files, &theme);
                     ui.fill_list(&files, &filter.value(), &open);
                     ui.scroll.scroll_to(0, 0);
                     ui.say("");
                 }
                 Msg::New => {
                     open = new_agent(&places, &files);
-                    ui.show(&open, &places, &theme);
+                    ui.show(&open, &places, &files, &theme);
                     ui.fill_list(&files, &filter.value(), &open);
                     ui.say("");
                     ui.focus_name();
@@ -831,7 +953,7 @@ pub fn dialog(
                         saved: text.clone(),
                         text,
                     };
-                    ui.show(&open, &places, &theme);
+                    ui.show(&open, &places, &files, &theme);
                     ui.fill_list(&files, &filter.value(), &open);
                     ui.say("A copy. It gets its file when you save it.");
                     ui.focus_name();
@@ -841,7 +963,7 @@ pub fn dialog(
                         continue;
                     };
                     let ask = format!(
-                        "Move {} to the Trash?\n\nChats and schemas that use {} will no longer find it.",
+                        "Move {} to the Trash?\n\nChats and teams that use {} will no longer find it.",
                         shorten_home(file.path()),
                         file.def.name
                     );
@@ -857,7 +979,7 @@ pub fn dialog(
                     open = files
                         .first()
                         .map_or_else(|| new_agent(&places, &files), open_file);
-                    ui.show(&open, &places, &theme);
+                    ui.show(&open, &places, &files, &theme);
                     ui.fill_list(&files, &filter.value(), &open);
                     ui.say(&format!("Moved {} to the Trash.", file.def.name));
                 }
@@ -867,10 +989,11 @@ pub fn dialog(
                         open.place = p.clone();
                     }
                 }
+                Msg::RunsOn => ui.show_runs_on(&pick(&ui.effort, &ui.efforts)),
                 Msg::Toggle => {
                     open.text = ui.text(&open);
                     ui.as_text = !ui.as_text;
-                    ui.show(&open, &places, &theme);
+                    ui.show(&open, &places, &files, &theme);
                 }
                 Msg::Reveal => {
                     if let Some(f) = &open.file {
@@ -885,7 +1008,7 @@ pub fn dialog(
                     let Some(f) = open.file.as_ref().filter(|f| f.status == Status::InUse) else {
                         continue;
                     };
-                    chosen = Some(name_of(&f.def).to_string());
+                    chosen = Some(f.def.key().to_string());
                     win.hide();
                 }
             }
@@ -897,16 +1020,12 @@ pub fn dialog(
     Outcome {
         changed,
         chosen,
-        agents: files
-            .into_iter()
-            .filter(|f| f.status == Status::InUse)
-            .map(|f| f.def)
-            .collect(),
+        agents: in_use(files),
     }
 }
 
 /// Has `editor` ignore what would change its text while `read_only` is set. Moving and copying still work.
-fn guard(editor: &mut TextEditor, read_only: &Rc<Shared<bool>>) {
+pub(crate) fn guard(editor: &mut TextEditor, read_only: &Rc<Shared<bool>>) {
     let read_only = read_only.clone();
     editor.handle(move |_, ev| {
         if !read_only.get() {
@@ -939,7 +1058,7 @@ fn guard(editor: &mut TextEditor, read_only: &Rc<Shared<bool>>) {
 }
 
 /// The project's folders are resolved, so the same file may be written in two ways.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     use crate::platform::RealPath;
     a == b || matches!((a.real_path(), b.real_path()), (Ok(a), Ok(b)) if a == b)
 }

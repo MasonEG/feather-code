@@ -1,6 +1,5 @@
-//! Reading a plugin's skills, commands, agents, hooks, MCP servers and schemas.
+//! Reading a plugin's skills, commands, agents, hooks, MCP servers and teams.
 use super::*;
-use crate::platform::RealPath;
 
 pub(super) fn load_skills_from(
     path: &Path,
@@ -458,90 +457,34 @@ pub(super) fn parse_mcp_value(
     }
 }
 
-pub(super) fn load_schemas_from(
+/// Reads a team file, or all that are directly in a folder. `path` is known to be inside the plugin.
+pub(super) fn load_teams_from(
     path: &Path,
     plugin_id: &str,
     canon_root: &Path,
-    seen_paths: &mut BTreeSet<PathBuf>,
-    seen_slugs: &mut BTreeSet<String>,
-    out: &mut Vec<PluginSchemaDef>,
+    out: &mut Vec<TeamFile>,
     warnings: &mut Vec<String>,
 ) {
-    let mut files: Vec<PathBuf> = Vec::new();
-    if path.is_file() {
-        files.push(path.to_path_buf());
-    } else if path.is_dir() {
-        let Ok(rd) = std::fs::read_dir(path) else {
-            return;
-        };
-        files = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json"))
-            .collect();
-        files.sort();
+    let place = teams::Place::Plugin(plugin_id.to_string());
+    let dir = if path.is_dir() {
+        Some(path)
     } else {
-        return;
-    }
-
-    for f in files {
-        let canon = match f.real_path() {
-            Ok(c) => c,
-            Err(e) => {
-                warnings.push(format!("schema {} skipped: {e}", f.display()));
-                continue;
-            }
-        };
-        if !canon.starts_with(canon_root) {
-            warnings.push(format!("schema path escapes plugin root: {}", f.display()));
+        path.parent()
+    };
+    let found = dir.map(|d| teams::files_in(&place, d, canon_root));
+    for f in found.into_iter().flatten() {
+        if (!path.is_dir() && f.path != path) || out.iter().any(|o| o.path == f.path) {
             continue;
         }
-        if !seen_paths.insert(canon.clone()) {
-            continue;
-        }
-        let Some(slug) = f.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
-            warnings.push(format!("schema {} skipped: invalid filename", f.display()));
-            continue;
-        };
-        if let Err(e) = validate_slug(&slug) {
-            warnings.push(format!("schema {} skipped: {e}", f.display()));
-            continue;
-        }
-        let raw = match read_inside(canon_root, &canon) {
-            Ok(r) => r,
-            Err(e) => {
-                warnings.push(format!("failed to read schema {}: {e}", f.display()));
-                continue;
-            }
-        };
-        let schema: MultiAgentSchema = match serde_json::from_str(&raw) {
-            Ok(s) => s,
-            Err(e) => {
-                warnings.push(format!("invalid schema JSON {}: {e}", f.display()));
-                continue;
-            }
-        };
-        let schema = match check_loaded(schema, &slug) {
-            Ok(s) => s,
-            Err(e) => {
-                warnings.push(format!("schema {} skipped: {e}", f.display()));
-                continue;
-            }
-        };
-        if slug == crate::orchestrator_schema::DEFAULT_SCHEMA_SLUG {
+        if let Err(e) = &f.team {
+            warnings.push(format!("team {} skipped: {e}", f.path.display()));
+        } else if out.iter().any(|o| o.slug == f.slug) {
             warnings.push(format!(
-                "schema {} skipped: the built-in schema's name is reserved",
-                f.display()
+                "team {} skipped: there is another one of that name",
+                f.path.display()
             ));
-            continue;
-        }
-        if seen_slugs.insert(slug.clone()) {
-            out.push(PluginSchemaDef {
-                plugin_id: plugin_id.to_string(),
-                slug,
-                path: canon,
-                schema,
-            });
+        } else {
+            out.push(f);
         }
     }
 }
@@ -552,63 +495,36 @@ mod tests {
     use crate::plugins::tests_support::*;
 
     #[test]
-    fn load_plugin_schemas_with_traversal_and_malformed_json_guards() {
-        let root = temp_dir("schemas");
+    fn a_plugins_teams_load_from_its_own_files_only() {
+        let root = temp_dir("teams");
         write_file(
             &root.join(".feather-code/plugin.json"),
             r#"{
-                "name": "schema-kit",
+                "name": "team-kit",
                 "version": "1.0.0",
-                "schemas": ["extra-schemas/custom.json", "../outside.json", "/etc/passwd"]
+                "teams": ["extra/custom.md", "../outside.md", "/etc/passwd"]
             }"#,
         );
-        write_file(
-            &root.join("schemas/squad.json"),
-            r#"{
-                "name": "Squad",
-                "max_depth": 2,
-                "concurrent_cap_enabled": true,
-                "concurrent_cap": 4,
-                "session_limit": 8,
-                "workers": [{"id": "w1", "inherit_parent": true}]
-            }"#,
-        );
-        write_file(&root.join("schemas/broken.json"), r#"{ not valid json"#);
-        write_file(
-            &root.join("schemas/bad..slug.json"),
-            r#"{"name": "Bad", "workers": [{"id": "w1", "inherit_parent": true}]}"#,
-        );
-        write_file(
-            &root.join("extra-schemas/custom.json"),
-            r#"{
-                "name": "Custom",
-                "workers": [{"id": "c1", "inherit_parent": true}]
-            }"#,
-        );
+        let team = |name: &str| format!("---\nname: {name}\nagents: [a x2]\n---\nGo");
+        write_file(&root.join("teams/squad.md"), &team("Squad"));
+        write_file(&root.join("teams/broken.md"), "---\nname: b\n---\n");
+        write_file(&root.join("teams/none.md"), &team("None"));
+        write_file(&root.join("extra/custom.md"), &team("Custom"));
+        write_file(&root.join("extra/unlisted.md"), &team("Unlisted"));
 
         let p = load_plugin(&root, PluginScope::Project, true).unwrap();
-        assert_eq!(p.schemas.len(), 2);
-        assert_eq!(p.schemas[0].slug, "squad");
-        assert_eq!(p.schemas[0].schema.name, "Squad");
-        assert_eq!(p.schemas[1].slug, "custom");
-        assert_eq!(p.schemas[1].schema.name, "Custom");
-        // 2 traversal rejections + 1 malformed JSON + 1 invalid slug = 4 warnings
+        let names: Vec<&str> = p.teams.iter().map(|t| t.name()).collect();
+        assert_eq!(names, ["Squad", "Custom"]);
+        // Two paths that lead out, one team without agents and one with a reserved name.
         assert_eq!(p.warnings.len(), 4, "warnings: {:?}", p.warnings);
 
-        let reg = PluginRegistry {
-            plugins: vec![p.clone()],
+        let mut reg = PluginRegistry {
+            plugins: vec![p],
             ..Default::default()
         };
-        assert_eq!(reg.schemas().len(), 2);
-
-        let mut disabled = p;
-        disabled.enabled = false;
-        let reg_disabled = PluginRegistry {
-            plugins: vec![disabled],
-            ..Default::default()
-        };
-        assert!(reg_disabled.schemas().is_empty());
-
+        assert_eq!(reg.teams().len(), 2);
+        reg.plugins[0].enabled = false;
+        assert!(reg.teams().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -4,7 +4,7 @@ use crate::backends::{self, Attachment, Backend, Emit, StartOpts};
 use crate::checkpoint::{CheckpointStorage, TurnCheckpoint, UsageSnapshot};
 use crate::inspector::AgentAttribution;
 use crate::orchestrator::{Orchestrator, ParentContext};
-use crate::orchestrator_schema::{MultiAgentSchema, DEFAULT_SCHEMA_SLUG};
+use crate::teams;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -76,7 +76,8 @@ pub struct Session {
     pub claude_efforts: Value,
     pub mode: String,
     pub agent: String,
-    pub schema: String,
+    /// File name of the team, or [`teams::NONE`].
+    pub team: String,
     /// The cards of the inspector's Status tab that are open in this chat.
     pub open_sections: BTreeSet<String>,
     /// Per-session custom system prompt override (`None` inherits endpoint default on API backends;
@@ -184,12 +185,12 @@ impl Session {
             .filter(|s| !s.is_empty())
             .or(cfg["cwd"].as_str().filter(|s| !s.is_empty()))
             .unwrap_or("~");
-        let schema = s
-            .get("schema")
+        let team = s
+            .get("team")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .unwrap_or(DEFAULT_SCHEMA_SLUG)
+            .unwrap_or(teams::NONE)
             .to_string();
         let fork_context = s["fork_context"].as_str().unwrap_or_default().to_string();
         let compare_group = s
@@ -224,7 +225,7 @@ impl Session {
                 .unwrap_or_default()
                 .into(),
             agent: s["agent"].as_str().unwrap_or_default().into(),
-            schema,
+            team,
             open_sections: open_sections(&s["open_sections"]),
             system_prompt: s
                 .get("system_prompt")

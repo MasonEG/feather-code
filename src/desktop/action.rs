@@ -26,10 +26,10 @@ pub(crate) enum Action {
     PreviewAttachment(usize),
     Sidebar,
     ToggleInspector,
-    OpenSchemas,
+    OpenTeams,
     /// The agent manager.
     Agents,
-    SelectSchema(String),
+    SelectTeam(String),
     InspectorCmd(InspectorCommand),
     ChangesLoaded(usize, u64, ChangesSnapshot),
     /// A commit started in the inspector ended, with git's summary or error.

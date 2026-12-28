@@ -23,7 +23,7 @@ impl Inspector {
             let cmd_cb = self.on_cmd.clone();
             self.sub_empty.secondary.set_callback(move |_| {
                 if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
-                    (cb)(InspectorCommand::OpenSchemas);
+                    (cb)(InspectorCommand::OpenTeams);
                 }
             });
         }
@@ -384,7 +384,7 @@ impl Inspector {
                 title: "No subagents yet",
                 body: "When the agent hands work to a subagent, you can follow it, message it and stop it here.".into(),
                 primary: "",
-                secondary: "Multi-agent schemas…",
+                secondary: "Teams…",
             });
             self.sub_empty
                 .place(cx, list_y, cw, body_y + body_h - list_y);

@@ -1,6 +1,6 @@
 //! Per-session multi-agent orchestration runtime: private `0600` Unix domain socket
-//! server, NDJSON RPC handler for the bridge methods, atomic concurrent/session/slot
-//! limit & depth enforcement, `Backend` spawning, `SubagentStart`/`SubagentStop` hook
+//! server, NDJSON RPC handler for the bridge methods, limit and depth
+//! enforcement, `Backend` spawning, `SubagentStart`/`SubagentStop` hook
 //! dispatch, `AgentDef` attachment, and `git worktree` isolation.
 
 use crate::agents::{claude_agents_arg, AgentDef};
@@ -10,13 +10,13 @@ use crate::backends::codex::Codex;
 use crate::backends::{Backend, Emit, StartOpts};
 use crate::hooks;
 use crate::mcp;
-use crate::orchestrator_schema::{ContactScope, MultiAgentSchema, WorkerSlot};
 use crate::platform::{set_mode, UnixListener, UnixStream};
 use crate::plugin_bridge::{
     inject_orchestrator_opts, prepend_agent_instructions, prepend_orchestrator_instructions,
     OrchestratorContext,
 };
 use crate::plugins::PluginRegistry;
+use crate::team_plan::{TeamPlan, WorkerSlot};
 use crate::worktrees;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -66,7 +66,6 @@ use record::subtree;
 use run_log::RunLog;
 use server::handle_connection;
 pub use server::socket_path;
-use spawn::reserve_global_slot;
 pub use spawn::spawn_real_backend;
 pub use types::{
     AgentMessage, BackendSpawner, ChatPost, ChatView, CheckResult, OrchestratorOptions,
@@ -101,7 +100,6 @@ struct SubagentRecord {
     parent_id: Option<String>,
     depth: usize,
     can_orchestrate: bool,
-    system_prompt: String,
     backend: String,
     model: String,
     effort: String,
@@ -170,8 +168,6 @@ struct SubagentRecord {
     peer_turns: usize,
     /// Seq of the last chat post it has seen.
     chat_seen: u64,
-    /// The slot's `contacts` setting: it may message every agent.
-    contacts_everyone: bool,
     /// Agents that messaged or mentioned it, which it may therefore answer.
     heard_from: HashSet<String>,
     check: Option<CheckResult>,
@@ -199,8 +195,8 @@ struct PrevTurn {
 }
 
 struct OrchState {
-    schema_slug: String,
-    schema: MultiAgentSchema,
+    team_slug: String,
+    team: TeamPlan,
     parent_ctx: ParentContext,
     next_seq: usize,
     pending_spawns: HashMap<usize, String>,
@@ -245,7 +241,6 @@ struct OrchestratorInner {
     tab_id: usize,
     sock_path: PathBuf,
     worktree_base: PathBuf,
-    global_active: Arc<AtomicUsize>,
     parent_emit: Emit,
     spawner: BackendSpawner,
     interview_handler: Option<InterviewHandler>,
@@ -337,9 +332,6 @@ impl Orchestrator {
         let worktree_base = opts
             .worktree_base_override
             .unwrap_or_else(worktrees::default_base);
-        let global_active = opts
-            .global_active
-            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
         let spawner = opts.spawner.unwrap_or_else(|| Arc::new(spawn_real_backend));
 
         if !opts.parent_ctx.config_dir.as_os_str().is_empty() {
@@ -350,21 +342,20 @@ impl Orchestrator {
             token: new_token()?,
             run_log: RunLog::new(
                 opts.tab_id,
-                &opts.schema_slug,
-                &opts.schema.name,
+                &opts.team_slug,
+                &opts.team.name,
                 &opts.parent_ctx,
             ),
             tab_id: opts.tab_id,
             sock_path,
             worktree_base,
-            global_active,
             parent_emit: opts.parent_emit,
             spawner,
             interview_handler: opts.interview_handler,
             state: Arc::new((
                 Mutex::new(OrchState {
-                    schema_slug: opts.schema_slug,
-                    schema: opts.schema,
+                    team_slug: opts.team_slug,
+                    team: opts.team,
                     parent_ctx: opts.parent_ctx,
                     next_seq: 0,
                     pending_spawns: HashMap::new(),
@@ -411,10 +402,6 @@ impl Orchestrator {
         format!("p{}-tab-{}", std::process::id(), self.inner.tab_id)
     }
 
-    pub fn global_active_count(&self) -> usize {
-        self.inner.global_active.load(Ordering::Acquire)
-    }
-
     pub fn session_active_count(&self) -> usize {
         let (lock, _) = &*self.inner.state;
         let st = lock.lock().unwrap();
@@ -424,17 +411,17 @@ impl Orchestrator {
             .count()
     }
 
-    pub fn schema_snapshot(&self) -> (String, MultiAgentSchema) {
+    pub fn team_snapshot(&self) -> (String, TeamPlan) {
         let (lock, _) = &*self.inner.state;
         let st = lock.lock().unwrap();
-        (st.schema_slug.clone(), st.schema.clone())
+        (st.team_slug.clone(), st.team.clone())
     }
 
-    pub fn update_schema(&self, slug: String, schema: MultiAgentSchema) {
+    pub fn update_team(&self, slug: String, team: TeamPlan) {
         let (lock, _) = &*self.inner.state;
         let mut st = lock.lock().unwrap();
-        st.schema_slug = slug;
-        st.schema = schema;
+        st.team_slug = slug;
+        st.team = team;
     }
 
     pub fn update_parent_options(&self, model: &str, effort: &str, mode: &str) {
@@ -452,16 +439,10 @@ impl Orchestrator {
         st.parent_ctx = ctx;
     }
 
-    pub fn update_parent_system_prompt(&self, prompt: String) {
-        let (lock, _) = &*self.inner.state;
-        let mut st = lock.lock().unwrap();
-        st.parent_ctx.system_prompt = prompt;
-    }
-
     pub fn orchestrator_context(&self) -> OrchestratorContext {
         let (lock, _) = &*self.inner.state;
         let st = lock.lock().unwrap();
-        let mut ctx = preview_orchestrator_context(&st.schema);
+        let mut ctx = preview_orchestrator_context(&st.team);
         ctx.sock_path = self.socket_path_str();
         ctx.token = self.inner.token.clone();
         ctx
@@ -510,19 +491,17 @@ impl Orchestrator {
     }
 }
 
-/// Builds a token-free `OrchestratorContext` for previewing a multi-agent schema's instructions.
-pub fn preview_orchestrator_context(schema: &MultiAgentSchema) -> OrchestratorContext {
+/// Builds a token-free `OrchestratorContext` for previewing a team's instructions.
+pub fn preview_orchestrator_context(team: &TeamPlan) -> OrchestratorContext {
     OrchestratorContext {
         sock_path: String::new(),
         token: String::new(),
         depth: 0,
-        max_depth: schema.max_depth.max(1),
+        max_depth: team.max_depth.max(1),
         parent_id: None,
-        instructions: schema.orchestrator_instructions.clone(),
-        slot_summary: format_slot_summary(schema, None),
-        peer_messaging: schema.peer_messaging,
-        contacts_everyone: false,
+        instructions: team.instructions.clone(),
+        slot_summary: format_slot_summary(team, None),
         siblings_chat: false,
-        global_chat: schema.peer_messaging && schema.global_chat,
+        global_chat: team.global_chat,
     }
 }

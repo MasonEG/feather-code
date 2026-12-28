@@ -264,10 +264,7 @@ impl OrchestratorInner {
 
     /// Frees the slot of a subagent whose turn is over. Returns the stop hook's payload if it is due.
     pub(super) fn retire(&self, rec: &mut SubagentRecord) -> Option<StopHookPayload> {
-        if rec.active_counted {
-            rec.active_counted = false;
-            self.global_active.fetch_sub(1, Ordering::AcqRel);
-        }
+        rec.active_counted = false;
         rec.running_tools.clear();
         if rec.finished_at.is_none() {
             rec.finished_at = Some(Instant::now());

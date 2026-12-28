@@ -233,7 +233,7 @@ fn synthesize_manifest_from_external(val: &Value, id: &str, repo_url: &str) -> V
             "agents",
             "hooks",
             "mcpServers",
-            "schemas",
+            "teams",
         ] {
             if let Some(v) = src.get(key) {
                 map.insert(key.to_string(), v.clone());
@@ -565,8 +565,8 @@ mod tests {
             r#"{"name": "git-pack", "version": "1.0.0"}"#,
         );
         write_file(
-            &work.join("schemas/pack.json"),
-            r#"{"name": "Pack Schema", "workers": [{"id": "w1", "inherit_parent": true}]}"#,
+            &work.join("teams/pack.md"),
+            "---\nname: Pack\nagents: [helper]\n---\n",
         );
         run_git(&work, &["add", "."]);
         run_git(&work, &["commit", "-m", "initial"]);
@@ -580,8 +580,8 @@ mod tests {
             .unwrap();
         assert_eq!(installed.file_name().unwrap(), "git-pack");
         let loaded = load_plugin(&installed, PluginScope::User, true).unwrap();
-        assert_eq!(loaded.schemas.len(), 1);
-        assert_eq!(loaded.schemas[0].slug, "pack");
+        assert_eq!(loaded.teams.len(), 1);
+        assert_eq!(loaded.teams[0].slug, "pack");
 
         // Duplicate install fails cleanly
         assert!(stage_plugin_from_git(&file_url, &dest).is_err());

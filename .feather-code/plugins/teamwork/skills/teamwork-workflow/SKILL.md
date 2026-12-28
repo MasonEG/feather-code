@@ -7,14 +7,14 @@ disable-model-invocation: true
 
 # Teamwork Workflow
 
-Use this workflow when coordinating multi-step engineering tasks with the `teamwork` orchestration schema (`interviewer`, `implementer`, `reviewer`, `challenger`).
+Use this workflow when coordinating multi-step engineering tasks with the Teamwork team (`interviewer`, `implementer`, `reviewer`, `challenger`).
 
 ## Phase 1 — Clarify & Interview
 - Read relevant repository files and conventions before asking the user anything.
 - When user decisions are needed (requirements, UX preferences, tradeoffs, scope), gather them via a structured multi-question interview:
   - **MCP-capable backends (Claude, Codex, Antigravity, OpenClaw/ACP):** call `ask_user_interview` (`mcp__feather-orchestrator__ask_user_interview`).
   - **CLI fallback:** invoke `"$FEATHER_ORCH_BIN" --orch-ctl interview --payload '<json>'` (or `--question`, `--options`, `--multi`).
-  - Or delegate discovery to the `interviewer` slot (`teamwork:interviewer`).
+  - Or delegate discovery to the `interviewer` agent (`teamwork:interviewer`).
 
 ## Phase 2 — Plan & Disjoint File Ownership
 - Define clear interface contracts and acceptance criteria before parallel work begins.

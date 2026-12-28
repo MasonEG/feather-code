@@ -6,7 +6,7 @@ use super::*;
 fn wait_without_ids_returns_each_result_once_per_caller() {
     let dir = temp_dir("wait-once");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     let wait = || {
         orch.dispatch_rpc("wait_subagents", &json!({"timeout_ms": 30}))
@@ -50,15 +50,15 @@ fn wait_without_ids_returns_each_result_once_per_caller() {
 #[test]
 fn idle_children_are_unloaded_and_resumed_only_when_possible() {
     let dir = temp_dir("idle");
-    let mut schema = default_schema();
-    schema.workers.push(WorkerSlot {
+    let mut team = TeamPlan::of_one(10);
+    team.add(WorkerSlot {
         id: "other".into(),
         source: AgentSource::Fixed,
         backend: "acp".into(),
         ..Default::default()
     });
     let (spawner, starts, emits) = manual_spawner();
-    let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let (orch, events) = start_test_orch(&dir, team, test_ctx(&dir, &dir), spawner);
     let loaded = |orch: &Orchestrator| {
         let st = orch.inner.state.0.lock().unwrap();
         st.subagents
@@ -118,13 +118,13 @@ fn idle_children_are_unloaded_and_resumed_only_when_possible() {
 fn budget_cap_stops_running_children() {
     let dir = temp_dir("budget-stop");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     finish(&emits, 0, "done");
     orch.set_budget_exceeded(true);
     assert_eq!(status_of(&orch, &a), "completed");
     assert_eq!(status_of(&orch, &b), "stopped");
-    assert_eq!(orch.global_active_count(), 0);
+    assert_eq!(orch.session_active_count(), 0);
     assert!(orch.subagent_snapshots()[1]
         .error
         .as_ref()
@@ -135,7 +135,7 @@ fn budget_cap_stops_running_children() {
 }
 
 #[test]
-fn message_subagent_reincrements_global_active_respects_limits_and_refires_stop_hook() {
+fn message_subagent_counts_again_respects_the_limit_and_refires_the_stop_hook() {
     let dir = temp_dir("msg-stop-hook");
     let plugin_dir = dir.join(".feather-code/plugins/stop-counter");
     std::fs::create_dir_all(plugin_dir.join(".feather-code")).unwrap();
@@ -203,15 +203,9 @@ fn message_subagent_reincrements_global_active_respects_limits_and_refires_stop_
         }))
     });
 
-    let mut schema = default_schema();
-    schema.concurrent_cap_enabled = true;
-    schema.concurrent_cap = 2;
-    schema.session_limit = 1;
-
-    let shared_global = Arc::new(AtomicUsize::new(0));
     let (orch, _) = start_test_orch(
         &dir,
-        schema,
+        TeamPlan::of_one(1),
         ParentContext {
             backend: "claude".into(),
             cwd: dir.to_string_lossy().into(),
@@ -220,7 +214,6 @@ fn message_subagent_reincrements_global_active_respects_limits_and_refires_stop_
             config_dir: dir.join("cfg"),
             ..Default::default()
         },
-        Some(Arc::clone(&shared_global)),
         spawner,
     );
 
@@ -228,44 +221,43 @@ fn message_subagent_reincrements_global_active_respects_limits_and_refires_stop_
         .dispatch_rpc("spawn_subagent", &json!({"prompt": "turn 1"}))
         .unwrap();
     let sub_id = spawned["id"].as_str().unwrap().to_string();
-    assert_eq!(shared_global.load(Ordering::Acquire), 1);
+    assert_eq!(orch.session_active_count(), 1);
 
     // Messaging while still running must fail cleanly
     let running_err = orch.message_subagent(&sub_id, "too early").unwrap_err();
     assert!(running_err.contains("already running"));
 
-    // Finish turn 1 -> global_active drops to 0 and SubagentStop fires (count = 1)
+    // Finish turn 1 -> the count drops to 0 and SubagentStop fires (count = 1)
     let child_emit = emits.lock().unwrap()[0].clone();
     child_emit(json!({"kind": "result", "is_error": false, "text": "t1"}));
-    assert_eq!(shared_global.load(Ordering::Acquire), 0);
+    assert_eq!(orch.session_active_count(), 0);
     wait_for_stops(1);
 
-    // Simulate SendError on turn 2 -> global_active rolls back to 0 and status remains completed
+    // Simulate SendError on turn 2 -> the count rolls back to 0 and status remains completed
     fail_next_send.store(true, Ordering::Release);
     let send_err = orch.message_subagent(&sub_id, "will fail").unwrap_err();
     assert!(send_err.contains("turn send error"));
-    assert_eq!(shared_global.load(Ordering::Acquire), 0);
+    assert_eq!(orch.session_active_count(), 0);
     assert_eq!(orch.subagent_snapshots()[0].status, "completed");
 
-    // Now send turn 2 successfully -> global_active re-increments to 1
+    // Now send turn 2 successfully -> the count re-increments to 1
     orch.message_subagent(&sub_id, "turn 2").unwrap();
-    assert_eq!(shared_global.load(Ordering::Acquire), 1);
     assert_eq!(orch.session_active_count(), 1);
 
-    // Finish turn 2 -> global_active returns to 0 and SubagentStop fires AGAIN (count = 2)
+    // Finish turn 2 -> the count returns to 0 and SubagentStop fires AGAIN (count = 2)
     child_emit(json!({"kind": "result", "is_error": false, "text": "t2"}));
-    assert_eq!(shared_global.load(Ordering::Acquire), 0);
+    assert_eq!(orch.session_active_count(), 0);
     wait_for_stops(2);
 
-    // Verify session_limit = 1 blocks messaging a completed subagent while another subagent is active
+    // The limit of 1 blocks messaging a completed subagent while another subagent is active
     let sub2 = orch
         .dispatch_rpc("spawn_subagent", &json!({"prompt": "occupies session"}))
         .unwrap();
     let sub2_id = sub2["id"].as_str().unwrap().to_string();
-    assert_eq!(shared_global.load(Ordering::Acquire), 1);
+    assert_eq!(orch.session_active_count(), 1);
     let sess_err = orch.message_subagent(&sub_id, "turn 3").unwrap_err();
-    assert!(sess_err.contains("Per-session subagent limit reached"));
-    assert_eq!(shared_global.load(Ordering::Acquire), 1);
+    assert!(sess_err.contains("limit for 'worker' is reached"));
+    assert_eq!(orch.session_active_count(), 1);
     orch.stop_subagent(&sub2_id).unwrap();
 
     orch.shutdown();
@@ -305,14 +297,13 @@ fn wait_subagents_concurrent_completions_wait_all_vs_any_and_empty_ids() {
 
     let (orch, _) = start_test_orch(
         &dir,
-        default_schema(),
+        TeamPlan::of_one(10),
         ParentContext {
             backend: "claude".into(),
             cwd: dir.to_string_lossy().into(),
             config_dir: dir.join("cfg"),
             ..Default::default()
         },
-        None,
         spawner,
     );
     let orch = Arc::new(orch);
@@ -406,7 +397,7 @@ fn stopping_does_not_wait_for_stop_hooks() {
         ..test_ctx(&dir, &dir)
     };
     let (spawner, _, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(&dir, default_schema(), ctx, None, spawner);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), ctx, spawner);
     let ids = [spawn(&orch, "a"), spawn(&orch, "b"), spawn(&orch, "c")];
 
     let started = Instant::now();
@@ -429,15 +420,17 @@ fn stopping_does_not_wait_for_stop_hooks() {
 #[test]
 fn an_api_childs_turns_add_up_once_also_after_a_resume() {
     let dir = temp_dir("api-cost");
-    let mut schema = default_schema();
-    schema.workers.push(WorkerSlot {
+    let mut team = TeamPlan::of_one(10);
+    team.add(WorkerSlot {
         id: "other".into(),
         source: AgentSource::Fixed,
         backend: "openrouter".into(),
         ..Default::default()
     });
     let (spawner, _, emits) = manual_spawner();
-    let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let mut ctx = test_ctx(&dir, &dir);
+    add_endpoint(&mut ctx);
+    let (orch, events) = start_test_orch(&dir, team, ctx, spawner);
     let last_cost = || {
         events
             .lock()
@@ -498,7 +491,7 @@ fn servers_from_earlier_turns_are_waited_for_and_a_lost_session_is_forgotten() {
         e2.lock().unwrap().push(emit);
         Ok(Arc::new(Idle))
     });
-    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     let (a, _b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     assert_eq!(orch.live_pids().len(), 2);
     orch.stop_subagent(&a).unwrap();

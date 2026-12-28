@@ -21,9 +21,9 @@ fn wait(orch: &Orchestrator, params: Value) -> Value {
 fn an_unanswered_approval_ends_a_wait_once() {
     let dir = temp_dir("approval-wait");
     let (spawner, starts, emits) = manual_spawner();
-    let mut schema = default_schema();
-    schema.max_depth = 3;
-    let (orch, events) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let mut team = TeamPlan::of_one(10);
+    team = team.open(3);
+    let (orch, events) = start_test_orch(&dir, team, test_ctx(&dir, &dir), spawner);
     let boss = spawn(&orch, "boss");
     let worker = as_child(&orch, &starts, 0, "spawn_subagent", json!({"prompt": "w"})).unwrap();
     let worker = worker["id"].as_str().unwrap().to_string();
@@ -96,7 +96,7 @@ fn an_unanswered_approval_ends_a_wait_once() {
 fn a_log_is_read_from_where_the_last_read_ended() {
     let dir = temp_dir("read-log");
     let (spawner, starts, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     let (a, b) = (spawn(&orch, "a"), spawn(&orch, "b"));
     let read = |params: Value| orch.dispatch_rpc("read_subagent_log", &params).unwrap();
     let texts = |v: &Value| -> Vec<String> {
@@ -142,9 +142,9 @@ fn a_log_is_read_from_where_the_last_read_ended() {
 #[test]
 fn a_stopped_worker_goes_on_with_its_conversation() {
     let dir = temp_dir("resume-stopped");
-    let mut schema = default_schema();
+    let mut team = TeamPlan::of_one(10);
     for (id, backend) in [("codex", "codex"), ("acp", "acp")] {
-        schema.workers.push(WorkerSlot {
+        team.add(WorkerSlot {
             id: id.into(),
             source: AgentSource::Fixed,
             backend: backend.into(),
@@ -152,7 +152,7 @@ fn a_stopped_worker_goes_on_with_its_conversation() {
         });
     }
     let (spawner, starts, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, team, test_ctx(&dir, &dir), spawner);
     let start = |slot: &str| {
         let p = json!({"slot_id": slot, "prompt": "p"});
         orch.dispatch_rpc("spawn_subagent", &p).unwrap()["id"]
@@ -208,7 +208,7 @@ fn a_stopped_worker_goes_on_with_its_conversation() {
 fn what_the_user_stopped_waits_for_the_user() {
     let dir = temp_dir("user-stop");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     let id = spawn(&orch, "p");
     emits.lock().unwrap()[0].clone()(json!({"kind": "init", "native_id": "n"}));
     let agent = || orch.dispatch_rpc("message_subagent", &json!({"id": id, "message": "go on"}));
@@ -229,7 +229,7 @@ fn what_the_user_stopped_waits_for_the_user() {
 fn a_late_idle_report_does_not_end_the_next_turn() {
     let dir = temp_dir("late-idle");
     let (spawner, _, emits) = manual_spawner();
-    let (orch, _) = start_test_orch(&dir, default_schema(), test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, TeamPlan::of_one(10), test_ctx(&dir, &dir), spawner);
     let id = spawn(&orch, "p");
     let emit = emits.lock().unwrap()[0].clone();
     let idle = || emit(json!({"kind": "state", "state": "idle"}));
@@ -247,9 +247,9 @@ fn a_late_idle_report_does_not_end_the_next_turn() {
 #[test]
 fn a_message_during_a_passing_check_is_delivered() {
     let dir = temp_dir("late-message");
-    let mut schema = default_schema();
+    let mut team = TeamPlan::of_one(10);
     let gate = dir.join("gate");
-    schema.workers[0].check_command =
+    team.workers[0].check_command =
         format!("until [ -e '{}' ]; do sleep 0.01; done", gate.display());
     let (inner, _, prompts) = make_mock_spawner(MockBehavior::HoldRunning);
     let emits: Emits = Arc::default();
@@ -258,7 +258,7 @@ fn a_message_during_a_passing_check_is_delivered() {
         e2.lock().unwrap().push(emit.clone());
         inner(opts, emit)
     });
-    let (orch, _) = start_test_orch(&dir, schema, test_ctx(&dir, &dir), None, spawner);
+    let (orch, _) = start_test_orch(&dir, team, test_ctx(&dir, &dir), spawner);
     let id = spawn(&orch, "p");
     finish(&emits, 0, "one");
     eventually(|| {

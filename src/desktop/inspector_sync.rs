@@ -87,7 +87,7 @@ pub(crate) struct InspectorScan {
     plugins_summary: String,
     mcp_names: Vec<String>,
     agents: Vec<String>,
-    schemas: Vec<(String, String)>,
+    teams: Vec<(String, String)>,
     pub(super) context: Vec<git_ops::ContextEntry>,
 }
 
@@ -127,9 +127,12 @@ impl InspectorScan {
                 .into_iter()
                 .map(|a| a.qualified_name)
                 .collect(),
-            schemas: orchestrator_schema::discover_schemas_with_cfg(cwd, &config_dir(), cfg)
-                .into_iter()
-                .map(|ls| (ls.slug, ls.schema.name))
+            teams: std::iter::once((teams::NONE.into(), teams::NONE_LABEL.into()))
+                .chain(
+                    teams::discover(&reg, cwd, &config_dir())
+                        .into_iter()
+                        .map(|t| (t.slug.clone(), t.name().to_string())),
+                )
                 .collect(),
             context: git_ops::discover_active_context(cwd, backend, &reg),
         }
@@ -225,7 +228,7 @@ impl Desktop {
     }
 
     pub(crate) fn sync_inspector_status(&mut self) {
-        self.ui.last_schema_slug = self.tabs[self.active].session.schema.clone();
+        self.ui.last_team_slug = self.tabs[self.active].session.team.clone();
         // Opening the inspector refreshes it.
         if !self.ui.inspector_open {
             return;
@@ -277,7 +280,7 @@ impl Desktop {
         .to_string();
 
         let pid = s.live.as_ref().and_then(|b| b.pids().into_iter().next());
-        let schema_choices = scan.schemas.clone();
+        let team_choices = scan.teams.clone();
 
         let mut pending_permissions: Vec<PendingPermissionItem> = s
             .pending_main_perms
@@ -336,7 +339,7 @@ impl Desktop {
             effort,
             mode,
             plugin_agent: s.agent.clone(),
-            schema_slug: s.schema.clone(),
+            team_slug: s.team.clone(),
             has_custom_system_prompt: s.has_custom_system_prompt(&self.cfg),
             live_locked: s.live.is_some(),
             backend_choices: ui::backend_choices_for(&s.backend, &self.cfg),
@@ -344,7 +347,7 @@ impl Desktop {
             effort_choices: ui::effort_choices_for(s, &s.model),
             mode_choices: ui::mode_choices_for(s),
             agent_choices: scan.agents.clone(),
-            schema_choices,
+            team_choices,
             state_label,
             native_session_id: s.resume.clone(),
             pid,
@@ -387,22 +390,21 @@ impl Desktop {
         let s = &self.tabs[self.active].session;
         let mut items: Vec<SubagentListItem> = Vec::new();
         let (usage_summary, slot_usage) = if let Some(orch) = &s.orchestrator {
-            let (_slug, schema) = orch.schema_snapshot();
-            let global = orch.global_active_count();
-            let session_active = orch.session_active_count();
-            let cap_str = if schema.concurrent_cap_enabled {
-                format!("{global}/{}", schema.concurrent_cap)
+            let (_slug, team) = orch.team_snapshot();
+            let usage = if team.workers.is_empty() {
+                "No team chosen".to_string()
             } else {
-                format!("{global} (cap disabled)")
+                format!(
+                    "{}: {} of {} running",
+                    team.name,
+                    orch.session_active_count(),
+                    team.capacity()
+                )
             };
-            let usage = format!(
-                "Cap: {cap_str} · Session: {session_active}/{}",
-                schema.session_limit.max(1)
-            );
             let slots: Vec<(String, usize, usize)> = orch
                 .active_slot_counts()
                 .into_iter()
-                .map(|su| (su.slot_id, su.active, su.limit))
+                .map(|su| (su.label, su.active, su.limit))
                 .collect();
             for snap in orch.subagent_snapshots() {
                 let transcript = if snap.live_lines.is_empty() {
@@ -496,60 +498,6 @@ mod tests {
     }
 
     #[test]
-    fn plugin_schema_discovery_with_cfg_respects_enablement() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("feather-m7-schema-{}-{nanos}", std::process::id()));
-        let proj = root.join("proj");
-        let cfg_dir = root.join("cfg");
-        let plug = proj.join(".feather-code/plugins/myplug");
-        std::fs::create_dir_all(plug.join(".feather-code")).unwrap();
-        std::fs::create_dir_all(plug.join("schemas")).unwrap();
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        std::fs::write(
-            plug.join(".feather-code/plugin.json"),
-            r#"{"name":"myplug","version":"0.1.0"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            plug.join("schemas/custom-team.json"),
-            r#"{"name":"Custom Team","workers":[{"id":"w1","label":"W1"}]}"#,
-        )
-        .unwrap();
-
-        let enabled_cfg = trust::trusting(&proj);
-        assert!(orchestrator_schema::load_schema_with_cfg(
-            "custom-team",
-            &proj.to_string_lossy(),
-            &cfg_dir,
-            &enabled_cfg
-        )
-        .is_some());
-        assert!(orchestrator_schema::discover_schemas_with_cfg(
-            &proj.to_string_lossy(),
-            &cfg_dir,
-            &enabled_cfg
-        )
-        .iter()
-        .any(|s| s.slug == "custom-team"));
-
-        let mut disabled_cfg = enabled_cfg.clone();
-        plugins::set_plugin_enabled(&mut disabled_cfg, "myplug", false);
-        assert!(orchestrator_schema::load_schema_with_cfg(
-            "custom-team",
-            &proj.to_string_lossy(),
-            &cfg_dir,
-            &disabled_cfg
-        )
-        .is_none());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn permission_summary_always_shows_tool_and_input() {
         let input = json!({"command": "rm -rf build"});
         let text = permission_summary("Bash", " Clean up ", &input);
@@ -573,7 +521,7 @@ mod tests {
             plugins_summary: String::new(),
             mcp_names: vec![],
             agents: vec![],
-            schemas: vec![],
+            teams: vec![],
             context: vec![],
         };
         let now = scan.at + Duration::from_secs(3);

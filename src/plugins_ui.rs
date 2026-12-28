@@ -193,16 +193,11 @@ fn format_plugin_details(p: &Plugin) -> String {
         }
     }
 
-    // Schemas
-    if !p.schemas.is_empty() {
-        out.push_str(&format!("\nSchemas ({}):\n", p.schemas.len()));
-        for s in &p.schemas {
-            let name = if s.schema.name.trim().is_empty() {
-                s.slug.as_str()
-            } else {
-                s.schema.name.trim()
-            };
-            out.push_str(&format!("  {} ({})\n", name, s.slug));
+    if !p.teams.is_empty() {
+        out.push_str(&format!("\nTeams ({}):\n", p.teams.len()));
+        for t in &p.teams {
+            let agents = t.team.as_ref().map(|t| t.summary()).unwrap_or_default();
+            out.push_str(&format!("  {}: {agents}\n", t.name()));
         }
     }
 
@@ -211,9 +206,9 @@ fn format_plugin_details(p: &Plugin) -> String {
         && p.agents.is_empty()
         && p.hooks.is_empty()
         && p.mcp_servers.is_empty()
-        && p.schemas.is_empty()
+        && p.teams.is_empty()
     {
-        out.push_str("\nNo skills, commands, agents, hooks, schemas, or MCP servers declared.\n");
+        out.push_str("\nNo skills, commands, agents, hooks, teams, or MCP servers declared.\n");
     }
 
     // Warnings
@@ -342,7 +337,7 @@ fn confirm_plugin(theme: &Theme, verb: &str, id: &str, review: &str) -> bool {
     )
 }
 
-/// Asks once per run and folder about the project's plugins, schemas and agents, if they are not trusted as they are
+/// Asks once per run and folder about the project's plugins, teams and agents, if they are not trusted as they are
 /// now. Until the user agrees, sessions work without them. Returns whether `cfg` changed and must be saved.
 pub fn ask_project_trust(
     cwd: &str,
@@ -363,7 +358,7 @@ pub fn ask_project_trust(
             &theme,
             "Trust this project?",
             &format!(
-                "{}\nThis project brings plugins, schemas or agents that are new or have changed. They can run \
+                "{}\nThis project brings plugins, teams or agents that are new or have changed. They can run \
                  commands and instruct the agent. Without trust, the session works without them. {later}",
                 shorten_home(Path::new(cwd))
             ),
@@ -376,7 +371,7 @@ pub fn ask_project_trust(
                 &theme,
                 "Project content not used",
                 &format!(
-                    "{}\nThis project's plugins, schemas and agents cannot be checked, so the session works without them: {e}",
+                    "{}\nThis project's plugins, teams and agents cannot be checked, so the session works without them: {e}",
                     shorten_home(Path::new(cwd))
                 ),
                 &pending.text,
@@ -1042,7 +1037,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                                  • Antigravity extensions (gemini-extension.json, antigravity/plugins, antigravity/skills)\n\
                                  • Codex plugins & skills (plugin.json, codex/plugins, codex/skills)\n\
                                  • feather-code plugins (.feather-code/plugin.json)\n\
-                                 • Standalone skills (SKILL.md) and bundle folders (skills/, commands/, agents/, hooks/, .mcp.json, schemas/)",
+                                 • Standalone skills (SKILL.md) and bundle folders (skills/, commands/, agents/, hooks/, .mcp.json, teams/)",
                                 shorten_home(&dir)
                             ));
                             continue;

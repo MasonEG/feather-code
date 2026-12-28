@@ -140,7 +140,7 @@ impl Desktop {
             ("Restart agent", "agent", "", "cmd:restart"),
             ("Context viewer…", "agent", "", "cmd:system-prompt"),
             ("Agents…", "agent", "", "cmd:agents"),
-            ("Multi-agent schemas…", "agent", "", "cmd:schemas"),
+            ("Teams…", "agent", "", "cmd:teams"),
             ("Kept worktrees…", "agent", "", "cmd:worktrees"),
             ("Compact context", "agent", "", "cmd:compact"),
             (
@@ -279,7 +279,7 @@ impl Desktop {
             "cmd:restart" => self.handle(Action::Restart),
             "cmd:system-prompt" => self.handle(Action::OpenSystemPrompt),
             "cmd:agents" => self.handle(Action::Agents),
-            "cmd:schemas" => self.handle(Action::OpenSchemas),
+            "cmd:teams" => self.handle(Action::OpenTeams),
             "cmd:compact" => self.handle(Action::Compact),
             "cmd:continue" => self.handle(Action::ContinueInNewChat),
             "cmd:budget" => self.handle(Action::OpenBudget),

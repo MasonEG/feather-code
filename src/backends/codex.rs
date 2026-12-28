@@ -464,6 +464,11 @@ fn mcp_config_overrides(
         if name == "feather-orchestrator" {
             // Codex gives up on a tool after 60 s, but waiting for subagents or the user takes longer.
             out.push(format!("mcp_servers.{qname}.tool_timeout_sec=3600"));
+            // `codex exec` cannot ask for approval interactively, so without this Codex cancels every
+            // non-read-only orchestrator tool (spawn_subagent, message_subagent, ask_user_interview, ...).
+            out.push(format!(
+                "mcp_servers.{qname}.default_tools_approval_mode=\"approve\""
+            ));
         }
 
         let mut forwarded = Vec::new();
@@ -524,14 +529,14 @@ mod tests {
         ];
         let mut cmd = std::process::Command::new("codex");
         let overrides = mcp_config_overrides(&servers, &mut cmd).unwrap();
-        assert_eq!(overrides.len(), 6);
-        assert!(overrides[5].contains("env_http_headers"));
+        assert_eq!(overrides.len(), 7);
+        assert!(overrides[6].contains("env_http_headers"));
         assert!(cmd
             .get_envs()
             .any(|(_, v)| v == Some(std::ffi::OsStr::new("secret header"))));
         assert!(!overrides.iter().any(|o| o.contains("secret")));
         assert_eq!(
-            overrides[3],
+            overrides[4],
             r#"mcp_servers.feather-orchestrator.env_vars=["FEATHER_ORCH_SOCK", "FEATHER_ORCH_CALLER", "FEATHER_ORCH_DEPTH"]"#
         );
         assert_eq!(
@@ -547,7 +552,11 @@ mod tests {
             r#"mcp_servers.feather-orchestrator.tool_timeout_sec=3600"#
         );
         assert_eq!(
-            overrides[4],
+            overrides[3],
+            r#"mcp_servers.feather-orchestrator.default_tools_approval_mode="approve""#
+        );
+        assert_eq!(
+            overrides[5],
             r#"mcp_servers.remote_http.url="https://example.com/mcp""#
         );
     }

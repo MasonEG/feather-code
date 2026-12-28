@@ -590,7 +590,16 @@ impl Desktop {
                     dummy.backend = backend.clone();
                     dummy.mode = self.tabs[i].session.mode.clone();
                     dummy.agent = self.tabs[i].session.agent.clone();
-                    dummy.orch_prompt_block = self.tabs[i].session.orch_prompt_block.clone();
+                    dummy.schema = self.tabs[i].session.schema.clone();
+                    dummy.orch_prompt_block = if let Some(orch) = &self.tabs[i].session.orchestrator
+                    {
+                        crate::plugin_bridge::format_orchestrator_instructions(
+                            &backend,
+                            &orch.orchestrator_context(),
+                        )
+                    } else {
+                        self.tabs[i].session.orch_prompt_block.clone()
+                    };
                     dummy
                 };
                 let viewer_res = inspector::context_viewer_dialog(

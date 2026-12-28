@@ -309,15 +309,65 @@ impl Session {
             });
         }
 
-        // 6. Orchestrator instructions
-        if !self.orch_prompt_block.trim().is_empty() && (!is_api || tools_enabled) {
-            let body = self.orch_prompt_block.trim().to_string();
-            sections.push(PayloadSection {
-                title: "Orchestrator Instructions".into(),
-                badge: make_badge(&body),
-                default_collapsed: true,
-                body,
-            });
+        // 6. Multi-agent schema / orchestrator instructions
+        if !is_api || tools_enabled {
+            let (schema_label, orch_body) = if let Some(orch) = &self.orchestrator {
+                let (_slug, schema) = orch.schema_snapshot();
+                let block = crate::plugin_bridge::format_orchestrator_instructions(
+                    &self.backend,
+                    &orch.orchestrator_context(),
+                );
+                (Some(schema.name), block)
+            } else if !self.orch_prompt_block.trim().is_empty() {
+                let name = crate::orchestrator_schema::discover_schemas_with_cfg(
+                    &self.cwd,
+                    &crate::config_dir(),
+                    cfg,
+                )
+                .into_iter()
+                .find(|ls| ls.slug == self.schema)
+                .map(|ls| ls.schema.name);
+                (name, self.orch_prompt_block.clone())
+            } else {
+                let schemas = crate::orchestrator_schema::discover_schemas_with_cfg(
+                    &self.cwd,
+                    &crate::config_dir(),
+                    cfg,
+                );
+                let picked = schemas
+                    .iter()
+                    .find(|ls| ls.slug == self.schema)
+                    .or_else(|| {
+                        if self.schema.is_empty() {
+                            schemas.first()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(loaded) = picked {
+                    let ctx = crate::orchestrator::preview_orchestrator_context(&loaded.schema);
+                    let block =
+                        crate::plugin_bridge::format_orchestrator_instructions(&self.backend, &ctx);
+                    (Some(loaded.schema.name.clone()), block)
+                } else {
+                    (None, String::new())
+                }
+            };
+            let body = orch_body.trim().to_string();
+            if !body.is_empty() {
+                let title = match schema_label {
+                    Some(name) if !name.trim().is_empty() => {
+                        format!("Multi-Agent Schema ({})", name.trim())
+                    }
+                    _ => "Multi-Agent Schema & Orchestrator".to_string(),
+                };
+                sections.push(PayloadSection {
+                    title,
+                    badge: make_badge(&body),
+                    default_collapsed: true,
+                    body,
+                });
+            }
         }
 
         // 7. Chat history

@@ -259,5 +259,14 @@ mod tests {
             .expect("chat history section");
         assert!(hist.default_collapsed);
         assert!(hist.body.contains("User: hello"));
+        // Built-in default multi-agent schema is previewed even before the session starts.
+        assert!(
+            sections
+                .iter()
+                .any(|sec| sec.title.starts_with("Multi-Agent Schema")
+                    && sec.body.contains("<orchestrator_instructions>")),
+            "expected Multi-Agent Schema section in {:?}",
+            sections.iter().map(|s| &s.title).collect::<Vec<_>>()
+        );
     }
 }

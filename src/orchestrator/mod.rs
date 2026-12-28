@@ -461,19 +461,10 @@ impl Orchestrator {
     pub fn orchestrator_context(&self) -> OrchestratorContext {
         let (lock, _) = &*self.inner.state;
         let st = lock.lock().unwrap();
-        OrchestratorContext {
-            sock_path: self.socket_path_str(),
-            token: self.inner.token.clone(),
-            depth: 0,
-            max_depth: st.schema.max_depth.max(1),
-            parent_id: None,
-            instructions: st.schema.orchestrator_instructions.clone(),
-            slot_summary: format_slot_summary(&st.schema, None),
-            peer_messaging: st.schema.peer_messaging,
-            contacts_everyone: false,
-            siblings_chat: false,
-            global_chat: st.schema.peer_messaging && st.schema.global_chat,
-        }
+        let mut ctx = preview_orchestrator_context(&st.schema);
+        ctx.sock_path = self.socket_path_str();
+        ctx.token = self.inner.token.clone();
+        ctx
     }
 
     #[cfg(test)]
@@ -516,5 +507,22 @@ impl Orchestrator {
         if std::fs::symlink_metadata(&self.inner.sock_path).is_ok() {
             let _ = std::fs::remove_file(&self.inner.sock_path);
         }
+    }
+}
+
+/// Builds a token-free `OrchestratorContext` for previewing a multi-agent schema's instructions.
+pub fn preview_orchestrator_context(schema: &MultiAgentSchema) -> OrchestratorContext {
+    OrchestratorContext {
+        sock_path: String::new(),
+        token: String::new(),
+        depth: 0,
+        max_depth: schema.max_depth.max(1),
+        parent_id: None,
+        instructions: schema.orchestrator_instructions.clone(),
+        slot_summary: format_slot_summary(schema, None),
+        peer_messaging: schema.peer_messaging,
+        contacts_everyone: false,
+        siblings_chat: false,
+        global_chat: schema.peer_messaging && schema.global_chat,
     }
 }

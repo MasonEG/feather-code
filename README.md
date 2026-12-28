@@ -62,7 +62,7 @@ A new chat lists what is left to do:
 2. **Choose a project folder.** The agent works in this folder. If it is not a Git repository, **Initialize Git** in the inspector’s **Changes** tab makes it one.
 3. **Write a message.** Type `/` for commands and `@` to mention a file, as many as you like.
 
-In the inspector’s **Status** tab, click a heading to open or close it. Each chat remembers its own.
+In the inspector’s **Status** tab, click a heading to open or close it. Each chat remembers its own. **Session** looks the same for every agent. The card below it has the name of the chat's connection and shows what depends on it: session ID, process, context, limits and compacting.
 
 ## Supported agents
 
@@ -295,7 +295,7 @@ Claude Code normally starts a separate process for each local MCP server in each
 - **API keys:** `~/.config/feather-code/secrets.json` (written `0600` from the first byte; never stored in `config.json`)
 - **Session state:** `~/.config/feather-code/native-state.json` (unsent queued messages reopen as drafts)
 - **Connections:** **Menu → Connections…** to configure CLI paths, manage OpenAI-compatible endpoints and their default system prompts, test connections live, and auto-load models
-- **System prompt:** **Menu → This chat → System prompt…** (or Inspector **Session Config → Prompt**) to view the effective prompt and edit per-session or endpoint-default instructions
+- **System prompt:** **Menu → This chat → Context viewer…** (or **View Context** in the inspector's **Status** tab) to view the effective prompt and edit per-session or endpoint-default instructions
 - **Appearance & defaults:** **Menu → Settings…** (`Ctrl+,`) to configure themes, UI scale, fonts, default folder, and composer max width (`35%–100%`, default `60%`)
 - **MCP servers:** **Menu → MCP servers…** to enable/disable, share via `mcp-share`, or use native Rust replacements
 - **Run records:** `~/.config/feather-code/orchestrator-runs/` holds one private JSON-lines file per session that starts workers. The newest 200 are kept. Turn them off with `"orch_run_records": false` in `config.json`
@@ -316,7 +316,7 @@ Changes require approval again. The app rechecks project hooks before running th
 <details>
 <summary><b>Rewind</b></summary>
 
-feather-code saves a checkpoint before each turn. To restore the files and transcript, choose `Rewind: …` in the command palette or **Rewind to Before Turn** in the inspector.
+feather-code saves a checkpoint before each turn. To restore the files and transcript, choose `Rewind: …` in the command palette or a turn under **Checkpoints** in the inspector's **Status** tab and click **Rewind**.
 
 - Files that did not exist at that checkpoint go to the Trash. Nothing is deleted outright.
 - Files come back byte for byte, line endings included. Files behind Git LFS, git-annex, git-crypt or transcrypt are restored through git's own filters instead.
@@ -332,7 +332,7 @@ feather-code saves a checkpoint before each turn. To restore the files and trans
 The inspector's Status tab and the status bar show how full the agent's context is, for agents that report it: Claude, ACP agents that send usage, and Codex.
 
 - **Compact** (inspector, **Menu → This chat**, palette) sends the agent's own compact command: `/compact` for Claude, and for ACP agents the one they list. Your unsent text stays in the message box.
-- **Continue in a new chat** opens a second chat with the same settings. Your first message there goes out with the first request and the newest messages of the old one, shortened to about 12,000 characters. The old chat stays as it is. Agents that cannot compact from here use this instead.
+- **Continue in a new chat** opens a second chat with the same settings. Your first message there goes out with the first request and the newest messages of the old one, shortened to about 12,000 characters. The old chat stays as it is. Use this for agents that cannot compact from here; **Compact** is greyed out for them.
 
 </details>
 

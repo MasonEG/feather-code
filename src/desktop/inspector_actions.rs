@@ -453,6 +453,7 @@ impl Desktop {
                 self.sync_inspector_status();
             }
             InspectorCommand::Compact => self.handle(Action::Compact)?,
+            InspectorCommand::ContinueInNewChat => self.handle(Action::ContinueInNewChat)?,
             InspectorCommand::ClearBudgetCap => {
                 self.tabs[self.active].session.clear_budget_cap();
                 self.sync_inspector_status();

@@ -413,6 +413,9 @@ impl Session {
             "resume": self.resume, "model": self.model, "effort": self.effort, "mode": self.mode, "fork": self.fork
         });
         self.select(backend, &self.selections[backend].clone(), cfg);
+        // What the other agent said about itself. This one has yet to say.
+        self.rate_limits_summary.clear();
+        self.compact_command = None;
     }
 }
 
@@ -445,7 +448,11 @@ mod tests {
         let saved =
             json!({"backend":"claude","resume":"original","model":"sonnet","effort":"medium"});
         let mut tab = Session::restore(&saved, &cfg);
+        tab.rate_limits_summary = "five_hour: 42%".into();
+        tab.compact_command = Some("/compress".into());
         tab.switch_backend("codex", &cfg);
+        assert!(tab.rate_limits_summary.is_empty());
+        assert_eq!(tab.compact_command(), None);
         assert!(tab.resume.is_empty());
         assert_eq!(tab.model, "test-model");
         assert_eq!(tab.mode, "read-only");

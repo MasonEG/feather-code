@@ -38,7 +38,8 @@ All notable changes to feather-code are documented here. The format follows
 ### Changed
 
 - `/` in an empty message box no longer opens the command palette. `Ctrl+K` does.
-- In the inspector's Status tab, only **Session Config** is open at first. Each chat remembers which cards you opened, also after a restart or when you reopen it. The global `inspector_folds` setting is no longer used.
+- The inspector's Status tab has two cards. **Session** is the same for every agent: state, memory, agent, schema, **View Context**, **Usage & Budget** and **Checkpoints**, the last two in one style. The card below it is named after the chat's connection and holds what depends on it: session ID, process, context, a bar for each limit, **Compact** and **Continue in New Chat**. Buttons keep their names and places, and what an agent does not report says so.
+- Each chat remembers which cards you opened, also after a restart or when you reopen it. The global `inspector_folds` setting is no longer used.
 - A path typed in the folder field applies when you press Enter or leave the field, and `~` works.
 - In Antigravity's Auto mode, agents start and manage subagents without asking. **Settings → Subagents in Auto mode** turns that off.
 - The schema editor uses its whole window at every size: fields grow with it, and there are two columns when there is room. Settings that do not apply to a role are left out.
@@ -76,6 +77,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Fixed
 
+- After switching a chat to another connection, the inspector kept the limits and the compact command of the one before.
 - The sidebar's scrollbar no longer disappears when the pointer moves over the list after using it.
 - Views stay where you scrolled them while several agents work: the list of agents in the Subagents tab (and the lists of permissions, checkpoints, context files and changes) no longer jumps back to the selected row at every step, the sidebar no longer shifts when a subagent starts or ends, and an open subagent card or log stays at the same line when its oldest part is dropped.
 - Clicking a chat tab no longer shifts the tabs when there are more than fit, and a click with a slightly moving mouse selects the tab instead of dragging it. Dragging starts once the pointer has left the tab.

@@ -183,13 +183,19 @@ mod tests {
         let cfg = json!({"inspector_folds": {"usage": false}});
         let names = |s: &Session| s.open_sections.iter().cloned().collect::<Vec<_>>();
         let mut a = Session::new(&cfg);
-        assert_eq!(names(&a), ["controls"]);
-        a.toggle_section("usage");
-        a.toggle_section("controls");
-        assert_eq!(names(&Session::new(&cfg)), ["controls"]);
-        assert_eq!(names(&Session::restore(&a.snapshot(), &cfg)), ["usage"]);
+        assert_eq!(names(&a), ["session"]);
+        a.toggle_section("usage_details");
+        a.toggle_section("session");
+        assert_eq!(names(&Session::new(&cfg)), ["session"]);
+        assert_eq!(
+            names(&Session::restore(&a.snapshot(), &cfg)),
+            ["usage_details"]
+        );
+        // Legacy "controls" key migrates to unified "session" card.
+        let legacy = json!({"open_sections": ["controls"]});
+        assert_eq!(names(&Session::restore(&legacy, &cfg)), ["session"]);
         // All closed is a choice too, not a missing one.
-        a.toggle_section("usage");
+        a.toggle_section("usage_details");
         let saved = a.snapshot();
         assert!(Session::restore(&saved, &cfg).open_sections.is_empty());
         let mut again = Session::new(&cfg);
@@ -233,5 +239,25 @@ mod tests {
         s.system_prompt = Some(String::new());
         assert_eq!(s.effective_custom_system_prompt(&cfg), "");
         assert!(!s.has_custom_system_prompt(&cfg));
+
+        // Structured model payload preview groups custom prompt & chat history into labeled sections.
+        let sections = s.preview_model_payload(
+            &cfg,
+            "Be concise.",
+            false,
+            "User: hello\nAssistant: hi there",
+        );
+        assert!(sections
+            .iter()
+            .any(|sec| sec.title == "Base System Instructions"));
+        assert!(sections
+            .iter()
+            .any(|sec| sec.title == "Custom System Prompt" && sec.body.contains("Be concise.")));
+        let hist = sections
+            .iter()
+            .find(|sec| sec.title == "Chat History")
+            .expect("chat history section");
+        assert!(hist.default_collapsed);
+        assert!(hist.body.contains("User: hello"));
     }
 }

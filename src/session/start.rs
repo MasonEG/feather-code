@@ -141,7 +141,201 @@ impl Session {
         parts.join("\n\n")
     }
 
+    /// Renders structured sections of the full payload sent to the AI model for the Context Viewer.
+    /// Long sections such as workspace rules, plugins, orchestrator instructions, and chat history
+    /// are marked `default_collapsed: true` so the viewer displays them as labeled dropdowns.
+    pub fn preview_model_payload(
+        &self,
+        cfg: &Value,
+        custom_prompt: &str,
+        include_rules: bool,
+        chat_history: &str,
+    ) -> Vec<crate::inspector::PayloadSection> {
+        use crate::inspector::PayloadSection;
+
+        let make_badge = |text: &str| -> String {
+            let lines = text.lines().count();
+            let bytes = text.len();
+            let size = if bytes < 1024 {
+                format!("{bytes} B")
+            } else {
+                format!("{:.1} KB", bytes as f64 / 1024.0)
+            };
+            format!(
+                "{lines} {} · {size}",
+                if lines == 1 { "line" } else { "lines" }
+            )
+        };
+
+        let reg = self
+            .plugin_registry
+            .clone()
+            .unwrap_or_else(|| crate::plugins::PluginRegistry::discover(&self.cwd, cfg));
+        let trusted = reg.project_trusted;
+        let is_api = backends::api::is_api_backend(&self.backend);
+        let tools_enabled = self.mode != "chat";
+        let mut sections = Vec::new();
+
+        // 1. Base / backend system instructions
+        let base_body = if is_api {
+            backends::api::compose_api_system_prompt(&self.cwd, "", tools_enabled)
+        } else if self.backend == "claude" {
+            "Claude Code built-in system prompt (managed by the Claude CLI).\nWorkspace CLAUDE.md and plugin context are loaded automatically by the CLI.".to_string()
+        } else {
+            format!(
+                "{} CLI built-in system prompt (managed by the CLI backend).",
+                self.backend
+            )
+        };
+        sections.push(PayloadSection {
+            title: "Base System Instructions".into(),
+            badge: make_badge(&base_body),
+            default_collapsed: base_body.lines().count() > 10,
+            body: base_body,
+        });
+
+        // 2. Custom system prompt
+        let trimmed_custom = custom_prompt.trim();
+        if !trimmed_custom.is_empty() {
+            let custom_body = if is_api || self.backend == "claude" {
+                trimmed_custom.to_string()
+            } else {
+                format!("<system_prompt>\n{trimmed_custom}\n</system_prompt>")
+            };
+            let title = if self.backend == "claude" {
+                "Custom System Prompt (--append-system-prompt)"
+            } else if is_api {
+                "Custom System Prompt"
+            } else {
+                "Custom System Prompt (turn 1)"
+            };
+            sections.push(PayloadSection {
+                title: title.into(),
+                badge: make_badge(&custom_body),
+                default_collapsed: custom_body.lines().count() > 16,
+                body: custom_body,
+            });
+        }
+
+        // 3. Workspace rules
+        if is_api {
+            if include_rules {
+                let rules = backends::api::load_workspace_rules(&self.cwd, trusted);
+                if !rules.trim().is_empty() {
+                    sections.push(PayloadSection {
+                        title: "Workspace Rules".into(),
+                        badge: make_badge(&rules),
+                        default_collapsed: true,
+                        body: rules,
+                    });
+                }
+            }
+        } else {
+            let entries = crate::git_ops::discover_active_context(&self.cwd, &self.backend, &reg);
+            let active_rules: Vec<_> = entries
+                .iter()
+                .filter(|e| e.active_for_backend && e.kind == crate::git_ops::ContextKind::Rules)
+                .collect();
+            if !active_rules.is_empty() {
+                let mut buf = String::new();
+                for entry in &active_rules {
+                    buf.push_str(&format!("--- {} ({}) ---\n", entry.label, entry.scope));
+                    match std::fs::read_to_string(&entry.path) {
+                        Ok(text) => {
+                            buf.push_str(text.trim());
+                            buf.push_str("\n\n");
+                        }
+                        Err(err) => {
+                            buf.push_str(&format!("(Unreadable: {err})\n\n"));
+                        }
+                    }
+                }
+                let body = buf.trim().to_string();
+                sections.push(PayloadSection {
+                    title: format!("Workspace Rules ({} files)", active_rules.len()),
+                    badge: make_badge(&body),
+                    default_collapsed: true,
+                    body,
+                });
+            }
+        }
+
+        // 4. Active agent instructions
+        if !self.agent.is_empty() {
+            if let Some(def) = reg.find_agent(&self.cwd, &self.agent) {
+                if let Some(block) = crate::plugin_bridge::format_agent_instructions(&def) {
+                    let body = block.trim().to_string();
+                    if !body.is_empty() {
+                        sections.push(PayloadSection {
+                            title: format!("Agent Instructions ({})", self.agent),
+                            badge: make_badge(&body),
+                            default_collapsed: true,
+                            body,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Plugins, Skills & MCP
+        let enabled_plugins = reg.enabled_plugins();
+        if !enabled_plugins.is_empty() {
+            let mut buf = String::new();
+            for p in &enabled_plugins {
+                buf.push_str(&format!("• {} ({})", p.manifest.name, p.id));
+                if !p.manifest.description.trim().is_empty() {
+                    buf.push_str(&format!(" — {}", p.manifest.description.trim()));
+                }
+                buf.push('\n');
+                if !p.skills.is_empty() {
+                    let names: Vec<_> = p.skills.iter().map(|s| s.name.as_str()).collect();
+                    buf.push_str(&format!("  Skills: {}\n", names.join(", ")));
+                }
+                if !p.commands.is_empty() {
+                    let names: Vec<_> = p.commands.iter().map(|c| c.name.as_str()).collect();
+                    buf.push_str(&format!("  Commands: {}\n", names.join(", ")));
+                }
+                if !p.agents.is_empty() {
+                    let names: Vec<_> = p.agents.iter().map(|a| a.name.as_str()).collect();
+                    buf.push_str(&format!("  Agents: {}\n", names.join(", ")));
+                }
+            }
+            let body = buf.trim().to_string();
+            sections.push(PayloadSection {
+                title: format!("Plugins & Skills ({})", enabled_plugins.len()),
+                badge: make_badge(&body),
+                default_collapsed: true,
+                body,
+            });
+        }
+
+        // 6. Orchestrator instructions
+        if !self.orch_prompt_block.trim().is_empty() && (!is_api || tools_enabled) {
+            let body = self.orch_prompt_block.trim().to_string();
+            sections.push(PayloadSection {
+                title: "Orchestrator Instructions".into(),
+                badge: make_badge(&body),
+                default_collapsed: true,
+                body,
+            });
+        }
+
+        // 7. Chat history
+        let trimmed_history = chat_history.trim();
+        if !trimmed_history.is_empty() {
+            sections.push(PayloadSection {
+                title: "Chat History".into(),
+                badge: make_badge(trimmed_history),
+                default_collapsed: true,
+                body: trimmed_history.to_string(),
+            });
+        }
+
+        sections
+    }
+
     /// Renders a read-only preview of the full effective system prompt for the System Prompt dialog.
+    #[cfg(test)]
     pub fn preview_effective_system_prompt(
         &self,
         cfg: &Value,

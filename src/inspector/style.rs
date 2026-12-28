@@ -87,13 +87,10 @@ impl Inspector {
 
         // Row labels
         for lbl in [
-            &mut self.lbl_backend,
-            &mut self.lbl_model,
-            &mut self.lbl_effort,
-            &mut self.lbl_mode,
             &mut self.lbl_agent,
             &mut self.lbl_schema,
             &mut self.lbl_prompt,
+            &mut self.lbl_checkpoints,
         ] {
             lbl.set_frame(FrameType::NoBox);
             lbl.set_label_size((t.size - 1).max(11));
@@ -109,17 +106,13 @@ impl Inspector {
                 });
             }};
         }
-        synced_choice!(choice_backend, backend_state);
-        synced_choice!(choice_effort, effort_state);
-        synced_choice!(choice_mode, mode_state);
         synced_choice!(choice_agent, agent_state);
         synced_choice!(choice_schema, schema_state);
+        synced_choice!(choice_checkpoints, checkpoint_state);
         synced_choice!(choice_wt, wt_state);
         synced_choice!(choice_sub_chat, chat.choice);
 
-        // ModelField & Inputs (Subagent message, Commit message)
-        self.input_model.apply_theme(t);
-
+        // Inputs (Subagent message, Commit message)
         for inp in [&mut self.input_sub_msg, &mut self.input_commit_msg] {
             paint::restyle_input(inp, t);
         }
@@ -127,15 +120,7 @@ impl Inspector {
         paint::placeholder(&mut self.input_commit_msg, t, "Commit message");
 
         // Cards
-        for card in [
-            &mut self.card_controls,
-            &mut self.card_session,
-            &mut self.card_usage,
-            &mut self.card_ext,
-            &mut self.card_checkpoints,
-            &mut self.card_context,
-            &mut self.card_sub_usage,
-        ] {
+        for card in [&mut self.card_session, &mut self.card_sub_usage] {
             let theme = t.clone();
             card.set_frame(FrameType::NoBox);
             card.draw(move |f| {
@@ -150,6 +135,262 @@ impl Inspector {
                 );
             });
         }
+        // Subtle horizontal dividers inside the unified Session card
+        for sep in [
+            &mut self.sep_config,
+            &mut self.sep_usage,
+            &mut self.sep_checkpoints,
+        ] {
+            let theme = t.clone();
+            sep.set_frame(FrameType::NoBox);
+            sep.draw(move |f| {
+                let y = f.y() + f.h() / 2;
+                draw::set_draw_color(theme.color("grid"));
+                draw::draw_line(f.x(), y, f.x() + f.w() - 1, y);
+            });
+        }
+
+        // Fancy Usage & Budget summary graphic: Context Capacity bar + Cost & Limits metric cards
+        {
+            let st = self.state.clone();
+            let theme = t.clone();
+            self.usage_visual.set_frame(FrameType::NoBox);
+            self.usage_visual.draw(move |f| {
+                let (x, y, w, h) = (f.x(), f.y(), f.w(), f.h());
+                draw::draw_rect_fill(x, y, w, h, theme.color("bg"));
+                let v = st.borrow().usage_visual.clone();
+                let cap_font = (theme.size - 2).max(10);
+                let micro_font = (theme.size - 3).max(9);
+                let val_font = (theme.size - 1).max(11);
+                let row_h = (cap_font + 5).max(15);
+
+                // 1. Context Capacity header + rounded progress bar
+                draw::set_font(Font::HelveticaBold, cap_font);
+                paint::label(
+                    "Context",
+                    x,
+                    y,
+                    w / 2,
+                    row_h,
+                    theme.color("dim"),
+                    Align::Left,
+                );
+                let ctx_txt = if v.context_label.is_empty() {
+                    "—".to_string()
+                } else {
+                    v.context_label.clone()
+                };
+                draw::set_font(Font::Helvetica, cap_font);
+                paint::label(
+                    &paint::truncate(&ctx_txt, (w - 58).max(40)),
+                    x + 56,
+                    y,
+                    (w - 56).max(40),
+                    row_h,
+                    theme.color("text"),
+                    Align::Right,
+                );
+
+                let bar_y = y + row_h + 3;
+                let bar_h = 8;
+                paint::surface(
+                    x,
+                    bar_y,
+                    w,
+                    bar_h,
+                    theme.color("section"),
+                    theme.color("outline"),
+                    4,
+                );
+                if v.context_window > 0 && v.context_used > 0 {
+                    let ratio = (v.context_used as f64 / v.context_window as f64).clamp(0.0, 1.0);
+                    let fill_w = ((w as f64 * ratio).round() as i32).clamp(6, w);
+                    let fill_key = if ratio >= 0.90 {
+                        "bad"
+                    } else if ratio >= 0.70 {
+                        "warn"
+                    } else {
+                        "accent"
+                    };
+                    let fill = theme.color(fill_key);
+                    paint::surface(x, bar_y, fill_w, bar_h, fill, fill, 4);
+                }
+                if v.context_window > 0 && v.context_compact_at > 0 {
+                    let tick_ratio =
+                        (v.context_compact_at as f64 / v.context_window as f64).clamp(0.05, 0.98);
+                    let tx = x + (w as f64 * tick_ratio).round() as i32;
+                    draw::set_draw_color(theme.color("dim"));
+                    draw::draw_line(tx, bar_y - 1, tx, bar_y + bar_h);
+                }
+
+                // 2. Cost & Limits side-by-side metric tiles
+                let tiles_y = bar_y + bar_h + 8;
+                let tile_h = (h - (tiles_y - y)).max(38);
+                let gap = 6;
+                let tile_w = ((w - gap) / 2).max(48);
+
+                // Left tile: Cost
+                paint::surface(
+                    x,
+                    tiles_y,
+                    tile_w,
+                    tile_h,
+                    theme.color("section"),
+                    theme.color("outline"),
+                    theme.radius,
+                );
+                draw::set_font(Font::HelveticaBold, micro_font);
+                paint::label(
+                    "COST",
+                    x + 7,
+                    tiles_y + 4,
+                    tile_w - 14,
+                    micro_font + 3,
+                    theme.color("dim"),
+                    Align::Left,
+                );
+                let cost_str = if v.total_cost_usd > 0.0 {
+                    format!("${:.4}", v.total_cost_usd)
+                } else {
+                    "—".to_string()
+                };
+                let cost_color = if v.budget_exceeded {
+                    "bad"
+                } else if v.budget_warned {
+                    "warn"
+                } else {
+                    "text"
+                };
+                draw::set_font(Font::HelveticaBold, val_font);
+                paint::label(
+                    &paint::truncate(&cost_str, tile_w - 14),
+                    x + 7,
+                    tiles_y + micro_font + 8,
+                    tile_w - 14,
+                    val_font + 4,
+                    theme.color(cost_color),
+                    Align::Left,
+                );
+                if let Some(max_c) = v.budget_max_cost.filter(|c| *c > 0.0) {
+                    let ratio = (v.total_cost_usd / max_c).clamp(0.0, 1.0);
+                    let bw = tile_w - 14;
+                    let by = tiles_y + tile_h - 6;
+                    paint::surface(x + 7, by, bw, 3, theme.color("bg"), theme.color("bg"), 2);
+                    if ratio > 0.0 {
+                        let fw = ((bw as f64 * ratio).round() as i32).clamp(3, bw);
+                        let fc = theme.color(if v.budget_exceeded {
+                            "bad"
+                        } else if v.budget_warned {
+                            "warn"
+                        } else {
+                            "good"
+                        });
+                        paint::surface(x + 7, by, fw, 3, fc, fc, 2);
+                    }
+                }
+
+                // Right tile: Limits
+                let rx = x + tile_w + gap;
+                let rw = (w - tile_w - gap).max(48);
+                paint::surface(
+                    rx,
+                    tiles_y,
+                    rw,
+                    tile_h,
+                    theme.color("section"),
+                    theme.color("outline"),
+                    theme.radius,
+                );
+                draw::set_font(Font::HelveticaBold, micro_font);
+                paint::label(
+                    "LIMITS",
+                    rx + 7,
+                    tiles_y + 4,
+                    rw - 14,
+                    micro_font + 3,
+                    theme.color("dim"),
+                    Align::Left,
+                );
+                let lim_raw = v.rate_limits_summary.trim();
+                let lim_disp = if lim_raw.is_empty() { "—" } else { lim_raw };
+                let lim_pct = parse_first_percent(lim_raw);
+                let lim_color = match lim_pct {
+                    Some(p) if p >= 90 => "bad",
+                    Some(p) if p >= 75 => "warn",
+                    _ => "text",
+                };
+                draw::set_font(Font::HelveticaBold, val_font);
+                paint::label(
+                    &paint::truncate(lim_disp, rw - 14),
+                    rx + 7,
+                    tiles_y + micro_font + 8,
+                    rw - 14,
+                    val_font + 4,
+                    theme.color(lim_color),
+                    Align::Left,
+                );
+                if let Some(pct) = lim_pct {
+                    let ratio = (pct as f64 / 100.0).clamp(0.0, 1.0);
+                    let bw = rw - 14;
+                    let by = tiles_y + tile_h - 6;
+                    paint::surface(rx + 7, by, bw, 3, theme.color("bg"), theme.color("bg"), 2);
+                    if ratio > 0.0 {
+                        let fw = ((bw as f64 * ratio).round() as i32).clamp(3, bw);
+                        let fc = theme.color(lim_color);
+                        paint::surface(rx + 7, by, fw, 3, fc, fc, 2);
+                    }
+                }
+            });
+        }
+
+        // Stacked token composition bar (inside collapsible Usage & Budget Details)
+        {
+            let st = self.state.clone();
+            let theme = t.clone();
+            self.usage_tokens_bar.set_frame(FrameType::NoBox);
+            self.usage_tokens_bar.draw(move |f| {
+                let (x, y, w, h) = (f.x(), f.y(), f.w(), f.h());
+                paint::surface(
+                    x,
+                    y,
+                    w,
+                    h,
+                    theme.color("section"),
+                    theme.color("outline"),
+                    3,
+                );
+                let v = st.borrow().usage_visual.clone();
+                let total = v
+                    .input_tokens
+                    .saturating_add(v.output_tokens)
+                    .saturating_add(v.cache_read_tokens)
+                    .saturating_add(v.cache_write_tokens);
+                if total == 0 || w <= 4 {
+                    return;
+                }
+                let segments = [
+                    (v.input_tokens, theme.color("accent")),
+                    (v.output_tokens, theme.color("good")),
+                    (v.cache_read_tokens, theme.color("link")),
+                    (v.cache_write_tokens, theme.color("warn")),
+                ];
+                let mut cur_x = x + 1;
+                let usable_w = w - 2;
+                let mut rem_w = usable_w;
+                for (count, col) in segments {
+                    if count == 0 || rem_w <= 0 {
+                        continue;
+                    }
+                    let seg_w = ((usable_w as f64 * (count as f64 / total as f64)).round() as i32)
+                        .max(2)
+                        .min(rem_w);
+                    draw::draw_rect_fill(cur_x, y + 1, seg_w, (h - 2).max(1), col);
+                    cur_x += seg_w;
+                    rem_w -= seg_w;
+                }
+            });
+        }
+
         // Highlight pending permissions card with an accent border so blocking approvals stand out.
         {
             let theme = t.clone();
@@ -167,14 +408,10 @@ impl Inspector {
             });
         }
 
-        // Collapsible card headers
+        // Collapsible card & sub-section headers
         for (hdr, key) in [
-            (&mut self.hdr_controls, "controls"),
             (&mut self.hdr_session, "session"),
-            (&mut self.hdr_usage, "usage"),
-            (&mut self.hdr_ext, "extensions"),
-            (&mut self.hdr_checkpoints, "checkpoints"),
-            (&mut self.hdr_context, "context"),
+            (&mut self.hdr_usage_details, "usage_details"),
         ] {
             let st = self.state.clone();
             let theme = t.clone();
@@ -208,14 +445,8 @@ impl Inspector {
             &mut self.lbl_tokens,
             &mut self.lbl_cache_tokens,
             &mut self.lbl_cost_dur,
-            &mut self.lbl_context,
             &mut self.lbl_budget,
-            &mut self.lbl_rate_limits,
-            &mut self.lbl_plugins,
-            &mut self.lbl_mcp,
             &mut self.lbl_perms_empty,
-            &mut self.lbl_checkpoints_empty,
-            &mut self.lbl_context_summary,
             &mut self.lbl_sub_usage,
             &mut self.lbl_sub_slots,
             &mut self.lbl_sub_meta,
@@ -228,8 +459,6 @@ impl Inspector {
             lbl.set_label_color(t.color("text"));
         }
         self.lbl_perms_empty.set_label_color(t.color("dim"));
-        self.lbl_checkpoints_empty.set_label_color(t.color("dim"));
-        self.lbl_context_summary.set_label_color(t.color("dim"));
         self.lbl_sub_meta.set_label_color(t.color("dim"));
         self.lbl_chg_meta.set_label_color(t.color("dim"));
         self.lbl_chg_branch.set_label_color(t.color("dim"));
@@ -248,8 +477,6 @@ impl Inspector {
             &mut self.btn_perm_always,
             &mut self.btn_perm_deny,
             &mut self.btn_rewind_checkpoint,
-            &mut self.btn_ctx_manage,
-            &mut self.btn_ctx_reveal,
             &mut self.btn_sub_msg,
             &mut self.btn_sub_stop,
             &mut self.btn_sub_copy,
@@ -278,8 +505,6 @@ impl Inspector {
 
         // Browsers & TextDisplays
         paint::list(&mut self.list_perms, t);
-        paint::list(&mut self.list_checkpoints, t);
-        paint::list(&mut self.list_context, t);
         paint::list(&mut self.list_subagents, t);
         paint::list(&mut self.list_changes, t);
         paint::text_view(&mut self.perm_detail, t, true);
@@ -299,5 +524,37 @@ impl Inspector {
         );
 
         self.root.redraw();
+    }
+}
+
+/// Extracts the first integer percentage (e.g. `42` from `"5h 42% · 7d 15%"`) for progress bars.
+fn parse_first_percent(text: &str) -> Option<u64> {
+    let pct_idx = text.find('%')?;
+    let before = &text[..pct_idx];
+    let digits: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_first_percent_extracts_rate_limit_percentages() {
+        assert_eq!(parse_first_percent("5h 42% · 7d 15%"), Some(42));
+        assert_eq!(parse_first_percent("100%"), Some(100));
+        assert_eq!(parse_first_percent("—"), None);
+        assert_eq!(parse_first_percent("no pct here"), None);
     }
 }

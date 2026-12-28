@@ -111,6 +111,7 @@ impl MessageBox {
         e.set_text_color(ink);
         e.set_cursor_color(t.color("cursor"));
         e.set_selection_color(t.color("sel_bg"));
+        paint::text_scrollbars(e, t, field);
         let back = move |color| mix(color, field, 0.16);
         let entry = |color, back: Option<Color>| StyleTableEntryExt {
             color,

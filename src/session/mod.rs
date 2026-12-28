@@ -157,7 +157,13 @@ pub struct Session {
 
 /// Saved cards, or the only one that a new chat opens with.
 fn open_sections(saved: &Value) -> BTreeSet<String> {
-    serde_json::from_value(saved.clone()).unwrap_or_else(|_| BTreeSet::from(["controls".into()]))
+    let mut set: BTreeSet<String> = serde_json::from_value(saved.clone())
+        .unwrap_or_else(|_| BTreeSet::from(["session".into()]));
+    // Migrate legacy "controls" section key to unified "session" card.
+    if set.remove("controls") {
+        set.insert("session".into());
+    }
+    set
 }
 
 impl Session {

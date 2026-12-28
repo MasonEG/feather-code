@@ -1058,11 +1058,6 @@ impl Ui {
         );
     }
 
-    pub fn set_mode_value(&mut self, val: &str) {
-        let idx = self.mode_values.iter().position(|v| v == val).unwrap_or(0);
-        self.mode.set_value(idx as i32);
-    }
-
     pub fn mode_value(&self) -> Option<&str> {
         self.mode_values
             .get(self.mode.value() as usize)
@@ -1124,21 +1119,10 @@ impl Ui {
                 w.activate()
             }
         }
-        let backend = self.backend_value().unwrap_or("").to_string();
-        let model = self.model.clone();
-        let effort = self.effort_value().unwrap_or("").to_string();
-        let mode = self.mode_value().unwrap_or("").to_string();
         let agent = self.agent_value();
         let schema_slug = self.last_schema_slug.clone();
-        self.inspector.sync_controls_only(
-            &backend,
-            &model,
-            &effort,
-            &mode,
-            &agent,
-            &schema_slug,
-            locked,
-        );
+        self.inspector
+            .sync_controls_only(&agent, &schema_slug, locked);
     }
 
     pub fn in_edit_mode(&self) -> bool {

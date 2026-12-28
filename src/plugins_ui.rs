@@ -236,8 +236,8 @@ fn empty_plugins_message(cwd: &str) -> String {
          Project plugins directory:\n  {proj_dir}\n\n\
          Click \"Add folder…\" to register a local plugin containing \
          .feather-code/plugin.json, \"Install Git…\" to clone a plugin repository, \
-         or \"Import…\" to copy plugins and skills from Claude Code, Antigravity, \
-         or Codex."
+         \"Import…\" to copy plugins and skills from Claude Code, Antigravity, \
+         or Codex, or \"Import folder…\" to auto-detect and import from any folder."
     )
 }
 
@@ -499,21 +499,22 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
     let row = paint::row_height(&theme);
     let inner = win_w - 36;
 
-    // Lay out the bottom buttons first: the list and the details fill what is left above them.
-    let labels = [
-        "Enable",
+    // Lay out the two bottom button rows first: the list and details fill what is left above them.
+    // Top row: actions for the selected plugin.
+    // Bottom row: add / import / reload on the left, Close (primary) on the right.
+    let selected_labels = ["Enable", "Update", "Open folder", "Remove"];
+    let global_labels = [
         "Add folder…",
         "Install Git…",
-        "Update",
         "Import…",
-        "Remove",
-        "Open folder",
+        "Import folder…",
         "Reload",
     ];
     let width = |l: &str| paint::button_width(l, &theme, false, 68);
-    let mut spots = Vec::new();
+
+    let mut selected_spots = Vec::with_capacity(selected_labels.len());
     let (mut bx, mut line) = (0, 0);
-    for (i, label) in labels.into_iter().enumerate() {
+    for (i, label) in selected_labels.into_iter().enumerate() {
         // The first button is relabelled with the selection.
         let w = if i == 0 {
             width("Disable").max(width("Trust…")).max(width(label))
@@ -523,7 +524,18 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
         if bx > 0 && bx + w > inner {
             (bx, line) = (0, line + 1);
         }
-        spots.push((18 + bx, line, w));
+        selected_spots.push((18 + bx, line, w));
+        bx += w + 8;
+    }
+
+    let mut global_spots = Vec::with_capacity(global_labels.len());
+    let (mut bx, mut line) = (0, line + 1);
+    for label in global_labels {
+        let w = width(label);
+        if bx > 0 && bx + w > inner {
+            (bx, line) = (0, line + 1);
+        }
+        global_spots.push((18 + bx, line, w));
         bx += w + 8;
     }
     let close_w = paint::button_width("Close", &theme, true, 80);
@@ -572,6 +584,7 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
             res: Handed<Result<Option<PluginUpdate>, String>>,
         },
         Import,
+        ImportFolder,
         Remove,
         OpenFolder,
         Reload,
@@ -580,28 +593,36 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
     let (tx, rx) = modal::channel::<Msg>();
     list.emit_to(&tx, Msg::Select);
 
-    let mut buttons = labels
+    let mut sel_buttons = selected_labels
         .into_iter()
-        .zip(spots)
+        .zip(selected_spots)
         .map(|(label, (x, n, w))| button(x, line_y(n), w, label, false, &theme));
-    let mut next = || buttons.next().expect("one button per label");
-    let mut toggle_btn = next();
-    let mut add_btn = next();
-    let mut git_btn = next();
-    let mut update_btn = next();
-    let mut import_btn = next();
-    let mut remove_btn = next();
-    let mut open_btn = next();
-    let mut reload_btn = next();
+    let mut next_sel = || sel_buttons.next().expect("one button per selected label");
+    let mut toggle_btn = next_sel();
+    let mut update_btn = next_sel();
+    let mut open_btn = next_sel();
+    let mut remove_btn = next_sel();
+
+    let mut glob_buttons = global_labels
+        .into_iter()
+        .zip(global_spots)
+        .map(|(label, (x, n, w))| button(x, line_y(n), w, label, false, &theme));
+    let mut next_glob = || glob_buttons.next().expect("one button per global label");
+    let mut add_btn = next_glob();
+    let mut git_btn = next_glob();
+    let mut import_btn = next_glob();
+    let mut import_folder_btn = next_glob();
+    let mut reload_btn = next_glob();
     let mut close_btn = button(win_w - 18 - close_w, foot_y, close_w, "Close", true, &theme);
 
     toggle_btn.emit_to(&tx, Msg::Toggle);
+    update_btn.emit_to(&tx, Msg::UpdatePlugin);
+    open_btn.emit_to(&tx, Msg::OpenFolder);
+    remove_btn.emit_to(&tx, Msg::Remove);
     add_btn.emit_to(&tx, Msg::AddFolder);
     git_btn.emit_to(&tx, Msg::InstallGit);
-    update_btn.emit_to(&tx, Msg::UpdatePlugin);
     import_btn.emit_to(&tx, Msg::Import);
-    remove_btn.emit_to(&tx, Msg::Remove);
-    open_btn.emit_to(&tx, Msg::OpenFolder);
+    import_folder_btn.emit_to(&tx, Msg::ImportFolder);
     reload_btn.emit_to(&tx, Msg::Reload);
     close_btn.emit_to(&tx, Msg::Close);
 
@@ -1007,6 +1028,57 @@ pub fn dialog(cfg: &mut Value, cwd: &str) -> bool {
                         win.redraw();
                     }
                 }
+                Msg::ImportFolder => {
+                    if let Some(dir) = crate::file_dialog::pick_folder(
+                        "Choose folder to import plugins from",
+                        Some(Path::new(cwd)),
+                    ) {
+                        let candidates = plugins::scan_importable_from_folder(&dir);
+                        if candidates.is_empty() {
+                            crate::prompt::alert(&format!(
+                                "No importable plugins, skills, or extensions were found in:\n{}\n\n\
+                                 Auto-detected layouts:\n\
+                                 • Claude Code plugins (.claude-plugin/plugin.json)\n\
+                                 • Antigravity extensions (gemini-extension.json, antigravity/plugins, antigravity/skills)\n\
+                                 • Codex plugins & skills (plugin.json, codex/plugins, codex/skills)\n\
+                                 • feather-code plugins (.feather-code/plugin.json)\n\
+                                 • Standalone skills (SKILL.md) and bundle folders (skills/, commands/, agents/, hooks/, .mcp.json, schemas/)",
+                                shorten_home(&dir)
+                            ));
+                            continue;
+                        }
+                        let cur_id =
+                            selected_idx(&list, &registry).map(|i| registry.plugins[i].id.clone());
+                        let dest_disp = shorten_home(&plugins::user_plugins_dir());
+                        let src_disp = shorten_home(&dir);
+                        let subtitle = format!(
+                            "Detected in {src_disp}. Copy selected plugins, skills, or extensions into {dest_disp}."
+                        );
+                        if import_candidates_dialog(
+                            cfg,
+                            "Import plugins from folder",
+                            &subtitle,
+                            candidates,
+                            "",
+                        ) {
+                            changed = true;
+                            registry = PluginRegistry::discover(cwd, cfg);
+                            repopulate(&mut list, &registry, cur_id.as_deref(), None);
+                            refresh_detail(
+                                &list,
+                                &registry,
+                                &mut buf,
+                                &mut toggle_btn,
+                                &mut update_btn,
+                                &mut git_btn,
+                                &mut remove_btn,
+                                &mut open_btn,
+                                git_busy,
+                            );
+                            win.redraw();
+                        }
+                    }
+                }
                 Msg::Remove => {
                     if let Some(idx) = selected_idx(&list, &registry) {
                         let p = registry.plugins[idx].clone();
@@ -1178,26 +1250,35 @@ fn checked_dirs_message(backend_filter: Option<&str>) -> String {
 /// Modal dialog for scanning and importing plugins/skills/extensions from external backends.
 /// Returns `true` if at least one plugin was imported.
 pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
-    let theme = Theme::from_config(cfg);
     let title = match backend_filter {
         Some(b) => format!("Import {} plugins", backend_display_name(b)),
         None => "Import plugins".to_string(),
     };
+    let dest_disp = shorten_home(&plugins::user_plugins_dir());
+    let subtitle = format!("Copy selected plugins, skills, or extensions into {dest_disp}.");
+    let candidates = plugins::scan_importable(backend_filter);
+    let empty_msg = checked_dirs_message(backend_filter);
+    import_candidates_dialog(cfg, &title, &subtitle, candidates, &empty_msg)
+}
+
+fn import_candidates_dialog(
+    cfg: &mut Value,
+    title: &str,
+    subtitle: &str,
+    candidates: Vec<ImportCandidate>,
+    empty_msg: &str,
+) -> bool {
+    let theme = Theme::from_config(cfg);
     let (win_w, win_h) = window_size(&theme, (40, 32), (680, 460));
     let row = paint::row_height(&theme);
     let inner = win_w - 36;
-    let mut win = paint::dialog(win_w, win_h, &esc(&title), &theme);
+    let mut win = paint::dialog(win_w, win_h, &esc(title), &theme);
 
-    let dest_disp = shorten_home(&plugins::user_plugins_dir());
-    let text = esc(&format!(
-        "Copy selected plugins, skills, or extensions into {dest_disp}."
-    ));
+    let text = esc(subtitle);
     let hint_h = wrapped_height(&text, inner, paint::hint_size(&theme));
     let mut hint = Frame::new(18, 18, inner, hint_h, None);
     hint.set_label(&text);
     paint::hint(&mut hint, &theme);
-
-    let candidates: Vec<ImportCandidate> = plugins::scan_importable(backend_filter);
 
     let top = 18 + hint_h + 8;
     let foot_y = win_h - 18 - row;
@@ -1209,7 +1290,7 @@ pub fn import_dialog(cfg: &mut Value, backend_filter: Option<&str>) -> bool {
     let mut checkboxes: Vec<CheckButton> = Vec::with_capacity(candidates.len());
     if candidates.is_empty() {
         let mut empty = Frame::new(item_x, top + 13, item_w, foot_y - top - 40, None);
-        empty.set_label(&esc(&checked_dirs_message(backend_filter)));
+        empty.set_label(&esc(empty_msg));
         paint::hint(&mut empty, &theme);
         empty.set_align(Align::Left | Align::Top | Align::Inside | Align::Wrap);
     } else {

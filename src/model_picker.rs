@@ -488,10 +488,6 @@ impl ModelField {
         self.trigger.set_tooltip("Search and select model (↓)");
     }
 
-    pub fn has_focus(&self) -> bool {
-        self.group.has_focus() || self.input.has_focus() || self.trigger.has_focus()
-    }
-
     pub fn resize(&mut self, x: i32, y: i32, w: i32, h: i32) {
         let tw = TRIGGER_W.min((w / 3).max(18));
         let iw = (w - tw - 6).max(20);

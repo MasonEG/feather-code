@@ -8,6 +8,7 @@
 mod attribution;
 mod build;
 mod changes_tab;
+mod context_viewer;
 mod dialogs;
 mod diff;
 mod drafts;
@@ -27,21 +28,20 @@ mod types;
 mod widgets;
 
 pub use attribution::{extract_tool_file_paths, AgentAttribution};
+pub use context_viewer::{context_viewer_dialog, ContextViewerTab};
 pub(crate) use dialogs::highlight_view;
-pub use dialogs::{
-    edit_context_file_dialog, prompt_budget_dialog, show_context_manager_dialog,
-    show_recent_commits_dialog, system_prompt_dialog,
-};
+pub use dialogs::{prompt_budget_dialog, show_recent_commits_dialog, system_prompt_dialog};
 pub(crate) use diff::show_commit_capped;
 pub use revert::{is_entry_staged, revert_changed_file};
 pub use snapshot::collect_changes_snapshot_with_base;
 pub use types::{
     BudgetInputValues, ChangeEntry, ChangesSnapshot, CheckpointListItem, InspectorCommand,
-    InspectorStatusData, InspectorTab, PendingPermissionItem, SubagentListItem, SubagentsViewData,
+    InspectorStatusData, InspectorTab, PayloadSection, PendingPermissionItem, SubagentListItem,
+    SubagentsViewData,
 };
 
 use self::drafts::{Drafts, SubagentDraftKey};
-use crate::{empty_state::EmptyState, git_ops::ContextEntry, Theme};
+use crate::{empty_state::EmptyState, Theme};
 use fltk::prelude::*;
 use fltk::{
     app,
@@ -77,6 +77,23 @@ pub(super) struct ChoiceState {
     labels: Vec<String>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct UsageVisualState {
+    pub context_used: u64,
+    pub context_window: u64,
+    pub context_compact_at: u64,
+    pub context_label: String,
+    pub total_cost_usd: f64,
+    pub budget_max_cost: Option<f64>,
+    pub budget_warned: bool,
+    pub budget_exceeded: bool,
+    pub rate_limits_summary: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
 struct SharedState {
     active_tab: InspectorTab,
     updating: bool,
@@ -84,31 +101,22 @@ struct SharedState {
     last_bounds: (i32, i32, i32, i32),
 
     // Status tab state
-    backend_state: ChoiceState,
-    model_choices: Vec<String>,
-    model_choices_initialized: bool,
-    effort_state: ChoiceState,
-    mode_state: ChoiceState,
     agent_state: ChoiceState,
     schema_state: ChoiceState,
+    checkpoint_state: ChoiceState,
     pending_permissions: Vec<PendingPermissionItem>,
     selected_perm: Option<PendingPermissionItem>,
     perms_emptied_at: Option<Instant>,
     budget_current: BudgetInputValues,
     budget_warned: bool,
     budget_exceeded: bool,
+    usage_visual: UsageVisualState,
     checkpoints: Vec<CheckpointListItem>,
     selected_checkpoint_turn: Option<usize>,
-    context_entries: Vec<ContextEntry>,
-    selected_context_path: Option<PathBuf>,
-    /// The cards of the Status tab that are open in this chat.
+    /// The cards/sub-sections of the Status tab that are open in this chat.
     open_sections: BTreeSet<String>,
     section_badges: std::collections::HashMap<String, String>,
-    raw_plugins_text: String,
-    raw_mcp_text: String,
     raw_budget_text: String,
-    raw_rate_limits_text: String,
-    raw_context_summary_text: String,
 
     // Subagents tab state
     subagents: Vec<SubagentListItem>,
@@ -139,45 +147,21 @@ impl Default for SharedState {
             updating: false,
             theme: None,
             last_bounds: (0, 0, 0, 0),
-            backend_state: ChoiceState {
-                values: Vec::new(),
-                labels: Vec::new(),
-            },
-            model_choices: Vec::new(),
-            model_choices_initialized: false,
-            effort_state: ChoiceState {
-                values: Vec::new(),
-                labels: Vec::new(),
-            },
-            mode_state: ChoiceState {
-                values: Vec::new(),
-                labels: Vec::new(),
-            },
-            agent_state: ChoiceState {
-                values: Vec::new(),
-                labels: Vec::new(),
-            },
-            schema_state: ChoiceState {
-                values: Vec::new(),
-                labels: Vec::new(),
-            },
+            agent_state: ChoiceState::default(),
+            schema_state: ChoiceState::default(),
+            checkpoint_state: ChoiceState::default(),
             pending_permissions: Vec::new(),
             selected_perm: None,
             perms_emptied_at: None,
             budget_current: BudgetInputValues::default(),
             budget_warned: false,
             budget_exceeded: false,
+            usage_visual: UsageVisualState::default(),
             checkpoints: Vec::new(),
             selected_checkpoint_turn: None,
-            context_entries: Vec::new(),
-            selected_context_path: None,
             open_sections: BTreeSet::new(),
             section_badges: std::collections::HashMap::new(),
-            raw_plugins_text: String::new(),
-            raw_mcp_text: String::new(),
             raw_budget_text: String::new(),
-            raw_rate_limits_text: String::new(),
-            raw_context_summary_text: String::new(),
             subagents: Vec::new(),
             run_log: None,
             selected_subagent_key: None,
@@ -211,18 +195,14 @@ pub struct Inspector {
     tab_subagents: Button,
     tab_changes: Button,
 
-    // Status tab widgets
+    // Status tab widgets (unified Session card + urgent Pending Permissions)
     status_scroll: Scroll,
-    card_controls: Frame,
-    hdr_controls: Button,
-    lbl_backend: Frame,
-    choice_backend: Choice,
-    lbl_model: Frame,
-    input_model: crate::model_picker::ModelField,
-    lbl_effort: Frame,
-    choice_effort: Choice,
-    lbl_mode: Frame,
-    choice_mode: Choice,
+    card_session: Frame,
+    hdr_session: Button,
+    lbl_state: Frame,
+    lbl_session_id: Frame,
+    lbl_pid_mem: Frame,
+    sep_config: Frame,
     lbl_agent: Frame,
     choice_agent: Choice,
     lbl_schema: Frame,
@@ -230,29 +210,21 @@ pub struct Inspector {
     btn_manage_schemas: Button,
     lbl_prompt: Frame,
     btn_system_prompt: Button,
-
-    card_session: Frame,
-    hdr_session: Button,
-    lbl_state: Frame,
-    lbl_session_id: Frame,
-    lbl_pid_mem: Frame,
-
-    card_usage: Frame,
-    hdr_usage: Button,
+    sep_usage: Frame,
+    usage_visual: Frame,
+    btn_compact: Button,
+    hdr_usage_details: Button,
+    usage_tokens_bar: Frame,
     lbl_tokens: Frame,
     lbl_cache_tokens: Frame,
     lbl_cost_dur: Frame,
-    lbl_context: Frame,
-    btn_compact: Button,
     lbl_budget: Frame,
     btn_budget: Button,
     btn_clear_budget: Button,
-    lbl_rate_limits: Frame,
-
-    card_ext: Frame,
-    hdr_ext: Button,
-    lbl_plugins: Frame,
-    lbl_mcp: Frame,
+    sep_checkpoints: Frame,
+    lbl_checkpoints: Frame,
+    choice_checkpoints: Choice,
+    btn_rewind_checkpoint: Button,
 
     card_perms: Frame,
     hdr_perms: Frame,
@@ -264,19 +236,6 @@ pub struct Inspector {
     btn_perm_allow: Button,
     btn_perm_always: Button,
     btn_perm_deny: Button,
-
-    card_checkpoints: Frame,
-    hdr_checkpoints: Button,
-    lbl_checkpoints_empty: Frame,
-    list_checkpoints: HoldBrowser,
-    btn_rewind_checkpoint: Button,
-
-    card_context: Frame,
-    hdr_context: Button,
-    lbl_context_summary: Frame,
-    list_context: HoldBrowser,
-    btn_ctx_manage: Button,
-    btn_ctx_reveal: Button,
     status_bottom_spacer: Frame,
 
     // Subagents tab widgets

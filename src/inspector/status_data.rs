@@ -1,14 +1,12 @@
 //! Status tab: shows new `InspectorStatusData`.
 
 use super::format::{
-    esc, format_budget_status_line, format_checkpoint_row, format_commas,
-    format_context_row_compact, format_context_summary, format_duration_ms,
-    format_extensions_badge, format_rss_kb, next_permission_selection, permission_detail,
-    permission_row,
+    esc, format_budget_status_line, format_checkpoint_row, format_commas, format_duration_ms,
+    format_rss_kb, next_permission_selection, permission_detail, permission_row,
 };
 use super::types::{BudgetInputValues, InspectorStatusData, PendingPermissionItem};
 use super::widgets::{refill, sync_choice_items};
-use super::Inspector;
+use super::{Inspector, UsageVisualState};
 use crate::highlight;
 use fltk::prelude::*;
 use std::time::{Duration, Instant};
@@ -27,105 +25,13 @@ fn detail_styles(detail: &str) -> String {
 
 impl Inspector {
     pub fn set_status(&mut self, data: &InspectorStatusData) {
-        let (
-            had_perms,
-            had_checkpoints,
-            prev_ctx_count,
-            prev_plugins,
-            prev_mcp,
-            prev_budget,
-            prev_rates,
-            prev_ctx_sum,
-        ) = {
+        let (had_perms, prev_budget) = {
             let s = self.state.borrow();
-            (
-                !s.pending_permissions.is_empty(),
-                !s.checkpoints.is_empty(),
-                s.context_entries.len(),
-                s.raw_plugins_text.clone(),
-                s.raw_mcp_text.clone(),
-                s.raw_budget_text.clone(),
-                s.raw_rate_limits_text.clone(),
-                s.raw_context_summary_text.clone(),
-            )
+            (!s.pending_permissions.is_empty(), s.raw_budget_text.clone())
         };
         let has_perms = !data.pending_permissions.is_empty();
-        let has_checkpoints = !data.checkpoints.is_empty();
 
         self.state.borrow_mut().updating = true;
-
-        // Backend choices
-        {
-            sync_choice_items(
-                &mut self.choice_backend,
-                &self.state,
-                |st| &mut st.backend_state,
-                &data.backend_choices,
-                &data.backend,
-            );
-        }
-
-        // Model choices (avoid clobbering in-progress typing when focused)
-        let model_focused = self.input_model.has_focus();
-        if !model_focused {
-            let need_rebuild = {
-                let st = self.state.borrow();
-                !st.model_choices_initialized || st.model_choices != data.model_choices
-            };
-            if need_rebuild {
-                self.input_model.set_models(data.model_choices.clone());
-                let mut st = self.state.borrow_mut();
-                st.model_choices = data.model_choices.clone();
-                st.model_choices_initialized = true;
-            }
-            let target_model = if data.model.trim().is_empty() {
-                "Default"
-            } else {
-                data.model.trim()
-            };
-            if need_rebuild || self.input_model.value() != target_model {
-                self.input_model.set_value(target_model);
-            }
-        }
-
-        // Effort choices
-        {
-            if data.effort_choices.is_empty() {
-                let fallback = [(String::new(), "Default".to_string())];
-                sync_choice_items(
-                    &mut self.choice_effort,
-                    &self.state,
-                    |st| &mut st.effort_state,
-                    &fallback,
-                    "",
-                );
-                if self.choice_effort.active() {
-                    self.choice_effort.deactivate();
-                }
-            } else {
-                sync_choice_items(
-                    &mut self.choice_effort,
-                    &self.state,
-                    |st| &mut st.effort_state,
-                    &data.effort_choices,
-                    &data.effort,
-                );
-                if !self.choice_effort.active() {
-                    self.choice_effort.activate();
-                }
-            }
-        }
-
-        // Mode choices
-        {
-            sync_choice_items(
-                &mut self.choice_mode,
-                &self.state,
-                |st| &mut st.mode_state,
-                &data.mode_choices,
-                &data.mode,
-            );
-        }
 
         // Agent choices
         {
@@ -162,16 +68,14 @@ impl Inspector {
 
         self.btn_system_prompt
             .set_label(if data.has_custom_system_prompt {
-                "Custom ● Edit…"
+                "Context Viewer ●"
             } else {
-                "View / Edit…"
+                "Context Viewer"
             });
 
         if data.live_locked {
-            self.choice_backend.deactivate();
             self.choice_agent.deactivate();
         } else {
-            self.choice_backend.activate();
             self.choice_agent.activate();
         }
 
@@ -218,7 +122,40 @@ impl Inspector {
         self.lbl_pid_mem.set_label(&esc(&pid_mem));
         self.lbl_pid_mem.set_tooltip(&pid_mem);
 
-        // Tokens, Cost & Rate Limits
+        // Usage & Budget visual state + tooltip
+        let cost_str = if data.total_cost_usd > 0.0 {
+            format!("${:.4}", data.total_cost_usd)
+        } else {
+            "—".to_string()
+        };
+        let lim_tip = if data.rate_limits_summary.trim().is_empty() {
+            "Limits: —".to_string()
+        } else {
+            format!("Limits: {}", data.rate_limits_summary.trim())
+        };
+        self.usage_visual.set_tooltip(&format!(
+            "{}\nCost: {cost_str}\n{lim_tip}",
+            data.context_tooltip
+        ));
+
+        if data.can_compact {
+            self.btn_compact.set_label("Compact context");
+            self.btn_compact.set_tooltip(
+                "Have the agent replace the older part of the conversation with a summary",
+            );
+        } else {
+            self.btn_compact.set_label("Continue in new chat…");
+            self.btn_compact.set_tooltip(
+                "Continue in a new chat that starts with the first request and the newest messages",
+            );
+        }
+        if data.can_shorten {
+            self.btn_compact.activate();
+        } else {
+            self.btn_compact.deactivate();
+        }
+
+        // Collapsible Usage & Budget details
         let tokens_txt = format!(
             "In: {}  ·  Out: {}",
             format_commas(data.input_tokens),
@@ -233,47 +170,9 @@ impl Inspector {
         );
         self.lbl_cache_tokens.set_label(&esc(&cache_txt));
         self.lbl_cache_tokens.set_tooltip(&cache_txt);
-        let cost_str = if data.total_cost_usd > 0.0 {
-            format!("${:.4}", data.total_cost_usd)
-        } else {
-            "—".to_string()
-        };
-        let cost_dur = format!(
-            "Cost: {cost_str}  ·  Last: {}",
-            format_duration_ms(data.last_duration_ms)
-        );
-        self.lbl_cost_dur.set_label(&esc(&cost_dur));
-        self.lbl_cost_dur.set_tooltip(&cost_dur);
-        let context = if data.context_label.is_empty() {
-            "Context: —"
-        } else {
-            &format!("Context: {}", data.context_label)
-        };
-        self.lbl_context.set_label(&esc(context));
-        self.lbl_context.set_tooltip(&data.context_tooltip);
-        if data.can_compact {
-            self.btn_compact.set_label("Compact");
-            self.btn_compact.set_tooltip(
-                "Have the agent replace the older part of the conversation with a summary",
-            );
-        } else {
-            self.btn_compact.set_label("Continue…");
-            self.btn_compact.set_tooltip(
-                "Continue in a new chat that starts with the first request and the newest messages",
-            );
-        }
-        if data.can_shorten {
-            self.btn_compact.activate();
-        } else {
-            self.btn_compact.deactivate();
-        }
-        let rl = if data.rate_limits_summary.trim().is_empty() {
-            "Limits: —".to_string()
-        } else {
-            format!("Limits: {}", data.rate_limits_summary.trim())
-        };
-        self.lbl_rate_limits.set_label(&esc(&rl));
-        self.lbl_rate_limits.set_tooltip(&rl);
+        let dur_txt = format!("Last turn: {}", format_duration_ms(data.last_duration_ms));
+        self.lbl_cost_dur.set_label(&esc(&dur_txt));
+        self.lbl_cost_dur.set_tooltip(&dur_txt);
 
         // Cost & Token Guardrails
         {
@@ -286,6 +185,21 @@ impl Inspector {
             };
             st.budget_warned = data.budget_warned;
             st.budget_exceeded = data.budget_exceeded;
+            st.usage_visual = UsageVisualState {
+                context_used: data.context_used,
+                context_window: data.context_window,
+                context_compact_at: data.context_compact_at,
+                context_label: data.context_label.clone(),
+                total_cost_usd: data.total_cost_usd,
+                budget_max_cost: data.budget_max_cost,
+                budget_warned: data.budget_warned,
+                budget_exceeded: data.budget_exceeded,
+                rate_limits_summary: data.rate_limits_summary.clone(),
+                input_tokens: data.input_tokens,
+                output_tokens: data.output_tokens,
+                cache_read_tokens: data.cache_read_tokens,
+                cache_write_tokens: data.cache_write_tokens,
+            };
         }
         let (budget_txt, budget_color_key) = format_budget_status_line(data);
         self.lbl_budget.set_label(&esc(&budget_txt));
@@ -305,22 +219,6 @@ impl Inspector {
         } else {
             self.btn_clear_budget.deactivate();
         }
-
-        // Plugins & MCP (wrapped with exact measured heights + full hover tooltips)
-        let plugs = if data.plugins_summary.trim().is_empty() {
-            "Plugins: None".to_string()
-        } else {
-            format!("Plugins: {}", data.plugins_summary.trim())
-        };
-        self.lbl_plugins.set_label(&esc(&plugs));
-        self.lbl_plugins.set_tooltip(&plugs);
-        let mcps = if data.mcp_summary.trim().is_empty() {
-            "MCP: None".to_string()
-        } else {
-            format!("MCP: {}", data.mcp_summary.trim())
-        };
-        self.lbl_mcp.set_label(&esc(&mcps));
-        self.lbl_mcp.set_tooltip(&mcps);
 
         // Pending Permissions
         let (selected, was_empty, just_emptied) = {
@@ -380,137 +278,76 @@ impl Inspector {
         }
         self.state.borrow_mut().selected_perm = item;
 
-        // Turn Checkpoints
+        // Turn Checkpoints dropdown (disabled when empty)
         {
             let mut st = self.state.borrow_mut();
             st.checkpoints = data.checkpoints.clone();
         }
-        let rows = data.checkpoints.iter();
-        let rows: Vec<String> = rows.map(|cp| esc(&format_checkpoint_row(cp))).collect();
         if !data.checkpoints.is_empty() {
             let prev_turn = self.state.borrow().selected_checkpoint_turn;
-            let idx = prev_turn
-                .and_then(|t| data.checkpoints.iter().position(|c| c.turn_index == t))
-                .unwrap_or(data.checkpoints.len() - 1);
-            let turn = Some(data.checkpoints[idx].turn_index);
-            refill(
-                &mut self.list_checkpoints,
-                &rows,
-                Some(idx),
-                turn != prev_turn,
+            let sel_turn = prev_turn
+                .filter(|t| data.checkpoints.iter().any(|c| c.turn_index == *t))
+                .unwrap_or_else(|| data.checkpoints.last().map(|c| c.turn_index).unwrap_or(0));
+            let cp_items: Vec<(String, String)> = data
+                .checkpoints
+                .iter()
+                .map(|cp| (cp.turn_index.to_string(), format_checkpoint_row(cp)))
+                .collect();
+            sync_choice_items(
+                &mut self.choice_checkpoints,
+                &self.state,
+                |st| &mut st.checkpoint_state,
+                &cp_items,
+                &sel_turn.to_string(),
             );
-            self.state.borrow_mut().selected_checkpoint_turn = turn;
-            self.btn_rewind_checkpoint.activate();
+            self.state.borrow_mut().selected_checkpoint_turn = Some(sel_turn);
+            if !self.choice_checkpoints.active() {
+                self.choice_checkpoints.activate();
+            }
+            if !self.btn_rewind_checkpoint.active() {
+                self.btn_rewind_checkpoint.activate();
+            }
         } else {
-            self.list_checkpoints.clear();
+            let empty_items = [(String::new(), "No turn checkpoints".to_string())];
+            sync_choice_items(
+                &mut self.choice_checkpoints,
+                &self.state,
+                |st| &mut st.checkpoint_state,
+                &empty_items,
+                "",
+            );
             self.state.borrow_mut().selected_checkpoint_turn = None;
-            self.btn_rewind_checkpoint.deactivate();
+            if self.choice_checkpoints.active() {
+                self.choice_checkpoints.deactivate();
+            }
+            if self.btn_rewind_checkpoint.active() {
+                self.btn_rewind_checkpoint.deactivate();
+            }
         }
 
-        // Active Context & Rules (sorted active-first, simplified display)
-        let mut sorted_ctx = data.context_entries.clone();
-        sorted_ctx.sort_by(|a, b| {
-            b.active_for_backend
-                .cmp(&a.active_for_backend)
-                .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
-                .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
-        });
-        let ctx_summary = format_context_summary(&sorted_ctx);
-        self.lbl_context_summary.set_label(&esc(&ctx_summary));
-        self.lbl_context_summary.set_tooltip(&ctx_summary);
-
-        let rows = sorted_ctx.iter();
-        let rows: Vec<String> = rows
-            .map(|entry| esc(&format_context_row_compact(entry)))
-            .collect();
-        if !sorted_ctx.is_empty() {
-            let prev_path = self.state.borrow().selected_context_path.clone();
-            let same = prev_path.and_then(|p| sorted_ctx.iter().position(|e| e.path == p));
-            let idx = same.unwrap_or(0);
-            refill(&mut self.list_context, &rows, Some(idx), same.is_none());
-            self.state.borrow_mut().selected_context_path = Some(sorted_ctx[idx].path.clone());
-            self.btn_ctx_reveal.activate();
-        } else {
-            self.list_context.clear();
-            self.state.borrow_mut().selected_context_path = None;
-            self.btn_ctx_reveal.deactivate();
-        }
-
-        let new_ctx_count = sorted_ctx.len();
-        let active_ctx_count = sorted_ctx.iter().filter(|e| e.active_for_backend).count();
+        // Section header badges
         {
             let mut st = self.state.borrow_mut();
-            st.context_entries = sorted_ctx;
-            st.raw_plugins_text = plugs.clone();
-            st.raw_mcp_text = mcps.clone();
             st.raw_budget_text = budget_txt.clone();
-            st.raw_rate_limits_text = rl.clone();
-            st.raw_context_summary_text = ctx_summary.clone();
-
-            // Section header badges (shown right-aligned, especially helpful when minimized).
-            let backend_lbl = data
-                .backend_choices
-                .iter()
-                .find(|(id, _)| id == &data.backend)
-                .map(|(_, l)| l.as_str())
-                .unwrap_or(data.backend.as_str());
-            st.section_badges.insert(
-                "controls".into(),
-                if data.model.trim().is_empty() {
-                    backend_lbl.to_string()
-                } else {
-                    format!("{backend_lbl} · {}", data.model.trim())
-                },
-            );
             st.section_badges
                 .insert("session".into(), data.state_label.clone());
-            st.section_badges.insert(
-                "usage".into(),
-                if data.total_cost_usd > 0.0 {
-                    format!("${:.4}", data.total_cost_usd)
-                } else if !data.context_label.is_empty() {
-                    data.context_label.clone()
-                } else {
-                    String::new()
-                },
-            );
-            st.section_badges.insert(
-                "extensions".into(),
-                format_extensions_badge(&data.plugins_summary, &data.mcp_summary),
-            );
-            st.section_badges.insert(
-                "checkpoints".into(),
-                if data.checkpoints.is_empty() {
-                    "0".into()
-                } else {
-                    format!("{}", data.checkpoints.len())
-                },
-            );
-            st.section_badges.insert(
-                "context".into(),
-                if new_ctx_count == 0 {
-                    "0".into()
-                } else {
-                    format!("{active_ctx_count}/{new_ctx_count}")
-                },
-            );
+            let total_toks = data.input_tokens.saturating_add(data.output_tokens);
+            let details_badge = if total_toks > 0 {
+                format!("{} tok", format_commas(total_toks))
+            } else {
+                String::new()
+            };
+            st.section_badges
+                .insert("usage_details".into(), details_badge);
             st.updating = false;
         }
-        self.hdr_checkpoints.set_label("Turn Checkpoints");
-        self.hdr_context.set_label("Active Context & Rules");
 
-        let layout_changed = had_perms != has_perms
-            || had_checkpoints != has_checkpoints
-            || prev_ctx_count != new_ctx_count
-            || prev_plugins != plugs
-            || prev_mcp != mcps
-            || prev_budget != budget_txt
-            || prev_rates != rl
-            || prev_ctx_sum != ctx_summary;
-
+        let layout_changed = had_perms != has_perms || prev_budget != budget_txt;
         if layout_changed {
             self.relayout();
         }
+        self.usage_visual.redraw();
+        self.usage_tokens_bar.redraw();
         self.tab_status.redraw();
         self.status_scroll.redraw();
     }

@@ -36,7 +36,7 @@ pub use config::{
     add_plugin_dir, is_plugin_enabled, registered_dir_of, remove_plugin_dir, set_plugin_enabled,
     user_plugins_dir,
 };
-pub use import::{scan_importable, stage_candidate};
+pub use import::{scan_importable, scan_importable_from_folder, stage_candidate};
 pub use install::{
     apply_plugin_update, fetch_plugin_update, stage_plugin_from_git, validate_git_url,
     PluginUpdate, StagedPlugin,

@@ -361,15 +361,9 @@ impl Desktop {
         let in_compare = s.compare_group.is_some();
         let broadcast_on = s.broadcast;
         let has_commands = !self.slash_commands(idx).is_empty();
-        let in_edit_mode = self.ui.in_edit_mode();
 
         let mut options: Vec<(&'static str, String, bool)> = Vec::new();
-        options.push(("attach", "Attach files…".into(), false));
-        options.push((
-            "paste-img",
-            "Paste image from clipboard".into(),
-            att_count == 0,
-        ));
+        options.push(("attach", "Attach files…".into(), att_count == 0));
         if att_count > 0 {
             options.push((
                 "clear-atts",
@@ -382,12 +376,11 @@ impl Desktop {
         if has_commands {
             options.push(("slash", "Slash commands…".into(), false));
         }
-        options.push(("emoji", "Insert emoji…".into(), false));
-        options.push(("system-prompt", "System prompt…".into(), false));
+        options.push(("context-viewer", "Context viewer…".into(), false));
         options.push(("agents", "Agents…".into(), false));
         options.push(("plugins", "Plugins…".into(), false));
         options.push(("mcp", "MCP servers…".into(), false));
-        options.push(("compare", "Compare in parallel…".into(), false));
+        options.push(("compare", "Compare in parallel…".into(), !in_compare));
         if in_compare {
             options.push((
                 "toggle-broadcast",
@@ -396,18 +389,9 @@ impl Desktop {
                 } else {
                     "Broadcast: This tab only (switch to All)".into()
                 },
-                false,
+                true,
             ));
         }
-        options.push((
-            "edit-mode",
-            if in_edit_mode {
-                "Exit text edit mode".into()
-            } else {
-                "Text edit mode".into()
-            },
-            true,
-        ));
 
         let mut has_session_ctrl = false;
         if is_claude && is_running {
@@ -428,46 +412,51 @@ impl Desktop {
             }
         }
 
-        options.push(("find", "Find in transcript…".into(), false));
-        options.push(("copy", "Copy transcript".into(), false));
-        options.push(("save", "Save transcript…".into(), false));
-
         let mut popup = MenuButton::default();
         popup.set_type(MenuButtonType::Popup3);
         crate::paint::menu(&mut popup, &self.theme);
         for (_, label, divider) in &options {
             crate::paint::menu_entry(&mut popup, label, *divider);
         }
+        // Compact transcript actions into a submenu: Transcript > Search / Copy / Save
+        for path in ["Transcript/Search", "Transcript/Copy", "Transcript/Save"] {
+            popup.add(
+                path,
+                fltk::enums::Shortcut::None,
+                fltk::menu::MenuFlag::Normal,
+                |_| {},
+            );
+        }
         let picked = popup.popup().and_then(|v| v.label());
         app::delete_widget(popup);
         let Some(picked_label) = picked else {
             return Ok(());
         };
+        match picked_label.as_str() {
+            "Search" => return self.handle(Action::Find),
+            "Copy" => return self.handle(Action::Copy),
+            "Save" => return self.handle(Action::Save),
+            _ => {}
+        }
         let Some((tag, _, _)) = options.iter().find(|(_, label, _)| label == &picked_label) else {
             return Ok(());
         };
         match *tag {
             "attach" => self.handle(Action::Attach)?,
-            "paste-img" => self.handle(Action::PasteImage)?,
             "clear-atts" => self.handle(Action::Clear)?,
             "slash" => self.browse_commands()?,
-            "emoji" => self.handle(Action::InsertEmoji)?,
-            "system-prompt" => self.handle(Action::OpenSystemPrompt)?,
+            "context-viewer" => self.handle(Action::OpenSystemPrompt)?,
             "agents" => self.handle(Action::Agents)?,
             "plugins" => self.handle(Action::Plugins)?,
             "mcp" => self.handle(Action::McpSettings)?,
             "compare" => self.handle(Action::Compare)?,
             "toggle-broadcast" => self.handle(Action::ToggleBroadcast)?,
-            "edit-mode" => self.handle(Action::ToggleEditMode)?,
             "bg" => self.handle(Action::BackgroundWork)?,
             "fork" => {
                 let id = self.tabs[idx].id;
                 self.activate(&Tab(id), false, true);
             }
             "restart" => self.handle(Action::Restart)?,
-            "find" => self.handle(Action::Find)?,
-            "copy" => self.handle(Action::Copy)?,
-            "save" => self.handle(Action::Save)?,
             _ => {}
         }
         Ok(())

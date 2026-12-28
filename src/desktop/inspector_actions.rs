@@ -25,22 +25,6 @@ impl Desktop {
     /// Carries out what was asked for in the inspector.
     pub(super) fn inspector_command(&mut self, cmd: InspectorCommand) -> Result<(), String> {
         match cmd {
-            InspectorCommand::SetBackend(val) => {
-                self.ui.set_backend_value(&val);
-                return self.handle(Action::Backend);
-            }
-            InspectorCommand::SetModel(val) => {
-                self.ui.set_model_value(&val);
-                return self.handle(Action::Model);
-            }
-            InspectorCommand::SetEffort(val) => {
-                self.ui.set_effort_value(&val);
-                return self.handle(Action::Effort);
-            }
-            InspectorCommand::SetMode(val) => {
-                self.ui.set_mode_value(&val);
-                return self.handle(Action::Mode);
-            }
             InspectorCommand::SetAgent(val) => {
                 self.ui.set_agent_value(&val);
                 let s = &mut self.tabs[self.active].session;
@@ -472,22 +456,6 @@ impl Desktop {
             InspectorCommand::ClearBudgetCap => {
                 self.tabs[self.active].session.clear_budget_cap();
                 self.sync_inspector_status();
-            }
-            InspectorCommand::EditContextFile(path) => {
-                if inspector::edit_context_file_dialog(&path, &self.theme)? {
-                    self.inspector_scan = None;
-                    self.sync_inspector_status();
-                }
-            }
-            InspectorCommand::RevealContextFile(path) => {
-                sys::reveal(&path)?;
-            }
-            InspectorCommand::OpenContextManager => {
-                let entries = self.scan_for_inspector().context.clone();
-                if inspector::show_context_manager_dialog(&entries, &self.theme) {
-                    self.inspector_scan = None;
-                    self.sync_inspector_status();
-                }
             }
             InspectorCommand::ToggleSection(key) => {
                 let s = &mut self.tabs[self.active].session;

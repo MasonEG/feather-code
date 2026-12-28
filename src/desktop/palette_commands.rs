@@ -138,7 +138,7 @@ impl Desktop {
             ("Interrupt agent", "agent", "Esc", "cmd:stop"),
             ("Send running work to background", "agent", "", "cmd:bg"),
             ("Restart agent", "agent", "", "cmd:restart"),
-            ("System prompt…", "agent", "", "cmd:system-prompt"),
+            ("Context viewer…", "agent", "", "cmd:system-prompt"),
             ("Agents…", "agent", "", "cmd:agents"),
             ("Multi-agent schemas…", "agent", "", "cmd:schemas"),
             ("Kept worktrees…", "agent", "", "cmd:worktrees"),

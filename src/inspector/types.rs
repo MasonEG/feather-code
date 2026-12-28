@@ -14,10 +14,6 @@ pub enum InspectorTab {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InspectorCommand {
-    SetBackend(String),
-    SetModel(String),
-    SetEffort(String),
-    SetMode(String),
     SetAgent(String),
     SelectSchema(String),
     OpenSchemas,
@@ -71,9 +67,6 @@ pub enum InspectorCommand {
     ClearBudgetCap,
     /// Compact the context, or continue in a new chat where the agent cannot.
     Compact,
-    EditContextFile(PathBuf),
-    RevealContextFile(PathBuf),
-    OpenContextManager,
     /// Opens or closes a card of the Status tab.
     ToggleSection(String),
     /// Makes this folder a git repository.
@@ -116,6 +109,14 @@ pub struct BudgetInputValues {
     pub max_tokens: Option<u64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PayloadSection {
+    pub title: String,
+    pub badge: String,
+    pub body: String,
+    pub default_collapsed: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InspectorStatusData {
     pub backend: String,
@@ -147,6 +148,9 @@ pub struct InspectorStatusData {
     /// Empty when the agent does not say how full its context is.
     pub context_label: String,
     pub context_tooltip: String,
+    pub context_used: u64,
+    pub context_window: u64,
+    pub context_compact_at: u64,
     pub can_compact: bool,
     /// Compacting or continuing makes sense now.
     pub can_shorten: bool,

@@ -67,7 +67,7 @@ fn entries(s: State) -> Vec<Entry> {
             Action::ContinueInNewChat,
         ),
         only_if(s.live, "This chat/Restart agent", Action::Restart),
-        entry("This chat/System prompt…", Action::OpenSystemPrompt),
+        entry("This chat/Context viewer…", Action::OpenSystemPrompt),
         entry("This chat/Budget…", Action::OpenBudget),
         entry(
             pick(s.sidebar, "View/Hide sidebar", "View/Show sidebar"),

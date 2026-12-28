@@ -67,24 +67,13 @@ impl Inspector {
         let btn_perm_always = Button::default().with_label("Always");
         let btn_perm_deny = Button::default().with_label("Deny");
 
-        let card_controls = make_card();
-        let hdr_controls = make_section_header("Session Config");
-        let lbl_backend = make_row_label("Backend");
-        let mut choice_backend = Choice::default();
-        choice_backend.set_tooltip("Active session backend");
+        let card_session = make_card();
+        let hdr_session = make_section_header("Session");
+        let lbl_state = make_info_line(false);
+        let lbl_session_id = make_info_line(false);
+        let lbl_pid_mem = make_info_line(false);
 
-        let lbl_model = make_row_label("Model");
-        let mut input_model = crate::model_picker::ModelField::default();
-        input_model.set_tooltip("Model ID (blank or Default for backend default; ↓ to search)");
-
-        let lbl_effort = make_row_label("Effort");
-        let mut choice_effort = Choice::default();
-        choice_effort.set_tooltip("Reasoning effort level");
-
-        let lbl_mode = make_row_label("Mode");
-        let mut choice_mode = Choice::default();
-        choice_mode.set_tooltip("Permission / approval mode");
-
+        let sep_config = make_card();
         let lbl_agent = make_row_label("Agent");
         let mut choice_agent = Choice::default();
         choice_agent.set_tooltip("Claude plugin/standalone agent");
@@ -96,59 +85,35 @@ impl Inspector {
         btn_manage_schemas.set_tooltip("Open Multi-Agent Schema Manager");
 
         let lbl_prompt = make_row_label("Prompt");
-        let mut btn_system_prompt = Button::default().with_label("View / Edit…");
-        btn_system_prompt
-            .set_tooltip("View effective system prompt or edit custom session instructions");
+        let mut btn_system_prompt = Button::default().with_label("Context Viewer");
+        btn_system_prompt.set_tooltip(
+            "Open Context Viewer (System Prompt, Active Context & Rules, Full Model Preview)",
+        );
 
-        let card_session = make_card();
-        let hdr_session = make_section_header("Live Session");
-        let lbl_state = make_info_line(false);
-        let lbl_session_id = make_info_line(false);
-        let lbl_pid_mem = make_info_line(false);
-
-        let card_usage = make_card();
-        let hdr_usage = make_section_header("Usage & Budget");
+        let sep_usage = make_card();
+        let usage_visual = make_card();
+        let mut btn_compact = Button::default().with_label("Compact");
+        btn_compact.deactivate();
+        let hdr_usage_details = make_section_header("Usage & Budget Details");
+        let usage_tokens_bar = make_card();
         let lbl_tokens = make_info_line(false);
         let lbl_cache_tokens = make_info_line(false);
         let lbl_cost_dur = make_info_line(false);
-        let lbl_context = make_info_line(false);
-        let mut btn_compact = Button::default().with_label("Compact");
-        btn_compact.deactivate();
         let lbl_budget = make_info_line(true);
         let mut btn_budget = Button::default().with_label("Budget…");
         btn_budget.set_tooltip("Configure session cost & token guardrails");
         let mut btn_clear_budget = Button::default().with_label("Clear Cap");
         btn_clear_budget.set_tooltip("Clear or raise active cost/token cap");
         btn_clear_budget.deactivate();
-        let lbl_rate_limits = make_info_line(true);
 
-        let card_ext = make_card();
-        let hdr_ext = make_section_header("Plugins & MCP");
-        let lbl_plugins = make_info_line(true);
-        let lbl_mcp = make_info_line(true);
-
-        let card_checkpoints = make_card();
-        let hdr_checkpoints = make_section_header("Turn Checkpoints");
-        let mut lbl_checkpoints_empty = make_info_line(false);
-        lbl_checkpoints_empty.set_label("No turn checkpoints yet.");
-        let list_checkpoints = HoldBrowser::default();
-        let mut btn_rewind_checkpoint = Button::default().with_label("Rewind to Before Turn");
+        let sep_checkpoints = make_card();
+        let lbl_checkpoints = make_row_label("Checkpoints");
+        let mut choice_checkpoints = Choice::default();
+        choice_checkpoints.set_tooltip("Select a turn checkpoint to rewind to");
+        choice_checkpoints.deactivate();
+        let mut btn_rewind_checkpoint = Button::default().with_label("Rewind");
         btn_rewind_checkpoint.set_tooltip("Restore files and transcript to before selected turn");
         btn_rewind_checkpoint.deactivate();
-
-        let card_context = make_card();
-        let hdr_context = make_section_header("Active Context & Rules");
-        let mut lbl_context_summary = make_info_line(true);
-        lbl_context_summary.set_label("No context or rule files found.");
-        let mut list_context = HoldBrowser::default();
-        list_context.set_tooltip("Double-click to edit, or click View / Edit… for the full view");
-        let mut btn_ctx_manage = Button::default().with_label("View / Edit…");
-        btn_ctx_manage.set_tooltip(
-            "Open full Active Context & Rules view to browse, reveal, or edit entries",
-        );
-        let mut btn_ctx_reveal = Button::default().with_label("Reveal");
-        btn_ctx_reveal.set_tooltip("Reveal selected file in file manager");
-        btn_ctx_reveal.deactivate();
 
         let mut status_bottom_spacer = Frame::default();
         status_bottom_spacer.set_frame(fltk::enums::FrameType::NoBox);
@@ -263,16 +228,12 @@ impl Inspector {
             tab_subagents,
             tab_changes,
             status_scroll,
-            card_controls,
-            hdr_controls,
-            lbl_backend,
-            choice_backend,
-            lbl_model,
-            input_model,
-            lbl_effort,
-            choice_effort,
-            lbl_mode,
-            choice_mode,
+            card_session,
+            hdr_session,
+            lbl_state,
+            lbl_session_id,
+            lbl_pid_mem,
+            sep_config,
             lbl_agent,
             choice_agent,
             lbl_schema,
@@ -280,26 +241,21 @@ impl Inspector {
             btn_manage_schemas,
             lbl_prompt,
             btn_system_prompt,
-            card_session,
-            hdr_session,
-            lbl_state,
-            lbl_session_id,
-            lbl_pid_mem,
-            card_usage,
-            hdr_usage,
+            sep_usage,
+            usage_visual,
+            btn_compact,
+            hdr_usage_details,
+            usage_tokens_bar,
             lbl_tokens,
             lbl_cache_tokens,
             lbl_cost_dur,
-            lbl_context,
-            btn_compact,
             lbl_budget,
             btn_budget,
             btn_clear_budget,
-            lbl_rate_limits,
-            card_ext,
-            hdr_ext,
-            lbl_plugins,
-            lbl_mcp,
+            sep_checkpoints,
+            lbl_checkpoints,
+            choice_checkpoints,
+            btn_rewind_checkpoint,
             card_perms,
             hdr_perms,
             lbl_perms_empty,
@@ -310,17 +266,6 @@ impl Inspector {
             btn_perm_allow,
             btn_perm_always,
             btn_perm_deny,
-            card_checkpoints,
-            hdr_checkpoints,
-            lbl_checkpoints_empty,
-            list_checkpoints,
-            btn_rewind_checkpoint,
-            card_context,
-            hdr_context,
-            lbl_context_summary,
-            list_context,
-            btn_ctx_manage,
-            btn_ctx_reveal,
             status_bottom_spacer,
             subagents_group,
             sub_empty,

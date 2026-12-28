@@ -287,6 +287,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 /// Concise single-line label for the simplified sidebar Context & Rules card.
+#[cfg(test)]
 pub fn format_context_row_compact(entry: &ContextEntry) -> String {
     let marker = if entry.active_for_backend {
         "●"
@@ -313,6 +314,7 @@ pub fn format_context_row_detailed(entry: &ContextEntry) -> String {
 }
 
 /// Short summary for the sidebar Context & Rules card (e.g. "3 active · 2 rules, 1 skill").
+#[cfg(test)]
 pub fn format_context_summary(entries: &[ContextEntry]) -> String {
     use crate::git_ops::ContextKind;
     if entries.is_empty() {
@@ -368,6 +370,7 @@ pub fn format_context_summary(entries: &[ContextEntry]) -> String {
 }
 
 /// Compact badge shown on the right of the Plugins & MCP header (e.g. "2 plug · 3 MCP").
+#[cfg(test)]
 pub fn format_extensions_badge(plugins_summary: &str, mcp_summary: &str) -> String {
     let parse_count = |s: &str| -> usize {
         let t = s.trim();

@@ -75,7 +75,6 @@ pub(crate) enum Action {
     /// The path in the folder field was changed by hand. `capture` reads it.
     FolderTyped,
     Backend,
-    Model,
     ModelEffort(String, String),
     Effort,
     Agent,

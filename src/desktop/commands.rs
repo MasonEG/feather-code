@@ -541,7 +541,7 @@ impl Desktop {
                 } else {
                     backend.clone()
                 };
-                let title = format!("System Prompt — {ep_name}");
+                let title = format!("Context Viewer — {ep_name}");
                 let initial_prompt = s.effective_custom_system_prompt(&self.cfg);
                 let inheriting_default =
                     is_api && s.system_prompt.is_none() && !initial_prompt.trim().is_empty();
@@ -571,11 +571,17 @@ impl Desktop {
                     None
                 };
 
-                // Build a lightweight snapshot for live preview updates while the modal is open.
+                let context_entries = self.scan_for_inspector().context.clone();
+                let chat_history = self.tabs[i]
+                    .log
+                    .as_ref()
+                    .map(|l| l.text())
+                    .unwrap_or_default();
+
+                // Build a lightweight snapshot for live payload preview updates while the modal is open.
                 let cfg_snap = self.cfg.clone();
                 let preview_tab_snap = self.tabs[i].session.to_snap();
                 let preview_orch_block = {
-                    // Preserve any active live orchestrator block in preview via preview helper
                     let mut dummy = Session::restore(
                         &serde_json::to_value(&preview_tab_snap).unwrap_or(Value::Null),
                         &cfg_snap,
@@ -587,20 +593,30 @@ impl Desktop {
                     dummy.orch_prompt_block = self.tabs[i].session.orch_prompt_block.clone();
                     dummy
                 };
-                let preview_res = inspector::system_prompt_dialog(
+                let viewer_res = inspector::context_viewer_dialog(
                     &title,
                     backend_note,
                     &initial_prompt,
                     is_api,
                     initial_rules,
                     endpoint_default_label.as_deref(),
+                    &context_entries,
+                    inspector::ContextViewerTab::Prompt,
                     move |prompt, inc_rules| {
-                        preview_orch_block
-                            .preview_effective_system_prompt(&cfg_snap, prompt, inc_rules)
+                        preview_orch_block.preview_model_payload(
+                            &cfg_snap,
+                            prompt,
+                            inc_rules,
+                            &chat_history,
+                        )
                     },
                     &self.theme,
                 );
-                if let Some(res) = preview_res {
+                if viewer_res.context_edited {
+                    self.inspector_scan = None;
+                    self.sync_inspector_status();
+                }
+                if let Some(res) = viewer_res.prompt_change {
                     let applied_live = if res.save_as_endpoint_default && is_api {
                         let mut eps = crate::backends::api::endpoints_from_cfg(&self.cfg);
                         if let Some(ep) = eps.iter_mut().find(|e| e.id == backend) {

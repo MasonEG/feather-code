@@ -246,19 +246,16 @@ mod tests {
     fn menu_rebuild_leaves_choice_labels_available_for_draw() {
         let shared = RefCell::new(SharedState::default());
         let items = [("a".into(), "A/B".into()), ("b".into(), "A/B".into())];
-        let menu = prepare_choice_items(&mut shared.borrow_mut().backend_state, &items).unwrap();
+        let menu = prepare_choice_items(&mut shared.borrow_mut().agent_state, &items).unwrap();
         for (index, label) in menu.iter().enumerate() {
             let state = shared.borrow();
-            assert_eq!(
-                *label,
-                escape_menu_label(&state.backend_state.labels[index])
-            );
-            assert_eq!(state.backend_state.values[index], items[index].0);
+            assert_eq!(*label, escape_menu_label(&state.agent_state.labels[index]));
+            assert_eq!(state.agent_state.values[index], items[index].0);
         }
         assert_ne!(menu[0], menu[1]);
-        assert!(prepare_choice_items(&mut shared.borrow_mut().backend_state, &items).is_none());
+        assert!(prepare_choice_items(&mut shared.borrow_mut().agent_state, &items).is_none());
         assert_eq!(
-            prepare_choice_items(&mut shared.borrow_mut().backend_state, &[]),
+            prepare_choice_items(&mut shared.borrow_mut().agent_state, &[]),
             Some(vec![])
         );
     }

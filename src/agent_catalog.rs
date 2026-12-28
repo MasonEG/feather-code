@@ -120,7 +120,6 @@ pub fn available_models_for_backend(cfg: &Value, backend: &str) -> Vec<String> {
             .into_iter()
             .map(String::from)
             .collect(),
-        b if api::is_api_backend(b) => api::default_models_for_cfg(b, cfg),
         _ => Vec::new(),
     };
     let mut out = Vec::new();
@@ -394,7 +393,7 @@ fn listed_choice(
     let mut out = json!({
         "connection": backend,
         "name": connection_label(cfg, backend),
-        "usd_cap_enforced": crate::orchestrator::reports_cost_for(backend, cfg),
+        "usd_cap_enforced": crate::orchestrator::reports_cost(backend),
     });
     if let Some(why) = unready(backend) {
         out["unavailable"] = json!(why);

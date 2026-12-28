@@ -190,6 +190,7 @@ pub struct Form {
     pub permission_mode: String,
     pub tools: String,
     pub blocked: String,
+    pub servers: String,
     pub max_turns: String,
     pub worktree: bool,
     pub prompt: String,
@@ -205,6 +206,7 @@ const CHECK: &[&str] = &["check"];
 const RETRIES: &[&str] = &["checkRetries", "check_retries", "check-retries"];
 const PERMISSION: &[&str] = &["permissionMode", "permission_mode", "permission-mode"];
 const TOOLS: &[&str] = &["tools"];
+const SERVERS: &[&str] = &["mcpServers", "mcp_servers", "mcp-servers"];
 const BLOCKED: &[&str] = &["disallowedTools", "disallowed_tools", "disallowed-tools"];
 const TURNS: &[&str] = &["maxTurns", "max_turns", "max-turns"];
 const ISOLATION: &[&str] = &["isolation"];
@@ -231,6 +233,7 @@ impl Form {
             check_retries: def.check_retries.map(|n| n.to_string()).unwrap_or_default(),
             permission_mode: def.permission_mode.clone(),
             tools: def.tools.join(", "),
+            servers: def.mcp_servers.join(", "),
             blocked: def.disallowed_tools.join(", "),
             max_turns: def.max_turns.map(|n| n.to_string()).unwrap_or_default(),
             worktree: def.isolation.eq_ignore_ascii_case("worktree"),
@@ -251,6 +254,7 @@ impl Form {
             check_retries: value_of(text, RETRIES).trim().into(),
             permission_mode: value_of(text, PERMISSION).trim().into(),
             tools: list(TOOLS),
+            servers: list(SERVERS),
             blocked: list(BLOCKED),
             max_turns: value_of(text, TURNS).trim().into(),
             worktree: value_of(text, ISOLATION)
@@ -276,6 +280,7 @@ impl Form {
             (EFFORT, &self.effort, &old.effort),
             (PERMISSION, &self.permission_mode, &old.permission_mode),
             (TOOLS, &self.tools, &old.tools),
+            (SERVERS, &self.servers, &old.servers),
             (BLOCKED, &self.blocked, &old.blocked),
             (TURNS, &self.max_turns, &old.max_turns),
             (ISOLATION, isolation, was_isolated),
@@ -336,6 +341,7 @@ pub fn other_fields(text: &str) -> Vec<String> {
         PERMISSION,
         TOOLS,
         BLOCKED,
+        SERVERS,
         TURNS,
         ISOLATION,
         CONNECTION,
@@ -617,6 +623,7 @@ Be careful.
             extends: "base".into(),
             check: "cargo test && echo 'a: b' # all".into(),
             check_retries: "3".into(),
+            servers: "docs, pdf".into(),
             ..Default::default()
         };
         assert!(form.check().is_ok());
@@ -628,6 +635,7 @@ Be careful.
             (def.connection, def.extends),
             ("codex".into(), "base".into())
         );
+        assert_eq!(def.mcp_servers, ["docs", "pdf"]);
         assert_eq!((def.check, def.check_retries), (form.check, Some(3)));
     }
 

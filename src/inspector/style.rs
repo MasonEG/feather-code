@@ -93,6 +93,7 @@ impl Inspector {
             &mut self.lbl_team,
             &mut self.lbl_session_id,
             &mut self.lbl_process,
+            &mut self.lbl_mcp,
         ] {
             lbl.set_frame(FrameType::NoBox);
             lbl.set_label_size((t.size - 1).max(11));
@@ -238,6 +239,7 @@ impl Inspector {
             &mut self.val_memory,
             &mut self.val_session_id,
             &mut self.val_process,
+            &mut self.val_mcp,
         ] {
             value.set_frame(FrameType::NoBox);
             value.set_label_size(paint::control_size(t));

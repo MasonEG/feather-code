@@ -10,16 +10,7 @@ const NO_TEAM: &str =
 
 /// Whether a backend reports what a turn cost in USD. For the others a USD budget cap cannot be enforced.
 pub fn reports_cost(backend: &str) -> bool {
-    backend == "claude" || backend == "openrouter" || backend.contains("openrouter")
-}
-
-/// Config-aware version of `reports_cost` (checks endpoint URL for OpenRouter).
-pub fn reports_cost_for(backend: &str, cfg: &Value) -> bool {
-    reports_cost(backend)
-        || (crate::backends::api::is_api_backend(backend)
-            && crate::backends::api::looks_like_openrouter(
-                &crate::backends::api::resolve_base_url(backend, cfg),
-            ))
+    backend == "claude"
 }
 
 /// The model and effort a worker runs with: what was picked for it, then its agent definition's, then the spawner's on
@@ -276,7 +267,7 @@ impl OrchestratorInner {
                     "worktree_isolation": wants_worktree(def.as_ref(), &parent.cwd),
                     "agent_def": w.agent_def,
                     "check_command": w.check_command,
-                    "usd_cap_enforced": reports_cost_for(&pick.backend, &parent.cfg),
+                    "usd_cap_enforced": reports_cost(&pick.backend),
                     "can_spawn": w.can_spawn,
                 });
                 let choices = agent_catalog::choices(w, me, &parent.cfg, search, &unready);

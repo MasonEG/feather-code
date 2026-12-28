@@ -70,7 +70,7 @@ Open **Menu → Connections…** to find installed CLIs, configure executable pa
 
 - **Command-line agents** include Claude Code, OpenAI Codex and Antigravity (`agy`).
 - **Agent Client Protocol (ACP)** connections support OpenClaw and other ACP-compatible commands.
-- **OpenAI-compatible API** connections include OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio and vLLM. You can save multiple endpoints with separate names and default models.
+- **OpenAI-compatible API** connections use a name, base URL, optional key or environment variable, and model. Use **Test** to discover models or enter a model ID yourself.
 
 <details>
 <summary><b>Backend commands and permissions</b></summary>
@@ -81,9 +81,9 @@ Open **Menu → Connections…** to find installed CLIs, configure executable pa
 | **OpenAI Codex** | `codex exec --json` (`resume <thread>` after turn 1) | Sandbox mode | Choose `Read only`, `Workspace write`, or `Full access` from the composer bar |
 | **Antigravity (`agy`)** | `agy acp` (Agent Client Protocol over stdio) | Yes | Auto-loads available models, reasoning effort (`thought_level`), and approval modes (`default`, `accept-edits`, `auto`, `plan`) |
 | **OpenClaw / Custom ACP** | `openclaw acp` or any JSON-RPC 2.0 ACP agent command | Yes | Configure any ACP-compliant CLI in **Menu → Connections…** |
-| **OpenAI-compatible endpoints** | HTTPS/HTTP SSE (`/chat/completions` & `/models`) via `curl` | Yes | Add multiple named endpoints in **Menu → Connections…** (presets for OpenRouter, Hugging Face, OpenAI, Ollama, LM Studio, or custom `/v1` URLs); API keys stored `0600` in `secrets.json` or read from configurable env vars; supports streaming reasoning/text, image attachments, built-in coding tools (`Ask first`, `Accept edits`, `Auto`, `Plan`, `Chat only`), and native multi-agent orchestration tools |
+| **OpenAI-compatible API** | HTTP streaming via `curl` | Yes | Uses `/chat/completions` and optionally `/models`. Supports image attachments, built-in coding tools, local MCP tools and teams. |
 
-What a worker runs on is set by its role’s **Runs on** (see [Teams of agents](#teams-of-agents)). For one fixed agent on a named API connection, leave the model blank to use the connection’s default. Set **System prompt** separately to use the agent default, inherit the immediate parent’s prompt, supply custom instructions, or append them to the parent’s prompt. Set **May start** to no roles to prevent that worker from spawning more workers.
+Choose a connection and model for each agent in **Agents…**. Add agents to a team and choose who they can start in **Teams…**. See [Teams of agents](#teams-of-agents).
 
 If a provider rejects tools, feather-code shows the error. Choose **Chat only** to continue without coding or orchestration tools.
 
@@ -111,7 +111,7 @@ Linux packages are x86_64 and need glibc 2.35 or newer. Each release comes with 
 - **macOS and Windows builds are unsigned.** On macOS, you may need to allow the app in **System Settings → Privacy & Security**. Windows may show a SmartScreen warning. CI checks that the window opens on Windows and Intel Macs. The Apple silicon build is compiled only. Neither platform has been tested manually.
 
 - **Windows** needs [Git for Windows](https://git-scm.com/download/win), whose shell also runs plugin hooks and the API agents' commands. Stopping an agent ends it at once. Desktop notifications, pasting images, memory figures and the MCP companions are missing.
-- **macOS** lacks pasting images, memory figures and `pdf-mcp`, and processes that leave their agent's process group are not found when it stops.
+- **macOS** lacks pasting images and memory figures, and processes that leave their agent's process group are not found when it stops.
 
 </details>
 
@@ -171,13 +171,14 @@ For Docker, replace `podman run` with `docker run`. The build writes the binary 
 </details>
 
 <details>
-<summary><b>MCP companion binaries</b></summary>
+<summary><b>Optional MCP tools</b></summary>
 
 ```bash
 cargo build --release --manifest-path mcp/mcp-share/Cargo.toml   # multiplex local MCP servers across sessions
 cargo build --release --manifest-path mcp/pdf-mcp/Cargo.toml     # native Rust PDF MCP server (~3 MB vs ~190 MB Node)
 ```
 
+For the PDF plugin, build the second binary, then use **Plugins… → Add folder…** and select `mcp/pdf-mcp`. Keep the build in that folder. Disable other servers named `pdf` to avoid a name conflict. The app no longer swaps in a different program automatically.
 </details>
 
 <details>
@@ -269,7 +270,7 @@ The app includes 60 themes from three sources.
 
 <sub>Linux, release build, one empty tab, Codex Dark, no agent running, display server not counted. The first row was measured on X11 in December 2026, the second when that version was retired.</sub>
 
-Claude Code normally starts a separate process for each local MCP server in each session. In **Menu → MCP servers…**, you can share a server across sessions or use the native PDF server. Sessions that share a server also share its state, including any open Blender scene or ComfyUI workflow.
+Claude Code normally starts a separate process for each local MCP server in each session. In **Menu → MCP servers…**, you can share a server across sessions. Sessions that share a server also share its state, including any open Blender scene or ComfyUI workflow.
 
 <details>
 <summary><b>MCP server memory usage across four sessions</b></summary>
@@ -281,7 +282,7 @@ Claude Code normally starts a separate process for each local MCP server in each
 | `comfy-mcp` (Python) | ~280 MB | **shared**: ~83 MB |
 
 - **Shared** runs a single server behind `mcp-share` (~0.6 MB Rust multiplexer, ~2.4 MB per-session proxy).
-- **Native** swaps in a Rust rewrite (`pdf-mcp`).
+- The optional `pdf-mcp` plugin runs a separate Rust server in each chat by default.
 - See [`mcp/README.md`](mcp/README.md) for architecture details and caveats.
 
 </details>
@@ -297,8 +298,30 @@ Claude Code normally starts a separate process for each local MCP server in each
 - **Connections:** **Menu → Connections…** to configure CLI paths, manage OpenAI-compatible endpoints and their default system prompts, test connections live, and auto-load models
 - **System prompt:** **Menu → This chat → Context viewer…** (or **View Context** in the inspector's **Status** tab) to view the effective prompt and edit per-session or endpoint-default instructions
 - **Appearance & defaults:** **Menu → Settings…** (`Ctrl+,`) to configure themes, UI scale, fonts, default folder, and composer max width (`35%–100%`, default `60%`)
-- **MCP servers:** **Menu → MCP servers…** to enable/disable, share via `mcp-share`, or use native Rust replacements
+- **MCP servers** are managed under **Menu → MCP servers…**. The inspector shows their status under the connection name.
 - **Run records:** `~/.config/feather-code/orchestrator-runs/` holds one private JSON-lines file per session that starts workers. The newest 200 are kept. Turn them off with `"orch_run_records": false` in `config.json`
+
+</details>
+
+<details>
+<summary><b>MCP setup and status</b></summary>
+
+**Use saved MCP servers** includes enabled standalone entries. Enabled plugins supply their own servers independently. The checkbox beside each server controls whether Feather offers it. **Strict MCP config for Claude** limits Claude to the supplied configuration when saved MCP configuration is enabled. Changes apply at the next connection start.
+
+| Connection | How MCP tools reach the model |
+|---|---|
+| Claude Code | Feather passes a private per-session configuration to Claude. |
+| Codex | Feather supplies local commands and remote HTTP URLs through CLI configuration. Header values use environment variables. Use distinct server names and environment keys. |
+| ACP and Antigravity | Feather sends the list when opening or resuming a session. The agent determines which transports work. |
+| API | Check **API** beside a local server. The first turn in a tool-enabled mode starts the selected servers. The model must support function calling. |
+
+Hover over **MCP** in **Status** for server names. API chats show discovery results, tool counts and failures. Other connections show what Feather configured. The CLI may also have servers of its own.
+
+API connections support stdio tools. Use letters, digits, underscores and hyphens for server and tool names. The full function name can have up to 64 characters. Chat only and Plan omit external tools. Other modes ask before a call unless you chose Auto or already approved that tool for the session. Text and structured results go back to the model. Images appear in the transcript and the model receives the cached file path. A timeout or cancellation closes the affected client. Start a new turn to retry. Only enable servers you trust. Their startup commands run locally, and the selected endpoint receives tool descriptions and results.
+
+**Agents… → MCP servers** accepts comma-separated names (`mcpServers` in Markdown). Empty inherits the available servers. A list narrows what Feather supplies. Subagent tool permissions can narrow it further. A whole server uses `mcp__docs` and a single API tool uses `mcp__docs__read`. A CLI can still have independently configured tools.
+
+**Shared** routes local clients through `mcp-share`. It is off by default for new entries. Leave it off for accounts, browser tabs or any state that should stay separate. Existing sharing choices are preserved.
 
 </details>
 
@@ -452,7 +475,7 @@ feather-code is in alpha. Automated tests cover parts of the interface. Some int
 - **Claude Code:** Tested end-to-end (streaming, tool rows, permission round trips, subagent replay, and results).
 - **Antigravity (`agy`):** Live ACP `initialize` + `session/new` handshake, model discovery, reasoning effort (`thought_level`), and approval mode switching verified against `agy acp`.
 - **Codex:** Fresh prompts and CLI thread resume tested end-to-end.
-- **MCP tools:** `mcp-share` integration-tested across concurrent Claude sessions with idle shutdown; `pdf-mcp` validated against the Node PDF server across 920+ scripted/fuzzed calls (HTTP mode not ported).
+- **MCP tools** have automated tests for API tool approval, image results, cancellation and sharing. External CLI support depends on the installed agent.
 
 </details>
 

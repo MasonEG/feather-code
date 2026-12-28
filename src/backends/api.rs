@@ -1,5 +1,4 @@
-//! OpenAI-compatible HTTP API backends: OpenRouter, Hugging Face Inference Providers, and custom
-//! OpenAI-compatible endpoints (OpenAI, Ollama, vLLM, Groq, etc.).
+//! Named OpenAI-compatible Chat Completions connections.
 //!
 //! Uses `curl` for HTTPS/SSE streaming so the app stays zero-dependency on HTTP/TLS crates.
 //! API keys are stored in `<config_dir>/secrets.json` (0600 via `sys::write_atomic_private`)
@@ -32,13 +31,13 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ApiEndpoint {
-    /// Stable backend ID, always `"api-<slug>"` (no colons; safe for saved keys & archive dirs).
+    /// Stable backend ID, normally `"api-<slug>"` (no colons; safe for saved keys & archive dirs).
     pub id: String,
-    /// Display name shown in Connection Manager, backend selector, palette, and agent definitions.
+    /// Name shown in Connections, the connection picker and agent definitions.
     pub name: String,
-    /// Base URL without trailing slash (e.g. `https://openrouter.ai/api/v1`, `http://localhost:11434/v1`).
+    /// Base URL without a trailing slash.
     pub base_url: String,
-    /// Optional environment variable fallback name for the API key (e.g. `OPENROUTER_API_KEY`).
+    /// Optional environment variable fallback name for the API key.
     #[serde(default)]
     pub env_var: String,
     /// Default model ID for this endpoint.
@@ -70,52 +69,6 @@ impl Default for ApiEndpoint {
         }
     }
 }
-
-pub struct ApiPreset {
-    pub label: &'static str,
-    pub name: &'static str,
-    pub base_url: &'static str,
-    pub env_var: &'static str,
-}
-
-pub const API_PRESETS: &[ApiPreset] = &[
-    ApiPreset {
-        label: "Custom OpenAI-compatible",
-        name: "",
-        base_url: "",
-        env_var: "OPENAI_API_KEY",
-    },
-    ApiPreset {
-        label: "OpenRouter",
-        name: "OpenRouter",
-        base_url: "https://openrouter.ai/api/v1",
-        env_var: "OPENROUTER_API_KEY",
-    },
-    ApiPreset {
-        label: "Hugging Face",
-        name: "Hugging Face",
-        base_url: "https://router.huggingface.co/v1",
-        env_var: "HF_TOKEN",
-    },
-    ApiPreset {
-        label: "OpenAI",
-        name: "OpenAI",
-        base_url: "https://api.openai.com/v1",
-        env_var: "OPENAI_API_KEY",
-    },
-    ApiPreset {
-        label: "Ollama (local)",
-        name: "Ollama",
-        base_url: "http://localhost:11434/v1",
-        env_var: "",
-    },
-    ApiPreset {
-        label: "LM Studio (local)",
-        name: "LM Studio",
-        base_url: "http://localhost:1234/v1",
-        env_var: "",
-    },
-];
 
 pub fn is_api_backend(backend: &str) -> bool {
     backend == "api"
@@ -164,20 +117,6 @@ pub fn make_endpoint_id(name: &str, existing: &[ApiEndpoint]) -> String {
         }
     }
     format!("{base}-{}", std::process::id())
-}
-
-pub fn looks_like_openrouter(base_url: &str) -> bool {
-    base_url.to_ascii_lowercase().contains("openrouter.ai")
-}
-
-pub fn looks_like_huggingface(base_url: &str) -> bool {
-    let l = base_url.to_ascii_lowercase();
-    l.contains("huggingface.co") || l.contains("hf.co")
-}
-
-pub fn requires_api_key_url(base_url: &str) -> bool {
-    let l = base_url.to_ascii_lowercase();
-    looks_like_openrouter(&l) || looks_like_huggingface(&l) || l.contains("api.openai.com")
 }
 
 /// Reads configured OpenAI-compatible endpoints from `cfg["api_endpoints"]`.
@@ -266,8 +205,6 @@ pub fn endpoint_name(cfg: &Value, backend: &str) -> String {
         return ep.name;
     }
     match backend {
-        "openrouter" => "OpenRouter".into(),
-        "huggingface" => "Hugging Face".into(),
         "api" => "OpenAI-compatible API".into(),
         other => other.strip_prefix("api-").unwrap_or(other).to_string(),
     }
@@ -413,64 +350,13 @@ pub(crate) fn load_workspace_rules_with_home(
     out
 }
 
-pub fn default_base_url(backend: &str) -> &'static str {
-    match backend {
-        "openrouter" => "https://openrouter.ai/api/v1",
-        "huggingface" => "https://router.huggingface.co/v1",
-        _ => "",
-    }
-}
-
-pub fn default_models(backend: &str) -> Vec<String> {
-    match backend {
-        "openrouter" => [
-            "anthropic/claude-sonnet-4",
-            "openai/gpt-4.1",
-            "google/gemini-2.5-pro",
-            "deepseek/deepseek-chat-v3-0324",
-            "meta-llama/llama-4-maverick",
-        ]
-        .map(String::from)
-        .to_vec(),
-        "huggingface" => [
-            "Qwen/Qwen2.5-Coder-32B-Instruct",
-            "Qwen/Qwen3-32B",
-            "meta-llama/Llama-3.3-70B-Instruct",
-            "deepseek-ai/DeepSeek-R1",
-            "mistralai/Mistral-Small-24B-Instruct-2501",
-        ]
-        .map(String::from)
-        .to_vec(),
-        _ => Vec::new(),
-    }
-}
-
-pub fn default_models_for_cfg(backend: &str, cfg: &Value) -> Vec<String> {
-    let url = resolve_base_url(backend, cfg);
-    if backend == "openrouter" || looks_like_openrouter(&url) {
-        default_models("openrouter")
-    } else if backend == "huggingface" || looks_like_huggingface(&url) {
-        default_models("huggingface")
-    } else {
-        Vec::new()
-    }
-}
-
-pub fn default_env_vars(backend: &str) -> &'static [&'static str] {
+// Only IDs from before named connections can use implicit credentials.
+fn default_env_vars(backend: &str) -> &'static [&'static str] {
     match backend {
         "openrouter" => &["OPENROUTER_API_KEY"],
         "huggingface" => &["HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HUGGINGFACE_API_KEY"],
         "api" => &["OPENAI_API_KEY"],
         _ => &[],
-    }
-}
-
-pub fn env_hint(backend: &str) -> &'static str {
-    match backend {
-        "openrouter" => "OPENROUTER_API_KEY",
-        "huggingface" => "HF_TOKEN",
-        "api" => "OPENAI_API_KEY",
-        _ => "OPENAI_API_KEY",
     }
 }
 
@@ -502,7 +388,7 @@ pub fn default_mode_for_api(backend: &str, cfg: &Value) -> String {
         .to_string()
 }
 
-/// Resolves the base URL for an API backend from `cfg["api_endpoints"]`, legacy keys, or provider default.
+/// Resolves the base URL for an API backend from `cfg["api_endpoints"]`, or legacy keys.
 pub fn resolve_base_url(backend: &str, cfg: &Value) -> String {
     if let Some(ep) = find_endpoint(cfg, backend) {
         if !ep.base_url.is_empty() {
@@ -511,12 +397,7 @@ pub fn resolve_base_url(backend: &str, cfg: &Value) -> String {
     }
     let key = format!("{backend}_base_url");
     let raw = cfg[&key].as_str().unwrap_or("").trim();
-    let url = if raw.is_empty() {
-        default_base_url(backend)
-    } else {
-        raw
-    };
-    url.trim_end_matches('/').to_string()
+    raw.trim_end_matches('/').to_string()
 }
 
 /// Validates that a URL is an `http://` or `https://` URL without control characters.
@@ -659,7 +540,7 @@ struct CurlConfigFile {
 }
 
 impl CurlConfigFile {
-    fn create(api_key: &str, extra_headers: &[(&str, &str)]) -> Result<Self, String> {
+    fn create(api_key: &str) -> Result<Self, String> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = crate::config_dir().join("tmp");
@@ -671,13 +552,6 @@ impl CurlConfigFile {
                 curl_escape(api_key)
             ));
         }
-        for (k, v) in extra_headers {
-            content.push_str(&format!(
-                "header = \"{}: {}\"\n",
-                curl_escape(k),
-                curl_escape(v)
-            ));
-        }
         crate::sys::write_atomic_private(&path, content.as_bytes())?;
         Ok(Self { path })
     }
@@ -686,17 +560,6 @@ impl CurlConfigFile {
 impl Drop for CurlConfigFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn provider_headers(backend: &str, base_url: &str) -> Vec<(&'static str, &'static str)> {
-    if backend == "openrouter" || looks_like_openrouter(base_url) {
-        vec![
-            ("HTTP-Referer", "https://github.com/feather-code"),
-            ("X-Title", "feather-code"),
-        ]
-    } else {
-        Vec::new()
     }
 }
 
@@ -748,7 +611,7 @@ fn read_http_status(out: &mut BufReader<impl Read>) -> Option<u16> {
     }
 }
 
-/// Extracts a human-readable error message from an OpenAI/OpenRouter/HF JSON error response.
+/// Extracts a human-readable error message from an Chat Completions error response.
 fn extract_api_error(status: u16, body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         if let Some(msg) = v["error"]["message"]
@@ -778,11 +641,11 @@ fn extract_api_error(status: u16, body: &str) -> String {
 }
 
 /// Probes an OpenAI-compatible `/models` endpoint and returns discovered model IDs.
-pub fn probe_models(backend: &str, base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+pub fn probe_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
     let curl = locate_curl().ok_or("curl not found in PATH")?;
     let base = validate_url(base_url)?;
     let url = format!("{base}/models");
-    let cfg_file = CurlConfigFile::create(api_key, &provider_headers(backend, &base))?;
+    let cfg_file = CurlConfigFile::create(api_key)?;
 
     let mut cmd = platform::command(curl);
     cmd.args([
@@ -858,6 +721,7 @@ pub struct ApiBackend {
     pending_perm: PendingPerm,
     running: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    mcp: Arc<crate::mcp_client::Pool>,
     active_pid: Arc<Mutex<Option<u32>>>,
     active_orch_stream: ActiveOrchStream,
     turn: AtomicU64,
@@ -921,19 +785,6 @@ impl ApiBackend {
     pub fn start(o: &StartOpts, emit: Emit) -> Result<Self, String> {
         let curl = locate_curl().ok_or("curl is required for API connections but was not found")?;
         let base_url = validate_url(&o.api_base_url)?;
-        if requires_api_key_url(&base_url) && o.api_key.trim().is_empty() {
-            let hint = if looks_like_openrouter(&base_url) {
-                "OPENROUTER_API_KEY"
-            } else if looks_like_huggingface(&base_url) {
-                "HF_TOKEN"
-            } else {
-                env_hint(&o.backend)
-            };
-            return Err(format!(
-                "No API key configured for {} — set it in Menu → Connections… or export {hint}",
-                o.backend
-            ));
-        }
         let mut opts = o.clone();
         opts.api_base_url = base_url;
 
@@ -964,6 +815,7 @@ impl ApiBackend {
             pending_perm: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            mcp: Arc::default(),
             active_pid: Arc::new(Mutex::new(None)),
             active_orch_stream: Arc::new(Mutex::new(None)),
             turn: AtomicU64::new(0),
@@ -1307,6 +1159,7 @@ fn tool_needs_permission(mode: &str, tool_name: &str, always: &HashSet<String>) 
         "read_file" | "list_files" => false,
         "write_file" | "edit_file" => !matches!(mode, "accept-edits" | "auto"),
         "run_command" => mode != "auto",
+        n if crate::tool_policy::is_mcp(n) => mode != "auto",
         _ => true,
     }
 }
@@ -1709,11 +1562,7 @@ fn stream_completion(
     cancelled: &Arc<AtomicBool>,
 ) -> Result<StreamOutcome, RequestError> {
     let url = format!("{}/chat/completions", opts.api_base_url);
-    let cfg_file = CurlConfigFile::create(
-        &opts.api_key,
-        &provider_headers(&opts.backend, &opts.api_base_url),
-    )
-    .map_err(RequestError::Fatal)?;
+    let cfg_file = CurlConfigFile::create(&opts.api_key).map_err(RequestError::Fatal)?;
 
     let mut body = json!({
         "model": opts.model,
@@ -1959,7 +1808,7 @@ impl StreamOutcome {
                 }
             }
         }
-        // OpenRouter splits a single reasoning block across deltas sharing its index.
+        // Some servers split a single reasoning block across deltas sharing its index.
         if let Some(details) = msg["reasoning_details"].as_array() {
             let Value::Array(blocks) = self
                 .metadata
@@ -2098,8 +1947,6 @@ impl Backend for ApiBackend {
         if opts.model.trim().is_empty() {
             if !opts.api_default_model.trim().is_empty() {
                 opts.model = opts.api_default_model.trim().into();
-            } else if let Some(first) = default_models(&opts.backend).into_iter().next() {
-                opts.model = first;
             } else {
                 self.running.store(false, Ordering::Release);
                 return Err(
@@ -2120,6 +1967,7 @@ impl Backend for ApiBackend {
         let pending_perm = self.pending_perm.clone();
         let running = self.running.clone();
         let cancelled = self.cancelled.clone();
+        let mcp = self.mcp.clone();
         let active_pid = self.active_pid.clone();
         let active_orch_stream = self.active_orch_stream.clone();
 
@@ -2151,6 +1999,9 @@ impl Backend for ApiBackend {
             };
             let orch = orch_env_from(&opts.env);
             let mut tools = tool_definitions(&mode, orch.as_ref());
+            if !matches!(mode.as_str(), "chat" | "plan") && !opts.mcp_servers.is_empty() {
+                tools.extend(mcp.discover(&opts, &cancelled));
+            }
             tools.retain(|t| {
                 !refused_by_policy(&opts, t["function"]["name"].as_str().unwrap_or(""))
             });
@@ -2351,6 +2202,7 @@ impl Backend for ApiBackend {
                         }
                     };
 
+                    let mut images = Vec::new();
                     let (content, tool_err) = if cancelled.load(Ordering::Acquire) {
                         ("Interrupted".into(), true)
                     } else if refused {
@@ -2360,6 +2212,10 @@ impl Backend for ApiBackend {
                         )
                     } else if !allowed {
                         ("Denied by user".into(), true)
+                    } else if crate::tool_policy::is_mcp(&tc.name) {
+                        let (result, error, blocks) = mcp.call(&tc.name, &input, &cancelled);
+                        images = blocks;
+                        (truncate_output(result), error)
                     } else {
                         exec_tool(
                             &tc.name,
@@ -2377,6 +2233,7 @@ impl Backend for ApiBackend {
                         "kind": "tool_result",
                         "id": ui_id,
                         "content": content,
+                        "images":images,
                         "is_error": tool_err
                     }));
 
@@ -2476,6 +2333,11 @@ impl Backend for ApiBackend {
 
     fn stop(&self) {
         let _ = self.interrupt();
+        self.mcp.stop();
+    }
+
+    fn mcp_status(&self) -> Option<crate::mcp_client::Status> {
+        Some(self.mcp.status(&self.opts.lock().unwrap().mcp_servers))
     }
 
     fn history(&self) -> Option<Vec<Value>> {
@@ -2490,11 +2352,11 @@ impl Backend for ApiBackend {
     }
 
     fn pids(&self) -> Vec<u32> {
-        self.active_pid
-            .lock()
-            .unwrap()
-            .map(|p| vec![p])
-            .unwrap_or_default()
+        let mut pids = self.mcp.pids();
+        if let Some(pid) = *self.active_pid.lock().unwrap() {
+            pids.insert(0, pid);
+        }
+        pids
     }
 }
 
@@ -2577,12 +2439,13 @@ mod tests {
             body
         );
         let (base_url, handle) = start_mock_server(resp);
-        let models = probe_models("openrouter", &base_url, "secret-token").unwrap();
+        let models = probe_models(&base_url, "secret-token").unwrap();
         assert_eq!(models, vec!["a/model", "z/model"]);
         let raw_req = handle.join().unwrap();
         assert!(raw_req.contains("GET /v1/models HTTP/1.1"));
         assert!(raw_req.contains("Authorization: Bearer secret-token"));
-        assert!(raw_req.contains("X-Title: feather-code"));
+        assert!(!raw_req.contains("X-Title:"));
+        assert!(!raw_req.contains("HTTP-Referer:"));
     }
 
     #[test]
@@ -2889,6 +2752,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn serve_tool_pair(listener: TcpListener, call: &str, done: &str) -> [Value; 2] {
+        [call, done].map(|body| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len=0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+
+                }
+                let mut req = vec![0; len];
+                reader.read_exact(&mut req).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                serde_json::from_slice::<Value>(&req).unwrap()
+            })
+    }
+
+    #[test]
+    fn mcp_tool_requires_approval_and_returns_text_and_images() {
+        let dir = crate::util::temp_dir("api-mcp");
+        let mock_server = dir.join("mock_server.py");
+        let py = r#"import sys, json
+PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    rid = req["id"]
+    if m == "initialize":
+        res = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "demo", "version": "0.1.12"}}
+    elif m == "tools/list":
+        res = {"tools": [
+            {"name": "screenshot", "description": "Capture viewport", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}}
+        ]}
+    elif m == "tools/call":
+        assert req["params"]["name"] == "screenshot"
+        res = {"content": [{"type": "text", "text": "Viewport PNG"}, {"type": "image", "mimeType": "image/png", "data": PNG_B64}], "isError": False}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&mock_server, py).unwrap();
+
+        // Two-round mock OpenAI server: round 1 calls mcp__demo__screenshot, round 2 finishes.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let call = json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":"capture","type":"function",
+                "function":{"name":"mcp__demo__screenshot","arguments":"{}"}
+            }]},"finish_reason":"tool_calls"}]});
+            let done = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]});
+            let sse = |payload: Value| format!("data: {payload}\n\ndata: [DONE]\n\n");
+            serve_tool_pair(listener, &sse(call), &sse(done))
+        });
+
+        let events = crate::backends::testing::Events::default();
+        let opts = StartOpts {
+            backend: "api-test".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            model: "test-model".into(),
+            permission_mode: "default".into(),
+            api_base_url: format!("http://{addr}/v1"),
+            mcp_servers: vec![json!({
+                "name": "demo",
+                "command": "python3",
+                "args": [mock_server.to_string_lossy()]
+            })],
+            ..Default::default()
+        };
+        let backend = ApiBackend::start(&opts, events.emit()).unwrap();
+        backend.send("Take a screenshot", &[]).unwrap();
+
+        let ask = events.wait("approval", |v| v["kind"] == "permission");
+        backend
+            .respond(ask["request_id"].as_str().unwrap(), "allow")
+            .unwrap();
+        events.wait("finished", |v| v["kind"] == "result");
+        let bodies = server.join().unwrap();
+        assert!(bodies[0]["tools"]
+            .to_string()
+            .contains("mcp__demo__screenshot"));
+        assert!(bodies[1]["messages"].to_string().contains("Viewport PNG"));
+
+        let all = events.all();
+        let tr = all
+            .iter()
+            .find(|e| e["kind"] == "tool_result")
+            .expect("expected tool_result event");
+        assert_eq!(tr["is_error"], false);
+        let imgs = tr["images"].as_array().expect("expected cached images");
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0]["mime"], "image/png");
+        assert!(Path::new(imgs[0]["path"].as_str().unwrap()).is_file());
+
+        assert!(!backend.pids().is_empty());
+        backend.stop();
+        assert!(backend.pids().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_tool_the_lists_forbid_is_not_offered_and_a_call_for_it_does_nothing() {
         use super::super::testing::Events;
@@ -2905,33 +2887,7 @@ mod tests {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: [DONE]\n\n"
             );
-            [call, done].map(|body| {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let (mut head, mut len) = (String::new(), 0);
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            len = v.trim().parse().unwrap();
-                        }
-                    }
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    head.push_str(&line);
-                }
-                let mut req = vec![0; len];
-                reader.read_exact(&mut req).unwrap();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-                serde_json::from_slice::<Value>(&req).unwrap()
-            })
+            serve_tool_pair(listener, call, done)
         });
 
         let ev = Events::default();
@@ -3356,8 +3312,6 @@ exit 1
         );
         assert!(endpoint_includes_rules(&id1, &cfg));
         assert!(!endpoint_includes_rules(&id2, &cfg));
-        assert!(looks_like_openrouter(&resolve_base_url(&id1, &cfg)));
-        assert!(!requires_api_key_url(&resolve_base_url(&id2, &cfg)));
         assert_eq!(endpoint_name(&cfg, &id2), "Local Ollama");
     }
 

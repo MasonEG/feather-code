@@ -77,18 +77,6 @@ pub fn quick_warning(backend: &str, cfg: &Value) -> Option<String> {
             if base_url.is_empty() {
                 return Some("No API base URL configured — set URL in Menu → Connections…".into());
             }
-            if backends::api::requires_api_key_url(&base_url)
-                && backends::api::resolve_api_key_for_cfg(&crate::config_dir(), b, cfg, None)
-                    .is_empty()
-            {
-                let ep_env = backends::api::find_endpoint(cfg, b)
-                    .map(|e| e.env_var)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| backends::api::env_hint(b).to_string());
-                return Some(format!(
-                    "No API key set — configure in Menu → Connections… or export {ep_env}"
-                ));
-            }
             None
         }
         _ => None,
@@ -525,20 +513,7 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 cfg,
                 explicit_override,
             );
-            if backends::api::requires_api_key_url(&base_url) && api_key.is_empty() {
-                let ep_env = backends::api::find_endpoint(cfg, b)
-                    .map(|e| e.env_var)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| backends::api::env_hint(b).to_string());
-                return ProbeResult {
-                    backend: b.into(),
-                    ok: false,
-                    status: "No API key".into(),
-                    warning: Some(format!("Enter an API key or export {ep_env}.")),
-                    models: vec![],
-                };
-            }
-            match backends::api::probe_models(b, &base_url, &api_key) {
+            match backends::api::probe_models(&base_url, &api_key) {
                 Ok(models) => {
                     let status = if models.is_empty() {
                         "Connected".into()
@@ -572,7 +547,7 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
         other => ProbeResult {
             backend: other.into(),
             ok: false,
-            status: format!("Unknown backend: {other}"),
+            status: format!("Unknown connection: {other}"),
             warning: None,
             models: vec![],
         },
@@ -850,19 +825,16 @@ fn mode_field<'a>(
     c
 }
 
-/// Modal to add a new OpenAI-compatible API endpoint (with optional quick-fill presets).
+/// Modal to add a new OpenAI-compatible API endpoint.
 fn add_endpoint_dialog(
     existing: &[backends::api::ApiEndpoint],
     theme: &Theme,
 ) -> Option<(backends::api::ApiEndpoint, String)> {
     let row = paint::row_height(theme);
-    let add_col = column(
-        &["Preset", "Name", "Base URL", "API key", "Env var fallback"],
-        theme,
-    );
+    let add_col = column(&["Name", "Base URL", "API key", "Env var fallback"], theme);
     let err_h = 2 * (paint::hint_size(theme) + 4);
     let win_w = (theme.size * 34).max(560);
-    let win_h = 18 + 5 * row + 4 * 8 + 8 + err_h + 14 + row + 18;
+    let win_h = 18 + 4 * row + 3 * 8 + 8 + err_h + 14 + row + 18;
     let add_x = 18 + add_col;
     let add_fw = win_w - 18 - add_x;
     let row_y = |n: i32| 18 + n * (row + 8);
@@ -870,27 +842,18 @@ fn add_endpoint_dialog(
 
     #[derive(Clone)]
     enum AddMsg {
-        PresetChanged,
         Confirm,
         Cancel,
     }
     let (tx, rx) = modal::channel::<AddMsg>();
 
-    let mut preset = Choice::new(add_x, row_y(0), add_fw, row, "Preset");
-    for p in backends::api::API_PRESETS {
-        preset.add_choice(p.label);
-    }
-    preset.set_value(0);
-    paint::choice(&mut preset, theme);
-    preset.emit_to(&tx, AddMsg::PresetChanged);
+    let mut name = text_field(add_x, row_y(0), add_fw, "Name", "", theme);
+    name.set_tooltip("Display name shown in the connection picker");
 
-    let mut name = text_field(add_x, row_y(1), add_fw, "Name", "", theme);
-    name.set_tooltip("Display name shown in the backend picker (e.g. OpenRouter, Local Ollama)");
+    let mut base_url = text_field(add_x, row_y(1), add_fw, "Base URL", "", theme);
+    base_url.set_tooltip("OpenAI-compatible /v1 base URL (e.g. https://example.com/v1)");
 
-    let mut base_url = text_field(add_x, row_y(2), add_fw, "Base URL", "", theme);
-    base_url.set_tooltip("OpenAI-compatible /v1 base URL (e.g. https://openrouter.ai/api/v1)");
-
-    let mut api_key = SecretInput::new(add_x, row_y(3), add_fw, row, "API key");
+    let mut api_key = SecretInput::new(add_x, row_y(2), add_fw, row, "API key");
     paint::input(&mut api_key, theme);
     api_key.set_tooltip(
         "Stored 0600 in secrets.json. Leave blank for local servers or to use the env var below.",
@@ -898,7 +861,7 @@ fn add_endpoint_dialog(
 
     let mut env_var = text_field(
         add_x,
-        row_y(4),
+        row_y(3),
         add_fw,
         "Env var fallback",
         "OPENAI_API_KEY",
@@ -906,7 +869,7 @@ fn add_endpoint_dialog(
     );
     env_var.set_tooltip("Optional environment variable read when API key is blank");
 
-    let mut err_lbl = Frame::new(18, row_y(5), win_w - 36, err_h, None);
+    let mut err_lbl = Frame::new(18, row_y(4), win_w - 36, err_h, None);
     paint::hint(&mut err_lbl, theme);
     err_lbl.set_label_color(theme.color("bad"));
 
@@ -942,19 +905,6 @@ fn add_endpoint_dialog(
         app::wait_for(0.05).ok();
         while let Some(msg) = rx.recv() {
             match msg {
-                AddMsg::PresetChanged => {
-                    if let Some(p) = backends::api::API_PRESETS.get(preset.value() as usize) {
-                        if !p.name.is_empty() {
-                            name.set_value(p.name);
-                        }
-                        if !p.base_url.is_empty() {
-                            base_url.set_value(p.base_url);
-                        }
-                        env_var.set_value(p.env_var);
-                        err_lbl.set_label("");
-                        win.redraw();
-                    }
-                }
                 AddMsg::Cancel => win.hide(),
                 AddMsg::Confirm => {
                     let n = name.value().trim().to_string();
@@ -1208,7 +1158,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
                 y + 10,
                 cx1 - cx0,
                 text_h,
-                "No OpenAI-compatible endpoints configured yet. Click \"+ Add endpoint…\" to connect OpenRouter, Hugging Face, OpenAI, Ollama, vLLM, or any OpenAI-compatible API.",
+                "Add an endpoint to connect to an OpenAI-compatible API.",
             );
             paint::hint(&mut empty_lbl, &theme);
             y += text_h + 28;
@@ -1304,9 +1254,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     &ep.env_var,
                     &theme,
                 );
-                env_var.set_tooltip(
-                    "Optional environment variable fallback (e.g. OPENROUTER_API_KEY)",
-                );
+                env_var.set_tooltip("Optional environment variable fallback (e.g. MY_API_KEY)");
 
                 let mut warning = Frame::new(cx0, row_y(4), cx1 - cx0, warn_h, None);
                 paint::hint(&mut warning, &theme);
@@ -1786,7 +1734,7 @@ mod tests {
         }]});
         assert!(any_ready(&cfg));
         assert!(is_ready("api-local", &cfg));
-        assert!(!is_ready(
+        assert!(is_ready(
             "api-local",
             &json!({"api_endpoints": [{
                 "id": "api-local", "name": "Local", "base_url": "https://api.openai.com/v1",
@@ -1800,17 +1748,6 @@ mod tests {
         let cfg = json!({});
         let warn = quick_warning("api", &cfg).unwrap();
         assert!(warn.contains("base URL"));
-
-        let res = probe("openrouter", &json!({"__probe_key_openrouter": ""}));
-        // Only fails when OPENROUTER_API_KEY is not set in the test environment.
-        if std::env::var("OPENROUTER_API_KEY")
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-        {
-            assert!(!res.ok);
-            assert_eq!(res.status, "No API key");
-        }
     }
 
     #[test]

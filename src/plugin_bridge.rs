@@ -333,20 +333,9 @@ pub fn inject_orchestrator_opts(
             // Never force strict_mcp = true unless already set by user config.
             append_instructions(backend, opts, ctx);
         }
-        b if crate::backends::api::is_api_backend(b) => append_instructions(backend, opts, ctx),
-        "codex" | "acp" | "antigravity" => {
-            let mut next = crate::mcp::to_acp_mcp_servers(&merged);
-            for existing in std::mem::take(&mut opts.mcp_servers) {
-                let ename = existing.get("name").and_then(Value::as_str).unwrap_or("");
-                if !ename.is_empty()
-                    && !next
-                        .iter()
-                        .any(|v| v.get("name").and_then(Value::as_str) == Some(ename))
-                {
-                    next.push(existing);
-                }
-            }
-            opts.mcp_servers = next;
+        b if crate::backends::api::is_api_backend(b) => {
+            opts.mcp_servers = crate::mcp::api_servers(extra_servers);
+            append_instructions(backend, opts, ctx);
         }
         _ => {
             let mut next = crate::mcp::to_acp_mcp_servers(&merged);
@@ -372,11 +361,11 @@ pub fn prepare_start_opts(
     backend: &str,
     opts: &mut StartOpts,
     registry: &PluginRegistry,
+    merged: &Value,
     cfg: &Value,
     config_dir: &Path,
 ) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
-    let merged = crate::mcp::merged_servers_for_session(registry, cfg);
     let has_merged = merged.as_object().is_some_and(|m| !m.is_empty());
 
     match BackendHandler::from_name(backend) {
@@ -387,7 +376,7 @@ pub fn prepare_start_opts(
                     "s{}",
                     SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 );
-                opts.mcp_config = crate::mcp::write_generated(&merged, config_dir, &key)?;
+                opts.mcp_config = crate::mcp::write_generated(merged, config_dir, &key)?;
                 if cfg["mcp_enabled"].as_bool() == Some(true) {
                     opts.strict_mcp = cfg["mcp_strict"] != false;
                 }
@@ -403,10 +392,13 @@ pub fn prepare_start_opts(
             }
         }
         BackendHandler::Acp => {
-            opts.mcp_servers = crate::mcp::to_acp_mcp_servers(&merged);
+            opts.mcp_servers = crate::mcp::to_acp_mcp_servers(merged);
         }
         BackendHandler::Generic if backend == "codex" => {
-            opts.mcp_servers = crate::mcp::to_acp_mcp_servers(&merged);
+            opts.mcp_servers = crate::mcp::to_acp_mcp_servers(merged);
+        }
+        BackendHandler::Generic if crate::backends::api::is_api_backend(backend) => {
+            opts.mcp_servers = crate::mcp::api_servers(merged);
         }
         BackendHandler::Generic => {}
     }
@@ -939,7 +931,6 @@ mod tests {
             "local-fs": {
                 "enabled": true,
                 "shared": false,
-                "native": false,
                 "config": {
                     "command": "npx",
                     "args": ["-y", "fs-server"],
@@ -995,7 +986,6 @@ mod tests {
             "user-fs": {
                 "enabled": true,
                 "shared": false,
-                "native": false,
                 "config": {
                     "command": "npx",
                     "args": ["-y", "fs-mcp"]

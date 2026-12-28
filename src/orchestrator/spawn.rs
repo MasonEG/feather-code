@@ -67,24 +67,17 @@ fn worker_tools(is_api: bool, agent: Option<&AgentDef>) -> (Vec<String>, Vec<Str
 }
 
 /// Leaves out MCP servers that the limits do not allow, so they are not even started.
-fn keep_allowed_servers(servers: &mut Value, allow: &[String], deny: &[String]) {
+fn keep_allowed_servers(servers: &mut Value, is_api: bool, allow: &[String], deny: &[String]) {
     let Some(map) = servers.as_object_mut() else {
         return;
     };
     map.retain(|name, _| {
-        // Claude Code's tool names replace what is not a letter, digit, "_" or "-".
-        let name: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || "_-".contains(c) {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let name = crate::mcp::tool_component(name);
         let whole = format!("mcp__{name}");
-        !deny.contains(&whole) && (allow.is_empty() || allow.contains(&whole))
+        !deny.contains(&whole)
+            && (allow.is_empty()
+                || allow.contains(&whole)
+                || (is_api && allow.iter().any(|t| t.starts_with(&format!("{whole}__")))))
     });
 }
 
@@ -406,8 +399,10 @@ impl OrchestratorInner {
             global_chat: team.global_chat,
         };
         let mut extra_servers = mcp::merged_servers_for_session(&registry, &parent_ctx.cfg);
+        mcp::select_servers(&mut extra_servers, agent_def.as_ref());
         keep_allowed_servers(
             &mut extra_servers,
+            is_api,
             &start_opts.tools,
             &start_opts.disallowed_tools,
         );

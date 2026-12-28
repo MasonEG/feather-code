@@ -71,6 +71,9 @@ pub trait Backend: Send + Sync {
     }
     fn stop(&self);
     fn pids(&self) -> Vec<u32>;
+    fn mcp_status(&self) -> Option<crate::mcp_client::Status> {
+        None
+    }
     /// Ids of all process groups that `stop` ends: also servers earlier turns left running, and what moved to a group
     /// of its own. Ask before stopping, to wait for them afterwards.
     fn stop_groups(&self) -> Vec<u32> {
@@ -163,7 +166,7 @@ pub struct StartOpts {
     /// Claude and API backends: tools the agent never gets.
     #[serde(default)]
     pub disallowed_tools: Vec<String>,
-    /// ACP only: MCP server definitions passed to `session/new` and `session/load`.
+    /// MCP definitions for ACP, Codex and API connections.
     #[serde(default)]
     pub mcp_servers: Vec<Value>,
     /// Claude only: serialized JSON map passed to `--agents <json>`.
@@ -181,7 +184,7 @@ pub struct StartOpts {
     /// Extra system prompt appended when starting a session (e.g. Claude `--append-system-prompt`).
     #[serde(default)]
     pub system_prompt: String,
-    /// API backends (`openrouter`, `huggingface`, `api`): base URL (e.g. `https://openrouter.ai/api/v1`).
+    /// Base URL of an OpenAI-compatible connection.
     #[serde(default)]
     pub api_base_url: String,
     /// Configured connection default when the live model selection is cleared.

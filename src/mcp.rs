@@ -22,33 +22,9 @@ pub fn mcp_share_path() -> Option<String> {
     crate::backends::find_program("", "mcp-share", &[])
 }
 
-/// Native replacements built in mcp/, matched by what the original server runs.
-const NATIVE: &[(&str, &str, &[&str])] = &[
-    ("pdf-mcp", "server-pdf", &["--stdio"]),
-    ("pdf-mcp", "mcp-pdf-server", &["--stdio"]),
-];
-
-fn native_for(cfg: &Value) -> Option<(String, Vec<Value>)> {
-    let line = serde_json::to_string(&[&cfg["command"], &cfg["args"]]).unwrap_or_default();
-    let (bin, _, args) = NATIVE.iter().find(|(_, pat, _)| line.contains(pat))?;
-    let mut c = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            c.push(d.join(bin));
-        }
-    }
-    c.push(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("mcp/{bin}/target/release/{bin}")),
-    );
-    let p = c.into_iter().find(|p| p.is_file())?;
-    let p = p.real_path().unwrap_or(p).to_string_lossy().to_string();
-    Some((p, args.iter().map(|a| json!(a)).collect()))
-}
-
 /// Merge MCP servers from `~/.claude.json`, plugins in use in `registry`, and
 /// `~/.claude/plugins/synced` as fallback.
-/// Returns `{name: {source, config, local, native, plugin_id?}}`.
+/// Returns `{name: {source, config, local, plugin_id?}}`.
 pub fn scan_with_plugins(registry: &crate::plugins::PluginRegistry) -> Value {
     let h = home();
     let mut out = Map::new();
@@ -66,12 +42,7 @@ pub fn scan_with_plugins(registry: &crate::plugins::PluginRegistry) -> Value {
             cfg = serde_json::from_str(&s).unwrap_or(cfg);
         }
         let local = cfg.get("command").is_some() && cfg.get("url").is_none();
-        let native = if local {
-            native_for(&cfg).map(|(p, _)| p)
-        } else {
-            None
-        };
-        let mut entry = json!({"source": source, "config": cfg, "local": local, "native": native});
+        let mut entry = json!({"source": source, "config": cfg, "local": local});
         if let Some(pid) = plugin_id {
             entry["plugin_id"] = json!(pid);
         }
@@ -192,7 +163,7 @@ fn live_config(
 
 /// Combines the user's enabled servers from `cfg["mcp"]` (when `cfg["mcp_enabled"] == true`)
 /// with those of the plugins in use. For a plugin's server `cfg["mcp"][name]` only holds choices
-/// (disabled/shared/native); what runs always comes from the plugin itself, so a removed, disabled or
+/// (disabled/shared); what runs always comes from the plugin itself, so a removed, disabled or
 /// updated plugin leaves nothing behind.
 pub fn merged_servers_for_session(registry: &crate::plugins::PluginRegistry, cfg: &Value) -> Value {
     let mut out = Map::new();
@@ -216,8 +187,8 @@ pub fn merged_servers_for_session(registry: &crate::plugins::PluginRegistry, cfg
         out.entry(srv.name.clone()).or_insert_with(|| {
             json!({
                 "enabled": true,
+                "api": choice["api"] == true,
                 "shared": choice["shared"].as_bool().unwrap_or(false),
-                "native": choice["native"].as_bool().unwrap_or(false),
                 "config": live_config(registry, srv),
                 "plugin_id": srv.plugin_id,
             })
@@ -232,18 +203,15 @@ fn resolve_server_config(name: &str, s: &Value, share: Option<&str>) -> Value {
     for k in ["title", "description"] {
         cfg.as_object_mut().map(|o| o.remove(k));
     }
-    let native = if s["native"].as_bool() == Some(true) {
-        native_for(&cfg)
-    } else {
-        None
-    };
-    if let Some((bin, args)) = native {
-        // The native server is small enough that sharing it would cost more than it saves.
-        cfg["command"] = json!(bin);
-        cfg["args"] = Value::Array(args);
-    } else if s["shared"].as_bool() == Some(true) && cfg.get("command").is_some() {
+    if s["shared"].as_bool() == Some(true) && cfg.get("command").is_some() {
         if let Some(share) = share {
-            let mut args = vec![json!("--name"), json!(name), json!("--")];
+            let mut args = vec![json!("--name"), json!(name)];
+            for e in map_to_kv_array(cfg.get("env")) {
+                if let Some(key) = e["name"].as_str() {
+                    args.extend([json!("--key-env"), json!(key)]);
+                }
+            }
+            args.push(json!("--"));
             args.push(cfg["command"].clone());
             args.extend(cfg["args"].as_array().cloned().unwrap_or_default());
             cfg["command"] = json!(share);
@@ -311,6 +279,35 @@ pub fn to_acp_mcp_servers(servers: &Value) -> Vec<Value> {
     out
 }
 
+/// A server key usable by tool policies and Codex dotted command-line overrides.
+pub fn tool_component(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Apply the agent's explicit server selection before adding internal tools.
+pub fn select_servers(servers: &mut Value, agent: Option<&crate::agents::AgentDef>) {
+    if let Some(a) = agent.filter(|a| !a.mcp_servers.is_empty()) {
+        if let Some(map) = servers.as_object_mut() {
+            map.retain(|name, _| a.mcp_servers.contains(name));
+        }
+    }
+}
+pub fn api_servers(servers: &Value) -> Vec<Value> {
+    let mut selected = servers.clone();
+    if let Some(map) = selected.as_object_mut() {
+        map.retain(|_, s| s["api"] == true);
+    }
+    to_acp_mcp_servers(&selected)
+}
+
 /// Builds the `feather-orchestrator` MCP server entry in the `merged_servers_for_session` schema.
 pub fn orchestrator_mcp_entry(
     exe_path: &str,
@@ -329,7 +326,6 @@ pub fn orchestrator_mcp_entry(
         json!({
             "enabled": true,
             "shared": false,
-            "native": false,
             "config": {
                 "command": exe_path,
                 "args": ["--orch-mcp"],
@@ -443,7 +439,6 @@ mod tests {
             "user-srv": {
                 "enabled": true,
                 "shared": false,
-                "native": false,
                 "config": {"command": "echo", "args": ["ok"]}
             },
             "disabled-srv": {
@@ -562,6 +557,33 @@ mod tests {
     }
 
     #[test]
+    fn server_selection_and_api_opt_in_intersect() {
+        let mut all = json!({
+            "demo":{"enabled":true,"api":true,"config":{"command":"demo"}},
+            "extra":{"enabled":true,"config":{"command":"extra"}},
+            "off":{"enabled":false,"api":true,"config":{"command":"off"}}
+        });
+        assert_eq!(api_servers(&all).len(), 1);
+        let def = crate::agents::AgentDef {
+            mcp_servers: vec!["extra".into()],
+            ..Default::default()
+        };
+        select_servers(&mut all, Some(&def));
+        assert!(api_servers(&all).is_empty());
+        assert_eq!(to_acp_mcp_servers(&all)[0]["name"], "extra");
+    }
+
+    #[test]
+    fn shared_identity_uses_env_names_only() {
+        let s = json!({"shared":true,"config":{"command":"local","env":{"KEY":"private"}}});
+        let cfg = resolve_server_config("demo", &s, Some("mcp-share"));
+        assert_eq!(
+            cfg["args"],
+            json!(["--name", "demo", "--key-env", "KEY", "--", "local"])
+        );
+    }
+
+    #[test]
     fn orchestrator_entry_converts_cleanly_in_merged_and_acp() {
         let reg = crate::plugins::PluginRegistry::default();
         let cfg = json!({
@@ -570,7 +592,6 @@ mod tests {
                 "my-tool": {
                     "enabled": true,
                     "shared": false,
-                    "native": false,
                     "config": {
                         "command": "npx",
                         "args": ["-y", "my-tool"]

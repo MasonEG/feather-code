@@ -82,9 +82,9 @@ fn permission_summary(tool: &str, reason: &str, input: &Value) -> String {
 pub(crate) struct InspectorScan {
     cwd: String,
     backend: String,
+    agent: String,
     cfg: Value,
     at: Instant,
-    plugins_summary: String,
     mcp_names: Vec<String>,
     agents: Vec<String>,
     teams: Vec<(String, String)>,
@@ -95,38 +95,36 @@ impl InspectorScan {
     /// Changes made in the app clear the scan; this bounds how long outside edits go unseen.
     const MAX_AGE: Duration = Duration::from_secs(20);
 
-    fn is_current(&self, cwd: &str, backend: &str, cfg: &Value, now: Instant) -> bool {
+    fn is_current(&self, cwd: &str, backend: &str, agent: &str, cfg: &Value, now: Instant) -> bool {
         self.cwd == cwd
             && self.backend == backend
+            && self.agent == agent
             && now.saturating_duration_since(self.at) < Self::MAX_AGE
             && self.cfg == *cfg
     }
 
-    fn read(cwd: &str, backend: &str, cfg: &Value) -> Self {
+    fn read(cwd: &str, backend: &str, agent: &str, cfg: &Value) -> Self {
         let reg = plugins::PluginRegistry::discover(cwd, cfg);
-        let enabled: Vec<String> = reg.enabled_plugins().iter().map(|p| p.id.clone()).collect();
+        let mut servers = mcp::merged_servers_for_session(&reg, cfg);
+        let agents = reg.all_agents(cwd);
+        mcp::select_servers(&mut servers, crate::agents::find(&agents, agent, None));
         Self {
             cwd: cwd.into(),
             backend: backend.into(),
+            agent: agent.into(),
             cfg: cfg.clone(),
             at: Instant::now(),
-            plugins_summary: if enabled.is_empty() {
-                "None".to_string()
-            } else {
-                format!("{} ({})", enabled.len(), enabled.join(", "))
-            },
-            mcp_names: mcp::merged_servers_for_session(&reg, cfg)
+            mcp_names: servers
                 .as_object()
                 .into_iter()
                 .flatten()
-                .filter(|(_, v)| v["enabled"].as_bool() == Some(true))
+                .filter(|(_, v)| {
+                    v["enabled"] == true
+                        && (!crate::backends::api::is_api_backend(backend) || v["api"] == true)
+                })
                 .map(|(k, _)| k.clone())
                 .collect(),
-            agents: reg
-                .all_agents(cwd)
-                .into_iter()
-                .map(|a| a.qualified_name)
-                .collect(),
+            agents: agents.into_iter().map(|a| a.qualified_name).collect(),
             teams: std::iter::once((teams::NONE.into(), teams::NONE_LABEL.into()))
                 .chain(
                     teams::discover(&reg, cwd, &config_dir())
@@ -218,11 +216,11 @@ impl Desktop {
     pub(super) fn scan_for_inspector(&mut self) -> std::rc::Rc<InspectorScan> {
         let s = &self.tabs[self.active].session;
         if let Some(scan) = &self.inspector_scan {
-            if scan.is_current(&s.cwd, &s.backend, &self.cfg, Instant::now()) {
+            if scan.is_current(&s.cwd, &s.backend, &s.agent, &self.cfg, Instant::now()) {
                 return scan.clone();
             }
         }
-        let scan = std::rc::Rc::new(InspectorScan::read(&s.cwd, &s.backend, &self.cfg));
+        let scan = std::rc::Rc::new(InspectorScan::read(&s.cwd, &s.backend, &s.agent, &self.cfg));
         self.inspector_scan = Some(scan.clone());
         scan
     }
@@ -236,16 +234,19 @@ impl Desktop {
         let scan = self.scan_for_inspector();
         let tab = &self.tabs[self.active];
         let s = &tab.session;
-        let plugins_summary = scan.plugins_summary.clone();
-        let mut mcp_names = scan.mcp_names.clone();
-        if s.orchestrator.is_some() && !mcp_names.iter().any(|n| n == "feather-orchestrator") {
-            mcp_names.push("feather-orchestrator".to_string());
-        }
-        let mcp_summary = if mcp_names.is_empty() {
-            "None".to_string()
-        } else {
-            format!("{} ({})", mcp_names.len(), mcp_names.join(", "))
-        };
+        let mcp_status = s
+            .live
+            .as_ref()
+            .and_then(|live| live.mcp_status())
+            .unwrap_or_else(|| crate::mcp_client::Status {
+                summary: if scan.mcp_names.is_empty() {
+                    "None".into()
+                } else {
+                    format!("{} configured", scan.mcp_names.len())
+                },
+                failed: false,
+                details: scan.mcp_names.join("\n"),
+            });
 
         let effort = if matches!(s.backend.as_str(), "acp" | "antigravity") {
             s.acp_effort["current"]
@@ -374,8 +375,7 @@ impl Desktop {
             budget_warned: s.budget.warned,
             budget_exceeded: s.is_budget_exceeded(),
             budget_unpriced: s.unpriced_backends(),
-            plugins_summary,
-            mcp_summary,
+            mcp_status,
             pending_permissions,
             checkpoints,
             context_entries,
@@ -516,19 +516,19 @@ mod tests {
         let scan = InspectorScan {
             cwd: "/p".into(),
             backend: "claude".into(),
+            agent: String::new(),
             cfg: cfg.clone(),
             at: Instant::now(),
-            plugins_summary: String::new(),
             mcp_names: vec![],
             agents: vec![],
             teams: vec![],
             context: vec![],
         };
         let now = scan.at + Duration::from_secs(3);
-        assert!(scan.is_current("/p", "claude", &cfg, now));
-        assert!(!scan.is_current("/q", "claude", &cfg, now));
-        assert!(!scan.is_current("/p", "codex", &cfg, now));
-        assert!(!scan.is_current("/p", "claude", &json!({"a": 2}), now));
-        assert!(!scan.is_current("/p", "claude", &cfg, scan.at + InspectorScan::MAX_AGE));
+        assert!(scan.is_current("/p", "claude", "", &cfg, now));
+        assert!(!scan.is_current("/q", "claude", "", &cfg, now));
+        assert!(!scan.is_current("/p", "codex", "", &cfg, now));
+        assert!(!scan.is_current("/p", "claude", "", &json!({"a": 2}), now));
+        assert!(!scan.is_current("/p", "claude", "", &cfg, scan.at + InspectorScan::MAX_AGE));
     }
 }

@@ -118,6 +118,7 @@ struct Ui {
     modes: Vec<String>,
     tools: Input,
     blocked: Input,
+    servers: Input,
     turns: Input,
     worktree: CheckButton,
     note: Frame,
@@ -178,6 +179,7 @@ impl Ui {
             check_retries: self.retries.value().trim().into(),
             permission_mode: pick(&self.mode, &self.modes),
             tools: agents::parse_list(&self.tools.value()).join(", "),
+            servers: agents::parse_list(&self.servers.value()).join(", "),
             blocked: agents::parse_list(&self.blocked.value()).join(", "),
             max_turns: self.turns.value().trim().into(),
             worktree: self.worktree.value(),
@@ -236,6 +238,7 @@ impl Ui {
         self.retries.set_value(&f.check_retries);
         self.modes = fill(&mut self.mode, MODES, &f.permission_mode);
         self.tools.set_value(&f.tools);
+        self.servers.set_value(&f.servers);
         self.blocked.set_value(&f.blocked);
         self.show_runs_on(&f.effort);
         self.turns.set_value(&f.max_turns);
@@ -303,6 +306,7 @@ impl Ui {
             self.mode.as_base_widget(),
             self.tools.as_base_widget(),
             self.blocked.as_base_widget(),
+            self.servers.as_base_widget(),
             self.turns.as_base_widget(),
             self.worktree.as_base_widget(),
         ] {
@@ -712,6 +716,11 @@ pub fn dialog(
         &caption("Blocked tools"),
         vec![Cell::new(&blocked, wide(200))],
     );
+    let servers=input("Comma-separated server names from MCP servers. Leave empty to inherit the available servers.");
+    form.field(
+        &caption("MCP servers"),
+        vec![Cell::new(&servers, wide(200))],
+    );
     let mut worktree = CheckButton::new(0, 0, 100, row_h, "Work in a git worktree of its own");
     paint::check(&mut worktree, &theme);
     form.line(0, vec![Cell::new(&worktree, wide(200))]);
@@ -833,6 +842,7 @@ pub fn dialog(
         modes: Vec::new(),
         tools,
         blocked,
+        servers,
         turns,
         worktree,
         note,

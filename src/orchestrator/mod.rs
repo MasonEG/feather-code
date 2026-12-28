@@ -60,8 +60,8 @@ pub use interview::{
     InterviewRequest, InterviewResponse, QuestionKind, DEFAULT_INTERVIEW_TIMEOUT_MS,
 };
 use permissions::cap_permission_mode;
+pub use profiles::reports_cost;
 use profiles::{format_slot_summary, resolve_slot};
-pub use profiles::{reports_cost, reports_cost_for};
 use record::subtree;
 use run_log::RunLog;
 use server::handle_connection;

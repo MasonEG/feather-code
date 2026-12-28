@@ -251,7 +251,7 @@ impl Backend for Codex {
         {
             cmd.args(["-c", &format!("model_reasoning_effort={}", o.effort)]);
         }
-        for c_arg in mcp_config_overrides(&o.mcp_servers) {
+        for c_arg in mcp_config_overrides(&o.mcp_servers, &mut cmd)? {
             cmd.args(["-c", &c_arg]);
         }
         for (k, v) in &o.env {
@@ -398,8 +398,13 @@ fn toml_string(s: &str) -> String {
     out
 }
 
-pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
+fn mcp_config_overrides(
+    servers: &[Value],
+    cmd: &mut std::process::Command,
+) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
+    let mut vars = std::collections::BTreeMap::new();
+    let mut keys = std::collections::HashSet::new();
     for srv in servers {
         let Some(name) = srv
             .get("name")
@@ -408,6 +413,28 @@ pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
         else {
             continue;
         };
+        // Codex splits -c keys literally on dots and preserves quotes in names.
+        let qname = crate::mcp::tool_component(name);
+        if !keys.insert(qname.clone()) {
+            return Err(format!("Duplicate MCP server key {qname}"));
+        }
+        if let Some(url) = srv["url"].as_str() {
+            out.push(format!("mcp_servers.{qname}.url={}", toml_string(url)));
+            let mut headers = Vec::new();
+            for h in srv["headers"].as_array().into_iter().flatten() {
+                let key = h["name"].as_str().ok_or("Invalid MCP header")?;
+                let var = format!("FEATHER_MCP_HEADER_{}_{}", out.len(), headers.len());
+                cmd.env(&var, h["value"].as_str().ok_or("Invalid MCP header value")?);
+                headers.push(format!("{} = {}", toml_string(key), toml_string(&var)));
+            }
+            if !headers.is_empty() {
+                out.push(format!(
+                    "mcp_servers.{qname}.env_http_headers={{{}}}",
+                    headers.join(", ")
+                ));
+            }
+            continue;
+        }
         let Some(command) = srv
             .get("command")
             .and_then(Value::as_str)
@@ -415,7 +442,7 @@ pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
         else {
             continue;
         };
-        let qname = toml_string(name);
+
         out.push(format!(
             "mcp_servers.{qname}.command={}",
             toml_string(command)
@@ -439,46 +466,26 @@ pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
             out.push(format!("mcp_servers.{qname}.tool_timeout_sec=3600"));
         }
 
-        let mut env_pairs: Vec<String> = Vec::new();
-        let mut forwarded: Vec<String> = Vec::new();
-        match srv.get("env") {
-            Some(Value::Array(arr)) => {
-                for item in arr {
-                    if let Some(k) = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if k == "FEATHER_ORCH_CALLER" {
-                            // Already in Codex's own environment; its command line is readable by other users.
-                            forwarded.push(toml_string(k));
-                            continue;
-                        }
-                        let v = item
-                            .get("value")
-                            .map(|val| {
-                                val.as_str()
-                                    .map(String::from)
-                                    .unwrap_or_else(|| val.to_string())
-                            })
-                            .unwrap_or_default();
-                        env_pairs.push(format!("{} = {}", toml_string(k), toml_string(&v)));
-                    }
-                }
+        let mut forwarded = Vec::new();
+        let mut paths = Vec::new();
+        for e in srv["env"].as_array().into_iter().flatten() {
+            let key = e["name"]
+                .as_str()
+                .filter(|k| !k.is_empty() && !k.contains(['=', '\0']))
+                .ok_or("Invalid MCP environment key")?;
+            let val = e["value"].as_str().ok_or("Invalid MCP environment value")?;
+            // Project data paths differ per plugin and must stay scoped to its server.
+            if matches!(key, "FEATHER_PLUGIN_DATA" | "CLAUDE_PLUGIN_DATA") {
+                paths.push(format!("{} = {}", toml_string(key), toml_string(val)));
+                continue;
             }
-            Some(Value::Object(map)) => {
-                for (k, val) in map {
-                    if k.is_empty() {
-                        continue;
-                    }
-                    let v = val
-                        .as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| val.to_string());
-                    env_pairs.push(format!("{} = {}", toml_string(k), toml_string(&v)));
-                }
+            if vars.insert(key, val).is_some_and(|old| old != val) {
+                return Err(format!("Conflicting MCP environment variable {key}"));
             }
-            _ => {}
+            forwarded.push(toml_string(key));
+        }
+        if !paths.is_empty() {
+            out.push(format!("mcp_servers.{qname}.env={{{}}}", paths.join(", ")));
         }
         if !forwarded.is_empty() {
             out.push(format!(
@@ -486,14 +493,9 @@ pub(crate) fn mcp_config_overrides(servers: &[Value]) -> Vec<String> {
                 forwarded.join(", ")
             ));
         }
-        if !env_pairs.is_empty() {
-            out.push(format!(
-                "mcp_servers.{qname}.env={{{}}}",
-                env_pairs.join(", ")
-            ));
-        }
     }
-    out
+    cmd.envs(vars);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -516,31 +518,37 @@ mod tests {
             json!({
                 "name": "remote.http",
                 "type": "http",
+                "headers":[{"name":"Authorization","value":"secret header"}],
                 "url": "https://example.com/mcp"
             }),
         ];
-        let overrides = mcp_config_overrides(&servers);
-        assert_eq!(overrides.len(), 5);
+        let mut cmd = std::process::Command::new("codex");
+        let overrides = mcp_config_overrides(&servers, &mut cmd).unwrap();
+        assert_eq!(overrides.len(), 6);
+        assert!(overrides[5].contains("env_http_headers"));
+        assert!(cmd
+            .get_envs()
+            .any(|(_, v)| v == Some(std::ffi::OsStr::new("secret header"))));
         assert!(!overrides.iter().any(|o| o.contains("secret")));
         assert_eq!(
             overrides[3],
-            r#"mcp_servers."feather-orchestrator".env_vars=["FEATHER_ORCH_CALLER"]"#
+            r#"mcp_servers.feather-orchestrator.env_vars=["FEATHER_ORCH_SOCK", "FEATHER_ORCH_CALLER", "FEATHER_ORCH_DEPTH"]"#
         );
         assert_eq!(
             overrides[0],
-            r#"mcp_servers."feather-orchestrator".command="/opt/feather \"dev\"\\bin""#
+            r#"mcp_servers.feather-orchestrator.command="/opt/feather \"dev\"\\bin""#
         );
         assert_eq!(
             overrides[1],
-            r#"mcp_servers."feather-orchestrator".args=["--orch-mcp", "--sock", "/tmp/a\nb"]"#
+            r#"mcp_servers.feather-orchestrator.args=["--orch-mcp", "--sock", "/tmp/a\nb"]"#
         );
         assert_eq!(
             overrides[2],
-            r#"mcp_servers."feather-orchestrator".tool_timeout_sec=3600"#
+            r#"mcp_servers.feather-orchestrator.tool_timeout_sec=3600"#
         );
         assert_eq!(
             overrides[4],
-            r#"mcp_servers."feather-orchestrator".env={"FEATHER_ORCH_SOCK" = "/run/user/1000/orch.sock", "FEATHER_ORCH_DEPTH" = "0"}"#
+            r#"mcp_servers.remote_http.url="https://example.com/mcp""#
         );
     }
 

@@ -5,8 +5,6 @@ use serde_json::Value;
 pub fn backend_tag(backend: &str) -> &str {
     match backend {
         "antigravity" => "agy",
-        "openrouter" => "or",
-        "huggingface" => "hf",
         "" => "claude",
         other => other.strip_prefix("api-").unwrap_or(other),
     }

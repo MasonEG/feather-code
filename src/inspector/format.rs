@@ -231,7 +231,7 @@ pub fn format_budget_status_line(data: &InspectorStatusData) -> (String, &'stati
     };
     if data.budget_max_cost.is_some() && !data.budget_unpriced.is_empty() {
         cap_part.push_str(&format!(
-            "; $ cap not enforced for {}",
+            " · cost reporting uncertain for {}",
             data.budget_unpriced.join(", ")
         ));
     }
@@ -366,29 +366,6 @@ pub fn format_context_summary(entries: &[ContextEntry]) -> String {
         format!("{active}/{} active", entries.len())
     } else {
         format!("{active}/{} active · {}", entries.len(), parts.join(", "))
-    }
-}
-
-/// Compact badge shown on the right of the Plugins & MCP header (e.g. "2 plug · 3 MCP").
-#[cfg(test)]
-pub fn format_extensions_badge(plugins_summary: &str, mcp_summary: &str) -> String {
-    let parse_count = |s: &str| -> usize {
-        let t = s.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("none") {
-            return 0;
-        }
-        t.split_whitespace()
-            .next()
-            .and_then(|w| w.parse::<usize>().ok())
-            .unwrap_or(1)
-    };
-    let p = parse_count(plugins_summary);
-    let m = parse_count(mcp_summary);
-    match (p, m) {
-        (0, 0) => "None".to_string(),
-        (p, 0) => format!("{p} plugin{}", if p == 1 { "" } else { "s" }),
-        (0, m) => format!("{m} MCP"),
-        (p, m) => format!("{p} plug · {m} MCP"),
     }
 }
 
@@ -666,10 +643,5 @@ mod tests {
             format_context_summary(&entries),
             "1/2 active · 1 rule, 1 skill"
         );
-        assert_eq!(
-            format_extensions_badge("2 (a, b)", "3 (x, y, z)"),
-            "2 plug · 3 MCP"
-        );
-        assert_eq!(format_extensions_badge("None", "None"), "None");
     }
 }

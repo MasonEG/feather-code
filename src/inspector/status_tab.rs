@@ -410,6 +410,7 @@ impl Inspector {
             for (caption, value) in [
                 (&mut self.lbl_session_id, &mut self.val_session_id),
                 (&mut self.lbl_process, &mut self.val_process),
+                (&mut self.lbl_mcp, &mut self.val_mcp),
             ] {
                 caption.resize(ix - LABEL_INSET, ry, caption_w, line_h);
                 value.resize(value_x, ry, value_w, line_h);
@@ -478,7 +479,9 @@ impl Inspector {
             self.lbl_session_id,
             self.val_session_id,
             self.lbl_process,
+            self.lbl_mcp,
             self.val_process,
+            self.val_mcp,
             self.connection_meters,
             self.btn_compact,
             self.btn_continue

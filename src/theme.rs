@@ -955,13 +955,7 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
         "yes",
     );
 
-    let mut enabled = CheckButton::new(
-        PAD,
-        y_mcp_en,
-        content_w,
-        row_h,
-        "Use configured MCP servers for Claude",
-    );
+    let mut enabled = CheckButton::new(PAD, y_mcp_en, content_w, row_h, "Use saved MCP servers");
     paint::check(&mut enabled, &theme);
     enabled.set_value(cfg["mcp_enabled"].as_bool().unwrap_or(false));
     let mut strict = CheckButton::new(
@@ -969,7 +963,7 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
         y_mcp_strict,
         content_w,
         row_h,
-        "Use only these MCP servers",
+        "Strict MCP config for Claude",
     );
     paint::check(&mut strict, &theme);
     strict.set_value(cfg["mcp_strict"].as_bool().unwrap_or(true));
@@ -1050,7 +1044,7 @@ pub fn settings(cfg: &mut Value, cwd: &str) -> bool {
     accepted.get()
 }
 
-/// Per-server MCP configuration dialog (enable/disable, share via mcp-share, or use native binary).
+/// Per-server MCP configuration dialog (enable/disable, share via mcp-share).
 pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
     let theme = Theme::from_config(cfg);
     let registry = crate::plugins::PluginRegistry::discover(cwd, cfg);
@@ -1079,15 +1073,15 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
     const PAD: i32 = 18;
     let lbl_sz = paint::control_size(&theme);
     let row_h = paint::row_height(&theme);
-    let en_w = paint::check_width("Use configured MCP servers for Claude", lbl_sz);
-    let st_w = paint::check_width("Use only these MCP servers (--strict)", lbl_sz);
+    let en_w = paint::check_width("Use saved MCP servers", lbl_sz);
+    let st_w = paint::check_width("Strict MCP config for Claude", lbl_sz);
     let win_w = (2 * PAD + en_w + 16 + st_w).max(720);
     let inner = win_w - 2 * PAD;
     let hint_y = PAD + row_h + 4;
     let hint_text = if share_avail {
-        "Shared runs one copy behind mcp-share across sessions. Native swaps in a Rust replacement."
+        "API enables local tools for API chats. Shared reuses server state across chats. Plugin servers are enabled separately."
     } else {
-        "mcp-share not found in PATH or mcp/mcp-share/target/release: sharing is disabled."
+        "API enables local tools for API chats. Sharing requires mcp-share. Plugin servers are enabled separately."
     };
     fltk::draw::set_font(fltk::enums::Font::Helvetica, paint::hint_size(&theme));
     let hint_h = fltk::draw::wrap_measure(hint_text, inner - 8, true).1 + 10;
@@ -1097,13 +1091,7 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
     let win_h = y_footer + row_h + PAD;
     let mut win = paint::dialog(win_w, win_h, "MCP servers", &theme);
 
-    let mut enabled = CheckButton::new(
-        PAD,
-        PAD,
-        en_w,
-        row_h,
-        "Use configured MCP servers for Claude",
-    );
+    let mut enabled = CheckButton::new(PAD, PAD, en_w, row_h, "Use saved MCP servers");
     paint::check(&mut enabled, &theme);
     enabled.set_value(cfg["mcp_enabled"].as_bool().unwrap_or(false));
 
@@ -1112,7 +1100,7 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
         PAD,
         st_w,
         row_h,
-        "Use only these MCP servers (--strict)",
+        "Strict MCP config for Claude",
     );
     paint::check(&mut strict, &theme);
     strict.set_value(cfg["mcp_strict"].as_bool().unwrap_or(true));
@@ -1124,10 +1112,11 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
     paint::scroll(&mut scroll, &theme, true);
     // Name and source share what the two fixed columns leave.
     let shared_w = paint::check_width("Shared", lbl_sz) + 8;
-    let native_w = paint::check_width("Native", lbl_sz) + 8;
     let left = PAD + 12;
-    let native_x = PAD + inner - paint::scrollbar_size(&theme) - 12 - native_w;
-    let shared_x = native_x - shared_w;
+    let right = PAD + inner - paint::scrollbar_size(&theme) - 12;
+    let api_w = paint::check_width("API", lbl_sz) + 8;
+    let api_x = right - api_w;
+    let shared_x = api_x - shared_w;
     let name_w = (shared_x - left) * 6 / 10;
     let source_x = left + name_w + 8;
 
@@ -1137,7 +1126,7 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
         plugin_id: Value,
         en: CheckButton,
         shared: Option<CheckButton>,
-        native: Option<CheckButton>,
+        api: Option<CheckButton>,
     }
     let mut rows = Vec::new();
     if names.is_empty() {
@@ -1146,7 +1135,7 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
             list_y + 8,
             inner - 24,
             row_h,
-            "No MCP servers found in ~/.claude.json or ~/.claude/plugins.",
+            "No saved or plugin MCP servers found.",
         );
         paint::hint(&mut empty, &theme);
     } else {
@@ -1162,7 +1151,6 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
             let local = info
                 .and_then(|v| v["local"].as_bool())
                 .unwrap_or_else(|| config.get("command").is_some() && config.get("url").is_none());
-            let has_native = info.and_then(|v| v["native"].as_str()).is_some();
             let source = info.and_then(|v| v["source"].as_str()).unwrap_or("saved");
 
             let mut en = CheckButton::new(left, y, name_w, row_h, None);
@@ -1177,10 +1165,7 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
             let shared = if local {
                 let mut cb = CheckButton::new(shared_x, y, shared_w - 8, row_h, "Shared");
                 paint::check(&mut cb, &theme);
-                cb.set_value(
-                    prev.and_then(|v| v["shared"].as_bool())
-                        .unwrap_or(share_avail),
-                );
+                cb.set_value(prev.and_then(|v| v["shared"].as_bool()).unwrap_or(false));
                 if !share_avail {
                     cb.deactivate();
                 }
@@ -1191,22 +1176,22 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
                 None
             };
 
-            let native = if has_native {
-                let mut cb = CheckButton::new(native_x, y, native_w - 8, row_h, "Native");
-                paint::check(&mut cb, &theme);
-                cb.set_value(prev.and_then(|v| v["native"].as_bool()).unwrap_or(true));
-                Some(cb)
-            } else {
-                None
-            };
-
+            let api = local.then(|| {
+                let mut api = CheckButton::new(api_x, y, api_w - 8, row_h, "API");
+                paint::check(&mut api, &theme);
+                api.set_value(prev.is_some_and(|v| v["api"] == true));
+                api.set_tooltip(
+                    "Offer this local server to API connections on the next tool-enabled chat",
+                );
+                api
+            });
             rows.push(ServerRow {
+                api,
                 name: name.clone(),
                 config,
                 plugin_id: info.map_or(Value::Null, |v| v["plugin_id"].clone()),
                 en,
                 shared,
-                native,
             });
         }
     }
@@ -1236,8 +1221,8 @@ pub fn mcp_settings(cfg: &mut Value, cwd: &str) -> bool {
                 row.name,
                 serde_json::json!({
                     "enabled": row.en.value(),
+                    "api": row.api.is_some_and(|cb|cb.value()),
                     "shared": row.shared.as_ref().is_some_and(|c| c.value()),
-                    "native": row.native.as_ref().is_some_and(|c| c.value()),
                     "config": row.config,
                     "plugin_id": row.plugin_id,
                 }),

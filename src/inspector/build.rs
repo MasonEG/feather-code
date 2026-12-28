@@ -109,7 +109,9 @@ impl Inspector {
         let lbl_session_id = make_row_label("Session ID");
         let val_session_id = make_info_line(false);
         let lbl_process = make_row_label("Process");
+        let lbl_mcp = make_row_label("MCP");
         let val_process = make_info_line(false);
+        let val_mcp = make_info_line(false);
         let connection_meters = make_card();
         let mut btn_compact = Button::default().with_label("Compact");
         btn_compact.deactivate();
@@ -261,7 +263,9 @@ impl Inspector {
             lbl_session_id,
             val_session_id,
             lbl_process,
+            lbl_mcp,
             val_process,
+            val_mcp,
             connection_meters,
             btn_compact,
             btn_continue,

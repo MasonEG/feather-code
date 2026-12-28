@@ -615,7 +615,7 @@ fn handle_tools_call(params: &Value, client: &mut OrchClient) -> Result<Value, (
     }
 }
 
-pub const LIST_PROFILES_HELP: &str = "List the worker slots (roles) you may start, with limits and active counts. A profile with 'choices' lets you choose what it runs as: pass one of them to spawn_subagent as connection, model and effort. usd_cap_enforced=false means that the connection reports no cost, so the session's USD budget cap does not stop it.";
+pub const LIST_PROFILES_HELP: &str = "List the worker slots (roles) you may start, with limits and active counts. A profile with 'choices' lets you choose what it runs as: pass one of them to spawn_subagent as connection, model and effort. usd_cap_enforced=false means cost reporting is not guaranteed. Only reported costs count toward the session budget.";
 pub const SPAWN_HELP: &str =
     "Spawn a new subagent in a configured worker slot with the given task prompt.";
 

@@ -31,6 +31,7 @@ mod interview_ui;
 mod links;
 mod markdown;
 mod mcp;
+mod mcp_client;
 mod message_box;
 mod modal;
 mod model_menu;

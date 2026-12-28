@@ -7,6 +7,8 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
+- API connections can use local MCP tools with per-server opt-in. The inspector shows discovery status and tool counts. Agent definitions can select MCP servers in the editor.
+- Codex receives remote HTTP MCP settings and forwards credentials through environment variables.
 - Typing `/` or `@` in the message box shows a list above it that follows what you type: commands with what they do, or files and folders of the working folder. `↑`/`↓` choose, `Enter`, `Tab` or a click insert, `Esc` closes it and `Ctrl+Space` opens it again. It replaces the file window and the command palette that opened before. The commands an agent offers are remembered for chats that have not started it yet.
 - A round **↓** button appears above the message box when you scroll up in a chat. A click goes back to the end, and the view follows new text again. Subagent logs have it too.
 - A message can have any number of `/commands` and `@files`, anywhere in it. In the message box each one looks like a link, with the icon of the file or folder, and `Backspace` or `Delete` removes it as a whole. Plugin commands and skills work anywhere in a message: one at the start takes the rest as its arguments, and otherwise their instructions go along with your message. Built-in commands of an agent still run only at the start.
@@ -36,6 +38,9 @@ All notable changes to feather-code are documented here. The format follows
 - Run records also have tool results with their duration, errors, how long each approval waited, withdrawn approvals, who stopped a worker, and token usage. Logs name the command or file of a tool call.
 
 ### Changed
+
+- New API connections use a single OpenAI-compatible form. Existing named connections and legacy IDs remain readable.
+- PDF support is an optional folder plugin. Linux packages no longer include the PDF server. New server entries default to separate processes.
 
 - `/` in an empty message box no longer opens the command palette. `Ctrl+K` does.
 - The inspector's Status tab has two cards. **Session** is the same for every agent: state, memory, agent, team, **View Context**, **Usage & Budget** and **Checkpoints**, the last two in one style. The card below it is named after the chat's connection and holds what depends on it: session ID, process, context, a bar for each limit, **Compact** and **Continue in New Chat**. Buttons keep their names and places, and what an agent does not report says so.

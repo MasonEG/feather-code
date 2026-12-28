@@ -161,7 +161,6 @@ pub fn model_list_for(tab: &Tab, cfg: &serde_json::Value) -> Vec<String> {
                 "haiku".into(),
                 "fable".into(),
             ],
-            b if backends::api::is_api_backend(b) => backends::api::default_models_for_cfg(b, cfg),
             _ => vec![],
         }
     }

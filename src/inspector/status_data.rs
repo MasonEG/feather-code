@@ -191,6 +191,16 @@ impl Inspector {
         self.val_session_id.set_tooltip(sid);
         let pid = data.pid.map_or("—".to_string(), |p| format!("PID {p}"));
         self.val_process.set_label(&pid);
+        self.val_mcp.set_label(&esc(&data.mcp_status.summary));
+        if let Some(t) = self.state.borrow().theme.as_ref() {
+            self.val_mcp
+                .set_label_color(t.color(if data.mcp_status.failed {
+                    "bad"
+                } else {
+                    "text"
+                }));
+        }
+        self.val_mcp.set_tooltip(&data.mcp_status.details);
         self.connection_meters.set_tooltip(&data.context_tooltip);
         self.btn_compact.set_tooltip(if data.can_compact {
             "Have the agent replace the older part of the conversation with a summary"

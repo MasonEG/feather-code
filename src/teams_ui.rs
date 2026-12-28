@@ -715,7 +715,7 @@ pub fn dialog(cfg: &Value, cwd: &str, config_dir: &Path, current: &str) -> Outco
     form.section(true);
     form.heading(vec![Cell::new(&frame("Rules", paint::heading), wide(100))]);
     let budget = input(
-        "Stops the chat and its agents once they have cost this much. Empty: no limit of the team.\nOnly Claude and OpenRouter say what they cost.",
+        "Stops the chat and its agents once they have cost this much. Empty: no limit of the team.\nOnly reported costs count toward this limit.",
     );
     form.field(&caption("Budget ($)"), vec![Cell::new(&budget, wide(100))]);
     let chat = choice(

@@ -14,7 +14,7 @@ homepage: https://github.com/MasonEG/feather-code
 license: GPL-3.0-only AND MIT
 description: |
   Dense, low-memory desktop front end for coding-agent CLIs.
-  Includes the mcp-share and pdf-mcp companion MCP servers. The agent CLIs
+  Includes the optional mcp-share helper. The agent CLIs
   themselves are installed separately.
 
 contents:
@@ -22,8 +22,6 @@ contents:
     dst: /usr/bin/feather-code
   - src: usr/bin/mcp-share
     dst: /usr/bin/mcp-share
-  - src: usr/bin/pdf-mcp
-    dst: /usr/bin/pdf-mcp
   - src: usr/share/applications/feather-code.desktop
     dst: /usr/share/applications/feather-code.desktop
   - src: usr/share/icons/hicolor/512x512/apps/feather-code.png
@@ -37,12 +35,6 @@ contents:
   - src: usr/share/licenses/feather-code/LICENSE.mcp-share
     dst: /usr/share/doc/feather-code/LICENSE.mcp-share
     packager: deb
-  - src: usr/share/licenses/feather-code/LICENSE.pdf-mcp
-    dst: /usr/share/doc/feather-code/LICENSE.pdf-mcp
-    packager: deb
-  - src: usr/share/licenses/feather-code/LICENSE.server-pdf
-    dst: /usr/share/doc/feather-code/LICENSE.server-pdf
-    packager: deb
 
   - src: usr/share/licenses/feather-code/LICENSE
     dst: /usr/share/licenses/feather-code/LICENSE
@@ -50,14 +42,6 @@ contents:
     packager: rpm
   - src: usr/share/licenses/feather-code/LICENSE.mcp-share
     dst: /usr/share/licenses/feather-code/LICENSE.mcp-share
-    type: license
-    packager: rpm
-  - src: usr/share/licenses/feather-code/LICENSE.pdf-mcp
-    dst: /usr/share/licenses/feather-code/LICENSE.pdf-mcp
-    type: license
-    packager: rpm
-  - src: usr/share/licenses/feather-code/LICENSE.server-pdf
-    dst: /usr/share/licenses/feather-code/LICENSE.server-pdf
     type: license
     packager: rpm
 

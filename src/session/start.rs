@@ -538,7 +538,6 @@ impl Session {
         match self.backend.as_str() {
             "claude" => {
                 opts.permission_mode = self.mode.clone();
-                opts.agent = self.agent.clone();
                 if !effective_custom.trim().is_empty() {
                     opts.system_prompt = effective_custom.trim().to_string();
                 }
@@ -562,10 +561,19 @@ impl Session {
                 }
             }
         }
+        opts.agent = self.agent.clone();
+        let mut extra_servers = crate::mcp::merged_servers_for_session(&registry, cfg);
+        if !self.agent.is_empty() {
+            crate::mcp::select_servers(
+                &mut extra_servers,
+                registry.find_agent(&self.cwd, &self.agent).as_ref(),
+            );
+        }
         let warnings = crate::plugin_bridge::prepare_start_opts(
             &self.backend,
             &mut opts,
             &registry,
+            &extra_servers,
             cfg,
             &config_dir,
         )?;
@@ -587,7 +595,6 @@ impl Session {
                 config_dir: config_dir.clone(),
             });
             let orch_ctx = orch.orchestrator_context();
-            let extra_servers = crate::mcp::merged_servers_for_session(&registry, cfg);
             let tab_key = orch.main_config_key();
             crate::plugin_bridge::inject_orchestrator_opts(
                 &self.backend,

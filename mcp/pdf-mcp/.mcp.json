@@ -1,0 +1,1 @@
+{"mcpServers":{"pdf":{"command":"${FEATHER_PLUGIN_ROOT}/target/release/pdf-mcp","args":["--stdio"]}}}

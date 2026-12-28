@@ -10,7 +10,7 @@ set -euo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$SELF_DIR/../.." && pwd)
 APP_ID=io.github.MasonEG.feather-code
-BINARIES=(feather-code mcp-share pdf-mcp)
+BINARIES=(feather-code mcp-share)
 MAX_GLIBC=2.35
 
 LINUXDEPLOY_URL=https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
@@ -71,7 +71,7 @@ deps() {
 build() {
     cargo_path
     local manifest
-    for manifest in Cargo.toml mcp/mcp-share/Cargo.toml mcp/pdf-mcp/Cargo.toml; do
+    for manifest in Cargo.toml mcp/mcp-share/Cargo.toml; do
         CARGO_TARGET_DIR=$TARGET cargo build --release --locked --manifest-path "$ROOT/$manifest"
     done
     check_binaries
@@ -108,9 +108,6 @@ stage() {
     local lic=$dest/usr/share/licenses/feather-code
     install -Dm644 "$ROOT/LICENSE" "$lic/LICENSE"
     install -Dm644 "$ROOT/mcp/mcp-share/LICENSE" "$lic/LICENSE.mcp-share"
-    # pdf-mcp is MIT like mcp-share; it also carries the notice of the server it is ported from.
-    install -Dm644 "$ROOT/mcp/mcp-share/LICENSE" "$lic/LICENSE.pdf-mcp"
-    install -Dm644 "$ROOT/mcp/pdf-mcp/assets/LICENSE-server-pdf" "$lic/LICENSE.server-pdf"
 }
 
 package_nfpm() {

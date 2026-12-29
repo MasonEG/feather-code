@@ -78,10 +78,12 @@ Open **Menu → Connections…** to find installed CLIs, configure executable pa
 | Backend | Command or protocol | Permission prompts | Notes |
 |---|---|---|---|
 | **Claude Code** | `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` | Yes | Supports subagent lanes, background tasks, MCP config overrides, and saved session replay from `~/.claude/projects` |
-| **OpenAI Codex** | `codex exec --json` (`resume <thread>` after turn 1) | Sandbox mode | Choose `Read only`, `Workspace write`, or `Full access` from the composer bar |
+| **OpenAI Codex** | `codex app-server` by default, `codex exec --json` for custom arguments and team workers | Sandbox mode | Choose `Read only`, `Workspace write`, or `Full access` from the composer bar |
 | **Antigravity (`agy`)** | `agy acp` (Agent Client Protocol over stdio) | Yes | Auto-loads available models, reasoning effort (`thought_level`), and approval modes (`default`, `accept-edits`, `auto`, `plan`) |
 | **OpenClaw / Custom ACP** | `openclaw acp` or any JSON-RPC 2.0 ACP agent command | Yes | Configure any ACP-compliant CLI in **Menu → Connections…** |
 | **OpenAI-compatible API** | HTTP streaming via `curl` | Yes | Uses `/chat/completions` and optionally `/models`. Supports image attachments, built-in coding tools, local MCP tools and teams. |
+
+**Codex chats stream replies by default.** Leave **Extra args** empty in **Menu → Connections… → Codex**. Custom arguments and team workers use `codex exec`, which displays each message when it finishes. If the server disconnects, check the chat and any file changes before retrying. Feather never automatically resends the prompt.
 
 Choose a connection and model for each agent in **Agents…**. Add agents to a team and choose who they can start in **Teams…**. See [Teams of agents](#teams-of-agents).
 

@@ -7,6 +7,7 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Added
 
+- Codex chats stream replies by default through `codex app-server`. Custom CLI arguments and team workers still use `codex exec`.
 - API connections can use local MCP tools with per-server opt-in. The inspector shows discovery status and tool counts. Agent definitions can select MCP servers in the editor.
 - Chats on API connections keep within the context window of the model. The window is read from the server (llama.cpp and others) or set under **Connections…**, with the share at which a chat compacts by itself. Old tool output is dropped first, then older messages are summarized in a way that reuses the prompt cache of a local server. `/compact` and the **Compact** button work there too, and a request that the server refuses as too long is compacted and sent again.
 - Codex receives remote HTTP MCP settings and forwards credentials through environment variables.

@@ -1155,7 +1155,13 @@ pub fn dialog(cfg: &mut Value) -> bool {
             let args = spec.args_key.map(|k| {
                 let ax = cli_fx + half_cli_w + 8 + args_lbl_w;
                 let value = work_cfg[k].as_str().unwrap_or("");
-                text_field(ax, row_y(2), cx1 - ax, "Extra args", value, &theme)
+                let mut args = text_field(ax, row_y(2), cx1 - ax, "Extra args", value, &theme);
+                if spec.id == "codex" {
+                    args.set_tooltip(
+                        "Leave blank to stream replies. Custom arguments use codex exec.",
+                    );
+                }
+                args
             });
 
             let mode = spec.mode_key.map(|k| {

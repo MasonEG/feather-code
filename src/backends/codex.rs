@@ -1,5 +1,10 @@
-//! OpenAI Codex CLI, through `codex exec --json`: one process per turn, continued with `codex exec ... resume <thread>`.
+//! One Codex process per turn, using app-server for chats and exec for workers or custom arguments.
 //! `codex exec` never stops to ask for approval; what it may touch is set by --sandbox instead.
+
+mod items;
+mod stream;
+#[cfg(all(test, unix))]
+mod stream_tests;
 
 use super::{extract_images, home, Attachment, Backend, Emit, Leftovers, Proc, StartOpts};
 use serde_json::{json, Value};
@@ -69,10 +74,12 @@ pub fn model_efforts() -> std::collections::BTreeMap<String, Vec<String>> {
 }
 
 pub struct Codex {
+    stream: bool,
     opts: Mutex<StartOpts>,
     prog: String,
     thread: Arc<Mutex<String>>,
     cur: Arc<Mutex<Option<Arc<Proc>>>>,
+    interrupt_request: Arc<Mutex<Option<Value>>>,
     /// Servers and the like that earlier turns left running.
     leftovers: Arc<Leftovers>,
     /// The person ended this turn, so its exit is no failure.
@@ -83,6 +90,15 @@ pub struct Codex {
 
 impl Codex {
     pub fn start(o: &StartOpts, emit: Emit) -> Result<Codex, String> {
+        Self::start_with(o, emit, true)
+    }
+
+    /// Worker logs are append-only and cannot apply a corrected final snapshot.
+    pub fn start_worker(o: &StartOpts, emit: Emit) -> Result<Codex, String> {
+        Self::start_with(o, emit, false)
+    }
+
+    fn start_with(o: &StartOpts, emit: Emit, allow_stream: bool) -> Result<Codex, String> {
         let prog = locate(&o.program).ok_or(
             "Codex CLI not found: install it (npm i -g @openai/codex) or set its path in Settings",
         )?;
@@ -90,10 +106,15 @@ impl Codex {
         if !o.resume.is_empty() {
             emit(json!({"kind": "init", "native_id": o.resume, "model": o.model, "cwd": o.cwd}));
         }
+        let mut opts = o.clone();
+        // Older settings could include this Feather-only switch alongside exec options.
+        opts.extra_args.retain(|a| a != "--feather-stream");
         Ok(Codex {
-            opts: Mutex::new(o.clone()),
+            stream: allow_stream && opts.extra_args.is_empty(),
+            opts: Mutex::new(opts),
             prog,
             thread: Arc::new(Mutex::new(o.resume.clone())),
+            interrupt_request: Default::default(),
             cur: Arc::new(Mutex::new(None)),
             leftovers: Default::default(),
             ended: Default::default(),
@@ -211,7 +232,11 @@ impl Backend for Codex {
         if current.is_some() {
             return Err("Codex is still working on the last message".into());
         }
-        let o = self.opts.lock().unwrap().clone();
+        let mut o = self.opts.lock().unwrap().clone();
+        let stream = self.stream;
+        if o.sandbox.is_empty() {
+            o.sandbox = "workspace-write".into();
+        }
         // Images go as `--image=a,b` (one argument: the option takes several values split on commas, and
         // separate arguments would swallow `resume <id>` and `-`). Not yet checked against a real codex.
         // Other files, and images whose path has a comma, are listed in the prompt.
@@ -225,25 +250,23 @@ impl Backend for Codex {
             format!("Attached files:\n{}\n\n{text}", list.join("\n"))
         };
         let mut cmd = crate::platform::command(&self.prog);
-        cmd.current_dir(&o.cwd)
-            .arg("exec")
-            .args(["--json", "--skip-git-repo-check", "-C", &o.cwd]);
-        if !o.model.is_empty() {
-            cmd.args(["-m", &o.model]);
+        let thread = self.thread.lock().unwrap().clone();
+        cmd.current_dir(&o.cwd);
+        if stream {
+            cmd.arg("app-server");
+        } else {
+            cmd.arg("exec")
+                .args(["--json", "--skip-git-repo-check", "-C", &o.cwd]);
+            if !o.model.is_empty() {
+                cmd.args(["-m", &o.model]);
+            }
+            cmd.args(["--sandbox", &o.sandbox]);
+            if !images.is_empty() {
+                let list: Vec<&str> = images.iter().map(|a| a.path.as_str()).collect();
+                cmd.arg(format!("--image={}", list.join(",")));
+            }
+            cmd.args(&o.extra_args);
         }
-        cmd.args([
-            "--sandbox",
-            if o.sandbox.is_empty() {
-                "workspace-write"
-            } else {
-                &o.sandbox
-            },
-        ]);
-        if !images.is_empty() {
-            let list: Vec<&str> = images.iter().map(|a| a.path.as_str()).collect();
-            cmd.arg(format!("--image={}", list.join(",")));
-        }
-        cmd.args(&o.extra_args);
         if !o.effort.is_empty()
             && model_efforts()
                 .get(&o.model)
@@ -257,13 +280,13 @@ impl Backend for Codex {
         for (k, v) in &o.env {
             cmd.env(k, v);
         }
-        let thread = self.thread.lock().unwrap().clone();
-        if !thread.is_empty() {
-            cmd.args(["resume", &thread]);
+        if !stream {
+            if !thread.is_empty() {
+                cmd.args(["resume", &thread]);
+            }
+            cmd.arg("-"); // prompt on stdin
         }
-        cmd.arg("-"); // prompt on stdin
 
-        (self.emit)(json!({"kind": "state", "state": "running"}));
         let (watched, opening) = super::watch_opening(&self.emit);
         let (e2, e3) = (watched.clone(), self.emit.clone());
         let resuming = !thread.is_empty();
@@ -280,17 +303,49 @@ impl Backend for Codex {
             .map(|(_, v)| std::path::PathBuf::from(v))
             .or_else(|| crate::history::HistoryDirs::real().codex_home);
         let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut rpc = if stream {
+            *self.interrupt_request.lock().unwrap() = None;
+            Some(stream::Rpc::new(
+                &o,
+                &thread,
+                &prompt,
+                &images,
+                turn,
+                self.interrupt_request.clone(),
+            )?)
+        } else {
+            None
+        };
+        (self.emit)(json!({"kind": "state", "state": "running"}));
+        let handshake = rpc.as_mut().map(stream::Rpc::handshake);
+        let outcome = rpc.as_ref().map(|r| r.outcome.clone());
+        let active = self.cur.clone();
+        let stopped = self.ended.clone();
         let proc = Proc::spawn_turn(
             cmd,
             watched,
             &self.leftovers,
-            move |line| match serde_json::from_str::<Value>(line) {
-                Ok(v) => map(&v, &*e2, &th, &model, &cwd, turn),
-                Err(_) => e2(json!({"kind": "stderr", "text": line})),
+            move |line| {
+                if let Some(rpc) = &mut rpc {
+                    let proc = active.lock().unwrap().clone();
+                    if let Some(proc) = proc.filter(|_| !stopped.load(Ordering::Acquire)) {
+                        rpc.line(line, &proc, &*e2, &th);
+                    }
+                    return;
+                }
+                match serde_json::from_str::<Value>(line) {
+                    Ok(v) => map(&v, &*e2, &th, &model, &cwd, turn),
+                    Err(_) => e2(json!({"kind": "stderr", "text": line})),
+                }
             },
             move |code| {
+                let cancelled = ended.load(Ordering::Acquire);
                 cur.lock().unwrap().take();
-                if !ended.load(Ordering::Acquire)
+                if let Some(outcome) = outcome {
+                    outcome.exit(cancelled, &*e3);
+                    return;
+                }
+                if !cancelled
                     && opening
                         .lock()
                         .unwrap()
@@ -318,6 +373,14 @@ impl Backend for Codex {
         // its exit callback uses, so even a fast exit clears the correct turn.
         *current = Some(proc.clone());
         drop(current);
+        if let Some(handshake) = handshake {
+            stream::watch_handshake(proc.clone(), handshake);
+            if let Err(err) = proc.write_line(&stream::initialize()) {
+                proc.kill();
+                return Err(err);
+            }
+            return Ok(());
+        }
         proc.write_and_close(prompt)
             .map_err(|e| format!("cannot send prompt to Codex: {e}"))
     }
@@ -334,13 +397,22 @@ impl Backend for Codex {
     }
 
     fn respond(&self, _: &str, _: &str) -> Result<(), String> {
-        Err("codex exec does not ask for approval; change the sandbox instead".into())
+        Err("Codex does not ask for approval; change the sandbox instead".into())
     }
 
     fn interrupt(&self) -> Result<(), String> {
         if let Some(p) = self.cur.lock().unwrap().as_ref() {
             self.ended.store(true, Ordering::Release);
-            p.interrupt();
+            if self.stream {
+                let request = self.interrupt_request.lock().unwrap().take();
+                if request.is_some_and(|v| p.write_line(&v).is_ok()) {
+                    stream::close(p);
+                } else {
+                    p.kill();
+                }
+            } else {
+                p.interrupt();
+            }
         }
         self.leftovers.sweep();
         Ok(())
@@ -578,7 +650,7 @@ mod tests {
             cwd: dir.0.display().to_string(),
             ..Default::default()
         };
-        let codex = Codex::start(&opts, ev.emit()).unwrap();
+        let codex = Codex::start_worker(&opts, ev.emit()).unwrap();
         codex.send("hi", &[]).unwrap();
         ev.wait("end of turn", |v| {
             v["state"] == "idle" && v.get("program").is_none()
@@ -612,7 +684,7 @@ mod tests {
                 resume: "gone".into(),
                 ..Default::default()
             };
-            let codex = Codex::start(&opts, ev.emit()).unwrap();
+            let codex = Codex::start_worker(&opts, ev.emit()).unwrap();
             codex.send("hi", &[]).unwrap();
             let end = ev.wait("end of turn", |v| {
                 v["state"] == "exited" || (v["state"] == "idle" && v.get("program").is_none())
@@ -660,7 +732,7 @@ mod tests {
             resume: "t".into(),
             ..Default::default()
         };
-        let codex = Codex::start(&opts, ev.emit()).unwrap();
+        let codex = Codex::start_worker(&opts, ev.emit()).unwrap();
         codex.thread.lock().unwrap().clear();
         codex.send("one", &[]).unwrap();
         let first = codex.pids();

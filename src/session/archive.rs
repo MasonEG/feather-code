@@ -109,7 +109,8 @@ impl Session {
             self.write_archive_meta();
         }
         let mut rec = json!({
-            "kind": "block",
+            // A Codex item can resume after an interleaved tool or message.
+            "kind": if self.backend == "codex" { "delta" } else { "block" },
             "key": buf.key,
             "block": buf.block,
             "text": buf.text,
@@ -153,6 +154,16 @@ impl Session {
             kind,
             "user" | "block" | "tool" | "tool_result" | "plan" | "result" | "error" | "note"
         ) {
+            if self.backend == "codex"
+                && kind == "block"
+                && self
+                    .archive_delta_buf
+                    .as_ref()
+                    .is_some_and(|b| ev["key"] == b.key && ev["parent"] == b.parent)
+            {
+                // A corrected final snapshot supersedes the buffered prefix.
+                self.archive_delta_buf = None;
+            }
             self.flush_archive_deltas();
             if !self.archive_meta_written {
                 self.write_archive_meta();
@@ -174,6 +185,31 @@ impl Session {
 mod tests {
     use super::*;
     use crate::session::tests_support::*;
+
+    #[test]
+    fn codex_archive_keeps_interleaved_chunks_and_corrected_snapshots() {
+        let tmp = temp_session_dir("codex-stream");
+        let mut tab = Session::new(&json!({}));
+        tab.backend = "codex".into();
+        tab.set_local_archive_dir(Some(tmp.clone()));
+        tab.ensure_archive_key();
+        for ev in [
+            json!({"kind":"user","text":"Test"}),
+            json!({"kind":"delta","key":"1:a","text":"First "}),
+            json!({"kind":"delta","key":"1:b","text":"obsolete"}),
+            json!({"kind":"delta","key":"1:a","text":"answer"}),
+            json!({"kind":"block","key":"1:b","text":"Second answer"}),
+            json!({"kind":"result"}),
+        ] {
+            tab.archive_event(&ev);
+        }
+        let path = tab.archive_path().unwrap();
+        let summary = crate::history::summarize_for_fork("codex", path.to_str().unwrap(), 2000);
+        assert!(summary.contains("First answer"), "{summary}");
+        assert!(summary.contains("Second answer"), "{summary}");
+        assert!(!summary.contains("obsolete"), "{summary}");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn local_archive_emits_normalized_records_without_spam_or_failing_turns() {
@@ -272,7 +308,8 @@ mod tests {
                 1,
                 "user event must not be duplicated for {backend}"
             );
-            let blocks: Vec<_> = replayed.iter().filter(|v| v["kind"] == "block").collect();
+            let expected = if backend == "codex" { "delta" } else { "block" };
+            let blocks: Vec<_> = replayed.iter().filter(|v| v["kind"] == expected).collect();
             assert_eq!(blocks.len(), 1);
             assert_eq!(blocks[0]["text"], "Part 1 Part 2");
             assert!(replayed.iter().any(|v| v["kind"] == "tool"));

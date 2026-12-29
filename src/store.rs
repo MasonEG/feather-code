@@ -87,6 +87,17 @@ pub struct Store {
     pub warnings: Vec<String>,
 }
 
+fn retire_stream_flag(cfg: &mut Value) {
+    if cfg["codex_args"]
+        .as_str()
+        .is_some_and(|args| args.trim() == "--feather-stream")
+    {
+        if let Some(settings) = cfg.as_object_mut() {
+            settings.remove("codex_args");
+        }
+    }
+}
+
 impl Store {
     pub fn open(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
@@ -149,11 +160,13 @@ impl Store {
     }
 
     pub fn load_config(&mut self) -> Value {
-        let cfg = self
+        let mut cfg = self
             .load(CONFIG, "settings are back to their defaults")
             .ok()
             .flatten()
             .unwrap_or_else(|| json!({}));
+        // Normalize both sides of the merge so cleanup never counts as a local edit.
+        retire_stream_flag(&mut cfg);
         self.config_base = cfg.clone();
         cfg
     }
@@ -173,7 +186,7 @@ impl Store {
     /// Writes our changes to config.json, keeping what another copy of the app changed meanwhile.
     pub fn save_config(&mut self, cfg: &mut Value) -> Result<(), String> {
         let path = self.dir.join(CONFIG);
-        let merged = match read(&path) {
+        let mut merged = match read(&path) {
             Read::Missing => cfg.clone(),
             Read::Object(disk) => merge(Some(&self.config_base), Some(cfg), Some(&disk))
                 .unwrap_or_else(|| cfg.clone()),
@@ -187,6 +200,7 @@ impl Store {
                 cfg.clone()
             }
         };
+        retire_stream_flag(&mut merged);
         let bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
         sys::write_atomic(&path, &bytes)
             .map_err(|e| format!("Settings could not be saved to {}: {e}", path.display()))?;
@@ -262,6 +276,43 @@ mod tests {
         assert_eq!(store.load_state(), json!({"old": true}));
         assert!(store.warnings.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_config_retires_the_standalone_codex_streaming_opt_in() {
+        let dir = temp_dir("store");
+        let path = dir.join(CONFIG);
+        let mut store = Store::open(dir.clone());
+        for (args, expected) in [
+            (" \t--feather-stream\n", json!({"theme": "a"})),
+            (
+                "--feather-stream --search",
+                json!({"theme": "a", "codex_args": "--feather-stream --search"}),
+            ),
+        ] {
+            let original = json!({"theme": "a", "codex_args": args});
+            sys::write_atomic(&path, original.to_string().as_bytes()).unwrap();
+            let mut cfg = store.load_config();
+            assert_eq!(cfg, expected);
+            assert!(matches!(read(&path), Read::Object(v) if v == original));
+            store.save_config(&mut cfg).unwrap();
+            assert!(matches!(read(&path), Read::Object(v) if v == expected));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn retiring_the_stream_flag_preserves_another_windows_custom_args() {
+        let dir = temp_dir("store");
+        let path = dir.join(CONFIG);
+        sys::write_atomic(&path, br#"{"codex_args":"--feather-stream"}"#).unwrap();
+        let mut store = Store::open(dir.clone());
+        let mut cfg = store.load_config();
+        sys::write_atomic(&path, br#"{"codex_args":"--profile work"}"#).unwrap();
+        cfg["theme"] = json!("a");
+        store.save_config(&mut cfg).unwrap();
+        assert_eq!(cfg["codex_args"], "--profile work");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

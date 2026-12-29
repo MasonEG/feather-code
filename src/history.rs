@@ -1465,6 +1465,14 @@ pub fn summarize_for_fork(backend: &str, path: &str, max_chars: usize) -> String
             _ => return,
         };
         let (entries, streams) = &mut *found.borrow_mut();
+        if who == "User" {
+            streams.clear();
+        } else if backend == "codex" && ev["kind"] == "block" {
+            if let Some(i) = ev["key"].as_str().and_then(|key| streams.remove(key)) {
+                entries[i].text = text.into();
+                return;
+            }
+        }
         if ev["kind"] == "delta" {
             let key = ev["key"].as_str().unwrap_or("").to_string();
             if let Some(&i) = streams.get(&key) {

@@ -87,6 +87,7 @@ impl Session {
     pub fn compact_command(&self) -> Option<&str> {
         match self.backend.as_str() {
             "claude" => Some("/compact"),
+            b if backends::api::is_api_backend(b) => Some("/compact"),
             _ => self.compact_command.as_deref(),
         }
     }

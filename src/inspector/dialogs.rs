@@ -324,7 +324,7 @@ pub fn prompt_budget_dialog(
     theme: &Theme,
 ) -> Option<BudgetInputValues> {
     const HEADING: &str = "Configure optional cost & billed-token limits";
-    const HINT: &str = "Billed tokens = input + output. Leave blank to disable.";
+    const HINT: &str = "Cumulative billed tokens across all turns (stops sending when reached). Leave blank to disable.";
     const LABELS: [&str; 4] = [
         "Warn cost (USD $)",
         "Max cost cap (USD $)",
@@ -340,7 +340,11 @@ pub fn prompt_budget_dialog(
         .max();
     let col_w = col_w.unwrap_or(0) + 10;
     let heading_w = paint::measure_text(HEADING, Font::HelveticaBold, theme.size.max(13)) + 8;
-    let inner = (col_w + (theme.size * 13).max(228)).max(heading_w);
+    let hint_w = paint::measure_text(HINT, Font::Helvetica, paint::hint_size(theme)) + 8;
+    let inner = (col_w + (theme.size * 13).max(228))
+        .max(heading_w)
+        .max(hint_w)
+        .min(paint::screen_size().0 - 2 * PAD - 40);
     let fields_y = PAD + 2 * line_h + 14;
     let btn_y = fields_y + 4 * (row + 8) + 6;
     let w = inner + 2 * PAD;

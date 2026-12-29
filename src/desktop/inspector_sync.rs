@@ -312,15 +312,74 @@ impl Desktop {
 
         let eff_budget = s.effective_budget(&self.cfg);
         let context = s.context_use();
-        let context_tooltip = match context {
-            Some(c) if c.compact_at > 0 => format!(
-                "{} tokens in use. The agent compacts by itself at {}.",
-                c.used,
-                session::short_tokens(c.compact_at)
-            ),
-            Some(c) => format!("{} tokens in use", c.used),
-            None => "This agent has not said how full its context is".into(),
+        let api_configured_ctx = if crate::backends::api::is_api_backend(&s.backend) {
+            crate::backends::api::endpoint_context_window(&s.backend, &s.model, &self.cfg).map(
+                |w| {
+                    let pct = crate::backends::api::endpoint_compact_at_pct(&s.backend, &self.cfg);
+                    (w, crate::backends::api_compact::compact_threshold(w, pct))
+                },
+            )
+        } else {
+            None
         };
+        let (context_used, context_window, context_compact_at, context_label, context_tooltip) =
+            match context {
+                Some(c) => {
+                    let (window, compact_at) = if c.window > 0 {
+                        (c.window, c.compact_at)
+                    } else if let Some((w, thresh)) = api_configured_ctx {
+                        (w, thresh)
+                    } else {
+                        (0, c.compact_at)
+                    };
+                    let label = match c.used.saturating_mul(100).checked_div(window) {
+                        Some(pct) => format!(
+                            "{}% full · {} of {}",
+                            pct.min(100),
+                            session::short_tokens(c.used),
+                            session::short_tokens(window)
+                        ),
+                        None => c.label(),
+                    };
+                    let tooltip = match (window > 0, compact_at > 0) {
+                        (true, true) => format!(
+                            "{} of {} tokens in use. Auto-compacts at {}.",
+                            c.used,
+                            window,
+                            session::short_tokens(compact_at)
+                        ),
+                        (true, false) => format!("{} of {} tokens in use", c.used, window),
+                        (false, true) => format!(
+                            "{} tokens in use. Auto-compacts at {}.",
+                            c.used,
+                            session::short_tokens(compact_at)
+                        ),
+                        (false, false) => format!("{} tokens in use", c.used),
+                    };
+                    (c.used, window, compact_at, label, tooltip)
+                }
+                None => match api_configured_ctx {
+                    Some((window, compact_at)) => {
+                        let label = format!("0 of {}", session::short_tokens(window));
+                        let tooltip = if compact_at > 0 {
+                            format!(
+                                "0 of {window} tokens in use. Auto-compacts at {}.",
+                                session::short_tokens(compact_at)
+                            )
+                        } else {
+                            format!("0 of {window} tokens in use (auto-compact off)")
+                        };
+                        (0, window, compact_at, label, tooltip)
+                    }
+                    None => (
+                        0,
+                        0,
+                        0,
+                        String::new(),
+                        "This agent has not said how full its context is".into(),
+                    ),
+                },
+            };
         let checkpoints: Vec<CheckpointListItem> = s
             .checkpoints
             .iter()
@@ -361,11 +420,11 @@ impl Desktop {
             total_cost_usd: s.total_cost_usd(),
             last_duration_ms: s.last_duration_ms,
             rate_limits_summary: s.rate_limits_summary.clone(),
-            context_label: context.map(|c| c.label()).unwrap_or_default(),
+            context_label,
             context_tooltip,
-            context_used: context.map(|c| c.used).unwrap_or(0),
-            context_window: context.map(|c| c.window).unwrap_or(0),
-            context_compact_at: context.map(|c| c.compact_at).unwrap_or(0),
+            context_used,
+            context_window,
+            context_compact_at,
             can_compact: s.compact_command().is_some(),
             can_shorten: !s.running && !s.resume.is_empty(),
             budget_warn_cost: eff_budget.warn_cost_usd,

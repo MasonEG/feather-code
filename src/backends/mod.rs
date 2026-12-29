@@ -33,6 +33,7 @@
 
 pub mod acp;
 pub mod api;
+pub mod api_compact;
 pub mod claude;
 pub mod codex;
 #[cfg(target_os = "linux")]
@@ -193,6 +194,18 @@ pub struct StartOpts {
     /// API backends: resolved API key / bearer token (stored in 0600 `secrets.json`, never `config.json`).
     #[serde(default)]
     pub api_key: String,
+    /// API backends: context window in tokens set by the user.
+    #[serde(default)]
+    pub api_context_window: Option<u64>,
+    /// API backends: the window the server last reported for the model.
+    #[serde(default)]
+    pub api_context_hint: Option<u64>,
+    /// API backends: ask the server for the window when the user has set none.
+    #[serde(default)]
+    pub api_detect_context: bool,
+    /// API backends: auto-compaction threshold percent (`None` = default 75%, `Some(0)` = disabled).
+    #[serde(default)]
+    pub api_compact_at_pct: Option<u8>,
 }
 
 /// Input that may wait for an agent that is not reading. One message always fits, whatever its size.

@@ -442,6 +442,28 @@ impl Session {
         }
     }
 
+    /// Pushes updated endpoint context-window and auto-compact settings to a live API backend.
+    pub fn sync_live_context_config(&self, cfg: &Value) -> Result<(), String> {
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        if !backends::api::is_api_backend(&self.backend) {
+            return Ok(());
+        }
+        let text = |n: Option<u64>| n.map(|n| n.to_string()).unwrap_or_default();
+        let configured = backends::api::configured_context_window(&self.backend, cfg);
+        live.set_option("context_window", &text(configured))?;
+        let detected = backends::api::detected_context_window(&self.backend, &self.model, cfg);
+        live.set_option("context_hint", &text(detected))?;
+        let pct = match backends::api::endpoint_compact_at_pct(&self.backend, cfg) {
+            None => "auto".to_string(),
+            Some(0) => "off".to_string(),
+            Some(n) => n.to_string(),
+        };
+        live.set_option("compact_at_pct", &pct)?;
+        Ok(())
+    }
+
     /// Updates the session's custom system prompt (and optional API workspace-rules override).
     /// Returns `Ok(true)` if applied immediately (or session not yet started), `Ok(false)` if a
     /// running CLI process requires restart for the change to take effect.
@@ -522,6 +544,22 @@ impl Session {
                 backends::api::resolve_api_key_for_cfg(&config_dir, &self.backend, cfg, None)
             } else {
                 String::new()
+            },
+            api_context_window: if is_api {
+                backends::api::configured_context_window(&self.backend, cfg)
+            } else {
+                None
+            },
+            api_context_hint: if is_api {
+                backends::api::detected_context_window(&self.backend, &self.model, cfg)
+            } else {
+                None
+            },
+            api_detect_context: is_api,
+            api_compact_at_pct: if is_api {
+                backends::api::endpoint_compact_at_pct(&self.backend, cfg)
+            } else {
+                None
             },
             ..Default::default()
         };

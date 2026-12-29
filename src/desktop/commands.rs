@@ -440,9 +440,11 @@ impl Desktop {
                 tab.commands.clear();
                 self.ui.load(tab, &self.cfg);
                 self.ensure_orchestrator(i);
-                if connections::cached_models(&self.cfg, name).is_empty()
-                    && connections::quick_warning(name, &self.cfg).is_none()
-                {
+                let needs_probe = connections::cached_models(&self.cfg, name).is_empty()
+                    || (crate::backends::api::is_api_backend(name)
+                        && crate::backends::api::endpoint_context_window(name, "", &self.cfg)
+                            .is_none());
+                if needs_probe && connections::quick_warning(name, &self.cfg).is_none() {
                     let cfg = self.cfg.clone();
                     let backend = name.to_owned();
                     let tx = self.tx;
@@ -798,9 +800,11 @@ impl Desktop {
                     self.refresh_worker_connections();
                     for t in &self.tabs {
                         let _ = t.session.sync_live_system_prompt(&self.cfg);
+                        let _ = t.session.sync_live_context_config(&self.cfg);
                     }
                     self.ui.load(&self.tabs[self.active], &self.cfg);
                     self.ensure_orchestrator(self.active);
+                    self.sync_inspector_status();
                 }
             }
             Action::TestConnection => {
@@ -813,9 +817,28 @@ impl Desktop {
                 });
             }
             Action::ProbeDone(notify_user, res) => {
+                let mut changed = false;
                 if res.ok && !res.models.is_empty() {
                     connections::store_models(&mut self.cfg, &res.backend, &res.models);
+                    changed = true;
+                }
+                if res.ok && res.context_window.is_some() {
+                    connections::store_context_window(
+                        &mut self.cfg,
+                        &res.backend,
+                        &res.context_model,
+                        res.context_window,
+                    );
+                    for t in &self.tabs {
+                        if t.session.backend == res.backend {
+                            let _ = t.session.sync_live_context_config(&self.cfg);
+                        }
+                    }
+                    changed = true;
+                }
+                if changed {
                     let _ = self.persist();
+                    self.sync_inspector_status();
                 }
                 if notify_user {
                     if res.ok {

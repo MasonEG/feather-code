@@ -32,6 +32,9 @@ pub struct ProbeResult {
     pub status: String,
     pub warning: Option<String>,
     pub models: Vec<String>,
+    pub context_window: Option<u64>,
+    /// The model that `context_window` is for.
+    pub context_model: String,
 }
 
 /// Fast, non-blocking check (no subprocess) for status-bar warnings when selecting a backend.
@@ -151,6 +154,8 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
                 status: format!("Failed to start: {e}"),
                 warning: Some(format!("Could not launch '{}': {e}", argv[0])),
                 models: vec![],
+                context_window: None,
+                context_model: String::new(),
             };
         }
     };
@@ -204,6 +209,8 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
             status: format!("Write failed: {e}"),
             warning: Some(e),
             models: vec![],
+            context_window: None,
+            context_model: String::new(),
         };
     }
 
@@ -327,6 +334,8 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
             status,
             warning: None,
             models,
+            context_window: None,
+            context_model: String::new(),
         }
     } else if not_logged_in {
         ProbeResult {
@@ -339,6 +348,8 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
                 "Agent requires authentication before connecting.".into()
             }),
             models: vec![],
+            context_window: None,
+            context_model: String::new(),
         }
     } else {
         let detail = rpc_error.unwrap_or_else(|| {
@@ -357,6 +368,8 @@ fn probe_acp(backend: &str, argv: &[String], cwd: &str) -> ProbeResult {
             status: "Connection failed".into(),
             warning: Some(detail),
             models: vec![],
+            context_window: None,
+            context_model: String::new(),
         }
     }
 }
@@ -380,6 +393,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     status: "Not found".into(),
                     warning: Some("Install Claude Code or set its binary path.".into()),
                     models: vec![],
+                    context_window: None,
+                    context_model: String::new(),
                 };
             };
             match run_timeout(&prog, &["--version"], Duration::from_secs(5)) {
@@ -394,6 +409,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                         status: format!("Connected · {ver}"),
                         warning: None,
                         models,
+                        context_window: None,
+                        context_model: String::new(),
                     }
                 }
                 Ok((false, _, err)) => ProbeResult {
@@ -402,6 +419,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     status: "Failed".into(),
                     warning: Some(err.lines().next().unwrap_or("Non-zero exit").into()),
                     models: vec![],
+                    context_window: None,
+                    context_model: String::new(),
                 },
                 Err(e) => ProbeResult {
                     backend: "claude".into(),
@@ -409,6 +428,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     status: "Failed".into(),
                     warning: Some(e),
                     models: vec![],
+                    context_window: None,
+                    context_model: String::new(),
                 },
             }
         }
@@ -423,6 +444,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                         "Install Codex CLI (npm i -g @openai/codex) or set its path.".into(),
                     ),
                     models: vec![],
+                    context_window: None,
+                    context_model: String::new(),
                 };
             };
             match run_timeout(&prog, &["--version"], Duration::from_secs(5)) {
@@ -440,6 +463,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                         status: format!("Connected · {ver}{note}"),
                         warning: None,
                         models,
+                        context_window: None,
+                        context_model: String::new(),
                     }
                 }
                 Ok((false, _, err)) => ProbeResult {
@@ -448,6 +473,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     status: "Failed".into(),
                     warning: Some(err.lines().next().unwrap_or("Non-zero exit").into()),
                     models: vec![],
+                    context_window: None,
+                    context_model: String::new(),
                 },
                 Err(e) => ProbeResult {
                     backend: "codex".into(),
@@ -455,6 +482,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                     status: "Failed".into(),
                     warning: Some(e),
                     models: vec![],
+                    context_window: None,
+                    context_model: String::new(),
                 },
             }
         }
@@ -470,6 +499,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                             "Antigravity CLI (agy) not found in PATH or ~/.local/bin/agy.".into(),
                         ),
                         models: vec![],
+                        context_window: None,
+                        context_model: String::new(),
                     };
                 };
                 vec![prog, "acp".into()]
@@ -495,6 +526,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                             "Set an ACP command (e.g. 'openclaw acp') or install OpenClaw.".into(),
                         ),
                         models: vec![],
+                        context_window: None,
+                        context_model: String::new(),
                     };
                 };
                 vec![prog, "acp".into()]
@@ -505,6 +538,7 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
         }
         b if backends::api::is_api_backend(b) => {
             let base_url = backends::api::resolve_base_url(b, cfg);
+            let default_model = backends::api::default_model_for_api(b, cfg);
             let probe_key_field = format!("__probe_key_{b}");
             let explicit_override = cfg.get(&probe_key_field).and_then(Value::as_str);
             let api_key = backends::api::resolve_api_key_for_cfg(
@@ -513,19 +547,31 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                 cfg,
                 explicit_override,
             );
-            match backends::api::probe_models(&base_url, &api_key) {
-                Ok(models) => {
-                    let status = if models.is_empty() {
-                        "Connected".into()
-                    } else {
-                        format!("Connected · {} models", models.len())
-                    };
+            match backends::api::probe_endpoint(&base_url, &api_key, &default_model) {
+                Ok(p) => {
+                    let mut parts = vec!["Connected".to_string()];
+                    if !p.models.is_empty() {
+                        parts.push(format!(
+                            "{} {}",
+                            p.models.len(),
+                            if p.models.len() == 1 {
+                                "model"
+                            } else {
+                                "models"
+                            }
+                        ));
+                    }
+                    if let Some(ctx) = p.context_window {
+                        parts.push(format!("{} ctx", crate::session::short_tokens(ctx)));
+                    }
                     ProbeResult {
                         backend: b.into(),
                         ok: true,
-                        status,
+                        status: parts.join(" · "),
                         warning: None,
-                        models,
+                        models: p.models,
+                        context_window: p.context_window,
+                        context_model: default_model,
                     }
                 }
                 Err(e) => {
@@ -540,6 +586,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
                         status: status.into(),
                         warning: Some(e),
                         models: vec![],
+                        context_window: None,
+                        context_model: String::new(),
                     }
                 }
             }
@@ -550,6 +598,8 @@ pub fn probe(backend: &str, cfg: &Value) -> ProbeResult {
             status: format!("Unknown connection: {other}"),
             warning: None,
             models: vec![],
+            context_window: None,
+            context_model: String::new(),
         },
     }
 }
@@ -572,6 +622,21 @@ pub fn store_models(cfg: &mut Value, backend: &str, models: &[String]) {
         cfg["cached_models"] = json!({});
     }
     cfg["cached_models"][backend] = json!(models);
+}
+
+/// Remembers the window that the server reported for `model`.
+pub fn store_context_window(cfg: &mut Value, backend: &str, model: &str, window: Option<u64>) {
+    let Some(n) = window.filter(|&w| w >= 1024) else {
+        return;
+    };
+    if !cfg["cached_context_windows"].is_object() {
+        cfg["cached_context_windows"] = json!({});
+    }
+    let windows = &mut cfg["cached_context_windows"][backend];
+    if !windows.is_object() {
+        *windows = json!({});
+    }
+    windows[model] = json!(n);
 }
 
 /// Remembers the commands an agent offers, for chats that have not started it yet. True when something changed.
@@ -719,10 +784,14 @@ struct ApiCardWidgets {
     env_var: Input,
     model: crate::model_picker::ModelField,
     mode: Choice,
+    context_window: Input,
+    compact_pct: Choice,
     prompt_btn: Button,
     system_prompt: String,
     include_workspace_rules: bool,
     discovered_models: Vec<String>,
+    /// A model and the window that a test found for it.
+    discovered_context: Option<(String, u64)>,
 }
 
 /// Sets a one-line or wrapped message. The tooltip keeps what the frame cannot show.
@@ -926,6 +995,8 @@ fn add_endpoint_dialog(
                                 mode: "default".into(),
                                 system_prompt: String::new(),
                                 include_workspace_rules: true,
+                                context_window: None,
+                                compact_at_pct: None,
                             };
                             result = Some((ep, api_key.value().trim().to_string()));
                             win.hide();
@@ -1018,6 +1089,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
             AddEndpoint,
             RemoveEndpoint(usize),
             EditApiPrompt(usize),
+            Save,
             DoneCli(usize, ProbeResult),
             DoneApi(usize, ProbeResult),
         }
@@ -1166,15 +1238,19 @@ pub fn dialog(cfg: &mut Value) -> bool {
             let mut tmp_cfg_for_warn = work_cfg.clone();
             backends::api::save_endpoints_to_cfg(&mut tmp_cfg_for_warn, &work_endpoints);
 
-            let api_left_lbl_w = column(&["Name", "Default model", "Approval / Mode"], &theme);
-            let api_right_lbl_w = column(&["Base URL", "API key", "Env var"], &theme);
+            let api_left_lbl_w = column(
+                &["Name", "Default model", "Approval / Mode", "Context window"],
+                &theme,
+            );
+            let api_right_lbl_w =
+                column(&["Base URL", "API key", "Env var", "Auto-compact"], &theme);
             let api_fx = cx0 + api_left_lbl_w;
             let api_left_fw = (cx1 - api_fx - api_right_lbl_w - 8) / 2;
             let api_rx = api_fx + api_left_fw + 8 + api_right_lbl_w;
             let api_right_fw = cx1 - api_rx;
 
             for (idx, ep) in work_endpoints.iter().enumerate() {
-                let card_h = 20 + 4 * (row + 8) + warn_h;
+                let card_h = 20 + 5 * (row + 8) + warn_h;
                 card(card_x, y, card_w, card_h, &theme);
                 let row_y = |n: i32| y + 10 + n * (row + 8);
 
@@ -1256,7 +1332,40 @@ pub fn dialog(cfg: &mut Value) -> bool {
                 );
                 env_var.set_tooltip("Optional environment variable fallback (e.g. MY_API_KEY)");
 
-                let mut warning = Frame::new(cx0, row_y(4), cx1 - cx0, warn_h, None);
+                let cached_ctx =
+                    backends::api::detected_context_window(&ep.id, &ep.model, &work_cfg);
+                let ctx_val = ep.context_window.map(|n| n.to_string()).unwrap_or_default();
+                let mut context_window = text_field(
+                    api_fx,
+                    row_y(4),
+                    api_left_fw,
+                    "Context window",
+                    &ctx_val,
+                    &theme,
+                );
+                context_window.set_tooltip(&match cached_ctx {
+                    Some(n) => format!(
+                        "Context window in tokens (e.g. 65536 or 64k). Leave blank to auto-detect (last detected: {n})."
+                    ),
+                    None => "Context window in tokens (e.g. 65536 or 64k). Leave blank to auto-detect from the server.".into(),
+                });
+
+                let mut compact_pct =
+                    Choice::new(api_rx, row_y(4), api_right_fw, row, "Auto-compact");
+                for (_, label) in backends::api_compact::COMPACT_PCT_CHOICES {
+                    compact_pct.add_choice(label);
+                }
+                let compact_pos = backends::api_compact::COMPACT_PCT_CHOICES
+                    .iter()
+                    .position(|(v, _)| *v == ep.compact_at_pct)
+                    .unwrap_or(0);
+                compact_pct.set_value(compact_pos as i32);
+                paint::choice(&mut compact_pct, &theme);
+                compact_pct.set_tooltip(
+                    "Automatically summarize older turns before hitting the context window (preserves KV-cache prefix hits until reached)",
+                );
+
+                let mut warning = Frame::new(cx0, row_y(5), cx1 - cx0, warn_h, None);
                 paint::hint(&mut warning, &theme);
                 initial_status(
                     &mut status,
@@ -1276,10 +1385,13 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     env_var,
                     model,
                     mode,
+                    context_window,
+                    compact_pct,
                     prompt_btn,
                     system_prompt: ep.system_prompt.clone(),
                     include_workspace_rules: ep.include_workspace_rules,
                     discovered_models: cached,
+                    discovered_context: None,
                 });
                 y += card_h + 8;
             }
@@ -1325,6 +1437,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
         let cancel_w = paint::button_width("Cancel", &theme, false, 92);
         let save_x = win_w - 18 - save_w;
         let mut save = button(save_x, foot_y, save_w, "Save", true, &theme);
+        save.emit_to(&tx, Msg::Save);
         let mut cancel = button(
             save_x - 8 - cancel_w,
             foot_y,
@@ -1343,12 +1456,6 @@ pub fn dialog(cfg: &mut Value) -> bool {
             false
         });
 
-        let accepted = std::rc::Rc::new(std::cell::Cell::new(false));
-        let confirm = accepted.clone();
-        save.set_callback(move |b| {
-            confirm.set(true);
-            b.window().unwrap().hide();
-        });
         cancel.set_callback(|b| b.window().unwrap().hide());
         win.set_callback(|w| w.hide());
 
@@ -1387,6 +1494,13 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     .map(|(id, _)| (*id).to_string())
                     .unwrap_or_else(|| "default".into());
                 let name = card.name.value().trim().to_string();
+                let context_window =
+                    backends::api_compact::parse_context_window(&card.context_window.value())
+                        .ok()
+                        .flatten();
+                let compact_at_pct = backends::api_compact::COMPACT_PCT_CHOICES
+                    .get(card.compact_pct.value() as usize)
+                    .and_then(|(v, _)| *v);
                 next_eps.push(backends::api::ApiEndpoint {
                     id: card.id.clone(),
                     name: if name.is_empty() {
@@ -1410,10 +1524,15 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     mode: mode_id,
                     system_prompt: card.system_prompt.clone(),
                     include_workspace_rules: card.include_workspace_rules,
+                    context_window,
+                    compact_at_pct,
                 });
                 target_keys.insert(card.id.clone(), card.api_key.value().trim().to_string());
                 if !card.discovered_models.is_empty() {
                     store_models(target_cfg, &card.id, &card.discovered_models);
+                }
+                if let Some((model, n)) = &card.discovered_context {
+                    store_context_window(target_cfg, &card.id, model, Some(*n));
                 }
             }
             *target_eps = next_eps;
@@ -1621,6 +1740,32 @@ pub fn dialog(cfg: &mut Value) -> bool {
                         }
                         win.redraw();
                     }
+                    Msg::Save => {
+                        let mut valid = true;
+                        for card in &mut api_cards {
+                            if let Err(err) = backends::api_compact::parse_context_window(
+                                &card.context_window.value(),
+                            ) {
+                                say(&mut card.warning, &err, theme.color("bad"));
+                                valid = false;
+                            }
+                        }
+                        if !valid {
+                            win.redraw();
+                            continue;
+                        }
+                        flush_into(
+                            &mut work_cfg,
+                            &mut work_endpoints,
+                            &mut work_keys,
+                            &cli_cards,
+                            &api_cards,
+                            &default_backend,
+                            &backend_ids,
+                        );
+                        outcome = Some(Outcome::Save);
+                        win.hide();
+                    }
                     Msg::DoneCli(idx, res) => {
                         if let Some(card) = cli_cards.get_mut(idx) {
                             apply_probe_to_widgets(
@@ -1636,6 +1781,12 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     }
                     Msg::DoneApi(idx, res) => {
                         if let Some(card) = api_cards.get_mut(idx) {
+                            if let Some(n) = res.context_window {
+                                card.discovered_context = Some((res.context_model.clone(), n));
+                                card.context_window.set_tooltip(&format!(
+                                    "Context window in tokens (e.g. 65536 or 64k). Leave blank to auto-detect (detected: {n})."
+                                ));
+                            }
                             apply_probe_to_widgets(
                                 &mut card.status,
                                 &mut card.warning,
@@ -1651,22 +1802,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
             }
         }
 
-        let final_outcome = outcome.unwrap_or_else(|| {
-            if accepted.get() {
-                flush_into(
-                    &mut work_cfg,
-                    &mut work_endpoints,
-                    &mut work_keys,
-                    &cli_cards,
-                    &api_cards,
-                    &default_backend,
-                    &backend_ids,
-                );
-                Outcome::Save
-            } else {
-                Outcome::Cancel
-            }
-        });
+        let final_outcome = outcome.unwrap_or(Outcome::Cancel);
         app::delete_widget(win);
 
         match final_outcome {
@@ -1687,6 +1823,9 @@ pub fn dialog(cfg: &mut Value) -> bool {
                         let _ = backends::api::save_api_key(&config_dir, old_id, "");
                         if let Some(cm) = cfg["cached_models"].as_object_mut() {
                             cm.remove(old_id);
+                        }
+                        if let Some(cc) = cfg["cached_context_windows"].as_object_mut() {
+                            cc.remove(old_id);
                         }
                     }
                 }

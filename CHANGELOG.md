@@ -8,6 +8,7 @@ All notable changes to feather-code are documented here. The format follows
 ### Added
 
 - API connections can use local MCP tools with per-server opt-in. The inspector shows discovery status and tool counts. Agent definitions can select MCP servers in the editor.
+- Chats on API connections keep within the context window of the model. The window is read from the server (llama.cpp and others) or set under **Connections…**, with the share at which a chat compacts by itself. Old tool output is dropped first, then older messages are summarized in a way that reuses the prompt cache of a local server. `/compact` and the **Compact** button work there too, and a request that the server refuses as too long is compacted and sent again.
 - Codex receives remote HTTP MCP settings and forwards credentials through environment variables.
 - Typing `/` or `@` in the message box shows a list above it that follows what you type: commands with what they do, or files and folders of the working folder. `↑`/`↓` choose, `Enter`, `Tab` or a click insert, `Esc` closes it and `Ctrl+Space` opens it again. It replaces the file window and the command palette that opened before. The commands an agent offers are remembered for chats that have not started it yet.
 - A round **↓** button appears above the message box when you scroll up in a chat. A click goes back to the end, and the view follows new text again. Subagent logs have it too.

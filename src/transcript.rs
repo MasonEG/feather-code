@@ -1444,14 +1444,16 @@ impl Conversation {
                     b.name.push_str(&format!(" · ${cost:.4} total"));
                 }
                 let usage = &ev["usage"];
-                let tokens = [
-                    "input_tokens",
-                    "cache_read_input_tokens",
-                    "cache_creation_input_tokens",
-                ]
-                .iter()
-                .map(|k| usage[*k].as_u64().unwrap_or(0))
-                .sum::<u64>();
+                let tokens = ev["context_tokens"].as_u64().unwrap_or_else(|| {
+                    [
+                        "input_tokens",
+                        "cache_read_input_tokens",
+                        "cache_creation_input_tokens",
+                    ]
+                    .iter()
+                    .map(|k| usage[*k].as_u64().unwrap_or(0))
+                    .sum::<u64>()
+                });
                 if tokens > 0 {
                     b.name.push_str(&format!(" · {tokens} context tokens"));
                 }
@@ -1762,5 +1764,22 @@ mod tests {
             let rich = block.render("");
             assert_eq!(rich.text.len(), rich.styles.len());
         }
+    }
+
+    #[test]
+    fn result_prefers_explicit_context_tokens_over_cumulative_usage_sum() {
+        let mut c = Conversation::default();
+        c.update(&json!({
+            "kind": "result",
+            "duration_ms": 1500,
+            "context_tokens": 54365,
+            "usage": {
+                "input_tokens": 32820,
+                "cache_read_input_tokens": 779686,
+                "output_tokens": 31394
+            }
+        }));
+        assert!(c.blocks[0].name.contains("54365 context tokens"));
+        assert!(!c.blocks[0].name.contains("812506"));
     }
 }

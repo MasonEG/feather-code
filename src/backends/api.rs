@@ -4,7 +4,7 @@
 //! API keys are stored in `<config_dir>/secrets.json` (0600 via `sys::write_atomic_private`)
 //! and passed to `curl` via a temporary 0600 `-K` config file, never on the command line.
 
-use super::{find_program, Attachment, Backend, Emit, StartOpts, NOT_WAITING};
+use super::{api_compact, find_program, Attachment, Backend, Emit, StartOpts, NOT_WAITING};
 use crate::platform::{self, RealPath, UnixStream};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -53,6 +53,12 @@ pub struct ApiEndpoint {
     /// trusted `.feather-code/rules/*.md`) in the system prompt for this endpoint.
     #[serde(default = "default_true")]
     pub include_workspace_rules: bool,
+    /// Optional context window in tokens (`None` = auto-detect from server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Optional auto-compaction threshold percent (`None` = default 75%, `Some(0)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_at_pct: Option<u8>,
 }
 
 impl Default for ApiEndpoint {
@@ -66,6 +72,8 @@ impl Default for ApiEndpoint {
             mode: String::new(),
             system_prompt: String::new(),
             include_workspace_rules: true,
+            context_window: None,
+            compact_at_pct: None,
         }
     }
 }
@@ -184,6 +192,8 @@ pub fn endpoints_from_cfg(cfg: &Value) -> Vec<ApiEndpoint> {
                     .into(),
                 system_prompt: String::new(),
                 include_workspace_rules: true,
+                context_window: None,
+                compact_at_pct: None,
             });
         }
     }
@@ -220,6 +230,35 @@ pub fn endpoint_includes_rules(backend: &str, cfg: &Value) -> bool {
     find_endpoint(cfg, backend)
         .map(|ep| ep.include_workspace_rules)
         .unwrap_or(true)
+}
+
+/// The context window set for an API endpoint in Connections.
+pub fn configured_context_window(backend: &str, cfg: &Value) -> Option<u64> {
+    find_endpoint(cfg, backend)
+        .and_then(|ep| ep.context_window)
+        .filter(|&n| n >= 1024)
+}
+
+/// The window the server last reported for `model` (the endpoint's default model if empty).
+pub fn detected_context_window(backend: &str, model: &str, cfg: &Value) -> Option<u64> {
+    let default = default_model_for_api(backend, cfg);
+    let model = match model.trim() {
+        "" => default.as_str(),
+        model => model,
+    };
+    cfg["cached_context_windows"][backend][model]
+        .as_u64()
+        .filter(|&n| n >= 1024)
+}
+
+/// Configured context window for an API endpoint, falling back to what the server last reported.
+pub fn endpoint_context_window(backend: &str, model: &str, cfg: &Value) -> Option<u64> {
+    configured_context_window(backend, cfg).or_else(|| detected_context_window(backend, model, cfg))
+}
+
+/// Configured auto-compact threshold percentage for an API endpoint (`None` = default, `Some(0)` = off).
+pub fn endpoint_compact_at_pct(backend: &str, cfg: &Value) -> Option<u8> {
+    find_endpoint(cfg, backend).and_then(|ep| ep.compact_at_pct)
 }
 
 fn read_rule_file_inside(root: &Path, path: &Path, remaining: usize) -> Option<(PathBuf, String)> {
@@ -564,7 +603,7 @@ impl Drop for CurlConfigFile {
 }
 
 /// Reads the HTTP status line and skips headers from curl `-D -` output (handling 1xx / redirects).
-fn read_http_status(out: &mut BufReader<impl Read>) -> Option<u16> {
+pub(super) fn read_http_status(out: &mut BufReader<impl Read>) -> Option<u16> {
     let mut budget = MAX_HEADER_BYTES;
     let mut last_status = None;
     loop {
@@ -640,14 +679,37 @@ fn extract_api_error(status: u16, body: &str) -> String {
     }
 }
 
-/// Probes an OpenAI-compatible `/models` endpoint and returns discovered model IDs.
-pub fn probe_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+/// Result of probing an OpenAI-compatible endpoint: discovered models and any live context window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApiProbe {
+    pub models: Vec<String>,
+    pub context_window: Option<u64>,
+    /// `llama.cpp`, which can be asked again cheaply after a restart with another `-c`.
+    pub llama_cpp: bool,
+}
+
+/// Probes an OpenAI-compatible `/models` endpoint (and `llama.cpp` `/props` when needed).
+pub fn probe_endpoint(
+    base_url: &str,
+    api_key: &str,
+    preferred_model: &str,
+) -> Result<ApiProbe, String> {
+    probe_endpoint_within(base_url, api_key, preferred_model, 10, 20)
+}
+
+fn probe_endpoint_within(
+    base_url: &str,
+    api_key: &str,
+    preferred_model: &str,
+    connect_secs: u32,
+    max_secs: u32,
+) -> Result<ApiProbe, String> {
     let curl = locate_curl().ok_or("curl not found in PATH")?;
     let base = validate_url(base_url)?;
     let url = format!("{base}/models");
     let cfg_file = CurlConfigFile::create(api_key)?;
 
-    let mut cmd = platform::command(curl);
+    let mut cmd = platform::command(&curl);
     cmd.args([
         "-q",
         "-sS",
@@ -660,9 +722,9 @@ pub fn probe_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String
         "-o",
         "-",
         "--connect-timeout",
-        "10",
+        &connect_secs.to_string(),
         "--max-time",
-        "20",
+        &max_secs.to_string(),
         "-K",
     ])
     .arg(&cfg_file.path)
@@ -704,13 +766,45 @@ pub fn probe_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String
     models.sort();
     models.dedup();
     models.truncate(MAX_MODELS_RETURNED);
-    Ok(models)
+
+    let context_window =
+        api_compact::extract_models_context_window(&v, preferred_model).or_else(|| {
+            api_compact::probe_llama_props_context(&curl, &base, preferred_model, &cfg_file.path)
+        });
+
+    Ok(ApiProbe {
+        models,
+        context_window,
+        llama_cpp: api_compact::is_llama_cpp(&v),
+    })
+}
+
+/// Probes an OpenAI-compatible `/models` endpoint and returns discovered model IDs.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn probe_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+    probe_endpoint(base_url, api_key, "").map(|p| p.models)
 }
 
 // ---------------------------------------------------------------- API backend
 
 type PendingPerm = Arc<Mutex<Option<(String, Sender<String>)>>>;
 type ActiveOrchStream = Arc<Mutex<Option<UnixStream>>>;
+
+fn encode_compact_pct(opt: Option<u8>) -> u8 {
+    match opt {
+        None => u8::MAX,
+        Some(0) => 0,
+        Some(p) => p.clamp(30, 95),
+    }
+}
+
+fn decode_compact_pct(raw: u8) -> Option<u8> {
+    if raw == u8::MAX {
+        None
+    } else {
+        Some(raw)
+    }
+}
 
 pub struct ApiBackend {
     curl: String,
@@ -724,8 +818,56 @@ pub struct ApiBackend {
     mcp: Arc<crate::mcp_client::Pool>,
     active_pid: Arc<Mutex<Option<u32>>>,
     active_orch_stream: ActiveOrchStream,
+    window: Arc<Mutex<api_compact::WindowState>>,
+    /// The model whose window the server was asked for, and whether it is `llama.cpp`.
+    probed: Arc<Mutex<Option<(String, bool)>>>,
+    compact_at_pct: Arc<AtomicU8>,
+    meter: Arc<Mutex<api_compact::TokenMeter>>,
     turn: AtomicU64,
     emit: Emit,
+}
+
+/// The model that requests of these options go to.
+fn active_model(opts: &StartOpts) -> &str {
+    match opts.model.trim() {
+        "" => opts.api_default_model.trim(),
+        model => model,
+    }
+}
+
+/// Asks the server for the model's window at the start of a turn, unless the user has set one.
+/// `llama.cpp` is asked each time, since it may have restarted with another `-c`.
+fn detect_window(
+    curl: &str,
+    opts: &StartOpts,
+    window: &Mutex<api_compact::WindowState>,
+    probed: &Mutex<Option<(String, bool)>>,
+) {
+    if !opts.api_detect_context || window.lock().unwrap().is_configured() {
+        return;
+    }
+    let known = probed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(model, _)| *model == opts.model)
+        .map(|(_, llama_cpp)| *llama_cpp);
+    let found = match known {
+        Some(false) => None,
+        Some(true) => CurlConfigFile::create(&opts.api_key).ok().and_then(|cfg| {
+            api_compact::probe_llama_props_context(curl, &opts.api_base_url, &opts.model, &cfg.path)
+        }),
+        None => match probe_endpoint_within(&opts.api_base_url, &opts.api_key, &opts.model, 2, 5) {
+            Ok(p) => {
+                *probed.lock().unwrap() = Some((opts.model.clone(), p.llama_cpp));
+                p.context_window
+            }
+            Err(_) => None,
+        },
+    };
+    if let Some(n) = found {
+        window.lock().unwrap().detect(&opts.model, n);
+    }
 }
 
 fn next_session_id(backend: &str) -> String {
@@ -765,7 +907,7 @@ fn load_resumed_messages(backend: &str, resume_id: &str) -> Vec<Value> {
             "user" => {
                 flush_assistant(&mut assistant_buf, &mut msgs);
                 let text = ev["text"].as_str().unwrap_or("").trim();
-                if !text.is_empty() {
+                if !text.is_empty() && text != "/compact" && !text.starts_with("/compact ") {
                     msgs.push(json!({"role": "user", "content": text}));
                 }
             }
@@ -797,6 +939,13 @@ impl ApiBackend {
         };
 
         emit(json!({"kind": "state", "state": "idle", "program": &opts.backend}));
+        emit(json!({
+            "kind": "commands",
+            "commands": [{
+                "name": "compact",
+                "description": "Summarize older messages to free context space"
+            }]
+        }));
         if !o.resume.is_empty() {
             emit(json!({
                 "kind": "init",
@@ -805,6 +954,12 @@ impl ApiBackend {
                 "cwd": o.cwd
             }));
         }
+        let window = api_compact::WindowState::new(
+            opts.api_context_window,
+            active_model(&opts),
+            opts.api_context_hint,
+        );
+        let initial_pct = encode_compact_pct(opts.api_compact_at_pct);
 
         Ok(Self {
             curl,
@@ -818,9 +973,22 @@ impl ApiBackend {
             mcp: Arc::default(),
             active_pid: Arc::new(Mutex::new(None)),
             active_orch_stream: Arc::new(Mutex::new(None)),
+            window: Arc::new(Mutex::new(window)),
+            probed: Arc::default(),
+            compact_at_pct: Arc::new(AtomicU8::new(initial_pct)),
+            meter: Arc::default(),
             turn: AtomicU64::new(0),
             emit,
         })
+    }
+}
+
+impl ApiBackend {
+    fn emit_window(&self, opts: &StartOpts) {
+        let win = self.window.lock().unwrap().tokens(active_model(opts));
+        let pct = decode_compact_pct(self.compact_at_pct.load(Ordering::Acquire));
+        let compact_at = api_compact::compact_threshold(win, pct);
+        (self.emit)(json!({"kind": "context", "window": win, "compact_at": compact_at}));
     }
 }
 
@@ -1173,12 +1341,8 @@ fn resolve_tool_path(cwd: &str, raw: &str) -> PathBuf {
     }
 }
 
-fn truncate_output(s: String) -> String {
-    if s.len() <= MAX_TOOL_OUTPUT {
-        return s;
-    }
-    let cut = s.floor_char_boundary(MAX_TOOL_OUTPUT);
-    format!("{}\n… [truncated {} bytes]", &s[..cut], s.len() - cut)
+fn truncate_output(s: String, context_window: u64) -> String {
+    api_compact::cap_tool_output(s, context_window, MAX_TOOL_OUTPUT)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1188,6 +1352,7 @@ fn exec_tool(
     cwd: &str,
     opts_env: &[(String, String)],
     orch: Option<&OrchEnv>,
+    context_window: u64,
     active_pid: &Arc<Mutex<Option<u32>>>,
     active_orch_stream: &ActiveOrchStream,
     cancelled: &Arc<AtomicBool>,
@@ -1212,6 +1377,7 @@ fn exec_tool(
             Ok(Ok(val)) => (
                 truncate_output(
                     serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+                    context_window,
                 ),
                 false,
             ),
@@ -1251,7 +1417,7 @@ fn exec_tool(
                 }
                 out.push_str(&format!("{ln}: {line}\n"));
             }
-            (truncate_output(out), false)
+            (truncate_output(out, context_window), false)
         }
         "list_files" => {
             let raw = input["path"].as_str().unwrap_or(".");
@@ -1287,7 +1453,7 @@ fn exec_tool(
                 }
             }
             walk(&root, &root, 1, max_depth, &mut entries);
-            (truncate_output(entries.join("\n")), false)
+            (truncate_output(entries.join("\n"), context_window), false)
         }
         "write_file" => {
             let Some(raw) = input["path"].as_str() else {
@@ -1348,7 +1514,7 @@ fn exec_tool(
             let pid = child.id();
             platform::adopt_group(&child);
             *active_pid.lock().unwrap() = Some(pid);
-            let out = wait_child_output(&mut child, cancelled);
+            let out = wait_child_output(&mut child, context_window, cancelled);
             *active_pid.lock().unwrap() = None;
             platform::release_group(pid);
             out
@@ -1357,7 +1523,11 @@ fn exec_tool(
     }
 }
 
-fn wait_child_output(child: &mut Child, cancelled: &Arc<AtomicBool>) -> (String, bool) {
+fn wait_child_output(
+    child: &mut Child,
+    context_window: u64,
+    cancelled: &Arc<AtomicBool>,
+) -> (String, bool) {
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let (tx_out, rx_out) = mpsc::channel();
@@ -1421,7 +1591,7 @@ fn wait_child_output(child: &mut Child, cancelled: &Arc<AtomicBool>) -> (String,
     if combined.trim().is_empty() {
         combined = format!("(exit {})", status.code().unwrap_or(-1));
     }
-    (truncate_output(combined), !ok)
+    (truncate_output(combined, context_window), !ok)
 }
 
 fn kill_pid_sig(pid: u32, sig: i32) {
@@ -1537,6 +1707,9 @@ struct StreamOutcome {
     input_tokens: u64,
     output_tokens: u64,
     cache_read_tokens: u64,
+    cache_included_in_input: bool,
+    /// 0 if the request has images, whose bytes say nothing about tokens.
+    request_bytes: usize,
     cost_usd: Option<f64>,
     finish_reason: String,
 }
@@ -1544,6 +1717,8 @@ struct StreamOutcome {
 enum RequestError {
     RetryWithoutStreamOptions,
     RetryWithoutEffort,
+    RetryWithoutMaxTokens,
+    ContextOverflow { limit: Option<u64>, message: String },
     Fatal(String),
 }
 
@@ -1553,11 +1728,11 @@ fn stream_completion(
     opts: &StartOpts,
     messages: &[Value],
     tools: &[Value],
-    include_stream_options: bool,
-    include_effort: bool,
+    fields: OptionalFields,
+    max_tokens: Option<u64>,
     turn: u64,
     seg: &mut u64,
-    emit: &Emit,
+    emit: Option<&Emit>,
     active_pid: &Arc<Mutex<Option<u32>>>,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<StreamOutcome, RequestError> {
@@ -1569,16 +1744,24 @@ fn stream_completion(
         "messages": messages,
         "stream": true,
     });
-    if include_stream_options {
+    if fields.stream_options {
         body["stream_options"] = json!({"include_usage": true});
     }
-    if include_effort && !opts.effort.trim().is_empty() {
+    if fields.effort && !opts.effort.trim().is_empty() {
         body["reasoning_effort"] = json!(opts.effort.trim());
+    }
+    if let Some(mt) = max_tokens.filter(|&n| n > 0) {
+        body["max_tokens"] = json!(mt);
     }
     if !tools.is_empty() {
         body["tools"] = json!(tools);
     }
     let body_bytes = serde_json::to_vec(&body).map_err(|e| RequestError::Fatal(e.to_string()))?;
+    let request_bytes = if api_compact::has_images(messages) {
+        0
+    } else {
+        body_bytes.len()
+    };
 
     let mut cmd = platform::command(curl);
     cmd.args([
@@ -1659,15 +1842,19 @@ fn stream_completion(
         let _ = child.wait();
         *active_pid.lock().unwrap() = None;
         let lower = err_body.to_lowercase();
-        if status == 400 && include_stream_options && lower.contains("stream_options") {
+        if status == 400 && fields.stream_options && lower.contains("stream_options") {
             return Err(RequestError::RetryWithoutStreamOptions);
         }
         if status == 400
-            && include_effort
+            && fields.effort
             && !opts.effort.trim().is_empty()
             && (lower.contains("reasoning_effort") || lower.contains("effort"))
         {
             return Err(RequestError::RetryWithoutEffort);
+        }
+        // OpenAI's reasoning models name the replacement in their refusal.
+        if status == 400 && max_tokens.is_some() && lower.contains("max_completion_tokens") {
+            return Err(RequestError::RetryWithoutMaxTokens);
         }
         if matches!(status, 400 | 404 | 422)
             && !tools.is_empty()
@@ -1682,10 +1869,19 @@ fn stream_completion(
                 extract_api_error(status, &err_body)
             )));
         }
+        if let Some(ov) = api_compact::parse_context_overflow(status, &err_body) {
+            return Err(RequestError::ContextOverflow {
+                limit: ov.limit,
+                message: extract_api_error(status, &err_body),
+            });
+        }
         return Err(RequestError::Fatal(extract_api_error(status, &err_body)));
     }
 
-    let mut outcome = StreamOutcome::default();
+    let mut outcome = StreamOutcome {
+        request_bytes,
+        ..Default::default()
+    };
     let text_key = format!("{turn}:text:{seg}");
     let think_key = format!("{turn}:think:{seg}");
     let mut saw_sse = false;
@@ -1717,6 +1913,12 @@ fn stream_completion(
                             let _ = child.kill();
                             let _ = child.wait();
                             *active_pid.lock().unwrap() = None;
+                            if let Some(ov) = api_compact::parse_context_overflow(0, &msg) {
+                                return Err(RequestError::ContextOverflow {
+                                    limit: ov.limit,
+                                    message: msg,
+                                });
+                            }
                             return Err(RequestError::Fatal(msg));
                         }
                         apply_response(&v, &text_key, &think_key, emit, &mut outcome);
@@ -1736,6 +1938,12 @@ fn stream_completion(
     if !saw_sse && !non_sse_buf.is_empty() {
         if let Ok(v) = serde_json::from_str::<Value>(&non_sse_buf) {
             if let Some(msg) = response_error(&v) {
+                if let Some(ov) = api_compact::parse_context_overflow(0, &msg) {
+                    return Err(RequestError::ContextOverflow {
+                        limit: ov.limit,
+                        message: msg,
+                    });
+                }
                 return Err(RequestError::Fatal(msg));
             }
             apply_response(&v, &text_key, &think_key, emit, &mut outcome);
@@ -1762,11 +1970,12 @@ fn apply_usage(v: &Value, outcome: &mut StreamOutcome) {
         {
             outcome.output_tokens = c;
         }
-        if let Some(cr) = u["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .or_else(|| u["cache_read_input_tokens"].as_u64())
-        {
+        if let Some(cr) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
             outcome.cache_read_tokens = cr;
+            outcome.cache_included_in_input = true;
+        } else if let Some(cr) = u["cache_read_input_tokens"].as_u64() {
+            outcome.cache_read_tokens = cr;
+            outcome.cache_included_in_input = false;
         }
         if let Some(cost) = u["cost"]
             .as_f64()
@@ -1799,6 +2008,20 @@ fn copy_signatures(src: &Value, dst: &mut serde_json::Map<String, Value>) {
 }
 
 impl StreamOutcome {
+    /// Input tokens that were not read from a cache.
+    fn uncached_tokens(&self) -> u64 {
+        if self.cache_included_in_input {
+            self.input_tokens.saturating_sub(self.cache_read_tokens)
+        } else {
+            self.input_tokens
+        }
+    }
+
+    /// The whole prompt, cached or not.
+    fn prompt_tokens(&self) -> u64 {
+        self.uncached_tokens() + self.cache_read_tokens
+    }
+
     fn append_reasoning(&mut self, msg: &Value) {
         copy_signatures(msg, &mut self.metadata);
         for key in ["reasoning_content", "reasoning"] {
@@ -1905,7 +2128,7 @@ fn apply_response(
     v: &Value,
     text_key: &str,
     think_key: &str,
-    emit: &Emit,
+    emit: Option<&Emit>,
     outcome: &mut StreamOutcome,
 ) {
     apply_usage(v, outcome);
@@ -1926,15 +2149,384 @@ fn apply_response(
         .or_else(|| msg["reasoning"].as_str())
         .filter(|s| !s.is_empty())
     {
-        emit(json!({"kind": kind, "key": think_key, "block": "thinking", "text": thinking}));
+        if let Some(emit) = emit {
+            emit(json!({"kind": kind, "key": think_key, "block": "thinking", "text": thinking}));
+        }
     }
     if let Some(content) = msg["content"].as_str().filter(|s| !s.is_empty()) {
         outcome.text.push_str(content);
-        emit(json!({"kind": kind, "key": text_key, "block": "text", "text": content}));
+        if let Some(emit) = emit {
+            emit(json!({"kind": kind, "key": text_key, "block": "text", "text": content}));
+        }
     }
     if let Some(calls) = msg["tool_calls"].as_array() {
         outcome.append_calls(calls);
     }
+}
+
+fn emit_context_event(emit: &Emit, used: u64, window: u64, compact_at_pct: Option<u8>) {
+    let thresh = api_compact::compact_threshold(window, compact_at_pct);
+    let mut ev = json!({"kind": "context"});
+    if used > 0 {
+        ev["used"] = json!(used);
+    }
+    if window > 0 {
+        ev["window"] = json!(window);
+        ev["compact_at"] = json!(thresh);
+    }
+    if used > 0 || window > 0 {
+        emit(ev);
+    }
+}
+
+/// Request fields that not every server takes. Left out once the server has refused them.
+#[derive(Clone, Copy)]
+struct OptionalFields {
+    stream_options: bool,
+    effort: bool,
+}
+
+/// What the requests of a turn used, summaries included.
+#[derive(Default)]
+struct Spent {
+    uncached_in: u64,
+    out: u64,
+    cache_read: u64,
+    cost: Option<f64>,
+}
+
+impl Spent {
+    fn add(&mut self, o: &StreamOutcome) {
+        self.uncached_in += o.uncached_tokens();
+        self.out += o.output_tokens;
+        self.cache_read += o.cache_read_tokens;
+        if let Some(c) = o.cost_usd {
+            self.cost = Some(self.cost.unwrap_or(0.0) + c);
+        }
+    }
+
+    fn usage(&self) -> Value {
+        let mut usage = json!({"input_tokens": self.uncached_in, "output_tokens": self.out});
+        if self.cache_read > 0 {
+            usage["cache_read_input_tokens"] = json!(self.cache_read);
+        }
+        usage
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Trigger<'a> {
+    /// `/compact`, with what the summary should focus on.
+    Manual(&'a str),
+    /// The threshold was reached.
+    Automatic,
+    /// The server refused the request as too long.
+    Overflow,
+}
+
+/// Room for a summary, with the thinking that some models put before it.
+const SUMMARY_MAX_TOKENS: u64 = 8192;
+
+/// Compacts the history of one turn's chat.
+struct Compactor<'a> {
+    curl: &'a str,
+    opts: &'a StartOpts,
+    messages: &'a Mutex<Vec<Value>>,
+    tools: &'a [Value],
+    sys_prompt: &'a str,
+    /// Size of the system prompt and tool schemas.
+    overhead_bytes: usize,
+    window: &'a Mutex<api_compact::WindowState>,
+    compact_at_pct: &'a AtomicU8,
+    meter: &'a Mutex<api_compact::TokenMeter>,
+    turn: u64,
+    emit: &'a Emit,
+    active_pid: &'a Arc<Mutex<Option<u32>>>,
+    cancelled: &'a Arc<AtomicBool>,
+}
+
+impl Compactor<'_> {
+    /// The window (0 = unknown) and the setting for the threshold.
+    fn limits(&self) -> (u64, Option<u8>) {
+        (
+            self.window.lock().unwrap().tokens(&self.opts.model),
+            decode_compact_pct(self.compact_at_pct.load(Ordering::Acquire)),
+        )
+    }
+
+    fn estimate(&self, messages: &[Value]) -> u64 {
+        self.meter
+            .lock()
+            .unwrap()
+            .estimate(&self.opts.model, messages, self.overhead_bytes)
+    }
+
+    /// Tokens the next request takes.
+    fn used(&self) -> u64 {
+        self.estimate(&self.messages.lock().unwrap())
+    }
+
+    fn is_due(&self) -> bool {
+        let (window, pct) = self.limits();
+        let threshold = api_compact::compact_threshold(window, pct);
+        threshold > 0 && self.used() >= threshold.max(self.meter.lock().unwrap().hold_until())
+    }
+
+    /// Frees context, by the cheapest means that suffices: drop old tool output, summarize, and
+    /// shorten the newest tool output. The last `pending` messages, which the server has not
+    /// accepted yet, stay at the end. `Ok(false)` means there was nothing to do. On an error the
+    /// history is as before.
+    fn run(
+        &self,
+        trigger: Trigger,
+        pending: usize,
+        fields: &mut OptionalFields,
+        spent: &mut Spent,
+        seg: &mut u64,
+    ) -> Result<bool, String> {
+        let snapshot = self.messages.lock().unwrap().clone();
+        let (window, pct) = self.limits();
+        let threshold = api_compact::compact_threshold(window, pct);
+        let mut before = self.estimate(&snapshot);
+        if trigger == Trigger::Overflow {
+            let mut meter = self.meter.lock().unwrap();
+            meter.refused(before, window);
+            before = meter.estimate(&self.opts.model, &snapshot, self.overhead_bytes);
+        }
+        // Below this, the newest messages need no trimming.
+        let limit = match (trigger, window) {
+            (Trigger::Overflow, 0) => before / 2,
+            (Trigger::Overflow, _) => window * 3 / 4,
+            (_, 0) => u64::MAX,
+            _ => window * 9 / 10,
+        };
+        let step = window / 10;
+
+        let tail_tokens = api_compact::tail_budget_tokens(window, threshold);
+        let tail_bytes = {
+            let bytes = self.meter.lock().unwrap().bytes_for_tokens(tail_tokens);
+            match trigger {
+                Trigger::Manual(_) if snapshot.len() <= 2 => 0,
+                Trigger::Manual(_) => (bytes / 2).min(8 * 1024),
+                // The estimate was wrong, so go by the share of the whole.
+                Trigger::Overflow => bytes.min(api_compact::text_bytes(&snapshot) / 4),
+                _ => bytes,
+            }
+        };
+        let keep_one = !matches!(trigger, Trigger::Manual(_)) || snapshot.len() > 2;
+        let (older, tail) = api_compact::split_for_compaction(&snapshot, tail_bytes, keep_one);
+
+        // Dropping old tool output needs no model. It must free enough to last a while, since
+        // each compaction costs the server its prompt cache.
+        if !matches!(trigger, Trigger::Manual(_)) {
+            let mut pruned = snapshot.clone();
+            let dropped = api_compact::prune_old_tool_results(&mut pruned, older.len());
+            let goal = if threshold > 0 { threshold } else { limit } * 2 / 3;
+            if dropped > 0 {
+                let after = self.estimate_changed(&pruned);
+                if after <= goal {
+                    let what = format!("dropped {}", outputs(dropped, "old"));
+                    self.replace(pruned, before, after, &what);
+                    return Ok(true);
+                }
+            }
+        }
+
+        let request = match trigger {
+            Trigger::Manual(_) => None,
+            _ if tail.iter().any(|m| m["role"] == "user") => None,
+            _ => api_compact::pinned_request(&older),
+        };
+        let worth_it = match older.len() {
+            0 => false,
+            // Only the running request, which has to stay.
+            1 if request.is_some() => false,
+            // Only an earlier summary, perhaps with a short answer to it.
+            1 | 2 => api_compact::pinned_request(&older).is_some(),
+            _ => true,
+        };
+        let mut what = String::new();
+        let mut compacted = if worth_it {
+            let summary = match self.summarize(
+                trigger, &snapshot, &older, pending, before, fields, spent, seg,
+            ) {
+                Ok(text) => text,
+                Err(_) if self.cancelled.load(Ordering::Acquire) => return Ok(false),
+                // The chat could not go on at all, so an extract is better than nothing.
+                Err(e) if trigger == Trigger::Overflow => {
+                    what = format!("no summary, only an extract: {e}");
+                    api_compact::deterministic_summary(&older, 8_000)
+                }
+                Err(e) => {
+                    self.meter.lock().unwrap().set_hold(before + step);
+                    return Err(e);
+                }
+            };
+            api_compact::assemble_compacted_messages(&summary, request, tail)
+        } else {
+            snapshot
+        };
+
+        let shortened =
+            api_compact::fit_tool_results(&mut compacted, |m| self.estimate_changed(m) <= limit);
+        if shortened > 0 {
+            if !what.is_empty() {
+                what.push_str("; ");
+            }
+            what.push_str(&format!("shortened {}", outputs(shortened, "new")));
+        }
+        if !worth_it && shortened == 0 {
+            self.meter.lock().unwrap().set_hold(before + step);
+            return Ok(false);
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let after = self.estimate_changed(&compacted);
+        self.replace(compacted, before, after, &what);
+        if threshold > 0 && after >= threshold && !matches!(trigger, Trigger::Manual(_)) {
+            // Compacting again right away would only summarize the summary.
+            self.meter.lock().unwrap().set_hold(after + step);
+            (self.emit)(json!({"kind": "note", "text":
+                "Still above the auto-compact threshold. The system prompt, tools and newest messages take up most of the context window."
+            }));
+        }
+        Ok(true)
+    }
+
+    /// Tokens of a history that the server has not counted in this form.
+    fn estimate_changed(&self, messages: &[Value]) -> u64 {
+        let mut meter = self.meter.lock().unwrap().clone();
+        meter.forget_count();
+        meter.estimate(&self.opts.model, messages, self.overhead_bytes)
+    }
+
+    fn replace(&self, messages: Vec<Value>, before: u64, after: u64, what: &str) {
+        *self.messages.lock().unwrap() = messages;
+        {
+            let mut meter = self.meter.lock().unwrap();
+            meter.forget_count();
+            meter.set_hold(0);
+        }
+        let short = crate::session::short_tokens;
+        let what = match what {
+            "" => String::new(),
+            what => format!(" ({what})"),
+        };
+        (self.emit)(json!({"kind": "note", "text": format!(
+            "Context compacted: {} → {} tokens{what}", short(before), short(after)
+        )}));
+        let (window, pct) = self.limits();
+        emit_context_event(self.emit, after, window, pct);
+    }
+
+    /// Has the model summarize the conversation. It first gets the conversation as it is, with one
+    /// more message, so that the server's prompt cache applies. If there is no room for that, or
+    /// the answer is no summary, it gets excerpts of `older` instead.
+    #[allow(clippy::too_many_arguments)]
+    fn summarize(
+        &self,
+        trigger: Trigger,
+        snapshot: &[Value],
+        older: &[Value],
+        pending: usize,
+        used: u64,
+        fields: &mut OptionalFields,
+        spent: &mut Spent,
+        seg: &mut u64,
+    ) -> Result<String, String> {
+        let (window, _) = self.limits();
+        let focus = match trigger {
+            Trigger::Manual(focus) => focus,
+            _ => "",
+        };
+        // A request of the user that waits for its first answer is not part of the summary.
+        let waiting = pending > 0 && snapshot.last().is_some_and(|m| m["role"] == "user");
+        let seen = &snapshot[..snapshot.len() - usize::from(waiting)];
+        let room = match window {
+            0 => SUMMARY_MAX_TOKENS,
+            _ => window.saturating_sub(used + 512).min(SUMMARY_MAX_TOKENS),
+        };
+        let alternates = seen.last().is_some_and(|m| m["role"] != "user");
+        if trigger != Trigger::Overflow && alternates && room >= 1536 {
+            let mut msgs = vec![json!({"role": "system", "content": self.sys_prompt})];
+            msgs.extend(seen.iter().cloned());
+            msgs.push(api_compact::summary_request(focus));
+            let answer = self.complete(&msgs, self.tools, room, fields, spent, seg);
+            if answer.is_ok() || self.cancelled.load(Ordering::Acquire) {
+                return answer;
+            }
+        }
+        let (input, room) = if window > 0 {
+            let input = self.meter.lock().unwrap().bytes_for_tokens(window / 2);
+            (input, (window * 7 / 20).min(SUMMARY_MAX_TOKENS))
+        } else {
+            (96 * 1024, 4096)
+        };
+        let msgs = api_compact::build_summary_messages(older, focus, input);
+        self.complete(&msgs, &[], room, fields, spent, seg)
+    }
+
+    /// A request whose answer the user does not see. Fails unless it is a complete text.
+    fn complete(
+        &self,
+        msgs: &[Value],
+        tools: &[Value],
+        max_tokens: u64,
+        fields: &mut OptionalFields,
+        spent: &mut Spent,
+        seg: &mut u64,
+    ) -> Result<String, String> {
+        let mut max_tokens = Some(max_tokens);
+        let outcome = loop {
+            match stream_completion(
+                self.curl,
+                self.opts,
+                msgs,
+                tools,
+                *fields,
+                max_tokens,
+                self.turn,
+                seg,
+                None,
+                self.active_pid,
+                self.cancelled,
+            ) {
+                Ok(o) => break o,
+                Err(RequestError::RetryWithoutStreamOptions) => fields.stream_options = false,
+                Err(RequestError::RetryWithoutEffort) => fields.effort = false,
+                Err(RequestError::RetryWithoutMaxTokens) => max_tokens = None,
+                Err(RequestError::ContextOverflow { message, .. })
+                | Err(RequestError::Fatal(message)) => return Err(message),
+            }
+        };
+        spent.add(&outcome);
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("Interrupted".into());
+        }
+        if outcome.prompt_tokens() > 0 {
+            self.meter
+                .lock()
+                .unwrap()
+                .observe(outcome.request_bytes, outcome.prompt_tokens());
+        }
+        let text = outcome.text.trim();
+        if outcome.finish_reason == "length" {
+            Err("the summary did not fit into the output limit".into())
+        } else if !outcome.tool_calls.is_empty() {
+            Err("the model called a tool instead of writing a summary".into())
+        } else if text.is_empty() {
+            Err("the model returned no summary".into())
+        } else if outcome.finish_reason.is_empty() {
+            Err("the connection ended before the summary was complete".into())
+        } else {
+            Ok(text.to_string())
+        }
+    }
+}
+
+fn outputs(n: usize, age: &str) -> String {
+    format!("{n} {age} tool output{}", if n == 1 { "" } else { "s" })
 }
 
 impl Backend for ApiBackend {
@@ -1956,6 +2548,21 @@ impl Backend for ApiBackend {
             }
         }
 
+        let trimmed_text = text.trim();
+        let manual_compact_focus = if atts.is_empty()
+            && (trimmed_text == "/compact" || trimmed_text.starts_with("/compact "))
+        {
+            Some(
+                trimmed_text
+                    .strip_prefix("/compact")
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
         let user_msg = build_user_message(text, atts);
         let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
         self.cancelled.store(false, Ordering::Release);
@@ -1970,6 +2577,10 @@ impl Backend for ApiBackend {
         let mcp = self.mcp.clone();
         let active_pid = self.active_pid.clone();
         let active_orch_stream = self.active_orch_stream.clone();
+        let window = self.window.clone();
+        let probed = self.probed.clone();
+        let compact_at_pct = self.compact_at_pct.clone();
+        let meter = self.meter.clone();
 
         emit(json!({"kind": "state", "state": "running"}));
 
@@ -1989,15 +2600,15 @@ impl Backend for ApiBackend {
                 }
             }
 
-            let mut accepted_len = messages.lock().unwrap().len();
-            messages.lock().unwrap().push(user_msg);
-
             let mode = if opts.permission_mode.trim().is_empty() {
                 "default".to_string()
             } else {
                 opts.permission_mode.trim().to_string()
             };
             let orch = orch_env_from(&opts.env);
+
+            detect_window(&curl, &opts, &window, &probed);
+
             let mut tools = tool_definitions(&mode, orch.as_ref());
             if !matches!(mode.as_str(), "chat" | "plan") && !opts.mcp_servers.is_empty() {
                 tools.extend(mcp.discover(&opts, &cancelled));
@@ -2005,52 +2616,167 @@ impl Backend for ApiBackend {
             tools.retain(|t| {
                 !refused_by_policy(&opts, t["function"]["name"].as_str().unwrap_or(""))
             });
-            let mut include_stream_options = true;
-            let mut include_effort = !opts.effort.trim().is_empty();
-            let mut total_in = 0u64;
-            let mut total_out = 0u64;
-            let mut total_cache_read = 0u64;
+            let sys_prompt = build_system_prompt(&opts, !tools.is_empty());
+            let compactor = Compactor {
+                curl: &curl,
+                opts: &opts,
+                messages: &messages,
+                tools: &tools,
+                sys_prompt: &sys_prompt,
+                overhead_bytes: sys_prompt.len()
+                    + serde_json::to_vec(&tools).map_or(0, |v| v.len()),
+                window: &window,
+                compact_at_pct: &compact_at_pct,
+                meter: &meter,
+                turn,
+                emit: &emit,
+                active_pid: &active_pid,
+                cancelled: &cancelled,
+            };
+            let mut fields = OptionalFields {
+                stream_options: true,
+                effort: !opts.effort.trim().is_empty(),
+            };
+            let mut spent = Spent::default();
+            let mut seg = 0u64;
+
+            // Handle manual `/compact [optional focus]` in place without polluting history.
+            if let Some(focus) = manual_compact_focus {
+                let mut failed = false;
+                if messages.lock().unwrap().is_empty() {
+                    emit(json!({"kind": "note", "text": "Nothing to compact yet."}));
+                } else {
+                    match compactor.run(
+                        Trigger::Manual(&focus),
+                        0,
+                        &mut fields,
+                        &mut spent,
+                        &mut seg,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) if cancelled.load(Ordering::Acquire) => {}
+                        Ok(false) => emit(
+                            json!({"kind": "note", "text": "Conversation is already compact."}),
+                        ),
+                        Err(e) => {
+                            failed = true;
+                            emit(json!({"kind": "error", "text": format!(
+                                "Could not compact, so the conversation is unchanged: {e}"
+                            )}));
+                        }
+                    }
+                }
+                let mut res = json!({
+                    "kind": "result",
+                    "is_error": failed,
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "usage": spent.usage()
+                });
+                let used = compactor.used();
+                if used > 0 {
+                    res["context_tokens"] = json!(used);
+                }
+                if let Some(c) = spent.cost {
+                    res["cost"] = json!(c);
+                }
+                running.store(false, Ordering::Release);
+                emit(res);
+                emit(json!({"kind": "state", "state": "idle", "failed": failed}));
+                return;
+            }
+
+            let mut accepted_len = messages.lock().unwrap().len();
+            messages.lock().unwrap().push(user_msg);
+
             let mut last_prompt_tokens = 0u64;
-            let mut total_cost: Option<f64> = None;
             let mut is_error = false;
             let mut unsent = false;
             let mut responded = false;
             let mut stop_reason = String::new();
-            let mut seg = 0u64;
 
             for _round in 0..MAX_TOOL_ROUNDS {
                 if cancelled.load(Ordering::Acquire) {
                     break;
                 }
-                let mut req_msgs = Vec::new();
-                req_msgs.push(json!({
-                    "role": "system",
-                    "content": build_system_prompt(&opts, !tools.is_empty())
-                }));
-                req_msgs.extend(messages.lock().unwrap().iter().cloned());
+                // Leave the server's prompt cache alone until the threshold, then compact in one go.
+                let pending = messages.lock().unwrap().len() - accepted_len;
+                if compactor.is_due() {
+                    match compactor.run(
+                        Trigger::Automatic,
+                        pending,
+                        &mut fields,
+                        &mut spent,
+                        &mut seg,
+                    ) {
+                        Ok(true) => {
+                            // What the server has not accepted yet is still at the end.
+                            accepted_len = messages.lock().unwrap().len() - pending;
+                            last_prompt_tokens = compactor.used();
+                        }
+                        Ok(false) => {}
+                        Err(e) => emit(json!({"kind": "note", "text": format!(
+                            "Could not compact the context, so it is unchanged: {e}"
+                        )})),
+                    }
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
 
+                let mut overflow_retried = false;
+                let mut req_msgs = Vec::new();
                 let outcome = loop {
+                    req_msgs.clear();
+                    req_msgs.push(json!({
+                        "role": "system",
+                        "content": &sys_prompt
+                    }));
+                    req_msgs.extend(messages.lock().unwrap().iter().cloned());
+
                     match stream_completion(
                         &curl,
                         &opts,
                         &req_msgs,
                         &tools,
-                        include_stream_options,
-                        include_effort,
+                        fields,
+                        None,
                         turn,
                         &mut seg,
-                        &emit,
+                        Some(&emit),
                         &active_pid,
                         &cancelled,
                     ) {
                         Ok(o) => break Ok(o),
                         Err(RequestError::RetryWithoutStreamOptions) => {
-                            include_stream_options = false;
-                            continue;
+                            fields.stream_options = false;
                         }
-                        Err(RequestError::RetryWithoutEffort) => {
-                            include_effort = false;
-                            continue;
+                        Err(RequestError::RetryWithoutEffort) => fields.effort = false,
+                        Err(RequestError::ContextOverflow { limit, message }) => {
+                            if let Some(limit) = limit {
+                                window.lock().unwrap().learn(&opts.model, limit);
+                            }
+                            if overflow_retried || cancelled.load(Ordering::Acquire) {
+                                break Err(message);
+                            }
+                            overflow_retried = true;
+                            let pending = messages.lock().unwrap().len() - accepted_len;
+                            match compactor.run(
+                                Trigger::Overflow,
+                                pending,
+                                &mut fields,
+                                &mut spent,
+                                &mut seg,
+                            ) {
+                                Ok(true) => {
+                                    accepted_len = messages.lock().unwrap().len() - pending;
+                                    last_prompt_tokens = compactor.used();
+                                }
+                                _ => break Err(message),
+                            }
+                        }
+                        // Only asked for when `max_tokens` was sent.
+                        Err(RequestError::RetryWithoutMaxTokens) => {
+                            break Err("The server refused the output limit".into())
                         }
                         Err(RequestError::Fatal(msg)) => break Err(msg),
                     }
@@ -2063,7 +2789,9 @@ impl Backend for ApiBackend {
                         // must not poison every future request in this chat. After an
                         // interruption nothing was rejected, and the tools did run.
                         if !cancelled.load(Ordering::Acquire) {
-                            messages.lock().unwrap().truncate(accepted_len);
+                            let mut guard = messages.lock().unwrap();
+                            let keep = accepted_len.min(guard.len());
+                            guard.truncate(keep);
                         }
                         if !cancelled.load(Ordering::Acquire) {
                             is_error = true;
@@ -2076,14 +2804,22 @@ impl Backend for ApiBackend {
 
                 accepted_len = req_msgs.len() - 1; // Exclude the system prompt.
                 responded = true;
-                total_in += outcome.input_tokens;
-                total_out += outcome.output_tokens;
-                total_cache_read += outcome.cache_read_tokens;
-                if outcome.input_tokens > 0 {
-                    last_prompt_tokens = outcome.input_tokens;
-                }
-                if let Some(c) = outcome.cost_usd {
-                    total_cost = Some(total_cost.unwrap_or(0.0) + c);
+                spent.add(&outcome);
+                let prompt_tokens = outcome.prompt_tokens();
+                if prompt_tokens > 0 {
+                    last_prompt_tokens = prompt_tokens;
+                    {
+                        let mut meter = meter.lock().unwrap();
+                        meter.observe(outcome.request_bytes, prompt_tokens);
+                        meter.record(
+                            &opts.model,
+                            prompt_tokens + outcome.output_tokens,
+                            accepted_len,
+                            compactor.overhead_bytes,
+                        );
+                    }
+                    let (win, pct) = compactor.limits();
+                    emit_context_event(&emit, last_prompt_tokens, win, pct);
                 }
                 if !outcome.finish_reason.is_empty() {
                     stop_reason = outcome.finish_reason.clone();
@@ -2202,6 +2938,7 @@ impl Backend for ApiBackend {
                         }
                     };
 
+                    let (cur_win, _) = compactor.limits();
                     let mut images = Vec::new();
                     let (content, tool_err) = if cancelled.load(Ordering::Acquire) {
                         ("Interrupted".into(), true)
@@ -2215,7 +2952,7 @@ impl Backend for ApiBackend {
                     } else if crate::tool_policy::is_mcp(&tc.name) {
                         let (result, error, blocks) = mcp.call(&tc.name, &input, &cancelled);
                         images = blocks;
-                        (truncate_output(result), error)
+                        (truncate_output(result, cur_win), error)
                     } else {
                         exec_tool(
                             &tc.name,
@@ -2223,6 +2960,7 @@ impl Backend for ApiBackend {
                             &opts.cwd,
                             &opts.env,
                             orch.as_ref(),
+                            cur_win,
                             &active_pid,
                             &active_orch_stream,
                             &cancelled,
@@ -2254,25 +2992,19 @@ impl Backend for ApiBackend {
             }
 
             if last_prompt_tokens > 0 {
-                emit(json!({
-                    "kind": "context",
-                    "used": last_prompt_tokens
-                }));
-            }
-            let mut usage = json!({
-                "input_tokens": total_in,
-                "output_tokens": total_out
-            });
-            if total_cache_read > 0 {
-                usage["cache_read_input_tokens"] = json!(total_cache_read);
+                let (win, pct) = compactor.limits();
+                emit_context_event(&emit, last_prompt_tokens, win, pct);
             }
             let mut res = json!({
                 "kind": "result",
                 "is_error": is_error,
                 "duration_ms": started.elapsed().as_millis() as u64,
-                "usage": usage
+                "usage": spent.usage()
             });
-            if let Some(cost) = total_cost {
+            if last_prompt_tokens > 0 {
+                res["context_tokens"] = json!(last_prompt_tokens);
+            }
+            if let Some(cost) = spent.cost {
                 res["cost"] = json!(cost);
             }
             if !stop_reason.is_empty() {
@@ -2322,10 +3054,51 @@ impl Backend for ApiBackend {
     fn set_option(&self, key: &str, value: &str) -> Result<(), String> {
         let mut opts = self.opts.lock().unwrap();
         match key {
-            "model" => opts.model = value.into(),
+            "model" => {
+                opts.model = value.into();
+                self.emit_window(&opts);
+            }
             "permission_mode" | "mode" => opts.permission_mode = value.into(),
             "effort" => opts.effort = value.into(),
             "system_prompt" => opts.system_prompt = value.into(),
+            "context_window" => {
+                let parsed = api_compact::parse_context_window(value)?;
+                opts.api_context_window = parsed;
+                self.window.lock().unwrap().configure(parsed);
+                self.meter.lock().unwrap().set_hold(0);
+                self.emit_window(&opts);
+            }
+            // What the server last told the app. This chat's own finding is newer.
+            "context_hint" => {
+                if let Some(n) = api_compact::parse_context_window(value)? {
+                    let model = active_model(&opts);
+                    let mut window = self.window.lock().unwrap();
+                    if !window.is_detected(model) {
+                        window.detect(model, n);
+                    }
+                    drop(window);
+                    self.emit_window(&opts);
+                }
+            }
+            "compact_at_pct" => {
+                let trimmed = value.trim();
+                let parsed = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    None
+                } else if trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
+                    Some(0)
+                } else {
+                    let n: u8 = trimmed
+                        .trim_end_matches('%')
+                        .parse()
+                        .map_err(|_| format!("Invalid auto-compact percentage: '{value}'"))?;
+                    Some(n.clamp(30, 95))
+                };
+                opts.api_compact_at_pct = parsed;
+                self.compact_at_pct
+                    .store(encode_compact_pct(parsed), Ordering::Release);
+                self.meter.lock().unwrap().set_hold(0);
+                self.emit_window(&opts);
+            }
             _ => return Err(format!("unknown API option: {key}")),
         }
         Ok(())
@@ -3283,6 +4056,8 @@ exit 1
             mode: "auto".into(),
             system_prompt: "Always respond concisely.".into(),
             include_workspace_rules: true,
+            context_window: Some(65_536),
+            compact_at_pct: Some(80),
         });
         let id2 = make_endpoint_id("OpenRouter", &eps);
         assert_eq!(id2, "api-openrouter-2");
@@ -3295,6 +4070,8 @@ exit 1
             mode: "default".into(),
             system_prompt: String::new(),
             include_workspace_rules: false,
+            context_window: None,
+            compact_at_pct: None,
         });
         save_endpoints_to_cfg(&mut cfg, &eps);
 
@@ -3345,5 +4122,673 @@ exit 1
         assert!(!trusted.contains("SECRET OUTSIDE CONTENT"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line).unwrap();
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut body).unwrap();
+        }
+        (first_line, body)
+    }
+
+    #[test]
+    fn probe_endpoint_discovers_llama_cpp_props_context_window() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (first_line, _) = read_http_request(&mut stream);
+                let body = if first_line.starts_with("GET /v1/models ") {
+                    r#"{"data":[{"id":"qwen.gguf","meta":{"n_ctx_train":262144}}]}"#
+                } else if first_line.starts_with("GET /props?model=qwen.gguf&autoload=false ") {
+                    r#"{"default_generation_settings":{"n_ctx":65536}}"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let probe = probe_endpoint(&format!("http://{addr}/v1"), "", "qwen.gguf").unwrap();
+        assert_eq!(probe.models, vec!["qwen.gguf"]);
+        assert_eq!(probe.context_window, Some(65_536));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn openai_cached_tokens_are_not_double_counted_and_context_tokens_reflect_last_prompt() {
+        use super::super::testing::Events;
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let (base_url, handle) = start_mock_server(resp);
+        let ev = Events::default();
+        let dir = crate::util::temp_dir("api-cached-tok");
+        let opts = StartOpts {
+            backend: "api-local".into(),
+            cwd: dir.display().to_string(),
+            model: "local".into(),
+            permission_mode: "chat".into(),
+            api_base_url: base_url,
+            api_context_window: Some(65_536),
+            ..Default::default()
+        };
+        let backend = ApiBackend::start(&opts, ev.emit()).unwrap();
+        backend.send("Hi", &[]).unwrap();
+        ev.wait("idle", |v| {
+            v["kind"] == "state" && v["state"] == "idle" && v.get("program").is_none()
+        });
+        let all = ev.all();
+        let res = all.iter().find(|v| v["kind"] == "result").unwrap();
+        assert_eq!(res["usage"]["input_tokens"], 200);
+        assert_eq!(res["usage"]["cache_read_input_tokens"], 800);
+        assert_eq!(res["usage"]["output_tokens"], 50);
+        assert_eq!(res["context_tokens"], 1000);
+        assert!(all.iter().any(|v| {
+            v["kind"] == "context"
+                && v["used"] == 1000
+                && v["window"] == 65_536
+                && v["compact_at"] == 49_152
+        }));
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reactive_llama_cpp_overflow_compacts_and_retries_automatically() {
+        use super::super::testing::Events;
+        let dir = crate::util::temp_dir("api-overflow-recover");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut reqs = Vec::new();
+            // 1. First request rejected by llama.cpp with 400 context overflow.
+            // 2. Automatic silent compaction summary request.
+            // 3. Retried request succeeds.
+            let responses = [
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":{"message":"request (66634 tokens) exceeds the available context size (65536 tokens), try increasing it"}}"#,
+                ),
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Summary of earlier work.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ),
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered!\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n",
+                ),
+            ];
+            for (status, ct, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, req_body) = read_http_request(&mut stream);
+                reqs.push(serde_json::from_slice::<Value>(&req_body).unwrap());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            reqs
+        });
+
+        let ev = Events::default();
+        let opts = StartOpts {
+            backend: "api-llama".into(),
+            cwd: dir.display().to_string(),
+            model: "local".into(),
+            permission_mode: "chat".into(),
+            api_base_url: format!("http://{addr}/v1"),
+            history: Some(vec![
+                json!({"role": "user", "content": "x".repeat(6000)}),
+                json!({"role": "assistant", "content": "y".repeat(6000)}),
+            ]),
+            ..Default::default()
+        };
+        let backend = ApiBackend::start(&opts, ev.emit()).unwrap();
+        backend.send("Continue", &[]).unwrap();
+        let idle = ev.wait("idle", |v| {
+            v["kind"] == "state" && v["state"] == "idle" && v.get("program").is_none()
+        });
+        assert_eq!(idle["failed"], false);
+
+        let all = ev.all();
+        assert!(all.iter().any(|v| {
+            v["kind"] == "note"
+                && v["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("Context compacted:"))
+        }));
+        assert!(all
+            .iter()
+            .any(|v| v["kind"] == "delta" && v["text"] == "Recovered!"));
+        // Learned 65536 from the llama.cpp error message.
+        assert!(all
+            .iter()
+            .any(|v| v["kind"] == "context" && v["window"] == 65_536));
+
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 3);
+        // Compaction summary call had no tools and retried call has compacted context + strict role alternation.
+        assert!(reqs[1].get("tools").is_none());
+        let retry_roles: Vec<&str> = reqs[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(retry_roles, ["system", "user", "assistant", "user"]);
+        assert!(reqs[2]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Summary of earlier work."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_compact_and_preflight_episodic_compaction_preserve_history_integrity() {
+        use super::super::testing::Events;
+        let dir = crate::util::temp_dir("api-manual-compact");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut reqs = Vec::new();
+            let responses = [
+                // 1. Manual /compact summary call
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Focused summary.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                // 2. Follow-up user turn after manual /compact
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Next answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ];
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, req_body) = read_http_request(&mut stream);
+                reqs.push(serde_json::from_slice::<Value>(&req_body).unwrap());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            reqs
+        });
+
+        let ev = Events::default();
+        let opts = StartOpts {
+            backend: "api-llama".into(),
+            cwd: dir.display().to_string(),
+            model: "local".into(),
+            permission_mode: "chat".into(),
+            api_base_url: format!("http://{addr}/v1"),
+            api_context_window: Some(4096),
+            api_compact_at_pct: Some(75),
+            history: Some(vec![
+                json!({"role": "user", "content": "First question"}),
+                json!({"role": "assistant", "content": "First answer"}),
+            ]),
+            ..Default::default()
+        };
+        let backend = ApiBackend::start(&opts, ev.emit()).unwrap();
+        backend.send("/compact keep schema details", &[]).unwrap();
+        ev.wait("idle", |v| {
+            v["kind"] == "state" && v["state"] == "idle" && v.get("program").is_none()
+        });
+        // Follow-up turn must see the compacted summary and never see "/compact".
+        backend.send("What next?", &[]).unwrap();
+        ev.wait("delta-2", |v| {
+            v["kind"] == "delta" && v["text"] == "Next answer"
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ev.all().iter().filter(|v| v["kind"] == "result").count() < 2
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        // The conversation as it was, and one more message, so that the prompt cache applies.
+        assert_eq!(reqs[0]["messages"][1]["content"], "First question");
+        assert_eq!(reqs[0]["messages"][2]["content"], "First answer");
+        assert!(reqs[0]["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("keep schema details"));
+        let follow_msgs = reqs[1]["messages"].as_array().unwrap();
+        let roles: Vec<&str> = follow_msgs
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        assert!(follow_msgs[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Focused summary."));
+        assert!(!reqs[1].to_string().contains("/compact keep"));
+
+        // Live option updates emit updated context thresholds.
+        backend.set_option("context_window", "32768").unwrap();
+        backend.set_option("compact_at_pct", "80").unwrap();
+        assert!(ev
+            .all()
+            .iter()
+            .any(|v| v["kind"] == "context" && v["window"] == 32_768 && v["compact_at"] == 26_214));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_auto_compacts_mid_tool_loop_before_exceeding_window() {
+        use super::super::testing::Events;
+        let dir = crate::util::temp_dir("api-preflight-compact");
+        std::fs::write(dir.join("big.txt"), "line of code\n".repeat(1200)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut reqs = Vec::new();
+            let responses = [
+                // Round 1: model asks to read big.txt (which pushes estimated tokens over threshold)
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"big.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2200,\"completion_tokens\":30}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                // Pre-flight silent compaction triggered before Round 2!
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Compacted earlier turns.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                // Round 2: succeeds with compacted context + intact tool call/result pair!
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"All done after compacting.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1400,\"completion_tokens\":15}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ];
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, req_body) = read_http_request(&mut stream);
+                reqs.push(serde_json::from_slice::<Value>(&req_body).unwrap());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            reqs
+        });
+
+        let ev = Events::default();
+        let opts = StartOpts {
+            backend: "api-llama".into(),
+            cwd: dir.display().to_string(),
+            model: "local".into(),
+            permission_mode: "auto".into(),
+            api_base_url: format!("http://{addr}/v1"),
+            api_context_window: Some(4096),
+            api_compact_at_pct: Some(75), // triggers at 3072 tokens
+            history: Some(vec![
+                json!({"role": "user", "content": "a".repeat(2500)}),
+                json!({"role": "assistant", "content": "b".repeat(2500)}),
+            ]),
+            ..Default::default()
+        };
+        let backend = ApiBackend::start(&opts, ev.emit()).unwrap();
+        backend.send("Read big.txt", &[]).unwrap();
+        let idle = ev.wait("idle", |v| {
+            v["kind"] == "state" && v["state"] == "idle" && v.get("program").is_none()
+        });
+        assert_eq!(idle["failed"], false);
+
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 3);
+        // Request 2 was the silent compaction call (no tools).
+        assert!(reqs[1].get("tools").is_none());
+        // Request 3 must keep the active assistant(tool_calls) + tool pair intact after the compacted summary!
+        let r3_roles: Vec<&str> = reqs[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(r3_roles, ["system", "user", "assistant", "tool"]);
+        assert!(reqs[2]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Compacted earlier turns."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sse(delta: Value, finish: &str, prompt_tokens: u64) -> String {
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": delta, "finish_reason": finish}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 10}})
+        )
+    }
+
+    fn sse_text(text: &str, prompt_tokens: u64) -> String {
+        sse(json!({"content": text}), "stop", prompt_tokens)
+    }
+
+    fn sse_reads(path: &str, calls: usize, prompt_tokens: u64) -> String {
+        let calls: Vec<Value> = (0..calls)
+            .map(|i| {
+                json!({"index": i, "id": format!("c{i}"), "type": "function", "function": {
+                    "name": "read_file", "arguments": json!({"path": path}).to_string()
+                }})
+            })
+            .collect();
+        sse(json!({"tool_calls": calls}), "tool_calls", prompt_tokens)
+    }
+
+    const OVERFLOW: &str = r#"{"error":{"message":"request (9000 tokens) exceeds the available context size (8192 tokens)"}}"#;
+
+    /// Runs `sends` one after the other against a server that gives `replies` in order, each a
+    /// status and a body. Returns the requests, the events and the history at the end.
+    fn converse(
+        opts: StartOpts,
+        replies: Vec<(u16, String)>,
+        sends: &[(&str, &[Attachment])],
+    ) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+        use super::super::testing::Events;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, req) = read_http_request(&mut stream);
+                tx.send(serde_json::from_slice::<Value>(&req).unwrap())
+                    .unwrap();
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body.as_bytes()).unwrap();
+            }
+        });
+        let ev = Events::default();
+        let opts = StartOpts {
+            backend: "api-llama".into(),
+            model: "local".into(),
+            api_base_url: format!("http://{addr}/v1"),
+            ..opts
+        };
+        let backend = ApiBackend::start(&opts, ev.emit()).unwrap();
+        for (n, (text, atts)) in sends.iter().enumerate() {
+            backend.send(text, atts).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ev.all().iter().filter(|v| v["kind"] == "result").count() <= n {
+                assert!(Instant::now() < deadline, "no result: {:?}", ev.all());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let history = backend.history().unwrap();
+        (rx.try_iter().collect(), ev.all(), history)
+    }
+
+    fn notes(events: &[Value]) -> String {
+        events
+            .iter()
+            .filter(|v| v["kind"] == "note")
+            .map(|v| v["text"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn talk(bytes: usize) -> Option<Vec<Value>> {
+        Some(vec![
+            json!({"role": "user", "content": "a".repeat(bytes)}),
+            json!({"role": "assistant", "content": "b".repeat(bytes)}),
+        ])
+    }
+
+    #[test]
+    fn a_failed_summary_leaves_the_history_alone() {
+        let failures = [
+            vec![(500, "down".to_string()), (500, "down".to_string())],
+            // All thinking, no summary. Then one that was cut off.
+            vec![
+                (200, sse(json!({"reasoning_content": "Hmm"}), "stop", 900)),
+                (200, sse(json!({"content": "The user"}), "length", 900)),
+            ],
+            vec![(200, sse_reads("x", 1, 900)), (200, sse_text("", 900))],
+        ];
+        for replies in failures {
+            let opts = StartOpts {
+                permission_mode: "chat".into(),
+                api_context_window: Some(8192),
+                history: talk(3000),
+                ..Default::default()
+            };
+            let (reqs, events, history) = converse(opts, replies, &[("/compact", &[])]);
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(Some(history), talk(3000));
+            assert!(
+                events
+                    .iter()
+                    .any(|v| v["kind"] == "error"
+                        && v["text"].as_str().unwrap().contains("unchanged"))
+            );
+            assert!(!notes(&events).contains("compacted"));
+        }
+    }
+
+    #[test]
+    fn an_image_does_not_trigger_compaction() {
+        let dir = crate::util::temp_dir("api-image-context");
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, vec![7u8; 1024 * 1024]).unwrap();
+        let shot = [Attachment {
+            path: path.display().to_string(),
+            mime: "image/png".into(),
+            ..Default::default()
+        }];
+        let opts = StartOpts {
+            cwd: dir.display().to_string(),
+            permission_mode: "auto".into(),
+            api_context_window: Some(65_536),
+            ..Default::default()
+        };
+        let replies = vec![
+            (200, sse_reads("a.txt", 1, 3000)),
+            (200, sse_text("Seen", 3100)),
+        ];
+        let (reqs, events, _) = converse(opts, replies, &[("Look", &shot)]);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(notes(&events), "");
+        assert_eq!(reqs[1]["messages"][1]["content"][0]["type"], "image_url");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_tool_output_is_dropped_before_anything_is_summarized() {
+        let dir = crate::util::temp_dir("api-prune");
+        std::fs::write(dir.join("a.txt"), "line\n".repeat(1000)).unwrap();
+        let mut history = talk(300).unwrap();
+        for i in 0..4 {
+            history.push(json!({"role": "assistant", "content": "", "tool_calls": [{
+                "id": format!("h{i}"), "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"}}]}));
+            history.push(json!({"role": "tool", "tool_call_id": format!("h{i}"), "content": "o".repeat(6000)}));
+        }
+        history.push(json!({"role": "assistant", "content": "Read them."}));
+        let opts = StartOpts {
+            cwd: dir.display().to_string(),
+            permission_mode: "auto".into(),
+            api_context_window: Some(16_384),
+            history: Some(history),
+            ..Default::default()
+        };
+        // The server's count, not the size of the messages, is what triggers it.
+        let replies = vec![
+            (200, sse_reads("a.txt", 1, 12_500)),
+            (200, sse_text("Done", 6000)),
+        ];
+        let (reqs, events, _) = converse(opts, replies, &[("Go on", &[])]);
+        assert_eq!(reqs.len(), 2, "{}", notes(&events));
+        assert!(notes(&events).contains("old tool output"));
+        let sent = reqs[1]["messages"].to_string();
+        assert!(sent.contains("[Old output of 6000 bytes removed"));
+        assert!(sent.contains("1000: line"));
+        assert_eq!(
+            reqs[1]["messages"].as_array().unwrap().len(),
+            reqs[0]["messages"].as_array().unwrap().len() + 2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overflow_recovery_shortens_a_tool_batch_that_is_too_big_itself() {
+        let dir = crate::util::temp_dir("api-big-batch");
+        std::fs::write(dir.join("a.txt"), "line of code\n".repeat(2000)).unwrap();
+        let opts = StartOpts {
+            cwd: dir.display().to_string(),
+            permission_mode: "auto".into(),
+            api_context_window: Some(8192),
+            api_compact_at_pct: Some(0),
+            history: talk(3000),
+            ..Default::default()
+        };
+        let replies = vec![
+            (200, sse_reads("a.txt", 8, 3000)),
+            (400, OVERFLOW.into()),
+            (200, sse_text("Summary.", 1500)),
+            (200, sse_text("Done", 5000)),
+        ];
+        let (reqs, events, _) = converse(opts, replies, &[("Read it all", &[])]);
+        assert_eq!(reqs.len(), 4, "{}", notes(&events));
+        assert!(notes(&events).contains("shortened 8 new tool outputs"));
+        let (refused, retried) = (reqs[1].to_string().len(), reqs[3].to_string().len());
+        assert!(retried * 2 < refused, "{retried} of {refused}");
+        // The request stays word for word.
+        let first = reqs[3]["messages"][1]["content"].as_str().unwrap();
+        assert!(first.contains("Summary.") && first.ends_with("\n\nRead it all"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rejected_tool_exchange_is_rolled_back_after_a_compaction_too() {
+        let dir = crate::util::temp_dir("api-compact-rollback");
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let opts = StartOpts {
+            cwd: dir.display().to_string(),
+            permission_mode: "auto".into(),
+            api_context_window: Some(16_384),
+            history: talk(9000),
+            ..Default::default()
+        };
+        let replies = vec![
+            (200, sse_reads("a.txt", 1, 13_000)),
+            (200, sse_text("Summary.", 13_100)),
+            (400, r#"{"error":{"message":"bad exchange"}}"#.into()),
+        ];
+        let (reqs, events, history) = converse(opts, replies, &[("Go", &[])]);
+        assert_eq!(reqs.len(), 3, "{}", notes(&events));
+        assert!(notes(&events).contains("Context compacted"));
+        assert!(history.iter().all(|m| m["role"] != "tool"));
+        assert_eq!(history.last().unwrap()["content"], "Go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_that_is_too_small_for_the_prompt_is_not_compacted_every_round() {
+        let dir = crate::util::temp_dir("api-compact-once");
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let opts = StartOpts {
+            cwd: dir.display().to_string(),
+            permission_mode: "auto".into(),
+            system_prompt: "rule ".repeat(5000),
+            api_context_window: Some(8192),
+            history: talk(3000),
+            ..Default::default()
+        };
+        let mut replies = vec![
+            // Continuing the conversation leaves no room for a summary, so excerpts are used.
+            (200, sse_text("Summary.", 800)),
+        ];
+        replies.extend((0..4).map(|_| (200, sse_reads("a.txt", 1, 7000))));
+        replies.push((200, sse_text("Done", 7100)));
+        let (reqs, events, _) = converse(opts, replies, &[("Go", &[])]);
+        assert_eq!(reqs.len(), 6, "{events:?}");
+        let notes = notes(&events);
+        assert_eq!(notes.matches("Context compacted").count(), 1, "{notes}");
+        assert!(notes.contains("Still above the auto-compact threshold"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_summary_does_without_max_tokens_where_the_server_refuses_it() {
+        let opts = StartOpts {
+            permission_mode: "chat".into(),
+            history: talk(3000),
+            ..Default::default()
+        };
+        let refusal = r#"{"error":{"message":"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}}"#;
+        let replies = vec![(400, refusal.into()), (200, sse_text("Summary.", 900))];
+        let (reqs, _, history) = converse(opts, replies, &[("/compact", &[])]);
+        assert!(reqs[0].get("max_tokens").is_some());
+        assert!(reqs[1].get("max_tokens").is_none());
+        assert!(history[0]["content"].as_str().unwrap().contains("Summary."));
+    }
+
+    #[test]
+    fn the_detected_window_belongs_to_a_model() {
+        let mut cfg = json!({"api_endpoints": [
+            {"id": "api-x", "name": "X", "base_url": "http://h/v1", "model": "big"}
+        ]});
+        crate::connections::store_context_window(&mut cfg, "api-x", "big", Some(1_000_000));
+        crate::connections::store_context_window(&mut cfg, "api-x", "small", Some(32_768));
+        let window = |model| endpoint_context_window("api-x", model, &cfg);
+        assert_eq!(window(""), Some(1_000_000));
+        assert_eq!(window("small"), Some(32_768));
+        assert_eq!(window("unknown"), None);
+    }
+
+    #[test]
+    fn cache_reads_reported_apart_count_as_context() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"input_tokens\":2000,\"cache_read_input_tokens\":9000,\"output_tokens\":5}}\n\ndata: [DONE]\n\n";
+        let opts = StartOpts {
+            permission_mode: "chat".into(),
+            ..Default::default()
+        };
+        let (_, events, _) = converse(opts, vec![(200, body.into())], &[("Hi", &[])]);
+        let result = events.iter().find(|v| v["kind"] == "result").unwrap();
+        assert_eq!(result["context_tokens"], 11_000);
+        assert_eq!(result["usage"]["input_tokens"], 2000);
     }
 }

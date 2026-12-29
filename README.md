@@ -354,10 +354,17 @@ feather-code saves a checkpoint before each turn. To restore the files and trans
 <details>
 <summary><b>Context and long chats</b></summary>
 
-The inspector's Status tab and the status bar show how full the agent's context is, for agents that report it: Claude, ACP agents that send usage, and Codex.
+The inspector's Status tab and the status bar show how full the agent's context is, for agents that report it: Claude, ACP agents that send usage, Codex, and API connections.
 
-- **Compact** (inspector, **Menu → This chat**, palette) sends the agent's own compact command: `/compact` for Claude, and for ACP agents the one they list. Your unsent text stays in the message box.
+- **Compact** (inspector, **Menu → This chat**, palette) sends the agent's own compact command: `/compact` for Claude, for ACP agents the one they list, and `/compact` for API connections, where feather-code does the work itself. `/compact` followed by a few words says what the summary should focus on. Your unsent text stays in the message box.
 - **Continue in a new chat** opens a second chat with the same settings. Your first message there goes out with the first request and the newest messages of the old one, shortened to about 12,000 characters. The old chat stays as it is. Use this for agents that cannot compact from here; **Compact** is greyed out for them.
+
+Chats on API connections, such as a local `llama-server`, also compact by themselves when the context reaches a share of the window. Set both for each connection under **Menu → Connections…**:
+
+- **Context window:** in tokens, such as `65536` or `64k`. Leave it blank to ask the server. llama.cpp is asked at the start of each turn, so a restart with another `-c` is noticed.
+- **Auto-compact:** the share at which it happens (75% by default), or **Off**. If the server refuses a request as too long, the chat is compacted and the request sent once more, also when this is off.
+
+Old tool output goes first. If that does not free enough, the model writes a summary of the older messages, and the request it is working on stays word for word. If no summary comes back, the conversation stays as it is. Only after the server has refused the request does a short extract take the summary's place, and the chat says so. The transcript you see always stays complete.
 
 </details>
 

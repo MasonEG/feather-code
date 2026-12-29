@@ -339,6 +339,22 @@ impl OrchestratorInner {
             } else {
                 String::new()
             },
+            api_context_window: if is_api {
+                crate::backends::api::configured_context_window(&backend, &parent_ctx.cfg)
+            } else {
+                None
+            },
+            api_context_hint: if is_api {
+                crate::backends::api::detected_context_window(&backend, &model, &parent_ctx.cfg)
+            } else {
+                None
+            },
+            api_detect_context: is_api,
+            api_compact_at_pct: if is_api {
+                crate::backends::api::endpoint_compact_at_pct(&backend, &parent_ctx.cfg)
+            } else {
+                None
+            },
             ..Default::default()
         };
         if backend == "codex" {

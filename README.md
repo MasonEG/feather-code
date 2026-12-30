@@ -70,6 +70,14 @@ If a background chat or worker needs a decision, click the approval count at the
 
 Review the tool input and the scope above the buttons. **Allow once** covers this request. **Always** is available only for a repeat grant. Claude shows the proposed change and where it applies. API connections remember the tool for the running agent, including calls with different arguments. ACP agents can supply their own rule. If Feather remembers a one-time ACP choice locally, the prompt says whether it covers identical input or any arguments to the named MCP tool. **Deny** remains available.
 
+## Continuing an API turn
+
+Under **Menu → Connections…**, each API connection has a **Tool round limit**. Leave it blank for 64 rounds per turn, enter a positive number to change it, or enter `0` for unlimited. All tools requested in one model reply count as one round. The limit applies to new turns, including those started with `/continue`. Unlimited turns can keep using tools and incurring charges until you stop them.
+
+When the last allowed batch finishes, Feather keeps its results and marks the turn **Incomplete**. Send `/continue` in the same live chat to ask the model for its next response. Reopened chats restore text only, so review the transcript and send a new instruction after reopening. Feather sends the existing results without running those calls again. The model can request new actions under the usual permission rules.
+
+Feather also marks incomplete streams, replies cut short by the server, and reasoning without an answer. Review any partial text before continuing. A broken tool batch is rejected as a whole. Tool calls printed as ordinary text never run. The streaming connection times out on a sustained stall, so an active reply can run longer than ten minutes.
+
 ## Supported agents
 
 Open **Menu → Connections…** to find installed CLIs, configure executable paths, add API endpoints or test a connection. CLI sessions use the agent’s own sign-in and configuration. Support for tools, hooks, project instructions and MCP servers depends on the agent.

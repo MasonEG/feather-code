@@ -136,12 +136,17 @@ impl Session {
         // A plugin's command of the same name has been expanded into a prompt and is one.
         let compacting = self.is_compact_command(&text)
             && prepared.as_ref().is_none_or(|p| p.display_note.is_none());
+        let continuing = backends::api::is_api_backend(&self.backend)
+            && text.trim() == "/continue"
+            && files.is_empty()
+            && prepared.as_ref().is_none_or(|p| p.display_note.is_none());
+        let local_command = compacting || continuing;
         let mut send_text = prepared
             .as_ref()
             .map(|p| p.text.clone())
             .unwrap_or_else(|| text.clone());
         let inject_fork_ctx = is_first_turn
-            && !compacting
+            && !local_command
             && !self.fork_context.trim().is_empty()
             && (self.backend != "claude" || self.resume.is_empty());
         if inject_fork_ctx {
@@ -154,7 +159,7 @@ impl Session {
         }
         let custom_sp = self.effective_custom_system_prompt(cfg);
         if is_first_turn
-            && !compacting
+            && !local_command
             && self.backend != "claude"
             && !backends::api::is_api_backend(&self.backend)
             && !custom_sp.trim().is_empty()
@@ -179,7 +184,7 @@ impl Session {
             orch.user_wrote();
         }
         let mut agent_messages = Vec::new();
-        if compacting {
+        if local_command {
             send_text = text.trim().to_string();
         } else if let Some((block, messages)) = self
             .orchestrator
@@ -215,8 +220,8 @@ impl Session {
             fork_context: self.fork_context.clone(),
             preamble_due: self.preamble_due,
         });
-        self.preamble_due = is_first_turn && compacting;
-        if inject_fork_ctx || (is_first_turn && !compacting && self.backend != "claude") {
+        self.preamble_due = is_first_turn && local_command;
+        if inject_fork_ctx || (is_first_turn && !local_command && self.backend != "claude") {
             self.fork = false;
             self.fork_context.clear();
         }
@@ -265,7 +270,7 @@ impl Session {
                 emit(json!({"kind": "note", "text": w}));
             }
         }
-        if self.title.is_empty() && !compacting {
+        if self.title.is_empty() && !local_command {
             self.title = text
                 .trim()
                 .lines()
@@ -408,6 +413,22 @@ mod tests {
         assert!(!tab.running);
         assert!(tab.live.is_none());
         assert!(!tab.accepts(&old));
+    }
+
+    #[test]
+    fn continue_is_not_embedded_in_a_fork_prompt() {
+        let cfg = json!({});
+        let mut tab = Session::new(&cfg);
+        tab.backend = "api-local".into();
+        tab.fork = true;
+        tab.fork_context = "Forked context".into();
+        tab.draft = "/continue".into();
+        let mock = MockBackend::new(false);
+        tab.live = Some(mock.clone());
+        tab.send(&cfg, Arc::new(|_| {})).unwrap();
+        assert_eq!(mock.sent_prompts(), ["/continue"]);
+        assert!(tab.fork);
+        assert_eq!(tab.fork_context, "Forked context");
     }
 
     #[test]

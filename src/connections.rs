@@ -786,12 +786,26 @@ struct ApiCardWidgets {
     mode: Choice,
     context_window: Input,
     compact_pct: Choice,
+    tool_round_limit: Input,
     prompt_btn: Button,
     system_prompt: String,
     include_workspace_rules: bool,
     discovered_models: Vec<String>,
     /// A model and the window that a test found for it.
     discovered_context: Option<(String, u64)>,
+}
+
+fn parse_tool_round_limit(raw: &str) -> Result<Option<u32>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<u32>().map(Some).map_err(|_| {
+        format!(
+            "Enter a whole number between 0 and {} or leave the limit blank.",
+            u32::MAX
+        )
+    })
 }
 
 /// Sets a one-line or wrapped message. The tooltip keeps what the frame cannot show.
@@ -997,6 +1011,7 @@ fn add_endpoint_dialog(
                                 include_workspace_rules: true,
                                 context_window: None,
                                 compact_at_pct: None,
+                                tool_round_limit: None,
                             };
                             result = Some((ep, api_key.value().trim().to_string()));
                             win.hide();
@@ -1245,7 +1260,13 @@ pub fn dialog(cfg: &mut Value) -> bool {
             backends::api::save_endpoints_to_cfg(&mut tmp_cfg_for_warn, &work_endpoints);
 
             let api_left_lbl_w = column(
-                &["Name", "Default model", "Approval / Mode", "Context window"],
+                &[
+                    "Name",
+                    "Default model",
+                    "Approval / Mode",
+                    "Context window",
+                    "Tool round limit",
+                ],
                 &theme,
             );
             let api_right_lbl_w =
@@ -1256,7 +1277,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
             let api_right_fw = cx1 - api_rx;
 
             for (idx, ep) in work_endpoints.iter().enumerate() {
-                let card_h = 20 + 5 * (row + 8) + warn_h;
+                let card_h = 20 + 6 * (row + 8) + warn_h;
                 card(card_x, y, card_w, card_h, &theme);
                 let row_y = |n: i32| y + 10 + n * (row + 8);
 
@@ -1371,7 +1392,28 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     "Automatically summarize older turns before hitting the context window (preserves KV-cache prefix hits until reached)",
                 );
 
-                let mut warning = Frame::new(cx0, row_y(5), cx1 - cx0, warn_h, None);
+                let mut tool_round_limit = text_field(
+                    api_fx,
+                    row_y(5),
+                    api_left_fw,
+                    "Tool round limit",
+                    &ep.tool_round_limit
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                    &theme,
+                );
+                tool_round_limit.set_tooltip(
+                    "Maximum rounds per turn. All tool calls in one model reply count as one round.",
+                );
+                let hint_x = api_fx + api_left_fw + 8;
+                let mut limit_hint = Frame::new(hint_x, row_y(5), cx1 - hint_x, row, None);
+                paint::hint(&mut limit_hint, &theme);
+                limit_hint.set_label(&format!(
+                    "Blank uses {} rounds per turn. Enter 0 for unlimited.",
+                    backends::api::DEFAULT_TOOL_ROUND_LIMIT
+                ));
+
+                let mut warning = Frame::new(cx0, row_y(6), cx1 - cx0, warn_h, None);
                 paint::hint(&mut warning, &theme);
                 initial_status(
                     &mut status,
@@ -1393,6 +1435,7 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     mode,
                     context_window,
                     compact_pct,
+                    tool_round_limit,
                     prompt_btn,
                     system_prompt: ep.system_prompt.clone(),
                     include_workspace_rules: ep.include_workspace_rules,
@@ -1532,6 +1575,9 @@ pub fn dialog(cfg: &mut Value) -> bool {
                     include_workspace_rules: card.include_workspace_rules,
                     context_window,
                     compact_at_pct,
+                    tool_round_limit: parse_tool_round_limit(&card.tool_round_limit.value())
+                        .ok()
+                        .flatten(),
                 });
                 target_keys.insert(card.id.clone(), card.api_key.value().trim().to_string());
                 if !card.discovered_models.is_empty() {
@@ -1569,7 +1615,25 @@ pub fn dialog(cfg: &mut Value) -> bool {
         win.show();
         while win.shown() {
             app::wait_for(0.05).ok();
-            while let Some(msg) = rx.recv() {
+            'messages: while let Some(msg) = rx.recv() {
+                // Rebuilding the cards also commits their text to the working endpoints.
+                if matches!(msg, Msg::Save | Msg::AddEndpoint | Msg::RemoveEndpoint(_)) {
+                    for (idx, card) in api_cards.iter_mut().enumerate() {
+                        if matches!(msg, Msg::RemoveEndpoint(i) if i == idx) {
+                            continue;
+                        }
+                        if let Err(err) = parse_tool_round_limit(&card.tool_round_limit.value()) {
+                            say(&mut card.warning, &err, theme.color("bad"));
+                            let _ = card.tool_round_limit.take_focus();
+                            let bottom = card.warning.y() + warn_h + 10;
+                            let dy = (bottom - scroll.y() - scroll.h()).max(0)
+                                + (card.tool_round_limit.y() - scroll.y() - 10).min(0);
+                            scroll.scroll_to(0, (scroll.yposition() + dy).max(0));
+                            win.redraw();
+                            continue 'messages;
+                        }
+                    }
+                }
                 match msg {
                     Msg::Browse(idx) => {
                         let title = format!("Select {} executable", cli_cards[idx].spec.title);
@@ -1870,6 +1934,22 @@ fn apply_probe_to_widgets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_round_limit_distinguishes_default_unlimited_and_custom() {
+        assert_eq!(parse_tool_round_limit("  "), Ok(None));
+        assert_eq!(parse_tool_round_limit(" 0 "), Ok(Some(0)));
+        assert_eq!(parse_tool_round_limit("1"), Ok(Some(1)));
+        assert_eq!(parse_tool_round_limit(" 128 "), Ok(Some(128)));
+        assert_eq!(parse_tool_round_limit("4294967295"), Ok(Some(u32::MAX)));
+    }
+
+    #[test]
+    fn tool_round_limit_rejects_invalid_or_overflowing_values() {
+        for raw in ["-1", "1.5", "1e3", "1 0", "none", "4294967296"] {
+            assert!(parse_tool_round_limit(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn one_usable_endpoint_is_enough() {

@@ -18,7 +18,14 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_TOOL_ROUNDS: usize = 25;
+mod calls;
+mod stream;
+mod turn;
+
+use stream::stream_completion;
+use turn::Incomplete;
+
+pub const DEFAULT_TOOL_ROUND_LIMIT: u32 = 64;
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 const MAX_MODELS_RETURNED: usize = 500;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -59,6 +66,9 @@ pub struct ApiEndpoint {
     /// Optional auto-compaction threshold percent (`None` = default 75%, `Some(0)` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_at_pct: Option<u8>,
+    /// Tool batches per turn. None uses the default, zero is unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_round_limit: Option<u32>,
 }
 
 impl Default for ApiEndpoint {
@@ -74,6 +84,7 @@ impl Default for ApiEndpoint {
             include_workspace_rules: true,
             context_window: None,
             compact_at_pct: None,
+            tool_round_limit: None,
         }
     }
 }
@@ -194,6 +205,7 @@ pub fn endpoints_from_cfg(cfg: &Value) -> Vec<ApiEndpoint> {
                 include_workspace_rules: true,
                 context_window: None,
                 compact_at_pct: None,
+                tool_round_limit: None,
             });
         }
     }
@@ -257,6 +269,10 @@ pub fn endpoint_context_window(backend: &str, model: &str, cfg: &Value) -> Optio
 }
 
 /// Configured auto-compact threshold percentage for an API endpoint (`None` = default, `Some(0)` = off).
+pub fn endpoint_tool_round_limit(backend: &str, cfg: &Value) -> Option<u32> {
+    find_endpoint(cfg, backend).and_then(|ep| ep.tool_round_limit)
+}
+
 pub fn endpoint_compact_at_pct(backend: &str, cfg: &Value) -> Option<u8> {
     find_endpoint(cfg, backend).and_then(|ep| ep.compact_at_pct)
 }
@@ -814,6 +830,9 @@ pub struct ApiBackend {
     always_allowed: Arc<Mutex<HashSet<String>>>,
     pending_perm: PendingPerm,
     running: Arc<AtomicBool>,
+    // Text-only archive replay omits executed tools. Only a live incomplete
+    // turn (or a worker's full tool history) can safely request continuation.
+    can_continue: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     mcp: Arc<crate::mcp_client::Pool>,
     active_pid: Arc<Mutex<Option<u32>>>,
@@ -907,7 +926,11 @@ fn load_resumed_messages(backend: &str, resume_id: &str) -> Vec<Value> {
             "user" => {
                 flush_assistant(&mut assistant_buf, &mut msgs);
                 let text = ev["text"].as_str().unwrap_or("").trim();
-                if !text.is_empty() && text != "/compact" && !text.starts_with("/compact ") {
+                if !text.is_empty()
+                    && text != "/compact"
+                    && text != "/continue"
+                    && !text.starts_with("/compact ")
+                {
                     msgs.push(json!({"role": "user", "content": text}));
                 }
             }
@@ -930,6 +953,11 @@ impl ApiBackend {
         let mut opts = o.clone();
         opts.api_base_url = base_url;
 
+        let full_tool_history = opts
+            .history
+            .as_ref()
+            .and_then(|h| h.last())
+            .is_some_and(|m| m["role"] == "tool");
         let resumed_msgs = if let Some(history) = opts.history.take() {
             history
         } else if !o.resume.is_empty() {
@@ -944,6 +972,9 @@ impl ApiBackend {
             "commands": [{
                 "name": "compact",
                 "description": "Summarize older messages to free context space"
+            }, {
+                "name": "continue",
+                "description": "Continue an incomplete API turn using its saved results"
             }]
         }));
         if !o.resume.is_empty() {
@@ -969,6 +1000,7 @@ impl ApiBackend {
             always_allowed: Arc::new(Mutex::new(HashSet::new())),
             pending_perm: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
+            can_continue: Arc::new(AtomicBool::new(full_tool_history)),
             cancelled: Arc::new(AtomicBool::new(false)),
             mcp: Arc::default(),
             active_pid: Arc::new(Mutex::new(None)),
@@ -1712,6 +1744,7 @@ struct StreamOutcome {
     request_bytes: usize,
     cost_usd: Option<f64>,
     finish_reason: String,
+    incomplete: Option<String>,
 }
 
 enum RequestError {
@@ -1719,240 +1752,8 @@ enum RequestError {
     RetryWithoutEffort,
     RetryWithoutMaxTokens,
     ContextOverflow { limit: Option<u64>, message: String },
+    Transport(String),
     Fatal(String),
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stream_completion(
-    curl: &str,
-    opts: &StartOpts,
-    messages: &[Value],
-    tools: &[Value],
-    fields: OptionalFields,
-    max_tokens: Option<u64>,
-    turn: u64,
-    seg: &mut u64,
-    emit: Option<&Emit>,
-    active_pid: &Arc<Mutex<Option<u32>>>,
-    cancelled: &Arc<AtomicBool>,
-) -> Result<StreamOutcome, RequestError> {
-    let url = format!("{}/chat/completions", opts.api_base_url);
-    let cfg_file = CurlConfigFile::create(&opts.api_key).map_err(RequestError::Fatal)?;
-
-    let mut body = json!({
-        "model": opts.model,
-        "messages": messages,
-        "stream": true,
-    });
-    if fields.stream_options {
-        body["stream_options"] = json!({"include_usage": true});
-    }
-    if fields.effort && !opts.effort.trim().is_empty() {
-        body["reasoning_effort"] = json!(opts.effort.trim());
-    }
-    if let Some(mt) = max_tokens.filter(|&n| n > 0) {
-        body["max_tokens"] = json!(mt);
-    }
-    if !tools.is_empty() {
-        body["tools"] = json!(tools);
-    }
-    let body_bytes = serde_json::to_vec(&body).map_err(|e| RequestError::Fatal(e.to_string()))?;
-    let request_bytes = if api_compact::has_images(messages) {
-        0
-    } else {
-        body_bytes.len()
-    };
-
-    let mut cmd = platform::command(curl);
-    cmd.args([
-        "-q",
-        "-sS",
-        "-N",
-        "--globoff",
-        "--proto",
-        "=http,https",
-        "--suppress-connect-headers",
-        "-D",
-        "-",
-        "-o",
-        "-",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "-H",
-        "Accept: text/event-stream",
-        "--connect-timeout",
-        "20",
-        "--max-time",
-        "600",
-        "-K",
-    ])
-    .arg(&cfg_file.path)
-    .args(["--data-binary", "@-", "--"])
-    .arg(&url)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    platform::own_group(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RequestError::Fatal(format!("Cannot start curl: {e}")))?;
-    let pid = child.id();
-    *active_pid.lock().unwrap() = Some(pid);
-
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    // Write JSON payload on a background thread so a large prompt never deadlocks with stdout.
-    std::thread::spawn(move || {
-        let _ = stdin.write_all(&body_bytes);
-        let _ = stdin.flush();
-    });
-    let (err_tx, err_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.take(16 * 1024).read_to_string(&mut s);
-        let _ = err_tx.send(s);
-    });
-
-    let mut reader = BufReader::new(stdout);
-    let Some(status) = read_http_status(&mut reader) else {
-        let _ = child.wait();
-        *active_pid.lock().unwrap() = None;
-        if cancelled.load(Ordering::Acquire) {
-            return Err(RequestError::Fatal("Interrupted".into()));
-        }
-        let err = err_rx
-            .recv_timeout(Duration::from_millis(500))
-            .unwrap_or_default();
-        return Err(RequestError::Fatal(if err.trim().is_empty() {
-            "Connection closed before HTTP response".into()
-        } else {
-            err.trim().to_string()
-        }));
-    };
-
-    if !(200..300).contains(&status) {
-        let mut err_body = String::new();
-        let _ = reader.take(64 * 1024).read_to_string(&mut err_body);
-        let _ = child.wait();
-        *active_pid.lock().unwrap() = None;
-        let lower = err_body.to_lowercase();
-        if status == 400 && fields.stream_options && lower.contains("stream_options") {
-            return Err(RequestError::RetryWithoutStreamOptions);
-        }
-        if status == 400
-            && fields.effort
-            && !opts.effort.trim().is_empty()
-            && (lower.contains("reasoning_effort") || lower.contains("effort"))
-        {
-            return Err(RequestError::RetryWithoutEffort);
-        }
-        // OpenAI's reasoning models name the replacement in their refusal.
-        if status == 400 && max_tokens.is_some() && lower.contains("max_completion_tokens") {
-            return Err(RequestError::RetryWithoutMaxTokens);
-        }
-        if matches!(status, 400 | 404 | 422)
-            && !tools.is_empty()
-            && (lower.contains("tool") || lower.contains("function"))
-            && (lower.contains("not support")
-                || lower.contains("unsupported")
-                || lower.contains("does not support")
-                || lower.contains("endpoints found"))
-        {
-            return Err(RequestError::Fatal(format!(
-                "{}. Select a model that supports these tools or choose Chat only to continue without tools.",
-                extract_api_error(status, &err_body)
-            )));
-        }
-        if let Some(ov) = api_compact::parse_context_overflow(status, &err_body) {
-            return Err(RequestError::ContextOverflow {
-                limit: ov.limit,
-                message: extract_api_error(status, &err_body),
-            });
-        }
-        return Err(RequestError::Fatal(extract_api_error(status, &err_body)));
-    }
-
-    let mut outcome = StreamOutcome {
-        request_bytes,
-        ..Default::default()
-    };
-    let text_key = format!("{turn}:text:{seg}");
-    let think_key = format!("{turn}:think:{seg}");
-    let mut saw_sse = false;
-    let mut non_sse_buf = String::new();
-
-    let mut line_buf = String::new();
-    loop {
-        if cancelled.load(Ordering::Acquire) {
-            kill_pid(pid);
-            break;
-        }
-        line_buf.clear();
-        match reader.read_line(&mut line_buf) {
-            Ok(0) => break,
-            Ok(_) => {
-                let line = line_buf.trim();
-                if line.is_empty() || line.starts_with(':') {
-                    continue;
-                }
-                if let Some(data) = line.strip_prefix("data:") {
-                    saw_sse = true;
-                    let data = data.trim();
-                    if data == "[DONE]" {
-                        break;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(data) {
-                        if let Some(msg) = response_error(&v) {
-                            // A streaming server may keep the connection open after an error.
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            *active_pid.lock().unwrap() = None;
-                            if let Some(ov) = api_compact::parse_context_overflow(0, &msg) {
-                                return Err(RequestError::ContextOverflow {
-                                    limit: ov.limit,
-                                    message: msg,
-                                });
-                            }
-                            return Err(RequestError::Fatal(msg));
-                        }
-                        apply_response(&v, &text_key, &think_key, emit, &mut outcome);
-                    }
-                } else if !saw_sse && non_sse_buf.len() < 1024 * 1024 {
-                    non_sse_buf.push_str(line);
-                }
-            }
-            Err(_) => break,
-        }
-    }
-
-    let _ = child.wait();
-    *active_pid.lock().unwrap() = None;
-
-    // Fallback: some OpenAI-compatible servers ignore stream:true and return one JSON object.
-    if !saw_sse && !non_sse_buf.is_empty() {
-        if let Ok(v) = serde_json::from_str::<Value>(&non_sse_buf) {
-            if let Some(msg) = response_error(&v) {
-                if let Some(ov) = api_compact::parse_context_overflow(0, &msg) {
-                    return Err(RequestError::ContextOverflow {
-                        limit: ov.limit,
-                        message: msg,
-                    });
-                }
-                return Err(RequestError::Fatal(msg));
-            }
-            apply_response(&v, &text_key, &think_key, emit, &mut outcome);
-        }
-    }
-
-    outcome.tool_calls.sort_by_key(|tc| tc.index);
-    *seg += 1;
-    Ok(outcome)
 }
 
 fn apply_usage(v: &Value, outcome: &mut StreamOutcome) {
@@ -2066,62 +1867,6 @@ impl StreamOutcome {
             }
         }
     }
-
-    fn append_calls(&mut self, calls: &[Value]) {
-        for (pos, tc) in calls.iter().enumerate() {
-            let id = tc["id"].as_str().filter(|s| !s.is_empty());
-            // Without an index, IDs distinguish parallel calls. A lone anonymous
-            // continuation belongs to the last call, a batch follows array order.
-            let slot = if let Some(index) = tc["index"].as_u64() {
-                self.tool_calls.iter().position(|c| c.index == index)
-            } else if let Some(id) = id {
-                self.tool_calls.iter().position(|c| c.id == id)
-            } else {
-                Some(if calls.len() == 1 {
-                    self.last_call
-                } else {
-                    pos
-                })
-                .filter(|&i| {
-                    let Some(previous) = self.tool_calls.get(i) else {
-                        return false;
-                    };
-                    // Some servers omit both identifiers. A named call after
-                    // complete arguments starts a new invocation, even of the same tool.
-                    let named = tc["function"]["name"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty());
-                    !(named
-                        && previous.arguments.trim_end().ends_with('}')
-                        && serde_json::from_str::<serde::de::IgnoredAny>(&previous.arguments)
-                            .is_ok())
-                })
-            };
-            self.last_call = slot.unwrap_or_else(|| {
-                let i = self.tool_calls.len();
-                self.tool_calls.push(ToolCallAccum {
-                    index: tc["index"].as_u64().unwrap_or(i as u64),
-                    ..Default::default()
-                });
-                i
-            });
-            let call = &mut self.tool_calls[self.last_call];
-            if let Some(id) = id {
-                call.id = id.into();
-            }
-            copy_signatures(tc, &mut call.metadata);
-            if let Some(name) = tc["function"]["name"].as_str() {
-                if call.name != name {
-                    call.name.push_str(name);
-                }
-            }
-            match &tc["function"]["arguments"] {
-                Value::String(args) => call.arguments.push_str(args),
-                args @ Value::Object(_) => call.arguments = args.to_string(),
-                _ => {}
-            }
-        }
-    }
 }
 
 fn apply_response(
@@ -2136,7 +1881,11 @@ fn apply_response(
         return;
     };
     if let Some(fr) = choice["finish_reason"].as_str() {
-        outcome.finish_reason = fr.to_string();
+        if !outcome.finish_reason.is_empty() && outcome.finish_reason != fr {
+            outcome.incomplete = Some("The stream sent conflicting finish reasons.".into());
+        } else {
+            fr.clone_into(&mut outcome.finish_reason);
+        }
     }
     let (kind, msg) = if choice["delta"].is_object() {
         ("delta", &choice["delta"])
@@ -2497,6 +2246,7 @@ impl Compactor<'_> {
                 Err(RequestError::RetryWithoutEffort) => fields.effort = false,
                 Err(RequestError::RetryWithoutMaxTokens) => max_tokens = None,
                 Err(RequestError::ContextOverflow { message, .. })
+                | Err(RequestError::Transport(message))
                 | Err(RequestError::Fatal(message)) => return Err(message),
             }
         };
@@ -2509,6 +2259,9 @@ impl Compactor<'_> {
                 .lock()
                 .unwrap()
                 .observe(outcome.request_bytes, outcome.prompt_tokens());
+        }
+        if let Some(reason) = outcome.incomplete {
+            return Err(reason);
         }
         let text = outcome.text.trim();
         if outcome.finish_reason == "length" {
@@ -2563,7 +2316,20 @@ impl Backend for ApiBackend {
             None
         };
 
-        let user_msg = build_user_message(text, atts);
+        let continuing = trimmed_text == "/continue" && atts.is_empty();
+        let can_continue = self.can_continue.clone();
+        let user_msg = if continuing {
+            // The server still owes a response after a tool or an unanswered user
+            // message. Only a partial assistant response needs a new prompt.
+            self.messages
+                .lock()
+                .unwrap()
+                .last()
+                .filter(|m| m["role"] == "assistant")
+                .map(|_| build_user_message(turn::CONTINUE, &[]))
+        } else {
+            Some(build_user_message(text, atts))
+        };
         let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
         self.cancelled.store(false, Ordering::Release);
 
@@ -2586,6 +2352,15 @@ impl Backend for ApiBackend {
 
         std::thread::spawn(move || {
             let started = Instant::now();
+            if continuing && !can_continue.load(Ordering::Acquire) {
+                emit(
+                    json!({"kind":"error","text":"No live incomplete turn to continue. Review the transcript and send a new instruction."}),
+                );
+                running.store(false, Ordering::Release);
+                emit(json!({"kind":"result", "is_error":true}));
+                emit(json!({"kind":"state", "state":"idle", "failed":true}));
+                return;
+            }
             // Ensure a session ID exists and emit `init` once so feather-code archives the session.
             {
                 let mut sid = session_id.lock().unwrap();
@@ -2686,7 +2461,9 @@ impl Backend for ApiBackend {
             }
 
             let mut accepted_len = messages.lock().unwrap().len();
-            messages.lock().unwrap().push(user_msg);
+            if let Some(user_msg) = user_msg {
+                messages.lock().unwrap().push(user_msg);
+            }
 
             let mut last_prompt_tokens = 0u64;
             let mut is_error = false;
@@ -2694,10 +2471,20 @@ impl Backend for ApiBackend {
             let mut responded = false;
             let mut stop_reason = String::new();
 
-            for _round in 0..MAX_TOOL_ROUNDS {
+            let limit = opts
+                .api_tool_round_limit
+                .unwrap_or(DEFAULT_TOOL_ROUND_LIMIT);
+            let mut rounds = 0u32;
+            let mut incomplete = None;
+            loop {
                 if cancelled.load(Ordering::Acquire) {
                     break;
                 }
+                if limit != 0 && rounds >= limit {
+                    incomplete = Some(Incomplete::limit(rounds));
+                    break;
+                }
+                stop_reason.clear();
                 // Leave the server's prompt cache alone until the threshold, then compact in one go.
                 let pending = messages.lock().unwrap().len() - accepted_len;
                 if compactor.is_due() {
@@ -2778,7 +2565,17 @@ impl Backend for ApiBackend {
                         Err(RequestError::RetryWithoutMaxTokens) => {
                             break Err("The server refused the output limit".into())
                         }
-                        Err(RequestError::Fatal(msg)) => break Err(msg),
+                        // A transient failure must not discard the results of
+                        // completed tools. Only the user can request a retry.
+                        Err(RequestError::Transport(msg)) if responded || continuing => {
+                            break Ok(StreamOutcome {
+                                incomplete: Some(msg),
+                                ..Default::default()
+                            })
+                        }
+                        Err(RequestError::Transport(msg) | RequestError::Fatal(msg)) => {
+                            break Err(msg)
+                        }
                     }
                 };
 
@@ -2821,15 +2618,19 @@ impl Backend for ApiBackend {
                     let (win, pct) = compactor.limits();
                     emit_context_event(&emit, last_prompt_tokens, win, pct);
                 }
-                if !outcome.finish_reason.is_empty() {
-                    stop_reason = outcome.finish_reason.clone();
-                }
-
-                // If interrupted before executing any tool calls, never append dangling `tool_calls`
-                // without matching `role: "tool"` messages (providers reject subsequent turns with 400).
-                let run_tools =
-                    !outcome.tool_calls.is_empty() && !cancelled.load(Ordering::Acquire);
-                // Validate the whole batch before recording or executing any calls.
+                stop_reason.clone_from(&outcome.finish_reason);
+                let inputs = if cancelled.load(Ordering::Acquire) {
+                    Vec::new()
+                } else {
+                    match outcome.checked_inputs(&tools) {
+                        Ok(inputs) => inputs,
+                        Err(problem) => {
+                            incomplete = Some(problem);
+                            Vec::new()
+                        }
+                    }
+                };
+                let run_tools = !inputs.is_empty();
                 if run_tools {
                     // A call the tool lists forbid gets an error result below instead.
                     if let Some(call) = outcome.tool_calls.iter().find(|call| {
@@ -2848,13 +2649,20 @@ impl Backend for ApiBackend {
                 let mut assistant_msg = Value::Object(outcome.metadata);
                 assistant_msg["role"] = json!("assistant");
                 assistant_msg["content"] = json!(outcome.text);
+                let mut reserved: HashSet<&str> =
+                    outcome.tool_calls.iter().map(|tc| tc.id.as_str()).collect();
+                reserved.remove("");
                 let call_ids: Vec<String> = outcome
                     .tool_calls
                     .iter()
                     .enumerate()
                     .map(|(i, tc)| {
                         if tc.id.is_empty() {
-                            format!("call_{turn}_{seg}_{i}")
+                            let mut id = format!("call_{turn}_{seg}_{i}");
+                            while reserved.contains(id.as_str()) {
+                                id.push('_');
+                            }
+                            id
                         } else {
                             tc.id.clone()
                         }
@@ -2871,14 +2679,14 @@ impl Backend for ApiBackend {
                             call["type"] = json!("function");
                             call["function"] = json!({
                                 "name": tc.name,
-                                "arguments": if tc.arguments.is_empty() { "{}" } else { &tc.arguments }
+                                "arguments": &tc.arguments
                             });
                             call
                         })
                         .collect();
                     assistant_msg["tool_calls"] = Value::Array(tcs);
                     messages.lock().unwrap().push(assistant_msg);
-                } else if !outcome.text.is_empty() {
+                } else if !outcome.text.trim().is_empty() {
                     messages.lock().unwrap().push(assistant_msg);
                 }
 
@@ -2888,7 +2696,8 @@ impl Backend for ApiBackend {
 
                 // Execute every tool call in the batch, emitting "Interrupted" tool messages for any
                 // remaining calls after cancellation so the conversation history stays valid.
-                for (i, tc) in outcome.tool_calls.iter().enumerate() {
+                rounds = rounds.saturating_add(1);
+                for (i, (tc, input)) in outcome.tool_calls.iter().zip(inputs).enumerate() {
                     let call_id = &call_ids[i];
                     if cancelled.load(Ordering::Acquire) {
                         messages.lock().unwrap().push(json!({
@@ -2899,8 +2708,6 @@ impl Backend for ApiBackend {
                         continue;
                     }
                     let ui_id = format!("{turn}:{seg}:{call_id}");
-                    let input: Value = serde_json::from_str(&tc.arguments)
-                        .unwrap_or_else(|_| json!({"raw": tc.arguments}));
                     emit(json!({
                         "kind": "tool",
                         "id": ui_id,
@@ -2992,6 +2799,16 @@ impl Backend for ApiBackend {
                 }
             }
 
+            if let Some(problem) = &incomplete {
+                is_error = true;
+                stop_reason = problem.reason.to_string();
+                let hint = if problem.reason == "content_filter" {
+                    "Review your request before sending another message."
+                } else {
+                    "Send /continue to resume."
+                };
+                emit(json!({"kind":"error", "text":format!("{} {hint}", problem.message)}));
+            }
             if last_prompt_tokens > 0 {
                 let (win, pct) = compactor.limits();
                 emit_context_event(&emit, last_prompt_tokens, win, pct);
@@ -3008,9 +2825,19 @@ impl Backend for ApiBackend {
             if let Some(cost) = spent.cost {
                 res["cost"] = json!(cost);
             }
+            if incomplete.is_some() {
+                res["incomplete"] = json!(true);
+            }
             if !stop_reason.is_empty() {
                 res["stop_reason"] = json!(stop_reason);
             }
+            can_continue.store(
+                incomplete
+                    .as_ref()
+                    .is_some_and(|p| p.reason != "content_filter")
+                    || (continuing && unsent),
+                Ordering::Release,
+            );
             // Mark idle before emitting `result`, because Orchestrator wakes `wait_subagents`
             // on `result` and a caller may immediately invoke `message_subagent` (`send()`).
             running.store(false, Ordering::Release);
@@ -3080,6 +2907,17 @@ impl Backend for ApiBackend {
                     drop(window);
                     self.emit_window(&opts);
                 }
+            }
+            "tool_round_limit" => {
+                let value = value.trim();
+                opts.api_tool_round_limit = match value {
+                    "" | "default" | "auto" => None,
+                    _ => Some(
+                        value
+                            .parse()
+                            .map_err(|_| "Expected a nonnegative tool round limit")?,
+                    ),
+                };
             }
             "compact_at_pct" => {
                 let trimmed = value.trim();
@@ -4077,6 +3915,7 @@ exit 1
             include_workspace_rules: true,
             context_window: Some(65_536),
             compact_at_pct: Some(80),
+            tool_round_limit: Some(0),
         });
         let id2 = make_endpoint_id("OpenRouter", &eps);
         assert_eq!(id2, "api-openrouter-2");
@@ -4091,11 +3930,14 @@ exit 1
             include_workspace_rules: false,
             context_window: None,
             compact_at_pct: None,
+            tool_round_limit: None,
         });
         save_endpoints_to_cfg(&mut cfg, &eps);
 
         let loaded = endpoints_from_cfg(&cfg);
         assert_eq!(loaded.len(), 2);
+        assert_eq!(endpoint_tool_round_limit(&id1, &cfg), Some(0));
+        assert_eq!(endpoint_tool_round_limit(&id2, &cfg), None);
         assert_eq!(resolve_base_url(&id1, &cfg), "https://openrouter.ai/api/v1");
         assert_eq!(
             default_model_for_api(&id1, &cfg),
@@ -4577,6 +4419,232 @@ exit 1
         }
         let history = backend.history().unwrap();
         (rx.try_iter().collect(), ev.all(), history)
+    }
+
+    fn round_options(limit: Option<u32>) -> StartOpts {
+        StartOpts {
+            permission_mode: "default".into(),
+            api_context_window: Some(65536),
+            api_compact_at_pct: Some(0),
+            api_tool_round_limit: limit,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tool_round_limit_counts_batches_and_continues_from_results() {
+        for (limit, rounds) in [(None, 64), (Some(1), 1)] {
+            let dir = crate::util::temp_dir("api-round-limit");
+            std::fs::write(dir.join("a.txt"), "test output").unwrap();
+            let opts = StartOpts {
+                cwd: dir.display().to_string(),
+                ..round_options(limit)
+            };
+            let mut replies = vec![(200, sse_reads("a.txt", 2, 500)); rounds];
+            replies.push((200, sse_text("Finished.", 800)));
+            let (reqs, ev, history) = converse(opts, replies, &[("read", &[]), ("/continue", &[])]);
+            let results: Vec<_> = ev.iter().filter(|e| e["kind"] == "result").collect();
+            assert_eq!(results[0]["stop_reason"], "tool_round_limit");
+            assert_eq!(results[0]["is_error"], true);
+            assert_eq!(results[0]["incomplete"], true);
+            assert_eq!(results[1]["stop_reason"], "stop");
+            assert_eq!(results[1]["is_error"], false);
+            assert_eq!(
+                ev.iter().filter(|e| e["kind"] == "tool_result").count(),
+                2 * rounds
+            );
+            assert_eq!(reqs.len(), rounds + 1);
+            let resumed = reqs[rounds]["messages"].as_array().unwrap();
+            assert_eq!(resumed.last().unwrap()["role"], "tool");
+            assert!(resumed.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("test output"));
+            assert_eq!(resumed.iter().filter(|m| m["role"] == "user").count(), 1);
+            assert_eq!(history.last().unwrap()["content"], "Finished.");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn zero_limit_can_go_beyond_the_default() {
+        let dir = crate::util::temp_dir("api-unlimited");
+        std::fs::write(dir.join("a.txt"), "ok").unwrap();
+        let opts = StartOpts {
+            cwd: dir.display().to_string(),
+            ..round_options(Some(0))
+        };
+        let mut replies = vec![(200, sse_reads("a.txt", 1, 500)); 65];
+        replies.push((200, sse_text("Done.", 800)));
+        let (reqs, ev, _) = converse(opts, replies, &[("read", &[])]);
+        assert_eq!(reqs.len(), 66);
+        assert!(ev.iter().any(|e| e["kind"] == "result"
+            && e["is_error"] == false
+            && e["stop_reason"] == "stop"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn broken_turns_do_not_execute_even_the_first_well_formed_tool() {
+        let write = json!({"index":0,"id":"first","function":{"name":"write_file",
+            "arguments":{"path":"file","content":"must not be written"}}});
+        let calls = json!({"tool_calls":[write]});
+        let mixed = json!({"tool_calls":[write,{"index":1,"id":"bad",
+            "function":{"name":"read_file","arguments":"{"}}]});
+        let chunk = json!({"choices":[{"delta": calls}]});
+        for (body, reason) in [
+            (sse(calls.clone(), "length", 100), "length"),
+            (chunk.to_string(), "incomplete_stream"),
+            (
+                format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"delta":calls,"finish_reason":"length"}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]})
+                ),
+                "incomplete_stream",
+            ),
+            (sse(mixed, "tool_calls", 100), "invalid_tool_call"),
+            (
+                sse(
+                    json!({"tool_calls":[write,{"index":1,"id":"bad",
+                "function":{"name":"read_file","arguments":"{}"}}]}),
+                    "tool_calls",
+                    100,
+                ),
+                "invalid_tool_call",
+            ),
+            (sse(json!({}), "tool_calls", 100), "invalid_tool_call"),
+            (format!("data: {chunk}\n\n"), "incomplete_stream"),
+            (
+                format!("data: {chunk}\n\ndata: {{broken\n\ndata: [DONE]\n\n"),
+                "incomplete_stream",
+            ),
+            (
+                sse(json!({"reasoning_content":"hmm"}), "stop", 100),
+                "empty_response",
+            ),
+            (sse_text("   ", 100), "empty_response"),
+            (
+                sse_text(
+                    "<tool_call><function=write_file></function></tool_call>",
+                    100,
+                ),
+                "unstructured_tool_call",
+            ),
+        ] {
+            let dir = crate::util::temp_dir("api-rejected-batch");
+            let opts = StartOpts {
+                cwd: dir.display().to_string(),
+                permission_mode: "auto".into(),
+                ..round_options(None)
+            };
+            let (_, ev, history) = converse(opts, vec![(200, body)], &[("test", &[])]);
+            assert!(!dir.join("file").exists());
+            assert!(!ev
+                .iter()
+                .any(|e| e["kind"] == "tool" || e["kind"] == "permission"));
+            assert!(!history.iter().any(|m| m.get("tool_calls").is_some()));
+            let res = ev.iter().find(|e| e["kind"] == "result").unwrap();
+            assert_eq!(res["stop_reason"], reason, "{ev:?}");
+            assert_eq!(res["is_error"], true);
+            assert_eq!(res["incomplete"], true);
+            assert!(
+                ev.iter()
+                    .any(|e| e["kind"] == "error"
+                        && e["text"].as_str().unwrap().contains("/continue"))
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn partial_replies_survive_and_continue_only_on_request() {
+        for body in [
+            sse(json!({"content":"Partial"}), "length", 400),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n".to_string(),
+        ] {
+            let (reqs, ev, _) = converse(
+                round_options(None),
+                vec![(200, body), (200, sse_text("Rest", 500))],
+                &[("test", &[]), ("/continue", &[])],
+            );
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[1]["messages"][2]["content"], "Partial");
+            assert_eq!(reqs[1]["messages"][3]["content"], turn::CONTINUE);
+            let results: Vec<_> = ev.iter().filter(|e| e["kind"] == "result").collect();
+            assert_eq!(results[0]["incomplete"], true);
+            assert_eq!(results[1]["is_error"], false);
+        }
+    }
+
+    #[test]
+    fn transient_failure_keeps_executed_writes_for_explicit_continuation() {
+        for status in [429, 503] {
+            let dir = crate::util::temp_dir("api-transient-write");
+            let opts = StartOpts {
+                cwd: dir.display().to_string(),
+                permission_mode: "auto".into(),
+                ..round_options(None)
+            };
+            let call = json!({"id":"write","function":{"name":"write_file",
+                "arguments":{"path":"sample","content":"saved"}}});
+            let replies = vec![
+                (200, sse(json!({"tool_calls":[call]}), "tool_calls", 100)),
+                (status, "try later".into()),
+                (200, sse_text("Done", 200)),
+            ];
+            let (reqs, events, _) = converse(opts, replies, &[("write", &[]), ("/continue", &[])]);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("sample")).unwrap(),
+                "saved"
+            );
+            assert_eq!(
+                events.iter().filter(|e| e["kind"] == "tool_result").count(),
+                1
+            );
+            assert!(events
+                .iter()
+                .any(|e| e["kind"] == "result" && e["incomplete"] == true));
+            assert_eq!(reqs[1]["messages"], reqs[2]["messages"]);
+            assert_eq!(reqs[2]["messages"][3]["tool_call_id"], "write");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn continue_cannot_resend_a_text_only_history() {
+        let opts = StartOpts {
+            history: Some(vec![json!({"role":"user","content":"write a file"})]),
+            ..round_options(None)
+        };
+        let (reqs, events, _) = converse(opts, vec![], &[("/continue", &[])]);
+        assert!(reqs.is_empty());
+        assert!(events
+            .iter()
+            .any(|e| e["kind"] == "error"
+                && e["text"].as_str().unwrap().contains("No live incomplete")));
+    }
+
+    #[test]
+    fn generated_ids_do_not_collide_with_provider_ids() {
+        let dir = crate::util::temp_dir("api-generated-ids");
+        let opts = StartOpts {
+            cwd: dir.display().to_string(),
+            ..round_options(None)
+        };
+        let function = json!({"name":"list_files","arguments":"{}"});
+        let call = json!({"tool_calls":[{"index":0,"function":function},{"index":1,"id":"call_1_1_0","function":function}]});
+        let (_, _, history) = converse(
+            opts,
+            vec![
+                (200, sse(call, "tool_calls", 100)),
+                (200, sse_text("done", 200)),
+            ],
+            &[("test", &[])],
+        );
+        assert_eq!(history[3]["tool_call_id"], "call_1_1_0");
+        assert_ne!(history[2]["tool_call_id"], history[3]["tool_call_id"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn notes(events: &[Value]) -> String {

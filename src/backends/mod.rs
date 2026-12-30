@@ -213,6 +213,9 @@ pub struct StartOpts {
     /// API backends: auto-compaction threshold percent (`None` = default 75%, `Some(0)` = disabled).
     #[serde(default)]
     pub api_compact_at_pct: Option<u8>,
+    /// API tool rounds per turn (`None` = endpoint default, `Some(0)` = unlimited).
+    #[serde(default)]
+    pub api_tool_round_limit: Option<u32>,
 }
 
 /// Input that may wait for an agent that is not reading. One message always fits, whatever its size.

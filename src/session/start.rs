@@ -442,7 +442,7 @@ impl Session {
         }
     }
 
-    /// Pushes updated endpoint context-window and auto-compact settings to a live API backend.
+    /// Pushes updated context, auto-compact and tool round settings to a live API backend.
     pub fn sync_live_context_config(&self, cfg: &Value) -> Result<(), String> {
         let Some(live) = &self.live else {
             return Ok(());
@@ -461,6 +461,8 @@ impl Session {
             Some(n) => n.to_string(),
         };
         live.set_option("compact_at_pct", &pct)?;
+        let limit = backends::api::endpoint_tool_round_limit(&self.backend, cfg);
+        live.set_option("tool_round_limit", &text(limit.map(u64::from)))?;
         Ok(())
     }
 
@@ -558,6 +560,11 @@ impl Session {
             api_detect_context: is_api,
             api_compact_at_pct: if is_api {
                 backends::api::endpoint_compact_at_pct(&self.backend, cfg)
+            } else {
+                None
+            },
+            api_tool_round_limit: if is_api {
+                backends::api::endpoint_tool_round_limit(&self.backend, cfg)
             } else {
                 None
             },
@@ -689,6 +696,33 @@ impl Session {
 mod tests {
     use super::*;
     use crate::session::tests_support::MockBackend;
+
+    #[test]
+    fn live_tool_round_limit_tracks_the_selected_endpoint_and_resets() {
+        let mut cfg = json!({"api_endpoints": [
+            {"id": "api-other", "name": "Other", "base_url": "http://localhost:1/v1", "tool_round_limit": 7},
+            {"id": "api-local", "name": "Local", "base_url": "http://localhost:2/v1", "tool_round_limit": 128}
+        ]});
+        let mut tab = Session::new(&cfg);
+        let mock = MockBackend::new(false);
+        tab.live = Some(mock.clone());
+        tab.backend = "claude".into();
+        tab.sync_live_context_config(&cfg).unwrap();
+        assert!(mock.options.lock().unwrap().is_empty());
+
+        tab.backend = "api-local".into();
+        tab.sync_live_context_config(&cfg).unwrap();
+        assert_eq!(mock.options.lock().unwrap()["tool_round_limit"], "128");
+        cfg["api_endpoints"][1]["tool_round_limit"] = json!(0);
+        tab.sync_live_context_config(&cfg).unwrap();
+        assert_eq!(mock.options.lock().unwrap()["tool_round_limit"], "0");
+        cfg["api_endpoints"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("tool_round_limit");
+        tab.sync_live_context_config(&cfg).unwrap();
+        assert_eq!(mock.options.lock().unwrap()["tool_round_limit"], "");
+    }
 
     #[test]
     fn live_api_team_and_inherited_options_follow_session_changes() {

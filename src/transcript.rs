@@ -1432,7 +1432,9 @@ impl Conversation {
             "result" => {
                 self.streams.clear();
                 b.style = if failed { ERROR } else { DIM };
-                b.name = if failed {
+                b.name = if ev["incomplete"] == true {
+                    "Incomplete".into()
+                } else if failed {
                     "Failed".into()
                 } else {
                     "Done".into()
@@ -1461,7 +1463,8 @@ impl Conversation {
                     b.name.push_str(&format!(" · {n} output"));
                 }
                 if !matches!(field("stop_reason"), "" | "end_turn") {
-                    b.name.push_str(&format!(" · {}", field("stop_reason")));
+                    b.name
+                        .push_str(&format!(" · {}", field("stop_reason").replace('_', " ")));
                 }
                 if failed {
                     b.raw = clean(text).into_owned();
@@ -1764,6 +1767,15 @@ mod tests {
             let rich = block.render("");
             assert_eq!(rich.text.len(), rich.styles.len());
         }
+    }
+
+    #[test]
+    fn incomplete_turn_is_distinct_from_failure_and_success() {
+        let mut c = Conversation::default();
+        c.update(
+            &json!({"kind":"result", "is_error":true, "incomplete":true, "stop_reason":"length"}),
+        );
+        assert_eq!(c.blocks[0].name, "Incomplete · length");
     }
 
     #[test]

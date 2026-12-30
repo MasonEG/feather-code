@@ -355,6 +355,11 @@ impl OrchestratorInner {
             } else {
                 None
             },
+            api_tool_round_limit: if is_api {
+                crate::backends::api::endpoint_tool_round_limit(&backend, &parent_ctx.cfg)
+            } else {
+                None
+            },
             ..Default::default()
         };
         if backend == "codex" {

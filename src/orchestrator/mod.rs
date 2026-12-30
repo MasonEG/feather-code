@@ -436,7 +436,24 @@ impl Orchestrator {
     pub fn update_parent_context(&self, ctx: ParentContext) {
         let (lock, _) = &*self.inner.state;
         let mut st = lock.lock().unwrap();
+        let mut updates = Vec::new();
+        for rec in &mut st.subagents {
+            if crate::backends::api::is_api_backend(&rec.backend) {
+                let limit = crate::backends::api::endpoint_tool_round_limit(&rec.backend, &ctx.cfg);
+                if rec.start_opts.api_tool_round_limit != limit {
+                    rec.start_opts.api_tool_round_limit = limit;
+                    if let Some(live) = rec.live.clone() {
+                        updates.push((live, limit));
+                    }
+                }
+            }
+        }
         st.parent_ctx = ctx;
+        drop(st);
+        for (live, limit) in updates {
+            let value = limit.map(|n| n.to_string()).unwrap_or_default();
+            let _ = live.set_option("tool_round_limit", &value);
+        }
     }
 
     pub fn orchestrator_context(&self) -> OrchestratorContext {

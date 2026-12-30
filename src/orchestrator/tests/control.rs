@@ -418,6 +418,36 @@ fn stopping_does_not_wait_for_stop_hooks() {
 }
 
 #[test]
+fn changed_round_limit_reaches_api_worker_restart_options() {
+    let dir = temp_dir("api-limit");
+    let mut team = TeamPlan::of_one(10);
+    team.add(WorkerSlot {
+        id: "other".into(),
+        source: AgentSource::Fixed,
+        backend: "openrouter".into(),
+        ..Default::default()
+    });
+    let (spawner, _, _) = manual_spawner();
+    let mut ctx = test_ctx(&dir, &dir);
+    add_endpoint(&mut ctx);
+    ctx.cfg["api_endpoints"][0]["tool_round_limit"] = json!(0);
+    let (orch, _) = start_test_orch(&dir, team, ctx.clone(), spawner);
+    orch.dispatch_rpc("spawn_subagent", &json!({"slot_id":"other","prompt":"p"}))
+        .unwrap();
+    let limit = || {
+        orch.inner.state.0.lock().unwrap().subagents[0]
+            .start_opts
+            .api_tool_round_limit
+    };
+    assert_eq!(limit(), Some(0));
+    ctx.cfg["api_endpoints"][0]["tool_round_limit"] = json!(5);
+    orch.update_parent_context(ctx);
+    assert_eq!(limit(), Some(5));
+    orch.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_api_childs_turns_add_up_once_also_after_a_resume() {
     let dir = temp_dir("api-cost");
     let mut team = TeamPlan::of_one(10);

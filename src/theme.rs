@@ -204,9 +204,7 @@ fn rgb(value: &str) -> Option<Color> {
 /// Returns the decision, or `None` when `withdrawn` says that nobody waits for it any more.
 pub fn permission_dialog(
     title: &str,
-    tool: &str,
-    reason: &str,
-    input: &Value,
+    request: &crate::inspector::PendingPermissionItem,
     theme: &Theme,
     withdrawn: &dyn Fn() -> bool,
 ) -> Option<&'static str> {
@@ -214,75 +212,32 @@ pub fn permission_dialog(
     const PAD: i32 = 18;
     let row = paint::row_height(theme);
     let line = theme.size + 10;
-    let reason: String = reason.trim().chars().take(240).collect();
-    let reason_h = if reason.is_empty() { 0 } else { line * 2 };
-    let (win_w, inner) = (640, 640 - 2 * PAD);
-    let view_y = PAD + line + reason_h + 8;
-    let view_h = 260;
-    let win_h = view_y + view_h + 16 + row + PAD;
+    let (screen_w, screen_h) = paint::screen_size();
+    let win_w = 640.min(screen_w - 32);
+    let inner = win_w - 2 * PAD;
+    let scope_h = 2 * line + 6;
+    let view_y = PAD + line + 8;
+    let fixed = view_y + scope_h + 8 + row + PAD;
+    let win_h = (fixed + 260).min(screen_h - 64);
     let mut win = paint::dialog(win_w, win_h, "Permission required", theme);
     win.make_resizable(true);
-    win.size_range(420, 260, 1000, 800);
-
-    let header_text = format!(
-        "{} requests {}",
-        title.chars().take(60).collect::<String>(),
-        tool.chars().take(60).collect::<String>()
+    win.size_range(
+        420.min(win_w),
+        (fixed + 3 * line).min(win_h),
+        screen_w,
+        screen_h,
     );
+
+    let header_text = format!("{} requests {}", title, request.summary);
     let mut header = Frame::new(PAD, PAD, inner, line, "");
-    header.set_label(&crate::util::escape_label(&header_text));
+    header.set_label(&crate::util::escape_label(&header_text.replace('\0', "␀")));
     paint::heading(&mut header, theme);
-    if !reason.is_empty() {
-        let mut sub = Frame::new(PAD, PAD + line, inner, reason_h, "");
-        sub.set_label(&crate::util::escape_label(&reason));
-        paint::hint(&mut sub, theme);
-    }
 
-    let mut buf = fltk::text::TextBuffer::default();
-    let pretty = if input.is_null() {
-        String::new()
-    } else if let Some(s) = input.as_str() {
-        s.to_owned()
-    } else {
-        serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())
-    };
-    const MAX_PREVIEW: usize = 16 * 1024;
-    if pretty.len() > MAX_PREVIEW {
-        let mut cut = MAX_PREVIEW;
-        while !pretty.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        buf.set_text(&format!(
-            "{}\n\n… ({} bytes omitted) …",
-            &pretty[..cut],
-            pretty.len() - cut
-        ));
-    } else {
-        buf.set_text(&pretty);
-    }
-
-    let mut styles = fltk::text::TextBuffer::default();
-    styles.set_text(&crate::highlight::tool_input(tool, input, &buf.text()));
-    let mut view = fltk::text::TextDisplay::new(PAD, view_y, inner, view_h, "");
-    view.set_buffer(buf);
-    view.wrap_mode(fltk::text::WrapMode::AtBounds, 0);
-    paint::text_view(&mut view, theme, true);
-    view.set_highlight_data_ext(styles, crate::transcript::style_table_on(theme, "field"));
-    win.resizable(&view);
-
-    let mut x = win_w - PAD;
-    let mut add = |label: &str, primary: bool| {
-        let w = paint::button_width(label, theme, primary, 92);
-        x -= w;
-        let mut b = Button::new(x, win_h - PAD - row, w, row, None);
-        b.set_label(label);
-        paint::button(&mut b, theme, primary);
-        x -= 8;
-        b
-    };
-    let mut allow = add("Allow once", true);
-    let mut always = add("Always allow", false);
-    let mut deny = add("Deny", false);
+    let mut review = crate::inspector::PermissionReview::new();
+    review.apply_theme(theme);
+    review.layout(PAD, view_y, inner, win_h - fixed, scope_h, row);
+    review.set_item(Some(request));
+    win.resizable(&review.detail);
     win.end();
     win.handle(|w, ev| {
         if ev == fltk::enums::Event::KeyDown && app::event_key() == fltk::enums::Key::Escape {
@@ -292,12 +247,11 @@ pub fn permission_dialog(
         false
     });
 
-    let decision = std::rc::Rc::new(std::cell::Cell::new("deny"));
-    for (btn, val) in [
-        (&mut deny, "deny"),
-        (&mut allow, "allow"),
-        (&mut always, "always"),
-    ] {
+    let decision = Rc::new(Cell::new("deny"));
+    for (btn, val) in review.buttons() {
+        if !request.offers(val) {
+            continue;
+        }
         let d = decision.clone();
         btn.set_callback(move |b| {
             d.set(val);
@@ -307,6 +261,7 @@ pub fn permission_dialog(
         });
     }
     win.show();
+    review.deny.take_focus().ok();
     // Every event of an agent wakes `wait`.
     while win.shown() && !withdrawn() {
         app::wait();

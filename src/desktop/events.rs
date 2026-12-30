@@ -155,7 +155,7 @@ impl Desktop {
                 self.schedule_changes_refresh(i, false);
             }
             if i == self.active {
-                let is_sub_tab = self.ui.inspector_open
+                let is_sub_tab = self.ui.inspector.root.visible()
                     && self.ui.inspector.active_tab() == InspectorTab::Subagents;
                 if is_sub_tab || sub_kind != "delta" {
                     self.sync_inspector_subagents();
@@ -212,7 +212,7 @@ impl Desktop {
             let is_agent_tool =
                 kind == "tool" && matches!(ev["name"].as_str(), Some("Agent" | "Task"));
             if i == self.active && (has_parent || is_agent_tool) {
-                let is_sub_tab = self.ui.inspector_open
+                let is_sub_tab = self.ui.inspector.root.visible()
                     && self.ui.inspector.active_tab() == InspectorTab::Subagents;
                 if is_sub_tab || kind != "delta" {
                     self.sync_inspector_subagents();
@@ -253,10 +253,18 @@ impl Desktop {
                 };
                 let _ = sys::desktop_notify(&format!("Permission needed: {title}"), &body);
             }
-            let decision =
-                theme::permission_dialog(&title, tool, reason, &ev["input"], &self.theme, &|| {
-                    WITHDRAWN.contains(id, &ev)
-                });
+            let (options, grant_scope) = crate::permission_modes::request_choices(&ev);
+            let request = inspector_sync::permission_content(
+                "Main",
+                tool,
+                reason,
+                &ev["input"],
+                options,
+                grant_scope,
+            );
+            let decision = theme::permission_dialog(&title, &request, &self.theme, &|| {
+                WITHDRAWN.contains(id, &ev)
+            });
             let Some(decision) = decision else {
                 self.note_withdrawn(i, tool);
                 return;

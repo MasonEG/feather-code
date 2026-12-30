@@ -1,14 +1,15 @@
 //! Status tab: control callbacks, layout and syncing the composer dropdowns.
 
 use super::dialogs::prompt_budget_dialog;
-use super::format::permission_detail;
 use super::types::{
     InspectorCommand, PERM_BEHAVIOR_ALLOW, PERM_BEHAVIOR_ALWAYS, PERM_BEHAVIOR_DENY,
 };
 use super::widgets::measure_wrapped_height;
-use super::{gauges, Inspector, CONNECTION_CLOSED};
+use super::{
+    gauges, Inspector, PendingPermissionItem, PermissionReview, SharedState, CONNECTION_CLOSED,
+};
 use crate::{paint, Theme};
-use fltk::prelude::*;
+use fltk::{button::Button, prelude::*};
 
 /// FLTK indents a label by this much. Taking it back lines captions up with the bars and tiles.
 const LABEL_INSET: i32 = 3;
@@ -23,7 +24,80 @@ macro_rules! show_if {
     };
 }
 
+impl PermissionReview {
+    pub(crate) fn buttons(&mut self) -> [(&mut Button, &'static str); 3] {
+        [
+            (&mut self.deny, PERM_BEHAVIOR_DENY),
+            (&mut self.always, PERM_BEHAVIOR_ALWAYS),
+            (&mut self.allow, PERM_BEHAVIOR_ALLOW),
+        ]
+    }
+
+    /// Only called on a new selection. The scope stays above the actions while the input scrolls.
+    pub(crate) fn set_item(&mut self, item: Option<&PendingPermissionItem>) {
+        let details = item.map_or("", |p| p.details.as_str());
+        self.styles.set_text(item.map_or("", |p| p.styles.as_str()));
+        self.detail.buffer().unwrap().set_text(details);
+        self.detail.scroll(1, 0);
+        let note = item.map_or_else(
+            || "Select a request to review and answer it.".into(),
+            PendingPermissionItem::scope_note,
+        );
+        self.scope.buffer().unwrap().set_text(&note);
+        self.scope.scroll(1, 0);
+        for (button, behavior) in self.buttons() {
+            if item.is_some_and(|p| p.offers(behavior)) {
+                button.activate();
+                button.show();
+            } else {
+                button.deactivate();
+                button.hide();
+            }
+        }
+    }
+
+    pub(crate) fn layout(&mut self, x: i32, y: i32, w: i32, detail_h: i32, scope_h: i32, row: i32) {
+        self.detail.resize(x, y, w, detail_h);
+        self.scope.resize(x, y + detail_h + 4, w, scope_h);
+        let y = y + detail_h + scope_h + 8;
+        // Keep targets fixed when a choice disappears. Give the longest label the most room.
+        let deny = (w - 8) * 26 / 100;
+        let always = (w - 8) * 32 / 100;
+        self.deny.resize(x, y, deny, row);
+        self.always.resize(x + deny + 4, y, always, row);
+        let left = deny + always + 8;
+        self.allow.resize(x + left, y, w - left, row);
+    }
+}
+
+impl SharedState {
+    fn permission_response(&self, behavior: &str) -> Option<InspectorCommand> {
+        let p = self.selected_perm.as_ref()?;
+        if self.updating || !p.offers(behavior) || !self.pending_permissions.contains(p) {
+            return None;
+        }
+        Some(InspectorCommand::RespondPermission {
+            tab_id: p.tab_id,
+            subagent_id: p.subagent_id.clone(),
+            request_id: p.request_id.clone(),
+            behavior: behavior.into(),
+        })
+    }
+}
+
 impl Inspector {
+    /// Ctrl+J explicitly opens a review, keeping keyboard focus off the grant buttons.
+    pub fn focus_pending_permissions(&mut self) {
+        self.status_scroll.scroll_to(0, 0);
+        if self.list_perms.size() > 0 {
+            if self.state.borrow().selected_perm.is_none() {
+                self.list_perms.select(1);
+                self.list_perms.do_callback();
+            }
+            self.list_perms.take_focus().ok();
+        }
+    }
+
     pub(super) fn wire_status_callbacks(&mut self) {
         // Collapsible section header toggles
         for (hdr, key) in [
@@ -180,54 +254,45 @@ impl Inspector {
         // Pending permissions selection & buttons
         {
             let st = self.state.clone();
-            let mut buf = self.perm_buf.clone();
-            let mut b_allow = self.btn_perm_allow.clone();
-            let mut b_always = self.btn_perm_always.clone();
-            let mut b_deny = self.btn_perm_deny.clone();
+            let mut review = self.review.clone();
+            // HoldBrowser cannot arrow onto a lone row after the previous one
+            // disappeared. Wait for a deliberate keystroke to open that review.
+            self.list_perms.handle(|br, ev| {
+                use fltk::{
+                    app,
+                    enums::{Event, Key},
+                };
+                if ev == Event::KeyDown
+                    && br.value() == 0
+                    && br.size() > 0
+                    && matches!(app::event_key(), Key::Up | Key::Down | Key::Enter)
+                {
+                    br.select(1);
+                    br.do_callback();
+                    return true;
+                }
+                false
+            });
             self.list_perms.set_callback(move |br| {
-                let line = br.value();
                 let mut s = st.borrow_mut();
-                let item = (line > 0)
-                    .then(|| s.pending_permissions.get((line - 1) as usize).cloned())
-                    .flatten();
-                s.selected_perm = item.clone();
-                drop(s);
-                if let Some(item) = item {
-                    buf.set_text(&permission_detail(&item));
-                    b_allow.activate();
-                    b_always.activate();
-                    b_deny.activate();
-                } else {
-                    buf.set_text("");
-                    b_allow.deactivate();
-                    b_always.deactivate();
-                    b_deny.deactivate();
+                if s.updating {
+                    return;
+                }
+                let item = s.pending_permissions.get((br.value() - 1) as usize);
+                if s.selected_perm.as_ref() != item {
+                    review.set_item(item);
+                    s.selected_perm = item.cloned();
                 }
             });
         }
-        for (btn, behavior) in [
-            (&mut self.btn_perm_allow, PERM_BEHAVIOR_ALLOW),
-            (&mut self.btn_perm_always, PERM_BEHAVIOR_ALWAYS),
-            (&mut self.btn_perm_deny, PERM_BEHAVIOR_DENY),
-        ] {
+        for (btn, behavior) in self.review.buttons() {
             let st = self.state.clone();
             let cmd_cb = self.on_cmd.clone();
-            let beh = behavior.to_string();
             btn.set_callback(move |_| {
-                // Only ever answer the request whose details are on screen.
-                let item = {
-                    let s = st.borrow();
-                    s.selected_perm
-                        .clone()
-                        .filter(|p| s.pending_permissions.contains(p))
-                };
-                if let Some(p) = item {
+                let response = st.borrow().permission_response(behavior);
+                if let Some(command) = response {
                     if let Ok(mut cb) = cmd_cb.try_borrow_mut() {
-                        (cb)(InspectorCommand::RespondPermission {
-                            subagent_id: p.subagent_id,
-                            request_id: p.request_id,
-                            behavior: beh.clone(),
-                        });
+                        (cb)(command);
                     }
                 }
             });
@@ -271,46 +336,41 @@ impl Inspector {
 
         // 1. Urgent Pending Permissions — surfaced at the very top when active, hidden when empty.
         if has_perms {
-            let list_h = (line_h * 3 + 4).max(56);
-            let detail_h = line_h * 6 + 4;
-            let perms_h = card_pad * 2 + hdr_h + list_h + detail_h + row_h + 14;
+            // Leave room for a horizontal list scrollbar even with only one long request.
+            // Compress the scrollable areas first so Deny stays in view on short windows.
+            let fixed = card_pad * 2 + hdr_h + row_h + 14;
+            let free = body_h - fixed;
+            let list_h = (line_h * 3 + 4)
+                .min(free / 4)
+                .max(line_h + paint::scrollbar_size(&theme) + 4);
+            let scope_h = (line_h * 3 + 6)
+                .min(free - list_h - line_h * 2 - 4)
+                .max(line_h + 6);
+            let detail_h = (free - list_h - scope_h).clamp(line_h * 2 + 4, line_h * 6 + 4);
+            let perms_h = fixed + list_h + detail_h + scope_h;
             self.card_perms.resize(cx, sy, sw, perms_h);
             self.card_perms.show();
             self.hdr_perms
                 .resize(cx + card_pad, sy + card_pad - 2, inner_w, hdr_h);
             self.hdr_perms.show();
-            self.lbl_perms_empty.hide();
             self.list_perms
                 .resize(cx + card_pad, sy + card_pad + hdr_h + 2, inner_w, list_h);
             self.list_perms.show();
             let det_y = sy + card_pad + hdr_h + list_h + 6;
-            self.perm_detail
-                .resize(cx + card_pad, det_y, inner_w, detail_h);
-            self.perm_detail.show();
-            let btn_y = det_y + detail_h + 4;
-            let bw = ((inner_w - 8) / 3).max(46);
-            self.btn_perm_allow.resize(cx + card_pad, btn_y, bw, row_h);
-            self.btn_perm_always
-                .resize(cx + card_pad + bw + 4, btn_y, bw, row_h);
-            self.btn_perm_deny.resize(
-                cx + card_pad + (bw + 4) * 2,
-                btn_y,
-                (inner_w - (bw + 4) * 2).max(46),
-                row_h,
-            );
-            self.btn_perm_allow.show();
-            self.btn_perm_always.show();
-            self.btn_perm_deny.show();
+            self.review
+                .layout(cx + card_pad, det_y, inner_w, detail_h, scope_h, row_h);
+            self.review.detail.show();
+            self.review.scope.show();
             sy += perms_h + card_gap;
         } else {
             self.card_perms.hide();
             self.hdr_perms.hide();
-            self.lbl_perms_empty.hide();
             self.list_perms.hide();
-            self.perm_detail.hide();
-            self.btn_perm_allow.hide();
-            self.btn_perm_always.hide();
-            self.btn_perm_deny.hide();
+            self.review.detail.hide();
+            self.review.scope.hide();
+            for (button, _) in self.review.buttons() {
+                button.hide();
+            }
         }
 
         // Both cards have the same columns: captions, then values and controls.
@@ -509,5 +569,46 @@ impl Inspector {
         }
 
         self.state.borrow_mut().updating = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_response_requires_a_current_review_and_supported_action() {
+        let item = PendingPermissionItem {
+            tab_id: 7,
+            subagent_id: Some("sub-2".into()),
+            request_id: "req-1".into(),
+            options: vec!["allow".into()],
+            ..Default::default()
+        };
+        let mut state = SharedState {
+            pending_permissions: vec![item.clone()],
+            ..Default::default()
+        };
+        assert_eq!(state.permission_response("deny"), None);
+        state.selected_perm = Some(item);
+        assert_eq!(state.permission_response("always"), None);
+        for behavior in ["deny", "allow"] {
+            assert_eq!(
+                state.permission_response(behavior),
+                Some(InspectorCommand::RespondPermission {
+                    tab_id: 7,
+                    subagent_id: Some("sub-2".into()),
+                    request_id: "req-1".into(),
+                    behavior: behavior.into(),
+                })
+            );
+        }
+        state.updating = true;
+        assert_eq!(state.permission_response("allow"), None);
+        state.updating = false;
+        state.pending_permissions[0].subagent_id = None;
+        assert_eq!(state.permission_response("allow"), None);
+        state.pending_permissions.clear();
+        assert_eq!(state.permission_response("deny"), None);
     }
 }

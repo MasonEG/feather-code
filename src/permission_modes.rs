@@ -1,5 +1,31 @@
 //! What the backends call their permission modes, how these compare, and the mode a subagent gets.
 
+/// Use the same choices for a modal, a queued request and a worker. Legacy
+/// events without options may be approved once. Never infer a repeat grant.
+pub fn request_choices(event: &serde_json::Value) -> (Vec<String>, String) {
+    let scope = event["grant_scope"].as_str().unwrap_or("").trim();
+    let offered = |choice: &str| match event.get("options") {
+        None => choice == "allow",
+        Some(options) => options
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == choice)),
+    };
+    let mut choices = Vec::new();
+    if offered("allow") {
+        choices.push("allow".into());
+    }
+    if offered("always") && !scope.is_empty() {
+        choices.push("always".into());
+    }
+    choices.push("deny".into());
+    let scope = if scope.is_empty() {
+        "No repeat permission is available."
+    } else {
+        scope
+    };
+    (choices, scope.into())
+}
+
 /// Prefix of a permission mode that is only a wish: the child gets it only as far as its parent session goes.
 /// Installed plugins' modes are marked with it when loaded, so it travels with the value.
 pub const CAPPED: &str = "max:";
@@ -168,5 +194,18 @@ mod tests {
             resolve_permission_mode("codex", "danger-ful-access", "yolo"),
             "read-only"
         );
+    }
+
+    #[test]
+    fn grants_need_an_explicit_choice_and_repeat_scope() {
+        use serde_json::json;
+        assert_eq!(request_choices(&json!({})).0, ["allow", "deny"]);
+        for options in [json!([]), json!(null), json!(["always"])] {
+            assert_eq!(request_choices(&json!({"options":options})).0, ["deny"]);
+        }
+        let ev = json!({"options":["always"], "grant_scope":"All tool calls in this session"});
+        let (choices, scope) = request_choices(&ev);
+        assert_eq!(choices, ["always", "deny"]);
+        assert_eq!(scope, ev["grant_scope"]);
     }
 }

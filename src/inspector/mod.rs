@@ -188,6 +188,17 @@ impl SharedState {
 /// The callback every inspector control reports to.
 type CommandSink = Rc<RefCell<Box<dyn FnMut(InspectorCommand)>>>;
 
+/// Shared by the Status card and the foreground permission dialog.
+#[derive(Clone)]
+pub(crate) struct PermissionReview {
+    pub(crate) detail: TextDisplay,
+    styles: TextBuffer,
+    scope: TextDisplay,
+    pub(crate) deny: Button,
+    always: Button,
+    allow: Button,
+}
+
 pub struct Inspector {
     pub root: Group,
     pub resize_handle: Frame,
@@ -237,14 +248,8 @@ pub struct Inspector {
 
     card_perms: Frame,
     hdr_perms: Frame,
-    lbl_perms_empty: Frame,
     list_perms: HoldBrowser,
-    perm_detail: TextDisplay,
-    perm_buf: TextBuffer,
-    perm_styles: TextBuffer,
-    btn_perm_allow: Button,
-    btn_perm_always: Button,
-    btn_perm_deny: Button,
+    review: PermissionReview,
     status_bottom_spacer: Frame,
 
     // Subagents tab widgets

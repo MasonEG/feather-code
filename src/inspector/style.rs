@@ -2,7 +2,7 @@
 
 use super::types::InspectorTab;
 use super::widgets::{choice_text, draw_section_header};
-use super::{gauges, Inspector, CONNECTION_CLOSED};
+use super::{gauges, Inspector, PermissionReview, CONNECTION_CLOSED};
 use crate::{paint, transcript, Theme};
 use fltk::prelude::*;
 use fltk::{
@@ -222,7 +222,6 @@ impl Inspector {
         // Info lines
         for lbl in [
             &mut self.lbl_budget,
-            &mut self.lbl_perms_empty,
             &mut self.lbl_sub_usage,
             &mut self.lbl_sub_slots,
             &mut self.lbl_sub_meta,
@@ -255,7 +254,6 @@ impl Inspector {
                 paint::label(&text, x, y, w, h, f.label_color(), Align::Left);
             });
         }
-        self.lbl_perms_empty.set_label_color(t.color("dim"));
         self.lbl_sub_meta.set_label_color(t.color("dim"));
         self.lbl_chg_meta.set_label_color(t.color("dim"));
         self.lbl_chg_branch.set_label_color(t.color("dim"));
@@ -263,7 +261,7 @@ impl Inspector {
         self.lbl_chg_summary.set_label_font(Font::HelveticaBold);
 
         // Buttons
-        paint::button(&mut self.btn_perm_allow, t, true);
+        self.review.apply_theme(t);
         paint::button(&mut self.btn_chg_commit, t, true);
         for b in [
             &mut self.btn_manage_teams,
@@ -272,8 +270,6 @@ impl Inspector {
             &mut self.btn_compact,
             &mut self.btn_continue,
             &mut self.btn_clear_budget,
-            &mut self.btn_perm_always,
-            &mut self.btn_perm_deny,
             &mut self.btn_rewind_checkpoint,
             &mut self.btn_sub_msg,
             &mut self.btn_sub_stop,
@@ -305,7 +301,6 @@ impl Inspector {
         paint::list(&mut self.list_perms, t);
         paint::list(&mut self.list_subagents, t);
         paint::list(&mut self.list_changes, t);
-        paint::text_view(&mut self.perm_detail, t, true);
         paint::text_view(&mut self.sub_feed.display, t, false);
         paint::text_view(&mut self.chg_display, t, true);
         self.chg_display.set_highlight_data_ext(
@@ -316,11 +311,18 @@ impl Inspector {
             self.sub_feed.styles.clone(),
             transcript::panel_style_table(t),
         );
-        self.perm_detail.set_highlight_data_ext(
-            self.perm_styles.clone(),
-            transcript::style_table_on(t, "field"),
-        );
-
         self.root.redraw();
+    }
+}
+
+impl PermissionReview {
+    pub(crate) fn apply_theme(&mut self, t: &Theme) {
+        paint::text_view(&mut self.detail, t, true);
+        self.detail
+            .set_highlight_data_ext(self.styles.clone(), transcript::style_table_on(t, "field"));
+        paint::text_view(&mut self.scope, t, false);
+        for (button, _) in self.buttons() {
+            paint::button(button, t, false);
+        }
     }
 }

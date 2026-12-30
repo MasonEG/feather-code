@@ -75,7 +75,7 @@ struct St {
     turn: u64,
     /// Permission requests in flight: our request_id -> request.
     perms: HashMap<String, Ask>,
-    /// What the user always allows, for agents that only offer to allow it once. See `grant_key`.
+    /// What the user always allows, for agents that only offer to allow it once.
     always: HashSet<String>,
     /// Answer requests for our own orchestrator tools ourselves while the agent is in its auto mode.
     auto_subagents: bool,
@@ -86,7 +86,10 @@ struct St {
 struct Ask {
     /// The agent's JSON-RPC id.
     id: Value,
-    options: Vec<Value>,
+    once: Option<String>,
+    always: Option<String>,
+    reject: Option<String>,
+    /// Only set when "always" means remembering a one-time option locally.
     grant: Option<String>,
 }
 
@@ -134,14 +137,31 @@ fn mcp_target(call: &Value) -> Option<(&str, &str)> {
     Some((input["ServerName"].as_str()?, input["ToolName"].as_str()?))
 }
 
-/// What "always" covers: an MCP tool with any arguments, or else exactly the same call again.
-fn grant_key(call: &Value) -> Option<String> {
-    if let Some((server, tool)) = mcp_target(call) {
-        return Some(json!(["mcp", server, tool]).to_string());
+/// Build the local key and its description together so the prompt says exactly what we match.
+fn local_grant(call: &Value) -> Option<(String, String)> {
+    if call["name"] == "call_mcp_tool" {
+        let (server, tool) = mcp_target(call)?;
+        if server.trim().is_empty() || tool.trim().is_empty() {
+            return None;
+        }
+        return Some((
+            json!(["mcp", server, tool]).to_string(),
+            format!(
+                "Feather remembers {tool} on {server} with any arguments while this agent runs."
+            ),
+        ));
     }
-    let name = call["name"].as_str().or(call["kind"].as_str())?;
+    let field = if call["name"].is_null() {
+        "kind"
+    } else {
+        "name"
+    };
+    let name = call[field].as_str().filter(|s| !s.trim().is_empty())?;
     let input = &call["rawInput"];
-    (!input.is_null()).then(|| json!(["call", name, input]).to_string())
+    (!input.is_null()).then(|| (
+        json!([field, name, input]).to_string(),
+        format!("Feather remembers the same {field} ({name}) and identical input while this agent runs."),
+    ))
 }
 
 /// Whether a call goes to the tools that start and manage subagents.
@@ -154,12 +174,85 @@ fn is_orchestration(call: &Value) -> bool {
     })
 }
 
-/// The id of the first option of one of these kinds, in order of preference.
-fn option_id<'a>(options: &'a [Value], kinds: &[&str]) -> Option<&'a str> {
-    kinds
+/// A selection travels by ID alone. Ambiguous IDs cannot safely represent a decision.
+fn option<'a>(options: &'a [Value], kind: &'a str) -> Option<(&'a str, &'a str)> {
+    let (id, name) = options.iter().find_map(|o| {
+        let id = o["optionId"].as_str()?;
+        (o["kind"] == kind && !id.trim().is_empty()).then(|| {
+            let name = o["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(kind);
+            (id, name)
+        })
+    })?;
+    (options.iter().filter(|v| v["optionId"] == id).count() == 1).then_some((id, name))
+}
+
+fn request_permission(params: &Value, id: Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
+    // A replacement must retire the old prompt even if this call is auto-approved.
+    if let Some(old) = st
+        .perms
         .iter()
-        .find_map(|k| options.iter().find(|o| o["kind"] == *k))
-        .and_then(|o| o["optionId"].as_str())
+        .find_map(|(token, ask)| (ask.id == id).then(|| token.clone()))
+    {
+        st.perms.remove(&old);
+        emit(json!({"kind":"permission_cancelled", "request_id":old}));
+    }
+    let tc = &params["toolCall"];
+    let opts = params["options"].as_array().map_or(&[][..], Vec::as_slice);
+    let once = option(opts, "allow_once").map(|(id, _)| id);
+    let native = option(opts, "allow_always");
+    // A malformed native option must never turn into a broader local grant.
+    let local = once
+        .filter(|_| !opts.iter().any(|o| o["kind"] == "allow_always"))
+        .and_then(|_| local_grant(tc));
+    if let Some(once) = once {
+        let mode = st.mode_opt["currentValue"].as_str().unwrap_or(&st.mode);
+        let granted = local.as_ref().is_some_and(|(g, _)| st.always.contains(g))
+            || (st.auto_subagents && mode == "auto" && is_orchestration(tc));
+        if granted && select_option(p, &id, once).is_ok() {
+            return;
+        }
+    }
+
+    let mut options = Vec::new();
+    if once.is_some() {
+        options.push("allow");
+    }
+    let (grant, scope) = match (native, local) {
+        (Some((_, name)), _) => {
+            options.push("always");
+            (
+                None,
+                format!("The ACP agent controls the scope and duration of “{name}”."),
+            )
+        }
+        (None, Some((key, description))) => {
+            options.push("always");
+            (Some(key), description)
+        }
+        _ => (
+            None,
+            "The agent offers no repeat grant for this call.".into(),
+        ),
+    };
+    // Denial can always cancel. Never turn a one-time denial into reject_always.
+    options.push("deny");
+    let rid = super::permission_id();
+    st.perms.insert(
+        rid.clone(),
+        Ask {
+            id,
+            once: once.map(str::to_owned),
+            always: native.map(|(id, _)| id.to_owned()),
+            reject: option(opts, "reject_once").map(|(id, _)| id.to_owned()),
+            grant,
+        },
+    );
+    emit(json!({"kind": "permission", "request_id": rid,
+                "tool": tc["title"].as_str().or(tc["kind"].as_str()).unwrap_or("tool"),
+                "input": tc["rawInput"], "options": options, "grant_scope": scope}));
 }
 
 fn select_option(p: &Proc, id: &Value, option: &str) -> Result<(), String> {
@@ -167,16 +260,16 @@ fn select_option(p: &Proc, id: &Value, option: &str) -> Result<(), String> {
         "result": {"outcome": {"outcome": "selected", "optionId": option}}}))
 }
 
-fn cancel_permission(p: &Proc, id: &Value) {
-    let _ = p.write_line(
+fn cancel_permission(p: &Proc, id: &Value) -> Result<(), String> {
+    p.write_line(
         &json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}),
-    );
+    )
 }
 
 /// Answers every open permission request with "cancelled", as ACP requires when a turn is cancelled.
 fn cancel_permissions(p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
     for (rid, ask) in std::mem::take(&mut st.perms) {
-        cancel_permission(p, &ask.id);
+        let _ = cancel_permission(p, &ask.id);
         emit(json!({"kind": "permission_cancelled", "request_id": rid}));
     }
 }
@@ -645,35 +738,9 @@ fn on_message(v: &Value, p: &Proc, st: &mut St, emit: &dyn Fn(Value)) {
         // The agent asks us something.
         (Some(m), Some(id)) => {
             if m == "session/request_permission" && st.cancelling {
-                cancel_permission(p, &id);
+                let _ = cancel_permission(p, &id);
             } else if m == "session/request_permission" {
-                let tc = &v["params"]["toolCall"];
-                let rid = format!("acp-{}", id);
-                let opts = v["params"]["options"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                let grant = grant_key(tc);
-                let mode = st.mode_opt["currentValue"].as_str().unwrap_or(&st.mode);
-                let granted = grant.as_ref().is_some_and(|g| st.always.contains(g))
-                    || (st.auto_subagents && mode == "auto" && is_orchestration(tc));
-                if granted {
-                    if let Some(option) = option_id(&opts, &["allow_once", "allow_always"]) {
-                        let _ = select_option(p, &id, option);
-                        return;
-                    }
-                }
-                st.perms.insert(
-                    rid.clone(),
-                    Ask {
-                        id,
-                        options: opts,
-                        grant,
-                    },
-                );
-                emit(json!({"kind": "permission", "request_id": rid,
-                            "tool": tc["title"].as_str().or(tc["kind"].as_str()).unwrap_or("tool"),
-                            "input": tc["rawInput"], "options": ["allow", "always", "deny"]}));
+                request_permission(&v["params"], id, p, st, emit);
             } else {
                 let _ = p.write_line(&json!({"jsonrpc": "2.0", "id": id,
                     "error": {"code": -32601, "message": format!("feather-code does not offer {m}")}}));
@@ -795,22 +862,23 @@ impl Backend for Acp {
 
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String> {
         let mut st = self.st.lock().unwrap();
-        let ask = st.perms.remove(request_id).ok_or(super::NOT_WAITING)?;
-        let want: &[&str] = match decision {
-            "always" => &["allow_always", "allow_once"],
-            "allow" => &["allow_once", "allow_always"],
-            _ => &["reject_once", "reject_always"],
+        let ask = st.perms.get(request_id).ok_or(super::NOT_WAITING)?;
+        let selected = match decision {
+            "allow" => &ask.once,
+            "always" if ask.grant.is_some() => &ask.once,
+            "always" => &ask.always,
+            "deny" => &ask.reject,
+            _ => &None,
         };
-        // Antigravity offers no "always" for some tools. Then we remember it, for as long as the agent runs.
-        if decision == "always" && option_id(&ask.options, &["allow_always"]).is_none() {
+        match selected {
+            Some(option) => select_option(&self.proc, &ask.id, option)?,
+            None => cancel_permission(&self.proc, &ask.id)?,
+        }
+        let ask = st.perms.remove(request_id).unwrap();
+        if decision == "always" {
             st.always.extend(ask.grant);
         }
-        drop(st);
-        match option_id(&ask.options, want) {
-            Some(option) => select_option(&self.proc, &ask.id, option),
-            None => self.proc.write_line(&json!({"jsonrpc": "2.0", "id": ask.id,
-                "result": {"outcome": {"outcome": "cancelled"}}})),
-        }
+        Ok(())
     }
 
     fn interrupt(&self) -> Result<(), String> {
@@ -958,6 +1026,10 @@ for line in sys.stdin:
         else: out(id=i, result={})
     elif method == "session/prompt":
         if how == "perm": prompt_id = i; ask(77); continue
+        if how == "choices":
+            prompt_id = i
+            out(id=90, method="session/request_permission", params=json.loads(m["params"]["prompt"][0]["text"]))
+            continue
         if how == "mcp":
             prompt_id = i
             server, tool, title = m["params"]["prompt"][0]["text"].split()
@@ -1086,6 +1158,8 @@ for line in sys.stdin:
         let f = Fake::start("perm", StartOpts::default());
         f.acp.send("go", &[]).unwrap();
         let ask = f.ev.wait("permission", |v| v["kind"] == "permission");
+        assert_eq!(ask["options"], json!(["allow", "deny"]));
+        assert!(ask["grant_scope"].as_str().unwrap().contains("no repeat"));
         f.acp.interrupt().unwrap();
         let gone =
             f.ev.wait("cancelled", |v| v["kind"] == "permission_cancelled");
@@ -1122,7 +1196,15 @@ for line in sys.stdin:
         while results(f) == done {
             assert!(std::time::Instant::now() < end, "{call}: no end");
             if asked(f) > before {
-                f.acp.respond("acp-90", answer).ok();
+                let ask =
+                    f.ev.all()
+                        .into_iter()
+                        .rev()
+                        .find(|e| e["kind"] == "permission")
+                        .unwrap();
+                f.acp
+                    .respond(ask["request_id"].as_str().unwrap(), answer)
+                    .ok();
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -1133,15 +1215,184 @@ for line in sys.stdin:
     fn always_holds_for_an_agent_that_only_offers_once() {
         let f = Fake::start("mcp", StartOpts::default());
         assert_eq!(ask_turn(&f, "srv go a", "allow"), 1);
+        let ask = f.ev.wait("permission", |v| v["kind"] == "permission");
+        assert_eq!(ask["options"], json!(["allow", "always", "deny"]));
+        assert_eq!(
+            ask["grant_scope"],
+            "Feather remembers go on srv with any arguments while this agent runs."
+        );
         assert_eq!(ask_turn(&f, "srv go a", "always"), 2);
         // Other arguments and another title are the same tool; another tool or server is not.
         assert_eq!(ask_turn(&f, "srv go b", "deny"), 2);
         assert_eq!(ask_turn(&f, "srv stop a", "deny"), 3);
         assert_eq!(ask_turn(&f, "other go a", "deny"), 4);
         let command = |c: &str| json!({"name": "run_command", "rawInput": {"CommandLine": c}});
-        assert_eq!(grant_key(&command("ls")), grant_key(&command("ls")));
-        assert_ne!(grant_key(&command("ls")), grant_key(&command("rm x")));
-        assert_eq!(grant_key(&json!({"title": "Run"})), None);
+        assert_ne!(local_grant(&command("ls")), local_grant(&command("rm x")));
+        assert_eq!(local_grant(&json!({"title": "Run"})), None);
+        assert_eq!(
+            local_grant(&json!({"name":"call_mcp_tool","rawInput":{}})),
+            None
+        );
+    }
+
+    #[test]
+    fn local_grants_require_a_valid_once_option_and_match_identical_inputs() {
+        let f = Fake::start("choices", StartOpts::default());
+        let request = |arg: &str, opts: Value| {
+            json!({
+                "toolCall":{"name":"run_command","rawInput":{"command":arg}}, "options":opts
+            })
+            .to_string()
+        };
+        let once = json!([{"kind":"allow_once","optionId":"yes"}]);
+        assert_eq!(ask_turn(&f, &request("one", json!([])), "always"), 1);
+        assert!(f.acp.st.lock().unwrap().always.is_empty());
+        assert_eq!(ask_turn(&f, &request("one", once.clone()), "always"), 2);
+        assert_eq!(ask_turn(&f, &request("one", once.clone()), "deny"), 2);
+        assert_eq!(ask_turn(&f, &request("two", once), "deny"), 3);
+        let asks: Vec<_> =
+            f.ev.all()
+                .into_iter()
+                .filter(|e| e["kind"] == "permission")
+                .collect();
+        assert_eq!(asks[0]["options"], json!(["deny"]));
+        assert!(asks[1]["grant_scope"]
+            .as_str()
+            .unwrap()
+            .contains("identical input"));
+        let replies: Vec<_> = f
+            .log()
+            .into_iter()
+            .filter(|v| v["id"] == 90)
+            .map(|v| v["result"]["outcome"].clone())
+            .collect();
+        assert_eq!(replies[0]["outcome"], "cancelled");
+        assert_eq!(replies[1]["optionId"], "yes");
+        assert_eq!(replies[2]["optionId"], "yes");
+        assert_eq!(replies[3]["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn only_explicit_always_can_select_a_native_repeat_grant() {
+        let f = Fake::start(
+            "choices",
+            StartOpts {
+                permission_mode: "auto".into(),
+                auto_subagents: true,
+                ..Default::default()
+            },
+        );
+        f.ev.wait("auto mode", |v| {
+            v["kind"] == "mode_changed" && v["mode"] == "auto"
+        });
+        let request = |opts: Value| {
+            json!({
+                "toolCall":{"name":"call_mcp_tool","rawInput":{
+                    "ServerName":"feather-orchestrator", "ToolName":"spawn_subagent"}},
+                "options":opts
+            })
+            .to_string()
+        };
+        let native = json!({"kind":"allow_always","optionId":"remember","name":"Allow in project"});
+        let call = request(json!([native, {"kind":"reject_always","optionId":"never"}]));
+        assert_eq!(ask_turn(&f, &call, "allow"), 1);
+        let ask = f.ev.wait("permission", |v| v["kind"] == "permission");
+        assert_eq!(ask["options"], json!(["always", "deny"]));
+        let scope = ask["grant_scope"].as_str().unwrap();
+        assert!(scope.contains("Allow in project") && scope.contains("ACP agent"));
+        assert_eq!(ask_turn(&f, &call, "deny"), 2);
+        assert_eq!(ask_turn(&f, &call, "always"), 3);
+        assert!(f.acp.st.lock().unwrap().always.is_empty());
+        assert_eq!(
+            ask_turn(
+                &f,
+                &request(json!([native, {"kind":"allow_once","optionId":"once"}])),
+                "deny"
+            ),
+            3
+        );
+        let replies: Vec<_> = f
+            .log()
+            .into_iter()
+            .filter(|v| v["id"] == 90)
+            .map(|v| v["result"]["outcome"].clone())
+            .collect();
+        assert_eq!(replies[0]["outcome"], "cancelled");
+        assert_eq!(replies[1]["outcome"], "cancelled");
+        assert_eq!(replies[2]["optionId"], "remember");
+        assert_eq!(replies[3]["optionId"], "once");
+    }
+
+    #[test]
+    fn replacement_retires_the_previous_acp_review() {
+        let f = Fake::start("choices", StartOpts::default());
+        let agent = &f.acp;
+        for cmd in ["ls", "pwd"] {
+            request_permission(
+                &json!({"toolCall":{"name":"run_command","rawInput":{"command":cmd}},
+                "options":[{"kind":"allow_once","optionId":"once"}]}),
+                json!(90),
+                &agent.proc,
+                &mut agent.st.lock().unwrap(),
+                &*agent.emit,
+            );
+        }
+        let events: Vec<_> =
+            f.ev.all()
+                .into_iter()
+                .filter(|e| e["request_id"].is_string())
+                .collect();
+        let old = events[0]["request_id"].as_str().unwrap();
+        assert_eq!(
+            events[1],
+            json!({"kind":"permission_cancelled","request_id":old})
+        );
+        assert_eq!(
+            agent.respond(old, "always").unwrap_err(),
+            super::super::NOT_WAITING
+        );
+        let st = agent.st.lock().unwrap();
+        assert!(st.always.is_empty());
+        assert_eq!(st.perms.len(), 1);
+        assert!(st
+            .perms
+            .contains_key(events[2]["request_id"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn ambiguous_native_grants_cannot_fall_back_to_local_grants() {
+        let f = Fake::start("choices", StartOpts::default());
+        let params = json!({"toolCall":{"name":"run_command","rawInput":{"command":"ls"}},
+            "options":[{"kind":"allow_once","optionId":"once"},
+                       {"kind":"allow_always","optionId":"dup"},
+                       {"kind":"reject_once","optionId":"dup"}]});
+        assert_eq!(ask_turn(&f, &params.to_string(), "always"), 1);
+        let ask = f.ev.wait("permission", |v| v["kind"] == "permission");
+        assert_eq!(ask["options"], json!(["allow", "deny"]));
+        assert!(f.acp.st.lock().unwrap().always.is_empty());
+    }
+
+    #[test]
+    fn missing_or_ambiguous_acp_choices_never_authorize_calls() {
+        let f = Fake::start("choices", StartOpts::default());
+        for (i, params) in [
+            json!({"toolCall":{"name":"unknown","rawInput":{}}}),
+            json!({"options":[{"kind":"allow_once"},{"kind":"allow_always","optionId":" "}]}),
+            json!({"options":[{"kind":"allow_once","optionId":"a"},{"kind":"allow_always","optionId":"a"}]}),
+        ].iter().enumerate() {
+            assert_eq!(ask_turn(&f, &params.to_string(), "allow"), i + 1);
+        }
+        assert_eq!(
+            f.ev.count(|v| v["kind"] == "permission" && v["options"] == json!(["deny"])),
+            3
+        );
+        assert_eq!(
+            f.log()
+                .iter()
+                .filter(|v| v["result"]["outcome"]["outcome"] == "cancelled")
+                .count(),
+            3
+        );
     }
 
     #[test]

@@ -41,6 +41,9 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Changed
 
+- Approval requests show the command or file in the list and explain the scope of repeat grants. The foreground dialog and inspector offer the same choices.
+- In split view and compare groups, the message box shows who receives a normal send and what `Ctrl+Shift+Enter` does.
+- Status shows usage and checkpoint figures in aligned columns. Unreported context and limits no longer look like zero use.
 - New API connections use a single OpenAI-compatible form. Existing named connections and legacy IDs remain readable.
 - PDF support is an optional folder plugin. Linux packages no longer include the PDF server. New server entries default to separate processes.
 
@@ -82,6 +85,9 @@ All notable changes to feather-code are documented here. The format follows
 
 ### Fixed
 
+- `Ctrl+J` reveals the pending approval and focuses the request list even when the window is too narrow for both sidebars. The approval count comes first in the status bar.
+- ACP no longer substitutes a persistent grant for a one-time approval.
+- A pending approval can no longer carry over when an agent reuses a request ID.
 - After switching a chat to another connection, the inspector kept the limits and the compact command of the one before.
 - The sidebar's scrollbar no longer disappears when the pointer moves over the list after using it.
 - Views stay where you scrolled them while several agents work: the list of agents in the Subagents tab (and the lists of permissions, checkpoints, context files and changes) no longer jumps back to the selected row at every step, the sidebar no longer shifts when a subagent starts or ends, and an open subagent card or log stays at the same line when its oldest part is dropped.

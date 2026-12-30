@@ -108,8 +108,8 @@ impl Desktop {
             can_reopen: !self.closed.is_empty(),
             can_compact: s.compact_command().is_some(),
             live: s.live.is_some(),
-            sidebar: self.side,
-            inspector: self.ui.inspector_open,
+            sidebar: self.ui.filter.visible(),
+            inspector: self.ui.inspector.root.visible(),
             split: self.peer.is_some(),
             dark: self.theme.dark,
         };

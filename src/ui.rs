@@ -40,6 +40,43 @@ fn tools_height(t: &Theme) -> i32 {
     tool_size(t) + 4 + CARD_PAD - 2
 }
 
+/// The line break marks where a narrow composer can fold the hint without
+/// splitting a shortcut. Compare shows the ordinary scope on its toggle.
+fn send_labels(ordinary: usize, all: usize, compare: bool, ctrl_enter: bool) -> (String, String) {
+    let scope = if ordinary > 1 {
+        format!("All {ordinary}")
+    } else {
+        "This chat".into()
+    };
+    let key = if ctrl_enter { "Ctrl+Enter" } else { "Enter" };
+    let hint = if all <= 1 && !compare {
+        String::new()
+    } else if all <= 1 {
+        format!("{key} → {scope}")
+    } else if compare {
+        format!("Ctrl+Shift+Enter\nsends to all {all}")
+    } else {
+        format!("{key} → {scope}\nCtrl+Shift+Enter → both")
+    };
+    (scope, hint)
+}
+
+/// Prefer a single line at the theme's hint size. Fold before reducing
+/// the font, and never leave a shortcut or its recipient count clipped.
+fn fit_send_hint(hint: &str, size: i32, fits: impl Fn(&str, i32) -> bool) -> Option<(String, i32)> {
+    if hint.is_empty() {
+        return None;
+    }
+    let wide = hint.replace('\n', "   ");
+    if fits(&wide, size) {
+        return Some((wide, size));
+    }
+    (10..=size)
+        .rev()
+        .find(|&size| fits(hint, size))
+        .map(|size| (hint.to_owned(), size))
+}
+
 fn compose_line_height(t: &Theme) -> i32 {
     draw::set_font(Font::Times, t.chat_size);
     let h = draw::height();
@@ -349,7 +386,9 @@ pub struct Ui {
     pub welcome: Welcome,
     /// Completes commands and file names above the message box.
     pub suggest: Suggest,
+    /// Persistent preference. In a narrow window either pane can temporarily yield.
     pub inspector_open: bool,
+    pub prefer_inspector: bool,
     pub inspector_width: i32,
     pub toggle_inspector: Button,
     pub last_team_slug: String,
@@ -382,12 +421,14 @@ pub struct Ui {
     chat_menu: Button,
     attach: Button,
     has_attachments: Rc<Cell<bool>>,
+    send_hint: Frame,
     compare_toggle: Button,
     send: Button,
     stop: Button,
     /// Around the folder button and the path.
     cwd_box: Frame,
     folder: Button,
+    approvals: Frame,
     status: Frame,
 }
 
@@ -732,8 +773,9 @@ impl Ui {
         let mut expand = button("", "Text edit mode", tx, Action::ToggleEditMode);
         expand.clear_visible_focus();
         let attach = button("", "Attach files (Ctrl+Shift+A)", tx, Action::Attach);
+        let send_hint = Frame::default();
         let compare_toggle = button(
-            "⇄ All",
+            "",
             "Toggle broadcast to compare group",
             tx,
             Action::ToggleBroadcast,
@@ -741,14 +783,18 @@ impl Ui {
         let send = button("", "Send or queue (Enter)", tx, Action::Send);
         let stop = button("", "Interrupt (Esc)", tx, Action::Stop);
         let mut status = Frame::default();
-        status.set_align(Align::Left | Align::Inside | Align::Clip);
-        status.handle(move |_, ev| {
-            if ev == Event::Push && app::event_button() == 1 {
-                tx.send(Action::JumpAttention);
-                return true;
-            }
-            false
-        });
+        let mut approvals = Frame::default();
+        approvals.set_tooltip("Review pending approvals (Ctrl+J)");
+        for frame in [&mut approvals, &mut status] {
+            frame.set_align(Align::Left | Align::Inside | Align::Clip);
+            frame.handle(move |_, ev| {
+                if ev == Event::Push && app::event_button() == 1 {
+                    tx.send(Action::JumpAttention);
+                    return true;
+                }
+                false
+            });
+        }
         let inspector = Inspector::new(move |cmd| tx.send(Action::InspectorCmd(cmd)));
         let welcome = Welcome::new(tx);
         window.end();
@@ -775,6 +821,7 @@ impl Ui {
             welcome,
             suggest,
             inspector_open: true,
+            prefer_inspector: false,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
             toggle_inspector,
             last_team_slug: teams::NONE.to_string(),
@@ -803,11 +850,13 @@ impl Ui {
             chat_menu,
             attach,
             has_attachments: Rc::new(Cell::new(false)),
+            send_hint,
             compare_toggle,
             send,
             stop,
             cwd_box,
             folder,
+            approvals,
             status,
         }
     }
@@ -855,6 +904,10 @@ impl Ui {
         icon_button(&mut self.stop, t, "field", || {
             (icons::STOP, IconLook::Round)
         });
+        paint::hint(&mut self.send_hint, t);
+        self.send_hint.set_frame(FrameType::NoBox);
+        self.send_hint
+            .set_align(Align::Right | Align::Inside | Align::Clip);
         let (message, files) = (self.message.clone(), self.has_attachments.clone());
         icon_button(&mut self.send, t, "field", move || {
             let ready = files.get() || !message.value().trim().is_empty();
@@ -911,6 +964,7 @@ impl Ui {
                 self.thumbs.frame.as_base_widget(),
                 self.message.as_base_widget(),
                 self.attach.as_base_widget(),
+                self.send_hint.as_base_widget(),
                 self.compare_toggle.as_base_widget(),
                 self.stop.as_base_widget(),
                 self.send.as_base_widget(),
@@ -945,6 +999,9 @@ impl Ui {
         paint::placeholder(&mut self.filter, t, "Filter chats");
         paint::flat_button(&mut self.model_btn, t);
         self.message.style(t);
+        self.approvals.set_label_font(Font::HelveticaBold);
+        self.approvals.set_label_size(paint::control_size(t));
+        self.approvals.set_label_color(t.color("text"));
         for frame in [&mut self.status, &mut self.memory] {
             frame.set_label_color(t.color("dim"));
             frame.set_label_size(t.size - 2);
@@ -1164,24 +1221,32 @@ impl Ui {
     }
 
     fn show_send_key(&mut self) {
-        let (message, send) = if self.edit_mode.get() {
-            (
-                "Text edit mode — Enter adds a line, Ctrl+Enter sends",
-                "Send or queue (Ctrl+Enter)",
-            )
+        let message = if self.edit_mode.get() {
+            "Text edit mode — Enter adds a line, Ctrl+Enter sends"
         } else if self.ctrl_enter.get() {
-            (
-                "Ctrl+Enter sends, Enter adds a line",
-                "Send or queue (Ctrl+Enter)",
-            )
+            "Ctrl+Enter sends, Enter adds a line"
         } else {
-            (
-                "Enter sends, Shift+Enter adds a line",
-                "Send or queue (Enter)",
-            )
+            "Enter sends, Shift+Enter adds a line"
         };
         self.message.set_tooltip(message);
-        self.send.set_tooltip(send);
+    }
+
+    fn place_send_hint(&mut self, hint: &str, x: i32, y: i32, w: i32, t: &Theme) {
+        let h = tool_size(t);
+        let fits = |text: &str, size| {
+            draw::set_font(Font::Helvetica, size);
+            let (width, height) = draw::measure(text, false);
+            width + 4 <= w && height <= h
+        };
+        let frame = &mut self.send_hint;
+        if let Some((text, size)) = fit_send_hint(hint, paint::hint_size(t), fits) {
+            frame.resize(x, y, w, h);
+            frame.set_label_size(size);
+            frame.set_label(&text);
+            frame.show();
+        } else {
+            frame.hide();
+        }
     }
 
     pub fn toggle_edit_mode(&mut self) {
@@ -1304,9 +1369,7 @@ impl Ui {
             .map(|a| a.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let attn_text = if self.attention_perms > 0 {
-            format!("   ⚑ {} perm (Ctrl+J)", self.attention_perms)
-        } else if self.attention_unread > 0 {
+        let attn_text = if self.attention_perms == 0 && self.attention_unread > 0 {
             format!("   ● {} unread (Ctrl+J)", self.attention_unread)
         } else {
             String::new()
@@ -1335,8 +1398,8 @@ impl Ui {
         let has_pending_perms = !s.pending_main_perms.is_empty()
             || s.orchestrator
                 .as_ref()
-                .is_some_and(|o| !o.pending_permissions().is_empty());
-        if has_pending_perms && !self.inspector_open {
+                .is_some_and(|o| o.pending_permission_count() > 0);
+        if has_pending_perms && !self.inspector.root.visible() {
             self.toggle_inspector.set_label("◨•");
             self.toggle_inspector
                 .set_tooltip("Toggle right inspector (Ctrl+Shift+B) — pending permission request");
@@ -1359,14 +1422,14 @@ impl Ui {
         let h = self.window.h();
         let row = t.size + 12;
         let bar = row + 3;
-        let x = if side {
-            self.sidebar_width
-                .unwrap_or((w / 4).clamp(176, 300))
-                .clamp(150, 520)
-                .min(w - 530)
-        } else {
-            0
-        };
+        let (x, iw) = pane_widths(
+            w,
+            side,
+            self.sidebar_width,
+            self.inspector_open.then_some(self.inspector_width),
+            self.prefer_inspector,
+            t.size,
+        );
         let top = bar + 5;
         let icon_w = (t.size + 19).max(28);
         let edge = crate::navigation::MARGIN;
@@ -1382,15 +1445,6 @@ impl Ui {
         self.toggle_inspector
             .resize(w - icon_w - edge, 4, icon_w, row);
         let status_h = t.size + 7;
-        let show_insp = self.inspector_open && (w - x) >= 640;
-        let iw = if show_insp {
-            self.inspector_width
-                .clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH)
-                .min(w - x - 420)
-                .max(MIN_INSPECTOR_WIDTH)
-        } else {
-            0
-        };
         let main_right = w - iw;
         self.nav.layout(
             tabs,
@@ -1405,7 +1459,7 @@ impl Ui {
         } else {
             self.inspector.layout(0, 0, 0, 0);
         }
-        if side {
+        if x > 0 {
             let right = crate::navigation::sidebar_right(x, paint::scrollbar_size(t));
             let (fw, fh) = (right - edge, bar - 4);
             self.filter_box.resize(edge, top + 2, fw, fh);
@@ -1537,21 +1591,46 @@ impl Ui {
         } else {
             self.stop.hide();
         }
-        if tab.session.compare_group.is_some() {
-            let cmp_lbl = if tab.session.broadcast {
-                "⇄ All"
+        let compare = tab.session.compare_group.is_some();
+        let (ordinary, all) = if compare || peer.is_some() {
+            let targets = Tab::send_targets(tabs, active, peer);
+            (targets.ordinary().len(), targets.all.len())
+        } else {
+            (1, 1)
+        };
+        let ctrl_enter = self.enter_adds_line();
+        let (scope, hint) = send_labels(ordinary, all, compare, ctrl_enter);
+        let key = if ctrl_enter { "Ctrl+Enter" } else { "Enter" };
+        let mut tip = format!("Send or queue ({key}) · {scope}");
+        if all > 1 {
+            let to = if compare {
+                format!("all {all} chats")
             } else {
-                "⇄ This"
+                "both panes".into()
             };
-            let cmp_w = paint::button_width(cmp_lbl, t, false, 60);
+            tip.push_str(&format!("\nCtrl+Shift+Enter sends to {to}"));
+        }
+        self.send.set_tooltip(&tip);
+        if compare && all > 1 {
+            let toggle = format!("⇄ {scope}");
+            let cmp_w = paint::button_width(&toggle, t, false, 60);
             end -= cmp_w + gap + 2;
             self.compare_toggle
                 .resize(end, tools + (tool - row) / 2, cmp_w, row);
-            self.compare_toggle.set_label(cmp_lbl);
+            self.compare_toggle.set_label(&toggle);
+            let next = if ordinary == 1 {
+                format!("all {all} chats")
+            } else {
+                "this chat only".into()
+            };
+            self.compare_toggle
+                .set_tooltip(&format!("Switch Send ({key}) to {next}"));
             self.compare_toggle.show();
         } else {
             self.compare_toggle.hide();
         }
+        let hint_x = self.attach.x() + tool + gap;
+        self.place_send_hint(&hint, hint_x, tools, end - gap - hint_x, t);
 
         // Below it: the settings of the chat, and the tools for writing.
         self.expand
@@ -1605,7 +1684,26 @@ impl Ui {
             self.agent.hide();
         }
         let mem_width = 17 * t.size;
-        self.status.resize(0, h - status_h, w - mem_width, status_h);
+        let approval_w = if self.attention_perms > 0 {
+            let n = self.attention_perms;
+            let plural = if n == 1 { "" } else { "s" };
+            let label = format!("   {n} approval{plural} · Ctrl+J");
+            let width =
+                paint::measure_text(&label, Font::HelveticaBold, paint::control_size(t)) + 8;
+            self.approvals.set_label(&label);
+            self.approvals.resize(0, h - status_h, width, status_h);
+            self.approvals.show();
+            width
+        } else {
+            self.approvals.hide();
+            0
+        };
+        self.status.resize(
+            approval_w,
+            h - status_h,
+            w - mem_width - approval_w,
+            status_h,
+        );
         self.memory
             .resize(w - mem_width, h - status_h, mem_width, status_h);
         if self.suggest.shown() {
@@ -1613,6 +1711,44 @@ impl Ui {
         }
         self.window.redraw();
     }
+}
+
+/// Keep both preferences intact. If the chat would be squeezed, the most
+/// recently requested pane wins until both fit again.
+fn pane_widths(
+    window: i32,
+    sidebar: bool,
+    side_width: Option<i32>,
+    inspector: Option<i32>,
+    prefer_inspector: bool,
+    font_size: i32,
+) -> (i32, i32) {
+    const CHAT_MIN: i32 = 420;
+    let mut left = if sidebar {
+        side_width
+            .unwrap_or((window / 4).clamp(176, 300))
+            .clamp(150, 520)
+            .min((window - 530).max(0))
+    } else {
+        0
+    };
+    let Some(right) = inspector else {
+        return (left, 0);
+    };
+    // Leave room for all three status tabs and approval actions at high zoom.
+    let min_inspector = MIN_INSPECTOR_WIDTH.max(16 * font_size);
+    if window - left < CHAT_MIN + min_inspector {
+        if !prefer_inspector || window < CHAT_MIN + min_inspector {
+            return (left, 0);
+        }
+        left = 0;
+    }
+    (
+        left,
+        right
+            .clamp(min_inspector, MAX_INSPECTOR_WIDTH)
+            .min(window - left - CHAT_MIN),
+    )
 }
 
 /// Computes `(composer_left, composer_width)` centered within `[left .. left + space]`,
@@ -1631,6 +1767,84 @@ pub(crate) fn composer_span(left: i32, space: i32, window_w: i32, max_pct: i32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_inspector_request_always_has_room() {
+        for window in [740, 800, 852, 853, 1150] {
+            let (left, right) = pane_widths(window, true, None, Some(220), true, 20);
+            assert_eq!(right, 320);
+            assert!(window - left - right >= 420);
+            for width in [None, Some(150), Some(520)] {
+                for sidebar in [true, false] {
+                    let prefs = pane_widths(window, sidebar, width, None, false, 13).0;
+                    let (left, right) = pane_widths(window, sidebar, width, Some(320), true, 13);
+                    assert!(right >= MIN_INSPECTOR_WIDTH && window - left - right >= 420);
+                    if window - prefs >= 640 {
+                        assert_eq!(left, prefs);
+                    } else {
+                        assert_eq!(left, 0);
+                        assert_eq!(
+                            pane_widths(window, sidebar, width, Some(320), false, 13),
+                            (prefs, 0)
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(pane_widths(852, true, None, Some(320), true, 13), (0, 320));
+        assert_eq!(
+            pane_widths(853, true, None, Some(320), true, 13),
+            (213, 220)
+        );
+    }
+
+    #[test]
+    fn send_labels_follow_the_ordinary_key_and_actual_recipients() {
+        assert_eq!(
+            send_labels(1, 2, false, false),
+            (
+                "This chat".into(),
+                "Enter → This chat\nCtrl+Shift+Enter → both".into()
+            ),
+        );
+        assert_eq!(
+            send_labels(1, 2, false, true).1,
+            "Ctrl+Enter → This chat\nCtrl+Shift+Enter → both"
+        );
+        for ctrl_enter in [true, false] {
+            let (scope, hint) = send_labels(1, 3, true, ctrl_enter);
+            assert_eq!(scope, "This chat");
+            assert_eq!(hint, "Ctrl+Shift+Enter\nsends to all 3");
+            assert_eq!(send_labels(3, 3, true, ctrl_enter), ("All 3".into(), hint));
+        }
+        assert_eq!(send_labels(1, 1, true, true).1, "Ctrl+Enter → This chat");
+    }
+
+    #[test]
+    fn standalone_chat_keeps_its_scope_in_the_tooltip_only() {
+        for ctrl_enter in [true, false] {
+            let (scope, hint) = send_labels(1, 1, false, ctrl_enter);
+            assert_eq!(scope, "This chat");
+            assert_eq!(fit_send_hint(&hint, 14, |_, _| true), None);
+        }
+    }
+
+    #[test]
+    fn narrow_send_hint_keeps_the_shortcut_and_recipients_together() {
+        let (_, hint) = send_labels(1, 12, true, false);
+        let fit = |width| {
+            fit_send_hint(&hint, 14, |text, size| {
+                text.lines().all(|line| line.len() as i32 * size <= width)
+            })
+        };
+        assert_eq!(
+            fit(600),
+            Some(("Ctrl+Shift+Enter   sends to all 12".into(), 14))
+        );
+        assert_eq!(fit(240), Some((hint.clone(), 14)));
+        assert_eq!(fit(176), Some((hint.clone(), 11)));
+        assert_eq!(fit(100), None);
+    }
 
     #[test]
     fn composer_span_caps_and_centers_when_wide() {

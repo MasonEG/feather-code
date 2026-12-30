@@ -184,7 +184,7 @@ impl Desktop {
                 + t.session
                     .orchestrator
                     .as_ref()
-                    .map_or(0, |o| o.pending_permissions().len());
+                    .map_or(0, |o| o.pending_permission_count());
             perms += tab_perms;
             if t.unread && idx != self.active {
                 unread += 1;

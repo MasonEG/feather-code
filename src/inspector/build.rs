@@ -5,7 +5,7 @@ use super::types::InspectorCommand;
 use super::widgets::{
     make_card, make_card_header, make_info_line, make_row_label, make_section_header,
 };
-use super::{Inspector, SharedState};
+use super::{Inspector, PermissionReview, SharedState};
 use crate::empty_state::EmptyState;
 use fltk::prelude::*;
 use fltk::{
@@ -20,6 +20,30 @@ use fltk::{
     text::{TextBuffer, TextDisplay, WrapMode},
 };
 use std::{cell::RefCell, rc::Rc};
+
+impl PermissionReview {
+    pub(crate) fn new() -> Self {
+        let display = || {
+            let mut buf = TextBuffer::default();
+            buf.can_undo(false);
+            let mut view = TextDisplay::default();
+            view.set_buffer(buf);
+            view.wrap_mode(WrapMode::AtBounds, 0);
+            view.show_cursor(false);
+            view
+        };
+        let mut styles = TextBuffer::default();
+        styles.can_undo(false);
+        Self {
+            detail: display(),
+            styles,
+            scope: display(),
+            deny: Button::default().with_label("Deny"),
+            always: Button::default().with_label("Always"),
+            allow: Button::default().with_label("Allow once"),
+        }
+    }
+}
 
 impl Inspector {
     pub fn new<F>(on_command: F) -> Self
@@ -52,20 +76,8 @@ impl Inspector {
 
         let card_perms = make_card();
         let hdr_perms = make_card_header("Pending Permissions");
-        let mut lbl_perms_empty = make_info_line(false);
-        lbl_perms_empty.set_label("No pending permission requests.");
         let list_perms = HoldBrowser::default();
-        let mut perm_buf = TextBuffer::default();
-        perm_buf.can_undo(false);
-        let mut perm_styles = TextBuffer::default();
-        perm_styles.can_undo(false);
-        let mut perm_detail = TextDisplay::default();
-        perm_detail.set_buffer(perm_buf.clone());
-        perm_detail.wrap_mode(WrapMode::AtBounds, 0);
-        perm_detail.show_cursor(false);
-        let btn_perm_allow = Button::default().with_label("Allow");
-        let btn_perm_always = Button::default().with_label("Always");
-        let btn_perm_deny = Button::default().with_label("Deny");
+        let review = PermissionReview::new();
 
         let card_session = make_card();
         let hdr_session = make_section_header("Session");
@@ -271,14 +283,8 @@ impl Inspector {
             btn_continue,
             card_perms,
             hdr_perms,
-            lbl_perms_empty,
             list_perms,
-            perm_detail,
-            perm_buf,
-            perm_styles,
-            btn_perm_allow,
-            btn_perm_always,
-            btn_perm_deny,
+            review,
             status_bottom_spacer,
             subagents_group,
             sub_empty,

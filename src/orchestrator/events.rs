@@ -264,19 +264,7 @@ impl OrchestratorInner {
                             .unwrap_or("")
                             .to_string();
                         let input = ev.get("input").cloned().unwrap_or(Value::Null);
-                        let options: Vec<String> = ev
-                            .get("options")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(String::from)
-                                    .collect()
-                            })
-                            .filter(|v: &Vec<String>| !v.is_empty())
-                            .unwrap_or_else(|| {
-                                vec!["allow".into(), "always".into(), "deny".into()]
-                            });
+                        let (options, grant_scope) = crate::permission_modes::request_choices(&ev);
                         let perm = PendingPermission {
                             subagent_id: rec.id.clone(),
                             subagent_label: rec.label.clone(),
@@ -285,6 +273,7 @@ impl OrchestratorInner {
                             reason,
                             input,
                             options,
+                            grant_scope,
                             since_ms: super::run_log::now_ms(),
                             told: HashSet::new(),
                         };

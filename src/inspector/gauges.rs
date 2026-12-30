@@ -10,7 +10,7 @@ use fltk::{
 const BAR_H: i32 = 8;
 const GAP: i32 = 8;
 
-/// A box with a small caption and one figure.
+/// A column with a small caption and one figure.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Tile {
     pub caption: &'static str,
@@ -102,7 +102,7 @@ fn caption_h(t: &Theme) -> i32 {
 }
 
 pub(super) fn tiles_height(t: &Theme) -> i32 {
-    paint::hint_size(t) + paint::control_size(t) + 24
+    paint::hint_size(t) + paint::control_size(t) + 16
 }
 
 pub(super) fn meters_height(count: usize, t: &Theme) -> i32 {
@@ -126,29 +126,18 @@ fn bar(x: i32, y: i32, w: i32, h: i32, filled: f64, fill: Color, t: &Theme) {
 pub(super) fn draw_tiles((x, y, w, h): (i32, i32, i32, i32), tiles: &[Tile], t: &Theme) {
     draw::draw_rect_fill(x, y, w, h, t.color("bg"));
     let n = tiles.len().max(1) as i32;
-    let gap = 6;
-    let tw = (w - gap * (n - 1)) / n;
+    let tw = (w - GAP * (n - 1)) / n;
     let (small, size) = (paint::hint_size(t), paint::control_size(t));
     for (i, tile) in (0..).zip(tiles) {
-        let tx = x + i * (tw + gap);
+        let ix = x + i * (tw + GAP);
         // The last one takes what rounding left.
-        let tw = if i == n - 1 { x + w - tx } else { tw };
-        let (ix, iw) = (tx + 8, tw - 16);
-        paint::surface(
-            tx,
-            y,
-            tw,
-            h,
-            t.color("section"),
-            t.color("outline"),
-            t.radius,
-        );
+        let iw = if i == n - 1 { x + w - ix } else { tw };
         draw::set_font(Font::Helvetica, small);
         let caption = paint::truncate(tile.caption, iw);
         paint::label(
             &caption,
             ix,
-            y + 5,
+            y + 1,
             iw,
             small + 4,
             t.color("dim"),
@@ -157,16 +146,16 @@ pub(super) fn draw_tiles((x, y, w, h): (i32, i32, i32, i32), tiles: &[Tile], t: 
         draw::set_font(Font::HelveticaBold, size);
         let value = paint::truncate(&tile.value, iw);
         let color = t.color(tile.color);
-        paint::label(&value, ix, y + small + 9, iw, size + 5, color, Align::Left);
+        paint::label(&value, ix, y + small + 5, iw, size + 5, color, Align::Left);
         if let Some(filled) = tile.filled {
             let fill = if tile.color == "text" {
                 t.color("accent")
             } else {
                 color
             };
-            draw::draw_rect_fill(ix, y + h - 6, iw, 3, t.color("bg"));
+            draw::draw_rect_fill(ix, y + h - 4, iw, 3, t.color("section"));
             let fw = (iw as f64 * filled.clamp(0.0, 1.0)).round() as i32;
-            draw::draw_rect_fill(ix, y + h - 6, fw, 3, fill);
+            draw::draw_rect_fill(ix, y + h - 4, fw, 3, fill);
         }
     }
 }
@@ -191,7 +180,11 @@ pub(super) fn draw_meters((x, y, w, h): (i32, i32, i32, i32), meters: &[Meter], 
             Align::Right,
         );
         let bar_y = y + line + 3;
-        let filled = m.filled.unwrap_or(0.0);
+        // Reserve the same row for an unknown reading, without implying zero use.
+        y = bar_y + BAR_H + GAP;
+        let Some(filled) = m.filled else {
+            continue;
+        };
         let color = match filled {
             f if f >= 0.9 => "bad",
             f if f >= 0.7 => "exec",
@@ -203,7 +196,6 @@ pub(super) fn draw_meters((x, y, w, h): (i32, i32, i32, i32), meters: &[Meter], 
             draw::set_draw_color(t.color("dim"));
             draw::draw_line(mx, bar_y - 1, mx, bar_y + BAR_H);
         }
-        y = bar_y + BAR_H + GAP;
     }
 }
 
@@ -279,6 +271,13 @@ mod tests {
                 ("daily limit", "rejected", None),
             ]
         );
+    }
+
+    #[test]
+    fn a_reported_zero_is_distinct_from_an_unknown_limit() {
+        let meters = limit_meters("five_hour: 0% · seven_day: unavailable");
+        assert_eq!(meters[0].filled, Some(0.0));
+        assert_eq!(meters[1].filled, None);
     }
 
     #[test]

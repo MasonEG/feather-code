@@ -19,6 +19,7 @@ pub enum InspectorCommand {
     OpenTeams,
     OpenSystemPrompt,
     RespondPermission {
+        tab_id: usize,
         subagent_id: Option<String>,
         request_id: String,
         behavior: String,
@@ -86,11 +87,43 @@ pub enum InspectorCommand {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingPermissionItem {
+    /// Request IDs can be reused by a different tab or worker.
+    pub tab_id: usize,
     pub request_id: String,
     pub subagent_id: Option<String>,
     pub source_label: String,
-    pub tool_name: String,
     pub summary: String,
+    pub details: String,
+    pub styles: String,
+    pub options: Vec<String>,
+    pub grant_scope: String,
+}
+
+impl PendingPermissionItem {
+    /// Reject is always safe. Never infer a grant from the presence of other choices.
+    pub(crate) fn offers(&self, behavior: &str) -> bool {
+        match behavior {
+            PERM_BEHAVIOR_DENY => true,
+            PERM_BEHAVIOR_ALLOW => self.options.iter().any(|s| s == behavior),
+            PERM_BEHAVIOR_ALWAYS => {
+                !self.grant_scope.trim().is_empty() && self.options.iter().any(|s| s == behavior)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn scope_note(&self) -> String {
+        let scope = self.grant_scope.trim().replace('\0', "�");
+        if self.offers(PERM_BEHAVIOR_ALWAYS) {
+            format!("Always — {scope}")
+        } else if !scope.is_empty() {
+            scope
+        } else if self.offers(PERM_BEHAVIOR_ALLOW) {
+            "Approval applies only to this request.".into()
+        } else {
+            "This request can only be denied.".into()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -275,5 +308,30 @@ mod tests {
         assert_eq!(PERM_BEHAVIOR_ALLOW, "allow");
         assert_eq!(PERM_BEHAVIOR_ALWAYS, "always");
         assert_eq!(PERM_BEHAVIOR_DENY, "deny");
+    }
+
+    #[test]
+    fn permission_choices_require_explicit_support_and_known_scope() {
+        let mut p = PendingPermissionItem::default();
+        for options in [vec![], vec!["other".into()], vec!["deny".into()]] {
+            p.options = options;
+            assert!(p.offers("deny"));
+            assert!(!p.offers("allow") && !p.offers("always") && !p.offers("other"));
+            assert!(p.scope_note().contains("denied"));
+        }
+        p.options = vec!["allow".into(), "always".into()];
+        p.grant_scope = "  ".into();
+        assert!(!p.offers("always"));
+        assert!(p.offers("allow") && p.offers("deny"));
+        assert!(p.scope_note().contains("only to this request"));
+        p.options = vec!["always".into()];
+        p.grant_scope = "All reads in this chat".into();
+        assert!(!p.offers("allow"));
+        assert!(p.offers("always") && p.offers("deny"));
+        assert!(p.scope_note().contains("All reads in this chat"));
+        p.options = vec!["deny".into(), "allow".into()];
+        p.grant_scope = "The agent cannot remember this approval.".into();
+        assert!(!p.offers("always"));
+        assert_eq!(p.scope_note(), p.grant_scope);
     }
 }

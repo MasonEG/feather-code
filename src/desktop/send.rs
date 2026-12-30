@@ -1,6 +1,51 @@
 //! Sending prompts: one tab, broadcast, compare, and the project trust prompt.
 use super::*;
 
+/// Tab indices for Ctrl+Shift+Enter and for the ordinary Send action.
+pub(crate) struct SendTargets {
+    pub(crate) all: Vec<usize>,
+    active: usize,
+    broadcast: bool,
+}
+
+impl SendTargets {
+    pub(crate) fn ordinary(&self) -> &[usize] {
+        if self.broadcast {
+            &self.all
+        } else {
+            std::slice::from_ref(&self.active)
+        }
+    }
+}
+
+impl Tab {
+    /// An active compare group takes precedence over the visible split, even
+    /// when some of its members are off screen or only one member remains.
+    pub(crate) fn send_targets(tabs: &[Self], active: usize, peer: Option<usize>) -> SendTargets {
+        let session = &tabs[active].session;
+        let all = if let Some(group) = session.compare_group.as_deref() {
+            tabs.iter()
+                .enumerate()
+                .filter(|(_, tab)| tab.session.compare_group.as_deref() == Some(group))
+                .map(|(idx, _)| idx)
+                .collect()
+        } else {
+            let mut targets = vec![active];
+            if let Some(idx) = peer.and_then(|id| tabs.iter().position(|tab| tab.id == id)) {
+                if idx != active {
+                    targets.push(idx);
+                }
+            }
+            targets
+        };
+        SendTargets {
+            all,
+            active,
+            broadcast: session.compare_group.is_some() && session.broadcast,
+        }
+    }
+}
+
 impl Desktop {
     /// Asks about project content that is not trusted yet; `again` also asks if the user declined it before.
     pub(super) fn ask_project_trust(&mut self, cwd: &str, again: bool) {
@@ -275,6 +320,58 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tab(id: usize, group: Option<&str>) -> Tab {
+        let mut session = Session::new(&json!({}));
+        session.compare_group = group.map(str::to_owned);
+        Tab::new(id, session)
+    }
+
+    #[test]
+    fn compare_includes_offscreen_tabs_and_ignores_unrelated_peer() {
+        let group = Some("cmp-1");
+        let mut tabs = [
+            tab(13, group),
+            tab(42, Some("cmp-2")),
+            tab(7, group),
+            tab(8, group),
+        ];
+        let targets = Tab::send_targets(&tabs, 2, Some(42));
+        assert_eq!(targets.ordinary(), [2]);
+        assert_eq!(targets.all, [0, 2, 3]);
+
+        tabs[2].session.broadcast = true;
+        for peer in [None, Some(42), Some(13)] {
+            let targets = Tab::send_targets(&tabs, 2, peer);
+            assert_eq!(targets.ordinary(), [0, 2, 3]);
+            assert_eq!(targets.all, targets.ordinary());
+        }
+        tabs[2].session.broadcast = false;
+        assert_eq!(Tab::send_targets(&tabs, 2, None).ordinary(), [2]);
+    }
+
+    #[test]
+    fn split_sends_to_the_peer_only_with_the_shortcut() {
+        let mut tabs = [tab(30, Some("cmp-1")), tab(50, None), tab(40, None)];
+        tabs[2].session.broadcast = true; // A stale flag cannot broadcast outside a group.
+        let targets = Tab::send_targets(&tabs, 2, Some(30));
+        assert_eq!(targets.ordinary(), [2]);
+        assert_eq!(targets.all, [2, 0]);
+        for peer in [None, Some(40), Some(99)] {
+            let targets = Tab::send_targets(&tabs, 2, peer);
+            assert_eq!(targets.ordinary(), [2]);
+            assert_eq!(targets.all, [2]);
+        }
+    }
+
+    #[test]
+    fn last_compare_member_never_broadcasts_to_an_unrelated_split() {
+        let mut tabs = [tab(7, Some("cmp-1")), tab(8, None)];
+        tabs[0].session.broadcast = true;
+        let targets = Tab::send_targets(&tabs, 0, Some(8));
+        assert_eq!(targets.ordinary(), [0]);
+        assert_eq!(targets.all, [0]);
+    }
 
     #[test]
     fn session_checkpoint_finalize_and_compare_broadcast_state_flow() {

@@ -7,6 +7,8 @@ pub struct PendingMainPermission {
     pub tool: String,
     pub reason: String,
     pub input: Value,
+    pub options: Vec<String>,
+    pub grant_scope: String,
 }
 
 impl Session {
@@ -23,11 +25,14 @@ impl Session {
         {
             return;
         }
+        let (options, grant_scope) = crate::permission_modes::request_choices(ev);
         self.pending_main_perms.push(PendingMainPermission {
             request_id,
             tool,
             reason,
             input,
+            options,
+            grant_scope,
         });
     }
 
@@ -45,6 +50,13 @@ impl Session {
             .iter()
             .position(|p| p.request_id == request_id)
             .ok_or_else(|| format!("Unknown permission request: {request_id}"))?;
+        if !self.pending_main_perms[idx]
+            .options
+            .iter()
+            .any(|o| o == decision)
+        {
+            return Err("That permission choice is unavailable".into());
+        }
         match live.respond(request_id, decision) {
             Ok(()) => {
                 self.pending_main_perms.remove(idx);
@@ -91,6 +103,7 @@ mod tests {
         }));
         assert_eq!(tab.pending_main_perms.len(), 2);
 
+        assert!(tab.resolve_main_permission("req-1", "always").is_err());
         tab.resolve_main_permission("req-1", "allow").unwrap();
         assert_eq!(
             mock.perm_responses(),

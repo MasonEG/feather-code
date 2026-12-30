@@ -43,10 +43,16 @@ impl Desktop {
                 return self.handle(Action::OpenSystemPrompt);
             }
             InspectorCommand::RespondPermission {
+                tab_id,
                 subagent_id,
                 request_id,
                 behavior,
             } => {
+                // Backend request IDs are local to one chat. A queued click
+                // must never apply to a different tab after a switch.
+                if self.tabs[self.active].id != tab_id {
+                    return Ok(());
+                }
                 if let Some(sub_id) = subagent_id {
                     if let Some(orch) = self.tabs[self.active].session.orchestrator.clone() {
                         orch.respond_permission(&sub_id, &request_id, &behavior)?;

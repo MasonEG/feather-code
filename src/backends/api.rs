@@ -2916,7 +2916,7 @@ impl Backend for ApiBackend {
                     let allowed = if !needs_ask {
                         true
                     } else {
-                        let req_id = format!("perm-{turn}-{seg}-{i}");
+                        let req_id = super::permission_id();
                         let (tx, rx) = mpsc::channel::<String>();
                         *pending_perm.lock().unwrap() = Some((req_id.clone(), tx));
                         emit(json!({
@@ -2926,6 +2926,7 @@ impl Backend for ApiBackend {
                             "input": input,
                             "tool_use_id": ui_id,
                             "options": ["allow", "always", "deny"],
+                            "grant_scope": format!("Allow all calls to {} with any arguments while this agent runs.", tc.name),
                             "reason": format!("Allow {}?", tc.name)
                         }));
                         let decision = rx.recv().unwrap_or_else(|_| "deny".into());
@@ -3617,10 +3618,28 @@ for line in sys.stdin:
         backend.send("Take a screenshot", &[]).unwrap();
 
         let ask = events.wait("approval", |v| v["kind"] == "permission");
+        assert_eq!(ask["options"], json!(["allow", "always", "deny"]));
+        assert_eq!(
+            ask["grant_scope"],
+            "Allow all calls to mcp__demo__screenshot with any arguments while this agent runs."
+        );
         backend
-            .respond(ask["request_id"].as_str().unwrap(), "allow")
+            .respond(ask["request_id"].as_str().unwrap(), "always")
             .unwrap();
         events.wait("finished", |v| v["kind"] == "result");
+        {
+            let grants = backend.always_allowed.lock().unwrap();
+            assert!(!tool_needs_permission(
+                "default",
+                "mcp__demo__screenshot",
+                &grants
+            ));
+            assert!(tool_needs_permission(
+                "default",
+                "mcp__demo__other",
+                &grants
+            ));
+        }
         let bodies = server.join().unwrap();
         assert!(bodies[0]["tools"]
             .to_string()

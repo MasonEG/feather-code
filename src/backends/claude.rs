@@ -38,16 +38,87 @@ pub fn locate(explicit: &str) -> Option<String> {
 
 const CONTEXT_REQUEST: &str = "fc-context";
 
+struct PendingCall {
+    token: String,
+    input: Value,
+    updates: Option<Value>,
+}
+
 /// Shared by live sessions and by history replay: turns one stream-json line into UI events.
 #[derive(Default)]
 pub struct Mapper {
     /// Message being streamed, per parent tool use ("" = the main thread): parallel subagents stream at once.
     cur_msg: HashMap<String, String>,
     streamed: HashSet<String>,
-    /// Permission requests in flight: request_id -> (input, suggestions).
-    pub pending: HashMap<String, (Value, Value)>,
+    /// Keyed by Claude's ID so cancellations and replacements retire the right token.
+    pending: HashMap<String, PendingCall>,
     /// Last "running"/"idle" sent, so the CLI's own session-state events and `result` do not repeat it.
     pub state: &'static str,
+}
+
+/// Claude receives the entire list back. Offer it only if every change is an
+/// additive grant we can explain, never a partial preview of a larger update.
+fn grant_scope(suggestions: &Value) -> Option<String> {
+    fn text(v: &Value) -> Option<&str> {
+        v.as_str()
+            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
+    }
+    let mut changes = Vec::new();
+    for update in suggestions.as_array()? {
+        let destination = match update["destination"].as_str()? {
+            "userSettings" => "global user settings",
+            "projectSettings" => "shared project settings",
+            "localSettings" => "local project settings",
+            "session" => "this session",
+            "cliArg" => "CLI arguments",
+            _ => return None,
+        };
+        let change = match update["type"].as_str()? {
+            "addRules" if update["behavior"] == "allow" => {
+                let mut rules = Vec::new();
+                for rule in update["rules"].as_array()? {
+                    let tool = text(&rule["toolName"])?;
+                    rules.push(match rule.get("ruleContent") {
+                        Some(content) => format!("{tool}({})", text(content)?),
+                        None => format!("{tool} (all calls)"),
+                    });
+                }
+                if rules.is_empty() {
+                    return None;
+                }
+                format!("allow {}", rules.join(", "))
+            }
+            "addDirectories" => {
+                let dirs = update["directories"].as_array()?;
+                if dirs.is_empty() {
+                    return None;
+                }
+                format!(
+                    "add working directories {}",
+                    dirs.iter()
+                        .map(text)
+                        .collect::<Option<Vec<_>>>()?
+                        .join(", ")
+                )
+            }
+            "setMode" if update["mode"] == "acceptEdits" => {
+                "enable automatic edits (acceptEdits)".into()
+            }
+            _ => return None,
+        };
+        changes.push(format!("{change} in {destination}"));
+    }
+    (!changes.is_empty()).then(|| format!("Claude will {}.", changes.join(" and ")))
+}
+
+fn permission_response(input: Value, suggestions: Option<Value>, decision: &str) -> Value {
+    match (decision, suggestions) {
+        ("allow", _) => json!({"behavior": "allow", "updatedInput": input}),
+        ("always", Some(updates)) => json!({
+            "behavior": "allow", "updatedInput": input, "updatedPermissions": updates
+        }),
+        _ => json!({"behavior": "deny", "message": "The user denied this in feather-code."}),
+    }
 }
 
 /// Agent tool result summary from `tool_use_result` (live) or `toolUseResult` (transcripts); never the
@@ -82,6 +153,14 @@ fn agent_meta(o: &Value) -> Value {
 }
 
 impl Mapper {
+    fn take_permission(&mut self, token: &str) -> Option<(String, PendingCall)> {
+        let id = self
+            .pending
+            .iter()
+            .find_map(|(id, call)| (call.token == token).then(|| id.clone()))?;
+        self.pending.remove_entry(&id)
+    }
+
     /// Emits a running/idle state unless it is the one last sent.
     pub fn set_state(&mut self, s: &'static str, emit: &dyn Fn(Value)) {
         if self.state != s {
@@ -318,13 +397,28 @@ impl Mapper {
                 let rid = o["request_id"].as_str().unwrap_or("").to_string();
                 let r = &o["request"];
                 if r["subtype"].as_str() == Some("can_use_tool") {
-                    self.pending.insert(
-                        rid.clone(),
-                        (r["input"].clone(), r["permission_suggestions"].clone()),
-                    );
+                    let suggestions = &r["permission_suggestions"];
+                    let scope = grant_scope(suggestions);
+                    let options: &[&str] = if scope.is_some() {
+                        &["allow", "always", "deny"]
+                    } else {
+                        &["allow", "deny"]
+                    };
+                    let token = super::permission_id();
+                    if let Some(old) = self.pending.insert(
+                        rid,
+                        PendingCall {
+                            token: token.clone(),
+                            input: r["input"].clone(),
+                            updates: scope.as_ref().map(|_| suggestions.clone()),
+                        },
+                    ) {
+                        emit(json!({"kind":"permission_cancelled", "request_id":old.token}));
+                    }
                     emit(json!({
-                        "kind": "permission", "request_id": rid, "tool": r["tool_name"], "input": r["input"],
-                        "reason": r["decision_reason"], "options": ["allow", "always", "deny"],
+                        "kind": "permission", "request_id": token, "tool": r["tool_name"], "input": r["input"],
+                        "reason": r["decision_reason"], "options": options,
+                        "grant_scope": scope.as_deref().unwrap_or("Claude supplied no usable repeat grant."),
                         "tool_use_id": r["tool_use_id"], "agent_id": r["agent_id"],
                         "title": r["title"], "description": r["description"],
                     }));
@@ -337,11 +431,11 @@ impl Mapper {
             }
             // Interrupted, or answered some other way (a hook, a classifier): stop asking the person.
             "control_cancel_request" => {
-                if let Some(rid) = o["request_id"]
+                if let Some(call) = o["request_id"]
                     .as_str()
-                    .filter(|r| self.pending.remove(*r).is_some())
+                    .and_then(|r| self.pending.remove(r))
                 {
-                    emit(json!({"kind": "permission_cancelled", "request_id": rid}));
+                    emit(json!({"kind": "permission_cancelled", "request_id": call.token}));
                 }
             }
             "control_response" => {
@@ -632,24 +726,11 @@ impl Backend for Claude {
     }
 
     fn respond(&self, request_id: &str, decision: &str) -> Result<(), String> {
-        let (input, suggestions) = self
-            .mapper
-            .lock()
-            .unwrap()
-            .pending
-            .remove(request_id)
+        let mut mapper = self.mapper.lock().unwrap();
+        let (request_id, call) = mapper
+            .take_permission(request_id)
             .ok_or(super::NOT_WAITING)?;
-        let response = match decision {
-            "allow" => json!({"behavior": "allow", "updatedInput": input}),
-            "always" => {
-                let mut r = json!({"behavior": "allow", "updatedInput": input});
-                if suggestions.is_array() {
-                    r["updatedPermissions"] = suggestions;
-                }
-                r
-            }
-            _ => json!({"behavior": "deny", "message": "The user denied this in feather-code."}),
-        };
+        let response = permission_response(call.input, call.updates, decision);
         self.proc.write_line(&json!({"type": "control_response",
             "response": {"subtype": "success", "request_id": request_id, "response": response}}))
     }
@@ -767,6 +848,111 @@ mod tests {
     }
 
     #[test]
+    fn repeat_grants_preview_and_submit_the_same_claude_updates() {
+        let suggestions = json!([
+            {"type":"addRules","behavior":"allow","destination":"localSettings","rules":[
+                {"toolName":"Bash","ruleContent":"git status:*"},{"toolName":"Read"}]},
+            {"type":"addDirectories","directories":["/work/docs"],"destination":"session"},
+            {"type":"setMode","mode":"acceptEdits","destination":"session"}
+        ]);
+        let input = json!({"command":"git status"});
+        let ask = json!({"type":"control_request","request_id":"r",
+            "request":{"subtype":"can_use_tool","tool_name":"Bash","input":input,
+                       "permission_suggestions": suggestions}});
+        let mut mapper = Mapper::default();
+        let (ev, _) = run(&mut mapper, &[ask], true);
+        assert_eq!(ev[0]["options"], json!(["allow", "always", "deny"]));
+        let scope = ev[0]["grant_scope"].as_str().unwrap();
+        for part in [
+            "Bash(git status:*)",
+            "Read (all calls)",
+            "local project settings",
+            "/work/docs",
+            "this session",
+            "acceptEdits",
+        ] {
+            assert!(scope.contains(part), "{scope}");
+        }
+        let (
+            _,
+            PendingCall {
+                input: pending,
+                updates,
+                ..
+            },
+        ) = mapper
+            .take_permission(ev[0]["request_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            permission_response(pending.clone(), updates.clone(), "allow"),
+            json!({"behavior":"allow","updatedInput":input})
+        );
+        assert_eq!(
+            permission_response(pending, updates, "always"),
+            json!({"behavior":"allow","updatedInput":input,"updatedPermissions":suggestions})
+        );
+    }
+
+    #[test]
+    fn unusable_claude_suggestions_cannot_be_granted() {
+        let rule = json!({"type":"addRules","behavior":"allow","destination":"session",
+                          "rules":[{"toolName":"Read"}]});
+        for suggestions in [
+            Value::Null,
+            json!([]),
+            rule.clone(),
+            json!([{}]),
+            json!([rule, null]),
+            json!([{"type":"addRules","behavior":"allow","destination":"session","rules":[]}]),
+            json!([{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":""}]}]),
+            json!([{"type":"addRules","behavior":"deny","destination":"session","rules":[{"toolName":"Read"}]}]),
+            json!([rule, {"type":"setMode","mode":"bypassPermissions","destination":"session"}]),
+        ] {
+            let ask = json!({"type":"control_request","request_id":"r",
+                "request":{"subtype":"can_use_tool","permission_suggestions":suggestions}});
+            let mut mapper = Mapper::default();
+            let (ev, _) = run(&mut mapper, &[ask], true);
+            assert_eq!(ev[0]["options"], json!(["allow", "deny"]), "{suggestions}");
+            assert!(ev[0]["grant_scope"].as_str().unwrap().contains("no usable"));
+            let (
+                _,
+                PendingCall {
+                    input: pending,
+                    updates,
+                    ..
+                },
+            ) = mapper
+                .take_permission(ev[0]["request_id"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(
+                permission_response(pending, updates, "always")["behavior"],
+                "deny"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reused_protocol_id_cannot_receive_a_stale_approval() {
+        let mut mapper = Mapper::default();
+        let ask = |cmd| {
+            json!({"type":"control_request","request_id":"same",
+            "request":{"subtype":"can_use_tool","input":{"command":cmd}}})
+        };
+        let (ev, _) = run(&mut mapper, &[ask("ls"), ask("pwd")], true);
+        let old = ev[0]["request_id"].as_str().unwrap();
+        assert_eq!(
+            ev[1],
+            json!({"kind":"permission_cancelled","request_id":old})
+        );
+        assert!(mapper.take_permission(old).is_none());
+        let (id, call) = mapper
+            .take_permission(ev[2]["request_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(id, "same");
+        assert_eq!(call.input["command"], "pwd");
+    }
+
+    #[test]
     fn a_withdrawn_permission_request_is_dropped_once() {
         let mut m = Mapper::default();
         let ask = json!({"type": "control_request", "request_id": "r1",
@@ -776,9 +962,10 @@ mod tests {
         assert!(replies.is_empty());
         assert_eq!(ev.len(), 2);
         assert_eq!(ev[0]["kind"], "permission");
+        assert_eq!(ev[0]["options"], json!(["allow", "deny"]));
         assert_eq!(
             ev[1],
-            json!({"kind": "permission_cancelled", "request_id": "r1"})
+            json!({"kind": "permission_cancelled", "request_id": ev[0]["request_id"]})
         );
         assert!(m.pending.is_empty());
     }

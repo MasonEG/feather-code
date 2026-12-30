@@ -36,22 +36,9 @@ pub(super) fn unique_labels(items: &[(String, String)]) -> Vec<String> {
 }
 
 pub(super) fn permission_row(p: &PendingPermissionItem) -> String {
-    let mut lines = p.summary.trim().lines();
-    let first = lines.next().unwrap_or_default();
-    let mut short: String = first.chars().take(120).collect();
-    if short.len() < first.len() || lines.next().is_some() {
-        short.push('…');
-    }
-    format!("[{}] {} — {short}", p.source_label, p.tool_name)
-}
-
-pub(super) fn permission_detail(p: &PendingPermissionItem) -> String {
-    format!(
-        "[{}] {}\n{}",
-        p.source_label,
-        p.tool_name,
-        p.summary.replace('\0', "?")
-    )
+    format!("[{}] {}", p.source_label, p.summary)
+        .replace(['\r', '\n', '\t'], " ")
+        .replace('\0', "␀")
 }
 
 /// Which request to select after the list changes. Selection never jumps to a
@@ -583,8 +570,8 @@ mod tests {
     fn permission_selection_never_jumps_to_another_request() {
         let item = |id: &str| PendingPermissionItem {
             request_id: id.into(),
-            tool_name: "Bash".into(),
-            summary: format!("run {id}\nsecond line"),
+            source_label: "Main".into(),
+            summary: "Bash: cargo test".into(),
             ..Default::default()
         };
         let (a, b) = (item("a"), item("b"));
@@ -605,15 +592,31 @@ mod tests {
         assert_eq!(next_permission_selection(None, true, true, &only_b), None);
         // Same id, different request (another tab).
         let other = PendingPermissionItem {
-            tool_name: "Write".into(),
+            tab_id: 1,
             ..a.clone()
         };
         assert_eq!(
             next_permission_selection(Some(&a), false, false, &[other]),
             None
         );
-        assert_eq!(permission_row(&a), "[] Bash — run a…");
-        assert!(permission_detail(&a).ends_with("run a\nsecond line"));
+        assert_eq!(permission_row(&a), "[Main] Bash: cargo test");
+        // Identical rows remain distinct. Worker IDs and the scope are part of the review.
+        let worker = PendingPermissionItem {
+            subagent_id: Some("sub-1".into()),
+            ..a.clone()
+        };
+        assert_eq!(
+            next_permission_selection(Some(&a), false, false, &[worker, a.clone()]),
+            Some(1)
+        );
+        let changed = PendingPermissionItem {
+            grant_scope: "New scope".into(),
+            ..a.clone()
+        };
+        assert_eq!(
+            next_permission_selection(Some(&a), false, false, &[changed]),
+            None
+        );
     }
 
     #[test]

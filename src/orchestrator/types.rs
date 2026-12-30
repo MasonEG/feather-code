@@ -68,6 +68,7 @@ pub struct PendingPermission {
     pub reason: String,
     pub input: Value,
     pub options: Vec<String>,
+    pub grant_scope: String,
     /// Unix time in milliseconds.
     pub since_ms: u64,
     /// Callers whose wait has already reported it.

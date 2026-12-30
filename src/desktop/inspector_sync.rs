@@ -47,35 +47,62 @@ fn utc_offset_min() -> Option<i32> {
     })
 }
 
-/// Longest permission request shown in the inspector.
+/// Bound the reason and input independently so a long explanation cannot hide the command.
 const MAX_PERMISSION_TEXT: usize = 16 * 1024;
 
-/// What a permission request is for: the reason first, then always the tool and its input.
-fn permission_summary(tool: &str, reason: &str, input: &Value) -> String {
-    let input = match input {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        v => serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
-    };
-    let mut text = reason.trim().to_owned();
-    if !text.is_empty() {
-        text.push_str("\n\n");
-    }
-    text.push_str(tool);
-    if !input.is_empty() {
-        text.push_str(":\n");
-        text.push_str(&input);
-    }
+fn permission_preview(mut text: String) -> String {
     if text.len() > MAX_PERMISSION_TEXT {
-        let mut cut = MAX_PERMISSION_TEXT;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = text.floor_char_boundary(MAX_PERMISSION_TEXT);
         let rest = text.len() - cut;
         text.truncate(cut);
         text.push_str(&format!("\n… {rest} more bytes not shown"));
     }
-    text
+    text.replace('\0', "␀")
+}
+
+/// The same preview and choices for the foreground dialog and both inspector queues.
+pub(super) fn permission_content(
+    source: &str,
+    tool: &str,
+    reason: &str,
+    input: &Value,
+    options: Vec<String>,
+    grant_scope: String,
+) -> PendingPermissionItem {
+    let mut summary = orchestrator::describe_tool(tool, input);
+    if summary == tool {
+        let reason = reason.trim();
+        if !reason.is_empty() && reason != tool {
+            summary = orchestrator::describe_tool(tool, &Value::String(reason.into()));
+        }
+    }
+    let preview = permission_preview(match input {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        v => serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
+    });
+    let source_label = source.replace(['\n', '\r', '\t'], " ").replace('\0', "␀");
+    let mut details = format!("[{source_label}] ");
+    if !reason.trim().is_empty() {
+        details.push_str(&permission_preview(reason.trim().to_owned()));
+        details.push_str("\n\n");
+    }
+    details.push_str(&tool.replace('\0', "␀"));
+    if !preview.is_empty() {
+        details.push_str(":\n");
+    }
+    let mut styles = crate::highlight::code("text", &details);
+    styles.push_str(&crate::highlight::tool_input(tool, input, &preview));
+    details.push_str(&preview);
+    PendingPermissionItem {
+        source_label,
+        summary,
+        details,
+        styles,
+        options,
+        grant_scope,
+        ..Default::default()
+    }
 }
 
 /// What the inspector shows from files on disk, kept so the 3-second refresh does not rescan them.
@@ -228,7 +255,7 @@ impl Desktop {
     pub(crate) fn sync_inspector_status(&mut self) {
         self.ui.last_team_slug = self.tabs[self.active].session.team.clone();
         // Opening the inspector refreshes it.
-        if !self.ui.inspector_open {
+        if !self.ui.inspector.root.visible() {
             return;
         }
         let scan = self.scan_for_inspector();
@@ -286,26 +313,33 @@ impl Desktop {
         let mut pending_permissions: Vec<PendingPermissionItem> = s
             .pending_main_perms
             .iter()
-            .map(|p| {
-                let summary = permission_summary(&p.tool, &p.reason, &p.input);
-                PendingPermissionItem {
-                    request_id: p.request_id.clone(),
-                    subagent_id: None,
-                    source_label: "Main".to_string(),
-                    tool_name: p.tool.clone(),
-                    summary,
-                }
+            .map(|p| PendingPermissionItem {
+                tab_id: tab.id,
+                request_id: p.request_id.clone(),
+                ..permission_content(
+                    "Main",
+                    &p.tool,
+                    &p.reason,
+                    &p.input,
+                    p.options.clone(),
+                    p.grant_scope.clone(),
+                )
             })
             .collect();
         if let Some(o) = &s.orchestrator {
             pending_permissions.extend(o.pending_permissions().into_iter().map(|p| {
-                let summary = permission_summary(&p.tool, &p.reason, &p.input);
                 PendingPermissionItem {
+                    tab_id: tab.id,
                     request_id: p.request_id,
                     subagent_id: Some(p.subagent_id),
-                    source_label: p.subagent_label,
-                    tool_name: p.tool,
-                    summary,
+                    ..permission_content(
+                        &p.subagent_label,
+                        &p.tool,
+                        &p.reason,
+                        &p.input,
+                        p.options,
+                        p.grant_scope,
+                    )
                 }
             }));
         }
@@ -443,7 +477,7 @@ impl Desktop {
     }
 
     pub(super) fn sync_inspector_subagents(&mut self) {
-        if !self.ui.inspector_open {
+        if !self.ui.inspector.root.visible() {
             return;
         }
         let s = &self.tabs[self.active].session;
@@ -558,15 +592,58 @@ mod tests {
 
     #[test]
     fn permission_summary_always_shows_tool_and_input() {
-        let input = json!({"command": "rm -rf build"});
-        let text = permission_summary("Bash", " Clean up ", &input);
-        assert!(text.starts_with("Clean up\n\nBash:\n"));
-        assert!(text.contains("rm -rf build"));
-        assert_eq!(permission_summary("Read", "", &Value::Null), "Read");
-        assert_eq!(permission_summary("Run", "", &json!("ls")), "Run:\nls");
-        let long = permission_summary("Bash", "", &json!("é".repeat(20_000)));
-        assert!(long.len() < MAX_PERMISSION_TEXT + 60);
-        assert!(long.ends_with("more bytes not shown"));
+        let input = json!({"command": "cargo test", "cwd": "é", "other": 42});
+        let p = permission_content(
+            "Worker",
+            "Bash",
+            " Run tests ",
+            &input,
+            vec!["allow".into()],
+            "Just once".into(),
+        );
+        assert_eq!(p.summary, "Bash: cargo test");
+        assert!(p.details.starts_with("[Worker] Run tests\n\nBash:\n"));
+        assert!(p
+            .details
+            .ends_with(&serde_json::to_string_pretty(&input).unwrap()));
+        assert_eq!(p.styles.len(), p.details.len());
+        assert_eq!(p.options, ["allow"]);
+        assert_eq!(p.scope_note(), "Just once");
+    }
+
+    #[test]
+    fn permission_summary_falls_back_to_reason_then_tool() {
+        let show = |reason, input| {
+            permission_content("Main", "Run", reason, &input, vec![], String::new())
+        };
+        let p = show("why\n now", json!({"extra": true}));
+        assert_eq!(p.summary, "Run: why now");
+        assert!(p.details.contains("why\n now"));
+        assert!(p.details.contains("extra"));
+        assert_eq!(show("", Value::Null).summary, "Run");
+        assert_eq!(show("Run", Value::Null).summary, "Run");
+        assert_eq!(show("", json!("ls")).details, "[Main] Run:\nls");
+        let p = show("é\0x", json!("ls\0end"));
+        assert!(!p.details.contains('\0'));
+        assert!(p.details.ends_with("end"));
+        assert_eq!(p.styles.len(), p.details.len());
+    }
+
+    #[test]
+    fn permission_reason_cannot_crowd_out_the_input() {
+        let long = "文".repeat(MAX_PERMISSION_TEXT);
+        let p = permission_content(
+            "Worker",
+            "Bash",
+            &long,
+            &json!(format!("ls {long}")),
+            vec![],
+            String::new(),
+        );
+        assert!(p.details.len() < 2 * MAX_PERMISSION_TEXT + 100);
+        assert!(p.details.contains("Bash:\nls "));
+        assert_eq!(p.details.matches("more bytes not shown").count(), 2);
+        assert_eq!(p.styles.len(), p.details.len());
     }
 
     #[test]

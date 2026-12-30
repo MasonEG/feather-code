@@ -9,7 +9,7 @@
 //! | `tool`          | id, name, input, parent                                                         |
 //! | `tool_result`   | id, content, is_error, parent, images?, meta?                                   |
 //! | `tool_progress` | id, secs, parent, task_id                        — Claude: a tool still running |
-//! | `permission`    | request_id, tool, input, options, reason, tool_use_id, agent_id, title, description |
+//! | `permission`    | request_id, tool, input, options, grant_scope, reason, tool_use_id, agent_id, title, description |
 //! | `permission_cancelled` | request_id                                — the agent no longer waits for that answer |
 //! | `plan`          | entries                                                                         |
 //! | `result`        | cost, duration_ms, usage, is_error, text, stop_reason                           |
@@ -55,6 +55,13 @@ pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// `Backend::respond` error for a permission request that has already ended; asking again cannot help.
 pub const NOT_WAITING: &str = "The agent is no longer waiting for this answer";
+
+/// Protocol IDs can be reused, even while a click on the old prompt is queued.
+/// Only this per-request token travels between the backend and the UI.
+fn permission_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!("perm-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
 
 /// What the UI asks a running session to do.
 pub trait Backend: Send + Sync {

@@ -98,6 +98,7 @@ fn a_permission_answer_that_did_not_get_through_can_be_given_again() {
         emit(json!({"kind": "permission", "request_id": r, "tool": "Bash"}));
     }
 
+    assert!(orch.respond_permission(&id, "r1", "always").is_err());
     assert!(orch.respond_permission(&id, "r1", "allow").is_err());
     assert_eq!((orch.pending_permissions().len(), resolved()), (2, 0));
     orch.respond_permission(&id, "r1", "allow").unwrap();
@@ -331,7 +332,8 @@ fn telemetry_permissions_wait_partial_and_snapshots() {
                         "tool": "Bash",
                         "reason": "run tests",
                         "input": {"command": "cargo test"},
-                        "options": ["allow", "always", "deny"]
+                        "options": ["allow", "always", "deny"],
+                        "grant_scope": "All Bash calls in this session"
                     }));
                 } else if text == "finish-fast" {
                     (self.emit)(json!({"kind": "result", "is_error": false, "text": "fast done"}));
@@ -390,6 +392,8 @@ fn telemetry_permissions_wait_partial_and_snapshots() {
     assert_eq!(perms[0].subagent_id, id1);
     assert_eq!(perms[0].request_id, "req-42");
     assert_eq!(perms[0].tool, "Bash");
+    assert_eq!(perms[0].options, ["allow", "always", "deny"]);
+    assert_eq!(perms[0].grant_scope, "All Bash calls in this session");
 
     orch.respond_permission(&id1, "req-42", "allow").unwrap();
     assert!(orch.pending_permissions().is_empty());

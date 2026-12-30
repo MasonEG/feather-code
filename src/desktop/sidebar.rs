@@ -88,7 +88,7 @@ impl Desktop {
                     .session
                     .orchestrator
                     .as_ref()
-                    .is_some_and(|o| !o.pending_permissions().is_empty())
+                    .is_some_and(|o| o.pending_permission_count() > 0)
                     || !t.session.pending_main_perms.is_empty();
                 r.running = t.session.running || t.session.running_bg() > 0;
                 r.unread = t.unread;

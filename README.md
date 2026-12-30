@@ -43,7 +43,7 @@ Drag files into the message box to attach them. On Linux, you can also paste ima
 
 ### Split view
 
-Press `Ctrl+\` or drag a chat to the right edge to show two tabs side by side. In this example, Codex edits the gallery layout while Claude Code checks the photo captions. Press `Ctrl+Shift+Enter` to send the same prompt to both panes or to every tab in a compare group.
+Press `Ctrl+\` or drag a chat to the right edge to show two tabs side by side. In this example, Codex edits the gallery layout while Claude Code checks the photo captions. In a split, ordinary Send goes to the active pane. In a compare group, the button beside Send toggles between **This chat** and **All** with the number of recipients. `Ctrl+Shift+Enter` sends the prompt and attachments to every tab in the active compare group, even when **This chat** is selected and some tabs are off screen. Outside a compare group the shortcut sends to both split panes.
 
 <img src="docs/screenshots/demo/split-dark.png" alt="Codex shows the gallery CSS on the left. Claude Code shows test results and a table of photo credits on the right." width="100%" />
 
@@ -63,6 +63,12 @@ A new chat lists what is left to do:
 3. **Write a message.** Type `/` for commands and `@` to mention a file, as many as you like.
 
 In the inspector’s **Status** tab, click a heading to open or close it. Each chat remembers its own. **Session** looks the same for every agent. The card below it has the name of the chat's connection and shows what depends on it: session ID, process, context, limits and compacting.
+
+## Reviewing approvals
+
+If a background chat or worker needs a decision, click the approval count at the start of the status bar or press `Ctrl+J`. The Status tab shows the request, its source and the available decisions. In narrow windows the sidebar and inspector take turns. The one you ask for stays visible until both fit again. Your saved widths stay the same.
+
+Review the tool input and the scope above the buttons. **Allow once** covers this request. **Always** is available only for a repeat grant. Claude shows the proposed change and where it applies. API connections remember the tool for the running agent, including calls with different arguments. ACP agents can supply their own rule. If Feather remembers a one-time ACP choice locally, the prompt says whether it covers identical input or any arguments to the named MCP tool. **Deny** remains available.
 
 ## Supported agents
 

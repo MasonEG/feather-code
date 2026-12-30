@@ -216,7 +216,7 @@ impl Desktop {
                             .session
                             .orchestrator
                             .as_ref()
-                            .map_or(0, |o| o.pending_permissions().len()),
+                            .map_or(0, |o| o.pending_permission_count()),
                         pending_main_perms: t.session.pending_main_perms.len(),
                         unread: t.unread,
                     })
@@ -225,9 +225,11 @@ impl Desktop {
                     self.select(target.tab_index);
                     if target.has_pending_perm {
                         self.ui.inspector_open = true;
+                        self.ui.prefer_inspector = true;
                         self.ui.inspector.set_active_tab(InspectorTab::Status);
+                        self.refresh();
+                        self.ui.inspector.focus_pending_permissions();
                     }
-                    self.refresh();
                 }
                 return Ok(());
             }
@@ -330,7 +332,8 @@ impl Desktop {
                 result,
             } => return self.pushed(tab_id, &cwd, result),
             Action::ToggleInspector => {
-                self.ui.inspector_open = !self.ui.inspector_open;
+                self.ui.inspector_open = !self.ui.inspector.root.visible();
+                self.ui.prefer_inspector = self.ui.inspector_open;
                 self.refresh();
                 return Ok(());
             }
@@ -461,47 +464,14 @@ impl Desktop {
                 self.refresh();
             }
             Action::Effort | Action::Mode => {}
-            Action::Send => {
-                let cmp_group = if s.broadcast {
-                    s.compare_group.clone()
+            Action::Send | Action::SendBroadcastSplit => {
+                let targets = Tab::send_targets(&self.tabs, i, self.peer);
+                let recipients = if matches!(a, Action::SendBroadcastSplit) {
+                    &targets.all
                 } else {
-                    None
+                    targets.ordinary()
                 };
-                let targets = if let Some(group) = cmp_group.as_deref() {
-                    self.tabs
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| t.session.compare_group.as_deref() == Some(group))
-                        .map(|(idx, _)| idx)
-                        .collect()
-                } else {
-                    vec![i]
-                };
-                self.dispatch_prompt_to_targets(&targets)?;
-            }
-            Action::SendBroadcastSplit => {
-                let cmp_group = s.compare_group.clone();
-                let targets = if let Some(group) = cmp_group.as_deref() {
-                    self.tabs
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| t.session.compare_group.as_deref() == Some(group))
-                        .map(|(idx, _)| idx)
-                        .collect()
-                } else if let Some(peer_id) = self.peer {
-                    if let Some(peer_idx) = self.tabs.iter().position(|t| t.id == peer_id) {
-                        if peer_idx != i {
-                            vec![i, peer_idx]
-                        } else {
-                            vec![i]
-                        }
-                    } else {
-                        vec![i]
-                    }
-                } else {
-                    vec![i]
-                };
-                self.dispatch_prompt_to_targets(&targets)?;
+                self.dispatch_prompt_to_targets(recipients)?;
             }
             Action::Compare => {
                 self.open_compare_dialog();
@@ -915,9 +885,13 @@ impl Desktop {
                 crate::prompt::message(&format!("Saved {}", path.display()));
             }
             Action::Copy => app::copy(&tab.log.as_ref().unwrap().text()),
-            Action::Sidebar => self.side = !self.side,
+            Action::Sidebar => {
+                self.side = !self.ui.filter.visible();
+                self.ui.prefer_inspector = false;
+            }
             Action::FocusFilter => {
                 self.side = true;
+                self.ui.prefer_inspector = false;
                 self.refresh();
                 self.ui.filter.take_focus().ok();
             }

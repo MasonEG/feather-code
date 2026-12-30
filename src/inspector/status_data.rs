@@ -2,26 +2,14 @@
 
 use super::format::{
     esc, format_budget_status_line, format_checkpoint_row, format_duration_ms, format_rss_kb,
-    next_permission_selection, permission_detail, permission_row,
+    next_permission_selection, permission_row,
 };
-use super::types::{BudgetInputValues, InspectorStatusData, PendingPermissionItem};
+use super::types::{BudgetInputValues, InspectorStatusData};
 use super::widgets::{refill, sync_choice_items};
 use super::{gauges, Figures, Inspector, CONNECTION_CLOSED};
-use crate::{highlight, session::short_tokens};
+use crate::session::short_tokens;
 use fltk::prelude::*;
 use std::time::{Duration, Instant};
-
-/// Syntax styles of a permission's details: some lines of text, then the tool's JSON input.
-fn detail_styles(detail: &str) -> String {
-    let json = if detail.starts_with('{') {
-        0
-    } else {
-        detail.find("\n{").map_or(detail.len(), |i| i + 1)
-    };
-    let mut styles = highlight::code("text", &detail[..json]);
-    styles.push_str(&highlight::code("json", &detail[json..]));
-    styles
-}
 
 fn figures(data: &InspectorStatusData) -> Figures {
     let share = |used: f64, cap: Option<f64>| cap.filter(|c| *c > 0.0).map(|c| used / c);
@@ -288,27 +276,11 @@ impl Inspector {
         let item = idx.map(|i| data.pending_permissions[i].clone());
         let rows = data.pending_permissions.iter();
         let rows: Vec<String> = rows.map(|p| esc(&permission_row(p))).collect();
-        let id = |p: Option<&PendingPermissionItem>| p.map(|p| p.request_id.clone());
-        let another = id(selected.as_ref()) != id(item.as_ref());
+        let another = selected != item;
         refill(&mut self.list_perms, &rows, idx, another);
-        let detail = match &item {
-            Some(item) => permission_detail(item),
-            None if n_perms > 0 => "Select a request to review and answer it.".to_string(),
-            None => String::new(),
-        };
-        // Leave the text alone when unchanged, keeping the reader's scroll and selection.
-        if self.perm_buf.text() != detail {
-            self.perm_styles.set_text(&detail_styles(&detail));
-            self.perm_buf.set_text(&detail);
-        }
-        if idx.is_some() {
-            self.btn_perm_allow.activate();
-            self.btn_perm_always.activate();
-            self.btn_perm_deny.activate();
-        } else {
-            self.btn_perm_allow.deactivate();
-            self.btn_perm_always.deactivate();
-            self.btn_perm_deny.deactivate();
+        // An unchanged selection keeps both the text selection and the scroll position.
+        if another || had_perms != has_perms {
+            self.review.set_item(item.as_ref());
         }
         self.state.borrow_mut().selected_perm = item;
 
@@ -387,6 +359,26 @@ impl Inspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_context_and_independent_budget_thresholds_are_visible() {
+        let data = figures(&InspectorStatusData {
+            context_window: 100,
+            context_label: "0% full".into(),
+            total_cost_usd: 0.9,
+            budget_warn_cost: Some(0.8),
+            budget_max_cost: Some(1.0),
+            billed_tokens: 120,
+            budget_warn_tokens: Some(80),
+            budget_max_tokens: Some(100),
+            ..Default::default()
+        });
+        assert_eq!(data.meters[0].filled, Some(0.0));
+        assert_eq!(data.usage[0].filled, Some(0.9));
+        assert_eq!(data.usage[0].color, "exec");
+        assert_eq!(data.usage[1].filled, Some(1.2));
+        assert_eq!(data.usage[1].color, "bad");
+    }
 
     #[test]
     fn the_card_keeps_its_shape_whatever_the_agent_reports() {

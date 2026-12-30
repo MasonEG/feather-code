@@ -52,6 +52,12 @@ pub(super) fn cap_permission_mode(
 }
 
 impl Orchestrator {
+    /// Badges and pane layout only need the count, not a copy of each tool input.
+    pub fn pending_permission_count(&self) -> usize {
+        let (lock, _) = &*self.inner.state;
+        lock.lock().unwrap().pending_permissions.len()
+    }
+
     pub fn pending_permissions(&self) -> Vec<PendingPermission> {
         let (lock, _) = &*self.inner.state;
         let st = lock.lock().unwrap();
@@ -67,6 +73,14 @@ impl Orchestrator {
         let live = {
             let (lock, _) = &*self.inner.state;
             let st = lock.lock().unwrap();
+            let pending = st
+                .pending_permissions
+                .iter()
+                .find(|p| p.subagent_id == subagent_id && p.request_id == request_id)
+                .ok_or_else(|| NOT_WAITING.to_string())?;
+            if !pending.options.iter().any(|o| o == decision) {
+                return Err("That permission choice is unavailable".into());
+            }
             let rec = st
                 .subagents
                 .iter()

@@ -139,7 +139,14 @@ fn readable(base: Color, back: Color, text: Color) -> Color {
 
 impl State {
     fn new(theme: &Theme) -> Self {
-        let mut s = Self {
+        let mut s = Self::unstyled();
+        s.set_theme(theme);
+        s
+    }
+
+    /// A state without fonts or theme colors. `set_theme` measures fonts, which needs a display; this does not.
+    fn unstyled() -> Self {
+        Self {
             items: vec![],
             dirty: 0,
             width: 0,
@@ -186,9 +193,7 @@ impl State {
             spinning: vec![],
             ticking: false,
             frame: 0,
-        };
-        s.set_theme(theme);
-        s
+        }
     }
 
     fn set_theme(&mut self, t: &Theme) {
@@ -1479,7 +1484,7 @@ mod tests {
 
     #[test]
     fn the_button_to_the_end_shows_only_away_from_it() {
-        let mut s = State::new(&Theme::current());
+        let mut s = State::unstyled();
         (s.width, s.view, s.total) = (600, 400, 2000);
         s.scroll_to(1600);
         assert!(s.follow && s.jump_button().is_none());
